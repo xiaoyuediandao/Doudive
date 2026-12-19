@@ -1,6 +1,8 @@
 use super::*;
 #[path = "voice_channel.rs"]
 mod channel;
+#[path = "voice_control.rs"]
+mod control;
 #[path = "voice_coverage.rs"]
 mod coverage;
 #[path = "voice_final.rs"]
@@ -655,7 +657,11 @@ impl DoudiveRuntime {
             })
             .unwrap_or_default();
         while active.load(Ordering::Acquire) {
-            if !vad.is_in_speech() && waiting_since.is_none() && !response {
+            if !vad.is_in_speech()
+                && waiting_since.is_none()
+                && !response
+                && !short_review.running()
+            {
                 speech.take();
             }
             let incoming = if let Some(event) = transcript.ready() {
@@ -907,8 +913,12 @@ impl DoudiveRuntime {
                             }
                             let after_endpoint = waiting_since.take().is_some();
                             field = None;
-                            if !gate.armed || committed || after_endpoint {
-                                gate.new_speech();
+                            if !gate.armed
+                                || committed
+                                || after_endpoint
+                                || gate.supervised != (now.occupied || now.paused)
+                            {
+                                gate.new_speech(now);
                             }
                             committed = false;
                             recording = None;
@@ -972,20 +982,6 @@ impl DoudiveRuntime {
                                 eprintln!("ENDPOINT preserving voice tail");
                             }
                             waiting_since = Some(Instant::now());
-                            // When the server has already transcribed this exact
-                            // utterance, an occupied turn needs only the admission
-                            // check. Never revive its speculative tool calls.
-                            if at_onset.occupied && !caption.is_empty() && gate.claim_completed() {
-                                if !repairs.consider(
-                                    self, &caption, at_onset, active, &recording, &opening,
-                                ) {
-                                    let _ = self.admit(&caption, at_onset, Some(active));
-                                }
-                                waiting_since = None;
-                                speech.take();
-                                recording = None;
-                                self.idle_if_free();
-                            }
                             if !at_onset.occupied && !at_onset.paused {
                                 bridge::append_log(&voice_segment(duration_ms, peak_rms, &caption));
                                 bridge::set_voice_progress(recognized_chars(&caption), true);
@@ -1021,6 +1017,36 @@ impl DoudiveRuntime {
                             self.tip("识别后仍有连续声音，未执行。请稍停一下再说");
                         }
                     }
+                    // Recognition can stop even while the peer sends
+                    // answers or requests tools. A pending prediction is
+                    // not a final transcript. Drop it before reviewing
+                    // the original audio, without re-arming its ID.
+                    if !vad.is_in_speech()
+                        && !busy
+                        && !gate.supervised
+                        && !gate.split
+                        && !clauses.needed()
+                        && audible
+                        && !require_address
+                        && (transcript.unconfirmed() || (gate.armed && !response))
+                        && gate.missing_final(waiting_since, &caption)
+                        && last_gap.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+                        && !recovery.running()
+                        && !self.editing_command.load(Ordering::Acquire)
+                        && !self.api_key.read().0.is_empty()
+                    {
+                        measure!(
+                            probe,
+                            "asr_incomplete",
+                            buffered = transcript.unconfirmed(),
+                            chars = recognized_chars(&caption)
+                        );
+                        last_gap = Some(Instant::now());
+                        transcript.clear();
+                        response = false;
+                        clauses.no_transcript();
+                        measure!(probe, "missing_asr", held = false);
+                    }
                     if !vad.is_in_speech() && !response && !busy {
                         if !gate.armed && waiting_since.is_none() {
                             let unused = receipts.unclaimed(&mut seen);
@@ -1043,30 +1069,31 @@ impl DoudiveRuntime {
                                 self.idle_if_free();
                             }
                         }
-                        short_review.poll(self, active);
-                        // A healthy socket can still go silent on ASR while
-                        // acknowledging every audio commit. Reuse the same
-                        // bounded whole-audio review instead of authorizing
-                        // a late cloud tool or treating silence as a command.
-                        if !clauses.needed()
-                            && audible
-                            && !require_address
-                            && !at_onset.occupied
-                            && !at_onset.paused
-                            && gate.armed
-                            && caption.trim().is_empty()
-                            && waiting_since
-                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1300))
-                            && last_gap.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
-                            && !recovery.running()
-                            && !self.editing_command.load(Ordering::Acquire)
-                            && !self.api_key.read().0.is_empty()
-                        {
-                            last_gap = Some(Instant::now());
-                            clauses.no_transcript();
-                            measure!(probe, "missing_asr", held = false);
+                        if let Some(matched) = short_review.poll(self, active) {
+                            channel.missed(matched);
                         }
-                        if clauses.needed() && gate.armed {
+                        if gate.take_control(waiting_since.is_some()) {
+                            // Exactly one consumer, regardless of whether the
+                            // caption, local endpoint or reply arrived first.
+                            control::Input {
+                                text: &caption,
+                                stamp: at_onset,
+                                split: gate.split,
+                                audio: &recording,
+                                opening: &opening,
+                                active,
+                            }
+                            .apply(self, &mut repairs, probe);
+                            turn += 1;
+                            waiting_since = None;
+                            recording = None;
+                            prime = None;
+                            recovery.reset();
+                            speech.take();
+                            self.idle_if_free();
+                            continue;
+                        }
+                        if clauses.needed() && (gate.armed || clauses.missing_final()) {
                             if let Some(since) = waiting_since {
                                 if since.elapsed() < Duration::from_millis(430) {
                                     continue;
@@ -1076,11 +1103,12 @@ impl DoudiveRuntime {
                                     committed = true;
                                 }
                                 clauses.start(self, &recording, at_onset, active);
+                                let incomplete = clauses.missing_final() && gate.complete.is_none();
                                 let Some(verified) = clauses.poll(&caption, &mut recording, probe)
                                 else {
                                     continue;
                                 };
-                                if caption.trim().is_empty() && audible {
+                                if (caption.trim().is_empty() || incomplete) && audible {
                                     channel.missed(!matches!(verified, joined::Decision::Unclear));
                                 }
                                 let item = gate.complete.clone();
@@ -1188,6 +1216,7 @@ impl DoudiveRuntime {
                         // must not leave it waiting for a second cloud turn.
                         if waiting_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(180))
                             && !gate.split
+                            && !gate.supervised
                             && focus::resume_request(&caption, require_address)
                             && gate.claim_completed()
                         {
@@ -1201,16 +1230,13 @@ impl DoudiveRuntime {
                             continue;
                         }
                         if clear_short_signal
-                            && at_onset.paused
+                            && gate.supervised
                             && !require_address
                             && gate.armed
-                            && gate.pending.is_none()
-                            && gate.early.is_none()
-                            && caption.trim().is_empty()
-                            && waiting_since
-                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1300))
+                            && !gate.split
+                            && gate.missing_final(waiting_since, &caption)
                             && !recovery.running()
-                            && short_review.begin(self, at_onset, &mut recording, active)
+                            && short_review.begin(self, at_onset, &caption, &mut recording, active)
                         {
                             measure!(probe, "missing_asr", held = at_onset.paused);
                             gate.discard();
@@ -1330,6 +1356,7 @@ impl DoudiveRuntime {
                             && !response
                             && !vad.is_in_speech()
                             && !recovery.running()
+                            && !gate.supervised
                             && !gate.orphaned_site(&caption)
                             && gate.claim_completed()
                             && recovery.start(
@@ -1442,6 +1469,18 @@ impl DoudiveRuntime {
                     } else {
                         event
                     };
+                    if gate.ignores_prediction(&event) {
+                        if matches!(event, Event::Response(_)) {
+                            measure!(
+                                probe,
+                                "control_wait",
+                                held = at_onset.paused,
+                                armed = gate.armed,
+                                final_seen = gate.complete.is_some()
+                            );
+                        }
+                        continue;
+                    }
                     let Some(event) = transcript.intercept(event, latest.borrow().as_ref()) else {
                         continue;
                     };
@@ -1464,7 +1503,9 @@ impl DoudiveRuntime {
                                 ahead.revoke();
                                 if let Some(previous) = previous {
                                     repairs.boundary(&caption);
-                                    if !at_onset.occupied && !at_onset.paused && !require_address {
+                                    if gate.supervised {
+                                        gate.split = true;
+                                    } else if !require_address {
                                         gate.boundary(&caption);
                                         if gate.launch.is_none()
                                             && (clauses.needed() || recognized_chars(&caption) >= 6)
@@ -1586,25 +1627,6 @@ impl DoudiveRuntime {
                                 gate.caption =
                                     (!item_id.is_empty()).then(|| (item_id.clone(), finalized));
                                 caption = text.chars().take(4096).collect();
-                                if finalized
-                                    && at_onset.occupied
-                                    && !busy
-                                    && !response
-                                    && !vad.is_in_speech()
-                                    && waiting_since.is_some()
-                                    && gate.claim_completed()
-                                {
-                                    if !repairs.consider(
-                                        self, &caption, at_onset, active, &recording, &opening,
-                                    ) {
-                                        let _ = self.admit(&caption, at_onset, Some(active));
-                                    }
-                                    waiting_since = None;
-                                    recording = None;
-                                    speech.take();
-                                    self.idle_if_free();
-                                    continue;
-                                }
                                 brief = brief_pointer_caption(&caption);
                                 unfinished = unfinished_clause(&caption);
                                 browser_lead = research::browser_lead(&caption);
@@ -1622,6 +1644,7 @@ impl DoudiveRuntime {
                                 if !busy
                                     && !response
                                     && gate.armed
+                                    && !gate.supervised
                                     && gate.pending.as_deref() == Some(item_id.as_str())
                                     && !item_id.is_empty()
                                     && vad.is_in_speech()
@@ -1682,7 +1705,7 @@ impl DoudiveRuntime {
                                 committed,
                                 gate.armed
                             );
-                            if clauses.needed() && gate.armed {
+                            if clauses.needed() && (gate.armed || clauses.missing_final()) {
                                 response = false;
                                 continue;
                             }
@@ -1781,44 +1804,6 @@ impl DoudiveRuntime {
                                 !caption.is_empty() && !unfinished
                             );
                             turn += 1;
-                            // Isolated regressions simulate a transcript missing
-                            // its leading words. Preserve the unedited PCM.
-                            #[cfg(feature = "desktop-check")]
-                            if at_onset.occupied
-                                && self.has_fixture()
-                                && self
-                                    .fixture_navigation
-                                    .lock()
-                                    .as_ref()
-                                    .is_some_and(|dir| dir.join("drop-prefix").is_file())
-                            {
-                                if let Some(i) = caption.find("任务") {
-                                    caption = caption[i..].to_owned();
-                                    repairs.overlapped();
-                                }
-                            }
-                            #[cfg(feature = "desktop-check")]
-                            if at_onset.paused
-                                && self.has_fixture()
-                                && self
-                                    .fixture_navigation
-                                    .lock()
-                                    .as_ref()
-                                    .is_some_and(|dir| dir.join("drop-end").is_file())
-                            {
-                                caption = "继续刚才的".to_owned();
-                            }
-                            #[cfg(feature = "desktop-check")]
-                            if at_onset.paused
-                                && self.has_fixture()
-                                && self
-                                    .fixture_navigation
-                                    .lock()
-                                    .as_ref()
-                                    .is_some_and(|dir| dir.join("drop-caption").is_file())
-                            {
-                                caption.clear();
-                            }
                             #[cfg(feature = "desktop-check")]
                             if !at_onset.occupied && self.has_fixture() {
                                 let cases = self.fixture_navigation.lock();
@@ -2266,6 +2251,9 @@ impl DoudiveRuntime {
 #[derive(Default)]
 struct TurnGate {
     armed: bool,
+    // Chosen at local onset and retained even after the final is consumed.
+    // A delayed tool batch can never become a second source of control.
+    supervised: bool,
     pending: Option<String>,
     complete: Option<String>,
     // Historical evidence, not an execution grant. Speech continuing on
@@ -2337,8 +2325,9 @@ impl TurnGate {
         self.complete = None;
         self.final_wait = None;
     }
-    fn new_speech(&mut self) {
+    fn new_speech(&mut self, stamp: focus::Stamp) {
         self.discard();
+        self.supervised = stamp.occupied || stamp.paused;
         self.armed = true;
     }
     fn observe(&mut self, id: &str) -> bool {
@@ -2378,6 +2367,20 @@ impl TurnGate {
         } else {
             self.final_wait = None;
         }
+    }
+    // Same deadline for task controls and fresh goals. A partial
+    // transcript gets more time to settle. An unmatched final never
+    // confers execution authority, even after waiting.
+    fn missing_final(&self, since: Option<Instant>, caption: &str) -> bool {
+        (self.complete.is_none() || self.complete != self.pending)
+            && since.is_some_and(|t| {
+                t.elapsed()
+                    >= Duration::from_millis(if caption.trim().is_empty() {
+                        1300
+                    } else {
+                        2200
+                    })
+            })
     }
     fn overdue(&mut self) -> bool {
         if self.armed
@@ -2856,13 +2859,13 @@ mod tests {
     fn a_split_site_request_keeps_only_one_confirmable_launch_from_this_recording() {
         let tail = "打开火山引擎官方看看发布了什么新模型";
         let mut gate = TurnGate::default();
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         gate.boundary("打开 Safari 然");
         assert_eq!(gate.launch.as_deref(), Some("打开 Safari"));
         assert!(!gate.orphaned_site(tail));
         gate.boundary("另一个说话者");
         assert!(gate.orphaned_site(tail));
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(!gate.orphaned_site(tail));
         assert!(gate.launch.is_none());
         gate.boundary("打开 Safari 不要");
@@ -2874,14 +2877,14 @@ mod tests {
     #[test]
     fn recording_evidence_and_execution_permission_are_distinct() {
         let mut gate = TurnGate::default();
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("first"));
         gate.caption = Some(("first".into(), true));
         gate.update_final("first", true);
         gate.complete = None;
         assert_eq!(gate.part(), (Some("first"), true));
         assert!(!gate.claim_completed());
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert_eq!(gate.part(), (None, false));
         assert!(!gate.accepts("first"));
         gate.caption = Some(("early".into(), false));
@@ -2896,7 +2899,7 @@ mod tests {
     #[test]
     fn an_unanswered_partial_or_a_superseded_final_cannot_be_claimed() {
         let mut gate = TurnGate::default();
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("original"));
         gate.update_final("original", false);
         assert!(!gate.claim_completed());
@@ -2911,7 +2914,7 @@ mod tests {
         gate.update_final("replacement", true);
         assert!(gate.claim_completed());
         assert!(!gate.claim("replacement"));
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("new"));
         gate.update_final("new", true);
         gate.discard();
@@ -3010,7 +3013,7 @@ mod tests {
     #[test]
     fn a_missing_local_endpoint_is_bounded_and_never_grants_a_tool() {
         let mut gate = TurnGate::default();
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("user"));
         gate.premature("user");
         gate.update_final("user", true);
@@ -3022,7 +3025,7 @@ mod tests {
         assert!(!gate.claim("user"));
         assert!(!gate.claim_completed());
         assert!(gate.lost().is_none());
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("new"));
         assert!(!gate.overdue());
         gate.update_final("new", true);
@@ -3033,7 +3036,7 @@ mod tests {
     #[test]
     fn replacing_a_transcript_revokes_its_endpoint_deadline() {
         let mut gate = TurnGate::default();
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("a"));
         gate.update_final("a", true);
         assert!(gate.final_wait.is_some());
@@ -3048,7 +3051,7 @@ mod tests {
     #[test]
     fn premature_turn_has_no_replay_authority_and_expires_on_new_speech() {
         let mut gate = TurnGate::default();
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("a"));
         gate.premature("a");
         gate.premature("old");
@@ -3057,20 +3060,20 @@ mod tests {
         assert!(gate.claim("a"));
         gate.premature("a");
         assert!(gate.lost().is_none());
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("b"));
         gate.premature("b");
         gate.observe("c");
         assert!(gate.lost().is_none());
         gate.premature("c");
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.lost().is_none());
         assert!(!gate.claim("c"));
     }
     #[test]
     fn tool_replies_cannot_rearm_input() {
         let mut gate = TurnGate::default();
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("a"));
         assert!(!gate.claim_completed());
         gate.complete = Some("b".into());
@@ -3079,11 +3082,11 @@ mod tests {
         assert!(gate.claim_completed());
         assert!(!gate.claim("a"));
         assert!(!gate.claim("unsolicited"));
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.claim("q1"));
         assert!(!gate.claim("q1"));
         assert!(!gate.claim("retry"));
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(!gate.claim("q1"));
         assert!(gate.claim("q2"));
         assert!(!gate.claim(""));
@@ -3108,9 +3111,9 @@ mod tests {
     fn late_results_do_not_consume_a_new_instruction() {
         let mut gate = TurnGate::default();
         assert!(!gate.observe("server-only"));
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("voice-1"));
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(!gate.claim("voice-1"));
         assert!(gate.observe("voice-2"));
         assert!(!gate.accepts("voice-1"));
@@ -3121,7 +3124,7 @@ mod tests {
         assert!(!gate.is_current("voice-1"));
         assert!(!gate.observe("server-replay"));
         assert!(!gate.claim("server-replay"));
-        gate.new_speech();
+        gate.new_speech(focus::Stamp::default());
         assert!(gate.observe("voice-3"));
         gate.discard();
         assert!(!gate.claim("voice-3"));

@@ -23,6 +23,13 @@ impl FinalInput {
         *self = Self::default();
     }
 
+    /// Transcription and output have separate lifetimes. An outstanding
+    /// reply cannot suppress whole-audio recovery indefinitely. The caller
+    /// must retire the prediction before starting that review.
+    pub(super) fn unconfirmed(&self) -> bool {
+        self.waiting.is_some()
+    }
+
     // One output for one locally ended turn. A cancelled turn never
     // leaves a runnable prediction, even if its transcript arrives later.
     pub(super) fn intercept(&mut self, event: Event, frame: Option<&Observation>) -> Option<Event> {
@@ -143,6 +150,19 @@ mod tests {
         hold.confirm("q", "半句补全了", &voice_report::Probe::default());
         assert!(matches!(hold.ready(), Some(Event::Done)));
         assert!(hold.ready().is_none());
+    }
+    #[test]
+    fn a_tool_waiting_on_missing_asr_cannot_escape_after_review_begins() {
+        let mut hold = FinalInput::default();
+        hold.begin("1", "请打开");
+        assert!(hold.intercept(Event::Calls(vec![]), None).is_none());
+        assert!(hold.intercept(Event::Done, None).is_none());
+        assert!(hold.unconfirmed());
+        hold.clear();
+        hold.confirm("1", "请打开另一个窗口", &voice_report::Probe::default());
+        assert!(!hold.unconfirmed());
+        assert!(hold.ready().is_none());
+        assert!(!hold.take().0);
     }
     #[test]
     fn same_words_do_not_require_an_extra_model_call() {

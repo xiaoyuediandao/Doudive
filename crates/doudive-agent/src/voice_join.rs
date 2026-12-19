@@ -331,6 +331,10 @@ impl Clauses {
         self.missing = true;
     }
 
+    pub(super) fn missing_final(&self) -> bool {
+        self.missing
+    }
+
     /// A new local onset may retain only an adjacent, unresolved idle
     /// turn. The audio pipeline drains pre-roll, so there is no overlap.
     pub(super) fn resume(

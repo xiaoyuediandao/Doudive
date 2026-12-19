@@ -114,7 +114,7 @@ impl Prompt {
         if !request.present(active) {
             return None;
         }
-        bridge::append_log("语音核对有分歧，请确认听到的整句。重新说话会取消这次确认");
+        bridge::append_log("请确认完整语音指令。重新说话会取消这次确认");
         Some(request)
     }
     fn current(&self, active: &AtomicBool, stamp: focus::Stamp) -> bool {

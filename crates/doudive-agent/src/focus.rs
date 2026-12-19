@@ -487,7 +487,27 @@ pub(super) fn plain_request(raw: &str) -> bool {
 /// Local session control has no need for a cloud tool call. Never infer a
 /// resume from a prefix, a question or an instruction to another speaker.
 pub(super) fn resume_request(raw: &str, strict: bool) -> bool {
-    !raw.contains(['?', '？']) && matches!(route(raw, true, strict, false), Route::Resume)
+    session_control(raw, strict) == Some(SessionControl::Resume)
+}
+
+/// A control can narrow authority, or restore an existing suspended task.
+/// No action arguments or new goals can be produced by a control review.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SessionControl {
+    Pause,
+    Stop,
+    Mute,
+    Resume,
+}
+
+pub(super) fn session_control(raw: &str, strict: bool) -> Option<SessionControl> {
+    match route(raw, true, strict, false) {
+        Route::Stop => Some(SessionControl::Stop),
+        Route::Mute => Some(SessionControl::Mute),
+        Route::Pause => Some(SessionControl::Pause),
+        Route::Resume => Some(SessionControl::Resume),
+        _ => None,
+    }
 }
 
 fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
@@ -581,7 +601,11 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
     .iter()
     .any(|s| cmd.eq_ignore_ascii_case(s))
     {
-        return Route::Resume;
+        return if !typed && raw.contains(['?', '？']) {
+            Route::Ignore
+        } else {
+            Route::Resume
+        };
     }
     if guide::follow::requested(cmd) {
         return if occupied || raw.trim_end().ends_with(['?', '？']) {
@@ -1329,6 +1353,8 @@ mod tests {
         assert_eq!(route("我等会继续", true, false, false), Route::Ignore);
         assert_eq!(route("继续", true, true, false), Route::Ignore);
         assert_eq!(route("豆豆，继续", true, true, false), Route::Resume);
+        assert_eq!(route("继续？", true, false, false), Route::Ignore);
+        assert_eq!(route("豆豆，继续?", true, true, false), Route::Ignore);
         assert!(!slot.expire(stamp));
         slot.paused_at = Some(Instant::now() - RESUME_LIMIT);
         assert!(!slot.stamp().paused);
