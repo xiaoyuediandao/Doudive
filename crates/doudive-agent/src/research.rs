@@ -1,7 +1,11 @@
-//! Plan only an initial navigation. All subsequent steps take place in
-//! the actual browser. There is no external search, Q&A or index service.
+//! Browser navigation and public research. General navigation stays in
+//! the real browser. A bounded bulletin plan can also read the named
+//! vendors' public release notes directly, without an external index.
 use super::*;
 use doudive_macos_sys::input::validate_url;
+
+#[path = "research/briefing.rs"]
+pub(super) mod briefing;
 
 pub(super) struct Research {
     pub site: String,

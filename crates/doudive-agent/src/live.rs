@@ -907,6 +907,44 @@ impl DoudiveRuntime {
                     }
                     if !vad.is_in_speech() && !response && !busy {
                         short_review.poll(self, active);
+                        // A self-contained public question has no desktop
+                        // target. Require the same final input item and a
+                        // local endpoint. Never reuse a speculative action.
+                        if gate.complete.is_some()
+                            && !gate.split
+                            && !at_onset.occupied
+                            && !at_onset.paused
+                            && !require_address
+                            && waiting_since
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(260))
+                            && self.stamp() == at_onset
+                            && !self.api_key.read().0.is_empty()
+                        {
+                            let plan = research::briefing::Brief::independent_request(
+                                &caption,
+                                &self.settings.read(),
+                            );
+                            if let Some(plan) = plan.filter(|_| gate.claim_completed()) {
+                                waiting_since = None;
+                                recording = None;
+                                prime = None;
+                                recovery.reset();
+                                ahead.revoke();
+                                turn += 1;
+                                if let Some(goal) = self.admit(&caption, at_onset, Some(active)) {
+                                    measure!(
+                                        probe,
+                                        "public_question",
+                                        chars = recognized_chars(goal)
+                                    );
+                                    self.start_work(Origin::Voice(active,at_onset), Some(goal.to_owned()),
+                                        move |job|async move {job.answer_bulletins(plan,true).await}, false);
+                                } else {
+                                    self.idle_if_free();
+                                }
+                                continue;
+                            }
+                        }
                         // A final "continue" is a local session command. A
                         // premature tool, missing reply or delayed transcript
                         // must not leave it waiting for a second cloud turn.
@@ -1390,9 +1428,19 @@ impl DoudiveRuntime {
                                 && gate.armed
                                 && gate.pending.as_ref() == Some(&id)
                                 && waiting_since.is_some()
-                                && focus::resume_request(&caption, require_address)
+                                && (focus::resume_request(&caption, require_address)
+                                    || (!at_onset.occupied
+                                        && !at_onset.paused
+                                        && !self.api_key.read().0.is_empty()
+                                        && research::briefing::Brief::independent_request(
+                                            &caption,
+                                            &self.settings.read(),
+                                        )
+                                        .is_some()))
                             {
-                                // "继续" may still become "继续输入…" in the final.
+                                // Keep the original input open until we see
+                                // its final transcript. "继续" may still
+                                // become "继续输入…" in the final.
                                 response = false;
                                 continue;
                             }

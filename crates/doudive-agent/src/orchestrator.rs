@@ -1349,6 +1349,12 @@ impl Execution {
             UserInputTurn::Text(t) => t.clone(),
             UserInputTurn::Voice { duration_ms, .. } => format!("原声指令 {duration_ms}ms"),
         };
+        if self.scope.unrestricted() && self.resumed.is_none() && !spoken {
+            if let Some(plan) = research::briefing::Brief::independent_request(&context, &settings)
+            {
+                return self.answer_bulletins(plan, false).await;
+            }
+        }
         // An audio review can take longer than a turn. Check again
         // before a native edit or a requested application switch.
         if self.voice_origin.is_some() {
