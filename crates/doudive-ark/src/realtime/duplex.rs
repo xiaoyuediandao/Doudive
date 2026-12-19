@@ -105,12 +105,18 @@ impl Duplex {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        Self::with_stats(wire, MediaStats::default())
+    }
+
+    fn with_stats<S>(wire: WebSocketStream<S>, stats: MediaStats) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (ordered, commands) = mpsc::channel(AUDIO_WINDOW);
         let (video, frames) = mpsc::channel(1);
         let (incoming, events) = mpsc::channel(EVENT_WINDOW);
         let (end, ended) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
-        let stats = MediaStats::default();
         let counters = stats.clone();
         tokio::spawn(async move {
             let (mut tx, mut rx) = wire.split();
@@ -152,6 +158,13 @@ impl Duplex {
 
     pub fn stats(&self) -> MediaStats {
         self.stats.clone()
+    }
+
+    /// Replace an unresponsive recognizer at an idle boundary. Transport
+    /// metrics cover the whole listening session. No media, callbacks or
+    /// control messages migrate between sockets.
+    pub fn replace_session(&mut self, socket: RealtimeSocket) {
+        *self = Self::with_stats(socket.ws, self.stats.clone());
     }
 
     pub fn video(&self) -> VideoSender {

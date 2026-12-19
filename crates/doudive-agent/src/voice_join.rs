@@ -1,16 +1,33 @@
-//! Recover a *single* interrupted instruction. Keep the actual, unclaimed
-//! samples, never synthesize a command by concatenating captions. A server
-//! item can split in the middle of a breath or in the middle of a word.
+//! The local utterance owns its audio. Server input items are evidence
+//! about it, not individual commands. Only whole-audio readings are ever
+//! eligible for dispatch. Late finals cannot re-arm old tool predictions.
 use super::*;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Decision {
+    Verified(String),
+    Check(String),
+    Unclear,
+}
+
+struct Fragment {
+    id: Option<String>,
+    text: String,
+    finalized: bool,
+    // Only a local endpoint lacking text constitutes an acoustic gap.
+    // An empty service item during one continuous recording does not.
+    uncovered: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Clauses {
-    anchors: Vec<String>,
+    fragments: Vec<Fragment>,
     previous: Vec<i16>,
     overflow: bool,
-    reviewing: tokio::task::JoinSet<Option<String>>,
+    reviewing: tokio::task::JoinSet<Option<(String, String)>>,
     submitted: bool,
     dispute: Option<(String, String)>,
+    missing: bool,
 }
 
 const LIMIT: usize = 20 * 16_000;
@@ -72,39 +89,89 @@ fn corroborated(whole: &str, part: &str, a: &str, b: &str) -> bool {
         && !focus::private_call(a)
 }
 
-fn confirms(anchors: &[String], tail: &str, a: &str, b: &str) -> bool {
-    if !focus::plain_request(a)
-        || !focus::plain_request(b)
-        || brain::sensitive(a)
-        || brain::sensitive(b)
-        || unfinished_clause(a)
-        || unfinished_clause(b)
-        || !(6..=220).contains(&recognized_chars(a))
-    {
-        return false;
+fn restricted(text: &str) -> bool {
+    let compact = key(text);
+    brain::sensitive(text)
+        || focus::private_call(text)
+        || [
+            "付款",
+            "支付",
+            "提交",
+            "授权",
+            "购买",
+            "删除",
+            "发送",
+            "下单",
+            "密码",
+            "转账",
+            "确认订单",
+            "submit",
+            "payment",
+            "password",
+            "purchase",
+            "delete",
+            "send",
+        ]
+        .iter()
+        .any(|s| compact.contains(s))
+}
+
+fn complete(text: &str) -> bool {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}')
+    };
+    text.chars().count() <= 256
+        && !text.chars().any(hidden)
+        && focus::plain_request(text)
+        && !restricted(text)
+        && !unfinished_clause(text)
+        && (4..=220).contains(&recognized_chars(text))
+}
+
+fn same_public_plan(a: &str, b: &str) -> bool {
+    brain::Plan::catalog(a).is_some_and(|plan| brain::Plan::catalog(b) == Some(plan))
+}
+
+fn canonical(text: &str, public: bool) -> String {
+    if public {
+        // Only inside a fully parsed plan with equal operands. This has
+        // no bearing on entered text, a number or an arbitrary command.
+        key(text)
+            .replace("它们", "他们")
+            .replace("她们", "他们")
+            .replace(['啊', '呃', '额', '嗯'], "")
+    } else {
+        key(text)
     }
+}
+
+fn agrees(a: &str, b: &str) -> bool {
     // Collapsing case and spaces can turn two different literals into
     // the same request. Never do that for dictation or quoted content.
-    if [a, b]
-        .iter()
-        .any(|s| grounding::entry_requested(s) || s.contains(['“', '「', '"']))
-        && a.trim().trim_end_matches('。') != b.trim().trim_end_matches('。')
+    if [a, b].iter().any(|s| {
+        grounding::entry_requested(s)
+            || s.contains(['“', '「', '"', '/', '@'])
+            || s.chars().any(|c| c.is_ascii_digit())
+    }) && a.trim().trim_end_matches('。') != b.trim().trim_end_matches('。')
     {
         return false;
     }
-    // The sound tāmen cannot distinguish the two pronouns. This is
-    // immaterial only for a closed public plan with identical sites,
-    // browser, topics and output. Never fold them in text to be entered.
-    let public = brain::Plan::catalog(a).is_some_and(|plan| brain::Plan::catalog(b) == Some(plan));
-    let canonical = |s: &str| {
-        if public {
-            key(s).replace("它们", "他们")
-        } else {
-            key(s)
-        }
-    };
+    let public = same_public_plan(a, b);
+    canonical(a, public) == canonical(b, public)
+}
+
+fn confirms(anchors: &[String], tail: &str, a: &str, b: &str) -> bool {
+    if !complete(a) || !complete(b) || recognized_chars(a) < 6 || !agrees(a, b) {
+        return false;
+    }
+    let public = same_public_plan(a, b);
+    let canonical = |s: &str| canonical(s, public);
     let text = canonical(a);
-    if text != canonical(b) || anchors.is_empty() || !text.starts_with(&canonical(&anchors[0])) {
+    let Some(head) = anchors.first().map(|s| canonical(s)) else {
+        return false;
+    };
+    if head.is_empty() || !text.starts_with(&head) {
         return false;
     }
     let mut position = 0;
@@ -139,53 +206,129 @@ fn confirms(anchors: &[String], tail: &str, a: &str, b: &str) -> bool {
     }
     // The final cloud item may repeat part or all of the earlier caption.
     let end = canonical(tail);
-    if !end.is_empty() && !text.contains(&end) {
-        return false;
+    tail.is_empty() || (!end.is_empty() && text.contains(&end))
+}
+
+fn promptable(a: &str, b: &str, anchors: &[String], tail: &str) -> bool {
+    // Neither a stand-alone suffix nor the first part on its own is a
+    // replacement for all the user's speech. A replayed rolling caption
+    // can, however, already contain the whole utterance.
+    if let Some(head) = anchors.first() {
+        let last = key(tail);
+        if [a, b].iter().any(|s| {
+            let utterance = key(s);
+            (utterance == last && !utterance.starts_with(head))
+                || (utterance == *head && !utterance.contains(&last))
+        }) {
+            return false;
+        }
     }
-    // No review of this kind can introduce a sensitive operation or
-    // remove a condition on one. The original desktop checks still apply.
-    ![
-        "付款",
-        "支付",
-        "提交",
-        "授权",
-        "购买",
-        "删除",
-        "发送",
-        "下单",
-        "密码",
-        "转账",
-        "确认订单",
-        "submit",
-        "payment",
-        "password",
-        "purchase",
-        "delete",
-        "send",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
+    [a, b].iter().all(|s| {
+        complete(s)
+            && brain::positive(s.trim_end_matches(['?', '？']))
+            && !grounding::entry_requested(s)
+            && !s.contains(['“', '「', '"', '\'', '@', '/'])
+    }) && anchors
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(tail))
+        .all(|s| {
+            !restricted(s)
+                && brain::positive(s.trim_end_matches(['?', '？']))
+                && !grounding::entry_requested(s)
+        })
 }
 
 impl Clauses {
     pub(super) fn needed(&self) -> bool {
-        self.overflow || !self.anchors.is_empty()
+        self.missing || self.overflow || !self.fragments.is_empty()
     }
 
     pub(super) fn clear(&mut self) {
         *self = Self::default();
     }
 
-    pub(super) fn boundary(&mut self, caption: &str) {
+    pub(super) fn boundary(&mut self, caption: &str, id: Option<&str>, finalized: bool) {
+        self.remember(caption, id, finalized, false);
+    }
+
+    fn remember(&mut self, caption: &str, id: Option<&str>, finalized: bool, uncovered: bool) {
         let part = key(caption);
-        if part.is_empty() || self.anchors.last() == Some(&part) {
+        let id = id.filter(|s| !s.is_empty());
+        if !uncovered && part.is_empty() && id.is_none() {
             return;
         }
-        if self.anchors.len() >= 8 || part.chars().count() > 220 {
+        if self.fragments.len() >= 8 || part.chars().count() > 220 {
             self.overflow = true;
             return;
         }
-        self.anchors.push(part);
+        self.fragments.push(Fragment {
+            id: id.map(str::to_owned),
+            text: part,
+            finalized,
+            uncovered,
+        });
+    }
+
+    fn has_gap(&self) -> bool {
+        if self.missing {
+            return true;
+        }
+        self.fragments.iter().enumerate().any(|(at, f)| {
+            if !f.uncovered {
+                return false;
+            }
+            // If there was an ID, only the final for that ID can fill
+            // the gap. Without one, a rolling final must cover the
+            // preceding prefix and extend into this additional clause.
+            let Some(previous) = at.checked_sub(1).and_then(|i| self.fragments.get(i)) else {
+                return true;
+            };
+            let Some(next) = self.fragments.get(at + 1) else {
+                return true;
+            };
+            f.id.is_some()
+                || !next.finalized
+                || previous.text.is_empty()
+                || !next
+                    .text
+                    .strip_prefix(&previous.text)
+                    .is_some_and(|extra| recognized_chars(extra) >= 3)
+        })
+    }
+
+    pub(super) fn late_final(&mut self, id: &str, text: &str) -> bool {
+        let Some(item) = self
+            .fragments
+            .iter_mut()
+            .find(|f| !f.finalized && f.id.as_deref() == Some(id))
+        else {
+            return false;
+        };
+        let full = key(text);
+        if full.is_empty() {
+            return false;
+        }
+        if full.chars().count() > 220 {
+            self.overflow = true;
+            return false;
+        }
+        // A correction can invalidate an interim hypothesis. Retain
+        // conflicting evidence for a user decision, never silently drop
+        // a condition or a negation from a prior fragment.
+        if !full.starts_with(&item.text) && !item.text.is_empty() {
+            item.finalized = true;
+            self.boundary(text, Some(id), true);
+        } else {
+            item.text = full;
+            item.finalized = true;
+            item.uncovered = false;
+        }
+        true
+    }
+
+    pub(super) fn no_transcript(&mut self) {
+        self.missing = true;
     }
 
     /// A new local onset may retain only an adjacent, unresolved idle
@@ -194,11 +337,19 @@ impl Clauses {
         &mut self,
         elapsed: Option<Duration>,
         caption: &str,
+        id: Option<&str>,
+        finalized: bool,
+        signal: bool,
         recording: &mut Option<(Vec<i16>, u64)>,
     ) -> bool {
+        // The microphone can start again before the missing-ASR timer.
+        // Do not make retention depend on whether the service has begun
+        // transcribing. Unknown prefixes require explicit confirmation.
+        let untranscribed = signal && caption.trim().is_empty();
         let eligible = elapsed.is_some_and(|d| d <= PAUSE)
             && recording.is_some()
             && (self.needed()
+                || untranscribed
                 || recognized_chars(caption) >= 6
                 || unfinished_clause(caption)
                 || research::browser_lead(caption));
@@ -206,7 +357,7 @@ impl Clauses {
             self.clear();
             return false;
         }
-        self.boundary(caption);
+        self.remember(caption, id, finalized, untranscribed);
         let (pcm, _) = recording.take().unwrap();
         if self.previous.len() + pcm.len() > LIMIT {
             self.overflow = true;
@@ -262,18 +413,20 @@ impl Clauses {
             parts = if dispute.is_some() {
                 1
             } else {
-                self.anchors.len() + 1
+                self.fragments.len() + 1
             },
             duration_ms = pcm.len() / 16
         );
-        bridge::append_log(if dispute.is_some() {
+        bridge::append_log(if self.has_gap() {
+            "收到了人声，实时字幕未到，正在核对完整语音"
+        } else if dispute.is_some() {
             "分段字幕有出入，正在单独复听最后一段"
         } else {
             "检测到停顿或分段，正在核对整句原声"
         });
         let runtime = rt.clone();
         let active = active.clone();
-        let anchors = self.anchors.clone();
+
         self.reviewing.spawn(async move {
             let valid = || {
                 active.load(Ordering::Acquire)
@@ -308,25 +461,113 @@ impl Clauses {
             .await
             .ok()?;
             let b = b?;
-            if let Some((whole, part)) = dispute {
-                let ok = valid() && corroborated(&whole, &part, &a, &b);
-                measure!(
-                    runtime.diagnostic(),
-                    "split_boundary",
-                    ok = ok,
-                    chars = recognized_chars(&a)
-                );
-                return ok.then_some(whole);
-            }
-            (valid() && confirms(&anchors, "", &a, &b)).then_some(a)
+            valid().then_some((a, b))
         });
+    }
+
+    /// Resolve at consumption time: a finalized caption can arrive while
+    /// either blind reader is running. It may only strengthen the evidence
+    /// for this still unclaimed utterance.
+    fn resolve(
+        &mut self,
+        tail: &str,
+        readings: Option<(String, String)>,
+        probe: &voice_report::Probe,
+    ) -> Option<Decision> {
+        let Some((a, b)) = readings else {
+            measure!(
+                probe,
+                "speech_evidence",
+                mode = 0,
+                first = 0,
+                second = 0,
+                same = false,
+                head = false,
+                end = false,
+                finals = 0
+            );
+            return Some(Decision::Unclear);
+        };
+        let anchors = self
+            .fragments
+            .iter()
+            .map(|f| f.text.clone())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        if let Some((whole, part)) = self.dispute.take() {
+            let ok = part == key(tail)
+                && confirms(&anchors, "", &whole, &whole)
+                && corroborated(&whole, &part, &a, &b);
+            measure!(
+                probe,
+                "split_boundary",
+                ok = ok,
+                chars = recognized_chars(&a)
+            );
+            return Some(if ok {
+                Decision::Verified(whole)
+            } else if promptable(&whole, &whole, &anchors, tail) {
+                Decision::Check(whole)
+            } else {
+                Decision::Unclear
+            });
+        }
+        let same = agrees(&a, &b);
+        let head = confirms(&anchors, "", &a, &b);
+        let end = !key(tail).is_empty() && confirms(&anchors, tail, &a, &b);
+        let finals = self.fragments.iter().filter(|f| f.finalized).count();
+        let missing = self.has_gap();
+        let mode = if missing { 2 } else { 1 };
+        measure!(
+            probe,
+            "speech_evidence",
+            mode = mode,
+            first = recognized_chars(&a),
+            second = recognized_chars(&b),
+            same = same,
+            head = head,
+            end = end,
+            finals = finals
+        );
+        if !missing && head && end && !anchors.is_empty() {
+            return Some(Decision::Verified(a));
+        }
+        if !missing && head && !self.previous.is_empty() && clipped_edge(&a, tail) {
+            self.dispute = Some((a, key(tail)));
+            self.submitted = false;
+            return None;
+        }
+        if self.missing
+            && self.previous.is_empty()
+            && anchors.is_empty()
+            && tail.is_empty()
+            && short::agreed(&a, Some(&b))
+        {
+            return Some(Decision::Verified(a));
+        }
+        // At least two independent readings must support a candidate.
+        // A fresh click can allow that exact request, never a tool or a
+        // half-caption. One reader alone must not solicit a new action.
+        let choice = if same {
+            Some(a.as_str())
+        } else if finals > 0 && !key(tail).is_empty() {
+            let matches = |goal: &str| key(goal) == format!("{}{}", anchors.concat(), key(tail));
+            [a.as_str(), b.as_str()].into_iter().find(|s| matches(s))
+        } else {
+            None
+        };
+        Some(match choice {
+            Some(goal) if promptable(&a, &b, &anchors, tail) => Decision::Check(goal.to_owned()),
+            _ => Decision::Unclear,
+        })
     }
 
     pub(super) fn poll(
         &mut self,
         tail: &str,
         recording: &mut Option<(Vec<i16>, u64)>,
-    ) -> Option<Option<String>> {
+        probe: &voice_report::Probe,
+    ) -> Option<Decision> {
         if !self.submitted {
             return None;
         }
@@ -335,25 +576,9 @@ impl Clauses {
         } else {
             self.reviewing.try_join_next()?.ok().flatten()
         };
-        if let Some(goal) = heard
-            .as_deref()
-            .filter(|_| self.dispute.is_none() && !self.previous.is_empty())
-        {
-            if !confirms(&self.anchors, tail, goal, goal) && clipped_edge(goal, tail) {
-                self.dispute = Some((goal.to_owned(), key(tail)));
-                self.submitted = false;
-                return None;
-            }
-        }
-        let verified = heard.filter(|goal| {
-            confirms(&self.anchors, tail, goal, goal)
-                || self
-                    .dispute
-                    .as_ref()
-                    .is_some_and(|(expected, fragment)| expected == goal && *fragment == key(tail))
-        });
+        let verified = self.resolve(tail, heard, probe)?;
         if let Some((audio, ms)) = recording {
-            if verified.is_some() && !self.previous.is_empty() {
+            if verified != Decision::Unclear && !self.previous.is_empty() {
                 self.previous.append(audio);
                 *audio = std::mem::take(&mut self.previous);
                 *ms = audio.len() as u64 / 16;
@@ -440,23 +665,181 @@ mod tests {
     }
 
     #[test]
+    fn delayed_transcription_strengthens_only_the_right_input_item() {
+        let mut p = Clauses::default();
+        p.boundary("先打开日历", Some("orig"), false);
+        assert!(!p.late_final("other", "先打开备忘录"));
+        assert!(p.late_final("orig", "先打开日历和地图"));
+        assert!(!p.late_final("orig", "停止"));
+        let goal = "先打开日历和地图然后打开备忘录";
+        let evidence = Some((goal.into(), goal.into()));
+        assert_eq!(
+            p.resolve("然后打开备忘录", evidence, &Default::default()),
+            Some(Decision::Verified(goal.into()))
+        );
+        let short = "先打开日历然后打开备忘录";
+        assert_ne!(
+            p.resolve(
+                "然后打开备忘录",
+                Some((short.into(), short.into())),
+                &Default::default()
+            ),
+            Some(Decision::Verified(short.into()))
+        );
+        p.clear();
+        assert!(!p.late_final("orig", "再打开另一个窗口"));
+    }
+
+    #[test]
+    fn missing_asr_preserves_the_untranscribed_audio_across_a_breath() {
+        let mut p = Clauses::default();
+        let mut start = Some((vec![2; 16000], 1000));
+        assert!(p.resume(
+            Some(Duration::from_millis(239)),
+            "",
+            None,
+            false,
+            true,
+            &mut start
+        ));
+        assert_eq!(p.previous.len(), 16_000);
+        assert!(p.needed() && p.has_gap() && start.is_none());
+        let full = "请把浏览器打开然后查看最近的公告";
+        let pair = Some((full.to_string(), full.to_owned()));
+        assert_eq!(
+            p.resolve("", pair, &Default::default()),
+            Some(Decision::Check(full.into()))
+        );
+        assert_eq!(
+            p.resolve(
+                "",
+                Some(("继续".into(), "继续".into())),
+                &Default::default()
+            ),
+            Some(Decision::Unclear)
+        );
+        p.clear();
+        assert!(!p.resume(
+            Some(Duration::from_millis(200)),
+            "",
+            None,
+            false,
+            false,
+            &mut Some((vec![0; 1000], 64))
+        ));
+    }
+
+    #[test]
+    fn only_its_own_final_or_a_complete_rolling_item_can_resolve_a_gap() {
+        let mut p = Clauses::default();
+        p.boundary("打开日历", Some("one"), true);
+        p.remember("", Some("two"), false, true);
+        assert!(p.has_gap());
+        p.boundary("打开日历然后打开地图", Some("three"), true);
+        assert!(p.has_gap());
+        assert!(!p.late_final("unrelated", "然后打开地图"));
+        assert!(p.has_gap());
+        assert!(p.late_final("two", "然后打开地图"));
+        assert!(!p.has_gap());
+        for (text, finalized, want_gap) in [
+            ("另一句话", true, true),
+            ("打开日历", true, true),
+            ("打开日历然后打开地图", false, true),
+            ("打开日历然后打开地图", true, false),
+        ] {
+            p.clear();
+            p.boundary("打开日历", Some("one"), false);
+            p.remember("", None, false, true);
+            p.boundary(text, Some("new"), finalized);
+            assert_eq!(p.has_gap(), want_gap);
+        }
+    }
+
+    #[test]
+    fn disputed_transcript_is_never_permission_or_an_editable_literal() {
+        let mut p = Clauses::default();
+        p.boundary("打开浏览器", Some("a"), true);
+        p.boundary("foreign caption", Some("b"), true);
+        let review = |p: &mut Clauses, task: &str| {
+            p.resolve(
+                "另一个片段",
+                Some((task.to_string(), task.to_string())),
+                &Default::default(),
+            )
+        };
+        let task = "打开浏览器查一下明天的天气";
+        assert_eq!(review(&mut p, task), Some(Decision::Check(task.into())));
+        for blocked in [
+            "打开浏览器然后输入我的密码",
+            "提交付款",
+            "在搜索框输入“明天的天气”",
+            "不要打开浏览器",
+            "打开浏览器\u{202e}切换窗口",
+            "另一个片段",
+        ] {
+            assert_eq!(
+                review(&mut p, blocked),
+                Some(Decision::Unclear),
+                "{blocked}"
+            );
+        }
+        p.clear();
+        p.boundary("打开地图但是不要", Some("old"), true);
+        assert_eq!(review(&mut p, task), Some(Decision::Unclear));
+        assert_eq!(
+            p.resolve("", None, &Default::default()),
+            Some(Decision::Unclear)
+        );
+    }
+
+    #[test]
+    fn two_decoders_and_a_disagreeing_third_are_not_a_majority_on_side_effects() {
+        let mut p = Clauses::default();
+        p.boundary("打开日历", Some("a"), true);
+        let full = "打开日历然后打开备忘录";
+        let other = "打开日历然后打开地图";
+        let decision = p.resolve(
+            "然后打开备忘录",
+            Some((other.into(), full.into())),
+            &Default::default(),
+        );
+        assert_eq!(decision, Some(Decision::Check(full.into())));
+        assert_eq!(
+            p.resolve(
+                "然后打开计算器",
+                Some((other.into(), full.into())),
+                &Default::default()
+            ),
+            Some(Decision::Unclear)
+        );
+        assert!(!agrees("打开 1,200 元的记录", "打开 1200 元的记录"));
+        assert!(!agrees("在这里输入 Alice", "在这里输入 ALICE"));
+    }
+
+    #[test]
     fn only_adjacent_uncommitted_audio_can_survive_a_pause() {
         let mut parts = Clauses::default();
         let mut audio = Some((vec![1, 2, 3], 3));
         assert!(!parts.resume(
             Some(PAUSE + Duration::from_millis(1)),
             "打开阿里云的官网",
+            Some("previous"),
+            false,
+            true,
             &mut audio
         ));
         assert!(parts.resume(
             Some(Duration::from_millis(800)),
             "打开阿里云的官网",
+            Some("previous"),
+            false,
+            true,
             &mut audio
         ));
         assert!(parts.needed());
         assert!(audio.is_none());
         assert_eq!(parts.previous, [1, 2, 3]);
-        assert!(!parts.resume(None, "第二句话", &mut None));
+        assert!(!parts.resume(None, "第二句话", None, false, true, &mut None));
         assert!(!parts.needed());
     }
 }

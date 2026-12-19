@@ -16,7 +16,7 @@ enum Outcome {
     Cancelled,
 }
 
-fn agreed(first: &str, other: Option<&str>) -> bool {
+pub(super) fn agreed(first: &str, other: Option<&str>) -> bool {
     let key = |s: &str| {
         s.trim()
             .trim_end_matches(['。', '.', '!', '！'])

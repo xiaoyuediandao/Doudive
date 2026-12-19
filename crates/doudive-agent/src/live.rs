@@ -1,10 +1,14 @@
 use super::*;
+#[path = "voice_channel.rs"]
+mod channel;
 #[path = "voice_coverage.rs"]
 mod coverage;
 #[path = "voice_final.rs"]
 mod final_input;
 #[path = "voice_join.rs"]
 mod joined;
+#[path = "voice_prompt.rs"]
+mod prompt;
 #[path = "voice_recovery.rs"]
 mod recovery;
 #[path = "voice_short.rs"]
@@ -586,7 +590,7 @@ impl DoudiveRuntime {
         tasks.spawn(camera(
             self.frames.clone(),
             socket.video(),
-            publish,
+            publish.clone(),
             active.clone(),
             track_window,
         ));
@@ -601,11 +605,16 @@ impl DoudiveRuntime {
         let stats = socket.stats();
         *self.live_stats.lock() = stats.clone();
         let mut seen = HashSet::new();
+        let mut receipts = watch::Receipts::default();
+        let mut channel = channel::Channel::default();
         let mut turn = 0u64;
         let mut response = false;
         let mut gate = TurnGate::default();
         let mut transcript = final_input::FinalInput::default();
         let mut clauses = joined::Clauses::default();
+        let mut draft = None::<prompt::Prompt>;
+        let mut last_gap = None::<Instant>;
+        let mut audible = false;
         let mut repairs = focus::prefix::Listener::default();
         let mut recovery = recovery::Recovery::default();
         let mut short_review = short::ShortReview::default();
@@ -658,7 +667,11 @@ impl DoudiveRuntime {
                     Some(task) = tasks.join_next() => return task?,
                     _=latest.changed(), if !video_ready=>StreamInput::FirstFrame,
                     Some(result) = output_rx.recv() => StreamInput::ActionsDone(result),
-                    event = socket.recv() => StreamInput::Remote(event?),
+                    event = socket.recv() => {
+                        let event=event?;
+                        receipts.observe(&event,&seen);
+                        StreamInput::Remote(event)
+                    },
                 }
             };
             if !active.load(Ordering::Acquire) {
@@ -699,7 +712,7 @@ impl DoudiveRuntime {
                     probe.audio(&block, true);
                     if busy && response && !vad.is_in_speech() {
                         if let Some(session) = follow.as_mut() {
-                            session.flush(&socket, probe)?;
+                            session.flush(&socket, probe, &mut receipts)?;
                         }
                     }
                     let event = vad.push_boundary(
@@ -733,6 +746,49 @@ impl DoudiveRuntime {
                         recovery.reset();
                         gate.complete = None;
                         last_voiced = Some(Instant::now());
+                    }
+                    if channel.requested() {
+                        let quiet = !gate.armed
+                            && !response
+                            && !busy
+                            && !vad.is_in_speech()
+                            && waiting_since.is_none()
+                            && !recovery.running()
+                            && last_voiced
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(380));
+                        if let Some(new) = channel.poll(self, quiet, probe) {
+                            if !active.load(Ordering::Acquire) {
+                                break;
+                            }
+                            tasks = tokio::task::JoinSet::new();
+                            socket.replace_session(new);
+                            publish.send_replace(None);
+                            video_ready = false;
+                            tasks.spawn(camera(
+                                self.frames.clone(),
+                                socket.video(),
+                                publish.clone(),
+                                active.clone(),
+                                track_window,
+                            ));
+                            receipts = watch::Receipts::default();
+                            transcript.clear();
+                            clauses.clear();
+                            repairs.reset();
+                            recovery.reset();
+                            prime = None;
+                            ahead.revoke();
+                            follow = None;
+                            field = None;
+                            caption.clear();
+                            recording = None;
+                            seen.clear();
+                            gate = TurnGate::default();
+                            committed = false;
+                            acted = false;
+                            last_gap = None;
+                            bridge::append_log("实时字幕未返回，已在停顿时重新连接语音服务");
+                        }
                     }
                     count += 1;
                     if probe.enabled() && count.is_multiple_of(50) {
@@ -797,9 +853,20 @@ impl DoudiveRuntime {
                     }
                     match event {
                         Some(VadEvent::SpeechStarted) => {
+                            receipts.new_utterance();
                             follow = None;
                             transcript.clear();
                             short_review.cancel();
+                            let previous_signal = std::mem::take(&mut audible);
+                            if draft.take().is_some() {
+                                measure!(
+                                    probe,
+                                    "speech_decision",
+                                    approved = false,
+                                    superseded = true
+                                );
+                                bridge::append_log("听到新的语音，上一句待确认内容已取消");
+                            }
                             clear_short_signal = false;
                             #[cfg(feature = "desktop-check")]
                             eprintln!("at={} speech-onset", start.elapsed().as_millis());
@@ -815,7 +882,15 @@ impl DoudiveRuntime {
                                 && !busy)
                                 .then(|| waiting_since.map(|t| t.elapsed()))
                                 .flatten();
-                            let continued = clauses.resume(adjacent, &caption, &mut recording);
+                            let (part, finalized) = gate.part();
+                            let continued = clauses.resume(
+                                adjacent,
+                                &caption,
+                                part,
+                                finalized,
+                                previous_signal,
+                                &mut recording,
+                            );
                             at_onset = now;
                             measure!(
                                 probe,
@@ -856,7 +931,8 @@ impl DoudiveRuntime {
                         }) if gate.armed && !response => {
                             gate.final_wait = None;
                             // Don't send faint or isolated room noise for review.
-                            clear_short_signal = peak_rms >= 0.025 && duration_ms <= 4300;
+                            audible = peak_rms >= 0.025 && (500..=20000).contains(&duration_ms);
+                            clear_short_signal = audible && duration_ms <= 4300;
                             recovery.arm(opening.get());
                             recording = Some((pcm16, duration_ms));
                             prime = desktop::Prime::confirm(
@@ -946,7 +1022,50 @@ impl DoudiveRuntime {
                         }
                     }
                     if !vad.is_in_speech() && !response && !busy {
+                        if !gate.armed && waiting_since.is_none() {
+                            let unused = receipts.unclaimed(&mut seen);
+                            if !unused.is_empty() {
+                                socket.results(&unused)?;
+                                measure!(probe, "tools_declined", count = unused.len());
+                            }
+                        }
+                        if let Some(approved) = draft.as_mut().and_then(|p| p.poll(active)) {
+                            let request = draft.take().unwrap().take();
+                            measure!(
+                                probe,
+                                "speech_decision",
+                                approved = approved,
+                                superseded = false
+                            );
+                            if approved && request.deliver(self, active, true, None) {
+                                turn += 1;
+                            } else {
+                                self.idle_if_free();
+                            }
+                        }
                         short_review.poll(self, active);
+                        // A healthy socket can still go silent on ASR while
+                        // acknowledging every audio commit. Reuse the same
+                        // bounded whole-audio review instead of authorizing
+                        // a late cloud tool or treating silence as a command.
+                        if !clauses.needed()
+                            && audible
+                            && !require_address
+                            && !at_onset.occupied
+                            && !at_onset.paused
+                            && gate.armed
+                            && caption.trim().is_empty()
+                            && waiting_since
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1300))
+                            && last_gap.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+                            && !recovery.running()
+                            && !self.editing_command.load(Ordering::Acquire)
+                            && !self.api_key.read().0.is_empty()
+                        {
+                            last_gap = Some(Instant::now());
+                            clauses.no_transcript();
+                            measure!(probe, "missing_asr", held = false);
+                        }
                         if clauses.needed() && gate.armed {
                             if let Some(since) = waiting_since {
                                 if since.elapsed() < Duration::from_millis(430) {
@@ -957,47 +1076,69 @@ impl DoudiveRuntime {
                                     committed = true;
                                 }
                                 clauses.start(self, &recording, at_onset, active);
-                                let Some(verified) = clauses.poll(&caption, &mut recording) else {
+                                let Some(verified) = clauses.poll(&caption, &mut recording, probe)
+                                else {
                                     continue;
                                 };
+                                if caption.trim().is_empty() && audible {
+                                    channel.missed(!matches!(verified, joined::Decision::Unclear));
+                                }
+                                let item = gate.complete.clone();
                                 gate.discard();
                                 transcript.clear();
                                 recovery.reset();
                                 waiting_since = None;
                                 prime = None;
                                 ahead.revoke();
+                                let check = matches!(verified, joined::Decision::Check(_));
+                                let words = match verified {
+                                    joined::Decision::Check(text)
+                                    | joined::Decision::Verified(text) => text,
+                                    joined::Decision::Unclear => {
+                                        measure!(probe, "split_result", ok = false, chars = 0);
+                                        recording = None;
+                                        self.idle_if_free();
+                                        if self.stamp() == at_onset {
+                                            self.tip("语音未能核实整句，未执行片段，请重新说一次");
+                                        }
+                                        continue;
+                                    }
+                                };
                                 measure!(
                                     probe,
                                     "split_result",
-                                    ok = verified.is_some(),
-                                    chars = verified.as_deref().map_or(0, recognized_chars)
+                                    ok = !check,
+                                    chars = recognized_chars(&words)
                                 );
-                                let Some(verified) = verified else {
-                                    recording = None;
-                                    self.idle_if_free();
-                                    if self.stamp() == at_onset {
-                                        self.tip("分段语音未能核实整句，已拦住末尾片段，请重说");
-                                    }
-                                    continue;
+                                let request = prompt::Reviewed {
+                                    words,
+                                    stamp: at_onset,
+                                    audio: recording.take(),
+                                    original: opening.get(),
+                                    sent: latest.borrow().as_ref().and_then(|f| f.surface.clone()),
                                 };
-                                if let Some(goal) = self.admit(&verified, at_onset, Some(active)) {
-                                    let original = opening.get();
-                                    let sent =
-                                        latest.borrow().as_ref().and_then(|f| f.surface.clone());
-                                    let context = goal.to_owned();
-                                    let audio = recording.take();
-                                    turn += 1;
-                                    self.start_work(
-                                        Origin::Voice(active, at_onset),
-                                        Some(context.clone()),
-                                        move |mut job| async move {
-                                            job.fresh_voice(context, audio, original, sent.as_ref())
-                                                .await
-                                        },
-                                        false,
-                                    );
+                                if check {
+                                    draft = prompt::Prompt::begin(self, active, request);
+                                    measure!(probe, "speech_prompt", shown = draft.is_some());
                                 } else {
-                                    self.idle_if_free();
+                                    let (peer, progress) = (brain::compound(&request.words)
+                                        && !brain::sensitive(&request.words))
+                                    .then(|| receipts.review(item.as_deref(), turn + 1, &output_tx))
+                                    .flatten()
+                                    .unzip();
+                                    if request.deliver(self, active, false, progress) {
+                                        turn += 1;
+                                        if let Some(peer) = peer {
+                                            peer.mark_claimed(&mut seen);
+                                            follow = Some(peer);
+                                            response = true;
+                                            acted = true;
+                                            busy = true;
+                                            measure!(probe, "speech_follow", linked = true);
+                                        }
+                                    } else {
+                                        self.idle_if_free();
+                                    }
                                 }
                                 continue;
                             }
@@ -1060,6 +1201,7 @@ impl DoudiveRuntime {
                             continue;
                         }
                         if clear_short_signal
+                            && at_onset.paused
                             && !require_address
                             && gate.armed
                             && gate.pending.is_none()
@@ -1251,6 +1393,7 @@ impl DoudiveRuntime {
                         }
                         if !items.is_empty() {
                             socket.results(&items)?;
+                            receipts.answered();
                         }
                         // Acknowledge the tool without starting another
                         // recognition turn. Discard all further output except
@@ -1315,17 +1458,18 @@ impl DoudiveRuntime {
                             // A tool response may be followed by a fresh server
                             // transcription ID even during complete silence.
                             // Only the incoming PCM can start a new turn.
-                            let previous = gate.pending.is_some();
+                            let (item, finalized) = gate.part();
+                            let previous = item.map(str::to_owned);
                             if !response && gate.observe(&id) {
                                 ahead.revoke();
-                                if previous {
+                                if let Some(previous) = previous {
                                     repairs.boundary(&caption);
                                     if !at_onset.occupied && !at_onset.paused && !require_address {
                                         gate.boundary(&caption);
                                         if gate.launch.is_none()
                                             && (clauses.needed() || recognized_chars(&caption) >= 6)
                                         {
-                                            clauses.boundary(&caption);
+                                            clauses.boundary(&caption, Some(&previous), finalized);
                                         }
                                     }
                                     #[cfg(feature = "desktop-check")]
@@ -1384,6 +1528,14 @@ impl DoudiveRuntime {
                                 },
                                 &text,
                             );
+                            if finalized && clauses.late_final(&item_id, &text) {
+                                measure!(
+                                    probe,
+                                    "speech_late_final",
+                                    chars = recognized_chars(&text)
+                                );
+                                continue;
+                            }
                             if finalized
                                 && !item_id.is_empty()
                                 && gate.is_current(&item_id)
@@ -1393,6 +1545,9 @@ impl DoudiveRuntime {
                                 recovery.final_caption(&text);
                             }
                             if gate.accepts(&item_id) {
+                                if recognized_chars(&text) > 0 {
+                                    channel.heard();
+                                }
                                 gate.update_final(&item_id, finalized && !text.trim().is_empty());
                                 #[cfg(feature = "desktop-check")]
                                 if gate.complete.is_some() {
@@ -1428,6 +1583,8 @@ impl DoudiveRuntime {
                             if !text.is_empty()
                                 && ((!response && gate.accepts(&item_id)) || before_call)
                             {
+                                gate.caption =
+                                    (!item_id.is_empty()).then(|| (item_id.clone(), finalized));
                                 caption = text.chars().take(4096).collect();
                                 if finalized
                                     && at_onset.occupied
@@ -1800,7 +1957,11 @@ impl DoudiveRuntime {
                                 prime = None;
                                 continue;
                             }
-                            if !busy && !recovery.running() && !vad.is_in_speech() {
+                            if !busy
+                                && draft.is_none()
+                                && !recovery.running()
+                                && !vad.is_in_speech()
+                            {
                                 self.idle_if_free()
                             }
                         }
@@ -1883,6 +2044,7 @@ impl DoudiveRuntime {
                                 {
                                     response = false;
                                     socket.cancel()?;
+                                    receipts.answered();
                                     continue;
                                 }
                                 field.take()
@@ -1906,6 +2068,7 @@ impl DoudiveRuntime {
                                         .map(|c| (c.call_id.clone(), "未执行".into()))
                                         .collect::<Vec<_>>(),
                                 )?;
+                                receipts.answered();
                                 continue;
                             };
                             busy = true;
@@ -2105,6 +2268,9 @@ struct TurnGate {
     armed: bool,
     pending: Option<String>,
     complete: Option<String>,
+    // Historical evidence, not an execution grant. Speech continuing on
+    // another input item revokes 'complete' but this item is still final.
+    caption: Option<(String, bool)>,
     // Independent of the grant. A high-energy block may revoke a final
     // caption for execution, but must not leave the user staring at it.
     final_wait: Option<Instant>,
@@ -2118,6 +2284,13 @@ struct TurnGate {
 }
 
 impl TurnGate {
+    fn part(&self) -> (Option<&str>, bool) {
+        if let Some((id, finalized)) = &self.caption {
+            (Some(id), *finalized)
+        } else {
+            (self.pending.as_deref(), false)
+        }
+    }
     fn boundary(&mut self, caption: &str) {
         // Multiple boundaries cannot prove a single two-clause request.
         self.launch = if self.split {
@@ -2149,6 +2322,11 @@ impl TurnGate {
         (self.accepts(&id) && self.pending.as_ref() == Some(&id)).then_some(id)
     }
     fn discard(&mut self) {
+        if let Some((id, _)) = self.caption.take() {
+            if self.armed && self.pending.is_none() && !self.retired.contains(&id) {
+                self.retire(id);
+            }
+        }
         self.split = false;
         self.launch = None;
         self.early = None;
@@ -2174,6 +2352,13 @@ impl TurnGate {
         if self.early.as_deref() != Some(id) {
             self.early = None;
         }
+        // The service may deliver the first delta before the start
+        // notification. That is a single item, not a clause boundary.
+        if self.pending.is_none() && self.caption.as_ref().is_some_and(|(n, _)| n == id) {
+            self.pending = Some(id.to_owned());
+            return false;
+        }
+        self.caption = None;
         self.complete = None;
         self.final_wait = None;
         if let Some(old) = self.pending.replace(id.to_owned()) {
@@ -2684,6 +2869,28 @@ mod tests {
         assert!(gate.orphaned_site(tail));
         assert!(gate.launch.is_none());
         assert!(!gate.orphaned_site("停止任务"));
+    }
+
+    #[test]
+    fn recording_evidence_and_execution_permission_are_distinct() {
+        let mut gate = TurnGate::default();
+        gate.new_speech();
+        assert!(gate.observe("first"));
+        gate.caption = Some(("first".into(), true));
+        gate.update_final("first", true);
+        gate.complete = None;
+        assert_eq!(gate.part(), (Some("first"), true));
+        assert!(!gate.claim_completed());
+        gate.new_speech();
+        assert_eq!(gate.part(), (None, false));
+        assert!(!gate.accepts("first"));
+        gate.caption = Some(("early".into(), false));
+        assert!(!gate.observe("early"));
+        assert_eq!(gate.part(), (Some("early"), false));
+        assert!(!gate.claim_completed());
+        assert!(gate.observe("next"));
+        assert_eq!(gate.part(), (Some("next"), false));
+        assert!(!gate.accepts("early"));
     }
 
     #[test]

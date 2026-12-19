@@ -4,7 +4,132 @@
 use super::*;
 use doudive_ark::realtime::Duplex;
 
+/// A response may be discarded while its tool batch is still waiting for
+/// a receipt on the wire. Track IDs at ingress, before transcription can
+/// buffer an event. Never acknowledge an old call as success, cancel new
+/// input, or create an endless chain of replies to replies.
+#[derive(Default)]
+pub(super) struct Receipts {
+    pending: Vec<String>,
+    closed: bool,
+    question: Option<String>,
+    qualified: bool,
+}
+
+impl Receipts {
+    pub(super) fn observe(&mut self, event: &Event, seen: &HashSet<String>) {
+        match event {
+            Event::Response(id) => {
+                self.pending.clear();
+                self.question = (!id.is_empty()).then(|| id.clone());
+            }
+            Event::Cancelled | Event::Done => {
+                self.pending.clear();
+                self.question = None;
+            }
+            Event::Calls(calls) if self.pending.is_empty() => {
+                for call in calls {
+                    if !call.call_id.is_empty()
+                        && !seen.contains(&call.call_id)
+                        && !self.pending.contains(&call.call_id)
+                    {
+                        self.pending.push(call.call_id.clone());
+                    }
+                }
+                self.qualified = self.pending.len() == calls.len()
+                    && calls.iter().all(|c| c.name != "gui_watch");
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn new_utterance(&mut self) {
+        self.closed = false;
+        self.question = None;
+    }
+    pub(super) fn answered(&mut self) {
+        self.pending.clear();
+    }
+    /// Reuse only the *return address* of the last matching input item.
+    /// The original proposed tool and all arguments stay discarded.
+    pub(super) fn review(
+        &self,
+        final_item: Option<&str>,
+        turn: u64,
+        tx: &mpsc::Sender<BatchResult>,
+    ) -> Option<(Follow, Review)> {
+        if final_item.is_none()
+            || self.question.as_deref() != final_item
+            || self.pending.is_empty()
+            || !self.qualified
+            || self.closed
+        {
+            return None;
+        }
+        let (peer, attach) = Follow::from_ids(self.pending.clone(), true);
+        Some((
+            peer,
+            Review {
+                attach,
+                output: Report {
+                    ids: self.pending.clone(),
+                    turn,
+                    tx: tx.clone(),
+                },
+            },
+        ))
+    }
+    pub(super) fn unclaimed(&mut self, seen: &mut HashSet<String>) -> Vec<(String, String)> {
+        if self.closed || self.pending.is_empty() {
+            return vec![];
+        }
+        let mut declined = Vec::new();
+        for id in self.pending.drain(..) {
+            if seen.len() < 1024 {
+                seen.insert(id.clone());
+                declined.push((
+                    id,
+                    "不再通过本次工具调用继续。结束本轮，等待用户下一次发言，不要重试。".to_owned(),
+                ));
+            }
+        }
+        self.closed = !declined.is_empty();
+        declined
+    }
+}
+
 type Attached = (perception::Feed, Arc<AtomicBool>);
+
+pub(super) struct Review {
+    attach: oneshot::Sender<Attached>,
+    output: Report,
+}
+pub(super) struct Report {
+    ids: Vec<String>,
+    turn: u64,
+    tx: mpsc::Sender<BatchResult>,
+}
+impl Review {
+    pub(super) fn attach(self, job: &Execution) -> Report {
+        let _ = self.attach.send((job.feed.clone(), job.token.clone()));
+        self.output
+    }
+}
+impl Report {
+    pub(super) async fn finish(self, ok: bool) {
+        let status = if ok {
+            "已按整句核实结束。"
+        } else {
+            "整句任务已停止。不要重试。"
+        };
+        let rows = self
+            .ids
+            .into_iter()
+            .map(|id| (id, status.to_owned()))
+            .collect();
+        let _ = self.tx.send((self.turn, rows, None)).await;
+    }
+}
+
 pub(super) struct Follow {
     attach: oneshot::Receiver<Attached>,
     owner: Option<Attached>,
@@ -12,16 +137,27 @@ pub(super) struct Follow {
     last: u64,
     last_at: Option<Instant>,
     sent: u32,
+    reviewed: bool,
 }
 
 impl Follow {
+    pub(super) fn mark_claimed(&self, seen: &mut HashSet<String>) {
+        seen.extend(self.pending.iter().cloned());
+    }
     pub(super) fn begin(calls: &[RealtimeCall]) -> (Self, oneshot::Sender<Attached>) {
+        Self::from_ids(
+            calls.iter().map(|call| call.call_id.clone()).collect(),
+            false,
+        )
+    }
+    fn from_ids(pending: Vec<String>, reviewed: bool) -> (Self, oneshot::Sender<Attached>) {
         let (tx, attach) = oneshot::channel();
         (
             Self {
                 attach,
                 owner: None,
-                pending: calls.iter().map(|call| call.call_id.clone()).collect(),
+                pending,
+                reviewed,
                 last: 0,
                 last_at: None,
                 sent: 0,
@@ -29,8 +165,17 @@ impl Follow {
             tx,
         )
     }
-    pub(super) fn flush(&mut self, socket: &Duplex, probe: &voice_report::Probe) -> Result<()> {
-        self.deliver(probe, |items| socket.results(items))
+    pub(super) fn flush(
+        &mut self,
+        socket: &Duplex,
+        probe: &voice_report::Probe,
+        receipts: &mut Receipts,
+    ) -> Result<()> {
+        self.deliver(probe, |items| {
+            socket.results(items)?;
+            receipts.answered();
+            Ok(())
+        })
     }
     fn deliver(
         &mut self,
@@ -70,7 +215,11 @@ impl Follow {
             .map(|id| (id, "按同一任务处理，以批次末尾的进度为准。".to_owned()))
             .collect::<Vec<_>>();
         if let Some(last) = items.last_mut() {
-            last.1 = text;
+            last.1 = if self.reviewed && self.sent == 0 {
+                format!("片段工具已弃用，当前进度来自整句复听后的新计划。{text}")
+            } else {
+                text
+            };
         }
         send(&items)?;
         self.sent = self.sent.saturating_add(1);
@@ -138,6 +287,48 @@ mod tests {
             arguments: format!(r#"{{"choice":{choice}}}"#),
         }
     }
+    #[test]
+    fn declined_batch_is_answered_once_and_does_not_accept_a_reply_as_input() {
+        let mut receipts = Receipts::default();
+        let mut seen = HashSet::new();
+        let batch = Event::Calls(vec![call(0, 0), call(1, 0)]);
+        receipts.observe(&Event::Response("first".into()), &seen);
+        receipts.observe(&batch, &seen);
+        let rows = receipts.unclaimed(&mut seen);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|(_, s)| !s.contains("已执行")));
+        receipts.observe(&Event::Response("first".into()), &seen);
+        receipts.observe(&Event::Calls(vec![call(2, 0)]), &seen);
+        assert!(receipts.unclaimed(&mut seen).is_empty());
+        receipts.observe(&Event::Done, &seen);
+        receipts.new_utterance();
+        receipts.observe(&batch, &seen);
+        assert!(receipts.unclaimed(&mut seen).is_empty());
+        receipts.observe(&Event::Calls(vec![call(3, 0)]), &seen);
+        receipts.observe(&Event::Cancelled, &seen);
+        assert!(receipts.unclaimed(&mut seen).is_empty());
+    }
+
+    #[test]
+    fn corrected_utterance_may_only_follow_its_own_live_response() {
+        let mut r = Receipts::default();
+        let seen = HashSet::new();
+        let (tx, _) = mpsc::channel(1);
+        r.observe(&Event::Response("tail".into()), &seen);
+        r.observe(&Event::Calls(vec![call(0, 0)]), &seen);
+        assert!(r.review(Some("earlier"), 7, &tx).is_none());
+        assert!(r.review(None, 7, &tx).is_none());
+        let (peer, _) = r.review(Some("tail"), 7, &tx).unwrap();
+        assert!(peer.reviewed);
+        r.new_utterance();
+        assert!(r.review(Some("tail"), 8, &tx).is_none());
+        r.observe(&Event::Response("new".into()), &seen);
+        r.observe(&Event::Calls(vec![call(1, 0)]), &seen);
+        assert!(r.review(Some("new"), 8, &tx).is_none());
+        r.answered();
+        assert!(r.unclaimed(&mut HashSet::new()).is_empty());
+    }
+
     #[test]
     fn persistent_peer_can_follow_a_long_task_without_reusing_old_call_ids() {
         let p = voice_report::Probe::default();
