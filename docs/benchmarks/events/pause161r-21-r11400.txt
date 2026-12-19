@@ -1,0 +1,10 @@
+1797596262816 operation down
+1797596262816 down Q-246-T3
+1797596262899 notes Q-246-T3
+1797596264309 operation down
+1797596264399 preview Q-246-T3 Q-246-T3 VZ-BZZHW0QNCQJ3T7Z4H
+---
+PREFETCH head_start_ms=360
+FORECAST started
+FORECAST check goal=true grid=true age=599
+FORECAST fallback

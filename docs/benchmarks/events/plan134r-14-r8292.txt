@@ -1,0 +1,30 @@
+1797584827012 ready 0 素材库
+1797584838068 down 0 true 素材库
+1797584838237 pick 0 true 素材库
+1797584838400 ready 1 历史记录
+1797584838644 down 1 true 历史记录
+1797584838813 pick 1 true 历史记录
+1797584838967 ready 2 收藏夹
+1797584839210 down 2 true 收藏夹
+1797584839300 pick 2 true 收藏夹
+1797584839483 ready 3 财务月报
+1797584839625 down 3 true 财务月报
+1797584839792 pick 3 true 财务月报
+1797584839951 ready 4 查看来源
+1797584841744 down 4 true 查看来源
+1797584841835 pick 4 true 查看来源
+1797584842068 complete 5
+---
+PATH_START 1797584836979 prompt=请先点击素材库，再点击历史记录，再点击收藏夹，再点击财务月报，再点击查看来源。
+PATH picks=5 display_ms=Some(5089) finish_ms=5270 ready_down_ms=[1089, 244, 243, 142, 1793] err=None
+CHECK PASS
+CLIP simulated
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=5 age_ms=0
+SEQUENCE dispatch=2 scene=9 age_ms=0
+SEQUENCE dispatch=3 scene=11 age_ms=1
+CLIP synthetic transcript="请先点击素材库再点击历史记录再点击收藏夹再点击财务月报再点击查看来源"
+CLIP corrected=true
+SEQUENCE dispatch=4 scene=19 age_ms=1
+SEQUENCE verified=5 ms=4212
+STREAM pcm=748 video=28 expired=0 queue_us=2655 gap_us=29843

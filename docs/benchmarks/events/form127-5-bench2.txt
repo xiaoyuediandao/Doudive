@@ -1,0 +1,28 @@
+1797580033595 grade 0/39 idle
+1797580036225 action input
+1797580036357 action change
+1797580036463 grade 1/39 running
+1797580036471 action input
+1797580036591 action pointerdown
+1797580036591 action change
+1797580037041 action input
+1797580037041 action change
+1797580037134 grade 3/39 running
+1797580037378 action input
+1797580037506 action change
+1797580037540 action input
+1797580037668 action change
+1797580037758 grade 5/39 running
+1797580037770 action input
+1797580037892 action change
+1797580037930 action input
+1797580038025 grade 6/39 running
+1797580038036 action input
+1797580038290 action change
+1797580038316 grade 7/39 running
+1797580038410 action pointerup
+1797580038410 action click
+1797580038687 grade 8/39 running
+1797580040100 action pointerdown
+1797580040122 action pointerup
+1797580040123 action click

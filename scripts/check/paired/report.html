@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';img-src 'self' file: data:">
+<title>Doudive 2.0 与 Skydive · 陌生任务同机实测</title>
+<style>
+:root{--paper:#f7f8f7;--card:#fff;--ink:#172525;--quiet:#526467;--line:#dee6e4;--d:#04796a;--s:#6254ad;--warn:#9a4a21;--track:#e8eeeb;--tint:#ebf6f1;--tint2:#f3f0fb;--note:#fff4e8}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1160px;margin:auto;padding:30px 36px 60px}
+button,select{color:inherit;font:inherit;cursor:pointer}button{background:none;border:0}
+button:focus-visible,select:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #3fa8d1;outline-offset:3px}
+a{color:var(--d);text-decoration-thickness:1px;text-underline-offset:4px}
+nav,header,.bar,.brand,.row,.rounds,.tabs,.summary,.metric,.meta,.mini,.timing{display:flex;align-items:center;gap:14px}
+nav,header,.bar,.metric,.meta,.timing{justify-content:space-between}
+nav{padding-bottom:18px;border-bottom:1px solid var(--line)}
+.brand{gap:9px;font-size:17px;font-weight:700;letter-spacing:-.4px}
+.brand svg{background:var(--d);border-radius:9px;padding:5px;width:30px;height:30px}
+nav small{border-left:1px solid var(--line);font-size:13px;font-weight:500;padding-left:12px;margin-left:6px;letter-spacing:0}
+header{margin:34px 0 22px;align-items:end}
+h1,h2,h3,h4,p{margin:0}h1{font-size:clamp(26px,3.1vw,37px);letter-spacing:-1px;line-height:1.25}
+h2{font-size:20px;line-height:1.35}h3{font-size:16px}h4{font-weight:600}
+p,small,nav a,.muted{color:var(--quiet)}p{margin-top:9px}small{font-size:13px}
+.rounds{flex-wrap:wrap}#review{font-size:14px;line-height:1.65;margin:0 0 16px;padding:12px 18px;border-left:3px solid var(--d);background:var(--card);border-radius:3px 10px 10px 3px}.rounds,.tabs{padding:4px;gap:2px;border:1px solid var(--line);background:var(--track);border-radius:12px}
+.rounds button,.tabs button{font-size:13px;padding:7px 13px;border-radius:8px;white-space:nowrap}
+button[aria-pressed=true]{background:var(--card);box-shadow:0 1px 4px #112d2815;font-weight:600}
+.summary{display:grid;grid-template-columns:1fr 1fr 1.45fr;margin-bottom:16px;align-items:stretch}
+.tile,.panel{background:var(--card);border:1px solid var(--line);border-radius:18px}
+.tile{padding:21px 23px}.tile.d{background:var(--tint);border-color:transparent}.tile.s{background:var(--tint2);border-color:transparent}
+.d{--c:var(--d)}.s{--c:var(--s)}.d h3,.s h3,.d b,.s b{color:var(--c)}
+.tile strong{font-size:34px;line-height:1.35;letter-spacing:-.8px}.tile span{font-size:18px;color:var(--quiet)}
+.tile>div{margin:5px 0 6px}.metric{gap:12px}.pairs strong{font-size:27px}
+.tag{display:inline-block;background:var(--c);width:9px;height:9px;border-radius:50%;margin-right:7px}
+.panel{padding:24px 26px;margin-bottom:16px}
+.bar{margin-bottom:20px}.bar small{display:block;margin-top:4px}
+#chart{margin:0 -10px}
+.row{gap:26px;width:100%;text-align:left;padding:16px 10px}
+details{border-top:1px solid var(--line)}
+summary{cursor:pointer;list-style:none}summary::-webkit-details-marker{display:none}
+summary:hover{background:var(--paper);border-radius:10px}
+.row:after{content:"";border-bottom:2px solid var(--quiet);border-right:2px solid var(--quiet);width:7px;height:7px;transform:rotate(-45deg);margin:0 5px;flex:none}
+details[open] .row:after{transform:rotate(45deg)}
+.task{width:170px;flex:none;display:grid;grid-template-columns:32px 1fr;align-items:center}.task i{font:13px ui-monospace,monospace;color:var(--quiet)}.task small{grid-column:2}
+.series{flex:1}.lane{display:grid;grid-template-columns:12px 1fr 126px;align-items:center;font-size:13px;gap:10px;min-height:25px}
+.lane b{text-align:right;font-size:14px}.lane strong{font-weight:500;font-size:13px}
+.track{height:7px;background:var(--track);border-radius:8px;overflow:hidden}
+.fill{height:7px;background:var(--c);border-radius:8px;min-width:1px}
+.warn{color:var(--warn)!important;font-weight:600}
+.plate{padding:19px 19px 20px;border-radius:13px;background:var(--paper);margin:0 8px 18px}
+.plate p{margin-bottom:15px;font-size:14px}.shots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.shots img{display:block;width:100%;border:1px solid var(--line);border-radius:10px;background:white;margin:8px 0}
+.shots article{min-width:0}.shots p{margin:7px 0;font-size:14px}.shots summary{color:var(--quiet);font-size:13px;margin-top:8px}
+.shots details{margin-top:10px}.events{width:100%;font-size:13px;border-collapse:collapse}.events td{padding:3px 6px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.events td:first-child{width:77px;text-align:right;color:var(--quiet)}
+.timing{font-size:13px;color:var(--quiet);gap:6px;flex-wrap:wrap}.info{font-size:13px;line-height:1.7}
+.budget{display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin:18px 0 0;padding:16px 0 0;border-top:1px solid var(--line)}
+.budget label,.budget output{font-weight:600}.budget label{min-width:148px}
+.budget input{accent-color:var(--d);min-width:122px;margin:0;flex:1;cursor:pointer}
+.budget output{display:flex;gap:20px;flex-wrap:wrap;font-size:14px}.budget output span{color:var(--c)}
+@media(max-width:570px){.budget{gap:9px}.budget label{min-width:120px;font-size:14px}.budget output{gap:14px}}
+#checks[hidden]{display:none}.coverage{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;margin:16px 0}
+.coverage>div{background:var(--paper);padding:15px;border-radius:13px}.coverage strong{display:block;font-size:23px;margin-top:4px}
+.coverage small{display:block;overflow-wrap:anywhere}.passes{font-size:14px;border-top:1px solid var(--line);margin-top:13px;padding-top:16px}
+#checks h3{margin-bottom:6px}#trace{display:flex;gap:7px;margin:16px 0;flex-wrap:wrap}
+#trace>div{flex:1 0 85px;padding:9px 8px;border-radius:9px;background:var(--paper);font-size:13px;text-align:center}
+#trace:not(.halt)>div:last-child,#trace>div.complete{background:var(--tint);color:var(--d)}
+#trace.halt>div:last-child{background:var(--note);color:var(--warn)} #pick{display:flex;gap:6px 16px;flex-wrap:wrap} #trace b{font-size:15px;display:block;margin-top:6px;font-variant-numeric:tabular-nums}
+#pick{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:7px}
+#pick input{accent-color:var(--d)}#pick label{cursor:pointer}
+#fine{padding-top:12px;border-top:1px solid var(--line)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 30px;margin-top:20px}
+.grid p{font-size:14px;margin-top:6px}.meta{margin-top:23px;align-items:flex-start;border-top:1px solid var(--line);padding-top:16px;gap:20px;flex-wrap:wrap}
+.meta a{font-size:13px;white-space:nowrap}.mini{gap:11px;flex-wrap:wrap}
+code{font:12px ui-monospace,monospace;overflow-wrap:anywhere}
+@media(max-width:840px){main{padding:20px}.summary{grid-template-columns:1fr 1fr}.pairs{grid-column:1/-1}.pairs .metric{justify-content:flex-start;gap:23px}header{flex-direction:column;align-items:start}.row{gap:10px}.task{width:144px}.shots,.grid{grid-template-columns:1fr}.tile{padding:16px}.panel{padding:18px}.bar{flex-wrap:wrap}.tile strong{font-size:27px}.tile span{font-size:15px}}
+@media(max-width:570px){main{padding:14px}.panel,.tile{padding:14px}.summary{gap:8px}.tile h3{font-size:14px}.row{display:grid;grid-template-columns:1fr 16px;gap:5px}.task{width:100%;grid-template-columns:25px auto 1fr;gap:3px}.task small{grid-column:3;text-align:right}.series{grid-row:2;grid-column:1/-1}.lane{grid-template-columns:10px 1fr 110px;gap:5px}.lane b{font-size:13px}.row:after{grid-column:2;grid-row:1}.plate{padding:12px 10px;margin:0 0 14px}.pairs .metric{gap:14px}.tile small{font-size:12px}nav .brand small{display:none}.tabs button{padding:6px 10px}.bar{gap:12px}.metric{flex-wrap:wrap;gap:0 3px}}
+#lead{text-wrap:balance}
+@media(min-width:1021px){.rounds{flex-wrap:nowrap}.rounds button{padding-inline:10px}}
+@media(max-width:1020px){header{align-items:flex-start;flex-direction:column;gap:17px}}
+@media(max-width:590px){.rounds{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%}.rounds button{padding:8px 4px}.rounds button:first-child{grid-column:span 2}}
+@media(prefers-color-scheme:dark){:root{--paper:#151c1d;--ink:#edf6f3;--quiet:#aec3c1;--line:#374645;--d:#5ed7c0;--s:#bcaaff;--track:#30403f;--card:#1d2728;--tint:#173832;--tint2:#302b48;--warn:#ffb286}.brand svg{background:#046e61}}
+.rttbar{display:flex;flex-direction:row;align-items:flex-end;justify-content:center;gap:7%;height:146px;padding:0 10%;border-radius:5px 5px 0 0}
+.rttbar:hover,.rttbar:focus-visible,.rttbar[aria-pressed=true]{background:var(--track);box-shadow:none}
+.rttbar i{display:block;flex:1;max-width:13px;border-radius:4px 4px 0 0;background:var(--quiet)}
+.rttbar i+i{background:var(--d)}
+#wsPlot{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);border-bottom:1px solid var(--line);margin-top:18px}
+#wsLine{margin:13px 0 0;display:block;color:var(--quiet);font-size:14px;min-height:2em}
+#wsStats{font-size:16px;line-height:1.75}
+#wsStats b{color:var(--d)}
+#wsStats b:first-child{color:var(--quiet)}
+@media(max-width:560px){.rttbar{padding:0 1px;gap:1px;height:118px}.rttbar i{border-radius:2px 2px 0 0}#wsLine{min-height:3.5em}.rounds button{padding:7px 9px}}
+@media print{main{padding:0}body{font-size:11pt}.rounds,.tabs,nav a{display:none}details,.tile{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<nav><div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4v15c10 0 14-4 14-11L5 16M5 4l8 3" fill="none" stroke="white" stroke-width="2.35" stroke-linejoin="round" stroke-linecap="round"/></svg>Doudive <small>2.0 实测</small></div><a href="../index.html">早期表单对照 ↗</a></nav>
+<header><div><h1>Doudive 与 Skydive 的同机对照</h1><p id="lead"></p></div><div class="rounds" id="rounds" aria-label="选择版本"></div></header>
+<p id="review" hidden></p>
+<div id="cards" class="summary" aria-live="polite"></div>
+<section class="panel">
+<div class="bar"><div><h2>逐项用时</h2><small>展开查看原指令、判分条件、最终画面和实际事件</small></div>
+<div class="tabs" aria-label="计时口径"><button data-mode="verified_ms" aria-pressed="true">完成任务</button><button data-mode="first_ms" aria-pressed="false">首次操作</button></div>
+</div>
+<div id="chart"></div>
+<p id="fine" class="info"></p>
+<div class="budget"><label for="budget"><span id="seconds">5</span> 秒内完成几项</label>
+<input type="range" min="0.5" max="60" value="5" step="0.5" id="budget" aria-describedby="compare">
+<output id="compare" for="budget"></output></div>
+</section>
+<section class="panel"><h2>怎么看这组数据</h2>
+<div class="grid">
+<div><h3>先固定程序，再出新题</h3><p id="seal"></p></div>
+<div><h3>两边都由真实客户端操作</h3><p id="trial"></p></div>
+<div><h3>只认目标应用里的结果</h3><p>从发送回车按键前开始计时。首次操作记录页面收到的首个输入事件。完成时间取判分器最终保持通过的起点。期间出现的错误、部分完成和无输入都可展开查看。弹出确认时无人代点。</p></div>
+<div><h3>计时精度和适用范围</h3><p id="clock"></p></div>
+</div>
+<div class="meta"><div id="version" class="info"></div><div class="mini" id="links"></div></div>
+</section>
+<section class="panel" id="checks" hidden>
+<h2>Doudive 专项检查</h2>
+<div class="coverage" id="totals"></div>
+<p class="info">列出当前版本各类最后一次整组检查。桌面组含真实模型与受控故障注入。以下连续操作用真实模型，其他专项只测 Doudive，单独统计。</p>
+<div class="passes" id="program"><h3>填写两处，点击，再等另一个按钮出现</h3>
+<div id="pick" role="radiogroup" aria-label="切换连续操作样本"></div><div id="trace"></div><p id="traceInfo"></p></div>
+<div class="grid" id="timed"></div>
+</section>
+<section class="panel"><h2>语音延迟单独测</h2><p>上面的同机任务用文字输入。语音检查向 Doudive 注入合成原声，量到测试页收到操作为止。没有把它和 Skydive 的文字计时混在一起。</p>
+<p id="voice"></p>
+<p class="info"><a href="https://docs.volcengine.com/docs/6561/2722879">Seed-Realtime 协议</a>规定图像上行最多每秒两帧。ScreenCaptureKit 活动期本地请求每秒 30 帧。两者之间还有选帧、编码和网络传输。没有同一模型的 WebRTC 接口可供直接对照。</p></section>
+<section class="panel" id="wsPanel" hidden>
+<div class="bar"><h2>发一张图，连接会多等多久</h2><a href="transport/pairs.csv">配对数据 ↗</a></div>
+<p id="wsStats"></p>
+<div id="wsPlot" role="group" aria-label="每一组均从零开始，左侧灰色为直接探测，右侧绿色为先发图再探测"></div>
+<output id="wsLine" for="wsPlot" aria-live="polite"></output>
+<p class="info">每组两次，在同一条 Seed-Realtime WebSocket 上交替先后次序。灰色为直接发送 Ping，绿色从写入合成 JPEG 开始计时，两者都量到匹配的 Pong。选中任一组可看原始差异。结果包含当时的网络波动，不含模型判断，无法推算换用 WebRTC 会节省多少。<a href="transport/README.md">查看测量方法 ↗</a></p>
+</section>
+</main>
+<script>
+const rounds=/*RESULTS*/[];
+const $=q=>document.querySelector(q);
+const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const names={d:'Doudive',s:'Skydive'};
+const timing=n=>n==null?'—':(n/1000).toFixed(2)+' 秒';
+const median=xs=>{if(!xs.length)return null;xs.sort((a,b)=>a-b);return (xs[Math.floor(xs.length/2)]+xs[Math.floor((xs.length-1)/2)])/2};
+let round=0,mode='verified_ms';
+const symbol=who=>'<i class="tag '+who+'"></i>';
+const date=s=>new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(new Date(s));
+function tile(who,items){
+ const ok=items.filter(c=>c[who].passed).length;
+ return '<div class="tile '+who+'"><h3>'+symbol(who)+names[who]+'</h3><div><strong>'+ok+'</strong><span> / '+items.length+' 完成</span></div><small>单次通过率 '+(100*ok/items.length).toFixed(1)+'%</small></div>';
+}
+function cards(items){
+ const matched=items.filter(c=>c.d.passed&&c.s.passed);
+ const value=who=>timing(median(matched.map(c=>c[who].verified_ms)));
+ const wins=matched.filter(c=>c.d.verified_ms<c.s.verified_ms).length;
+ const more=matched.length?'其中 Doudive 用时较短的有 '+wins+' 项。':'暂无可比较时间。';
+ $('#cards').innerHTML=tile('d',items)+tile('s',items)+'<div class="tile pairs"><h3>共同完成的 '+matched.length+' 项 · 用时中位数</h3><div class="metric">'+['d','s'].map(w=>'<b class="'+w+'" style="color:var(--c)">'+symbol(w)+'<strong>'+value(w).split(' ')[0]+'</strong> 秒</b>').join('')+'</div><small>'+more+'</small></div>';
+}
+function lane(who,v,limit){
+ const t=v[mode];
+ const label=t==null?(v.first_ms==null?'未操作':'未完成'):timing(t);
+ const badge=v.passed?'':(t!=null?' · 未完成':(v.score==null?'':' · '+v.score+'/'+v.maximum));
+ return '<div class="lane '+who+'" aria-label="'+names[who]+' '+label+badge+'">'+symbol(who)+'<div class="track">'+(t!=null?'<div class="fill" style="width:'+Math.min(100,100*t/limit)+'%"></div>':'')+'</div><b class="'+(v.passed?'':'warn')+'">'+label+badge+'</b></div>';
+}
+function checks(data){
+ $('#checks').hidden=!data.batch;
+ if(!data.batch)return;
+ $('#totals').innerHTML=data.batch.map(([name,ok,n,failed])=>'<div>'+esc(name)+'<strong>'+ok+' / '+n+'</strong><small class="'+(failed.length?'warn':'')+'">'+(failed.length?'未通过 '+esc(failed.join('、')):'全部通过')+'</small></div>').join('');
+ $('#timed').innerHTML=data.info.map(([head,info])=>'<div><h3>'+esc(head)+'</h3><p>'+esc(info)+'</p></div>').join('');
+ $('#timed').hidden=!data.info.length;
+ const rows=data.programs,initial=rows.filter(x=>!x.recheck).length;
+ $('#program').hidden=!rows.length;
+ if(!rows.length)return;
+ $('#pick').innerHTML=rows.map((_,i)=>'<label><input type="radio" name="live" value="'+i+'" '+(i?'':'checked')+'> '+(i<initial?'第 '+(i+1)+' 次':'复测 '+(i+1-initial))+(rows[i].passed?'':' · 未通过')+'</label>').join('');
+ const show=i=>{
+   const sample=rows[i],names={write:'写入',down:'按下',revealed:'新按钮出现',complete:'页面完成',idle:'回到空闲'};
+   $('#trace').classList.toggle('halt',!sample.passed);
+   $('#trace').innerHTML=sample.events.concat([[sample.idle_ms,'idle']]).map(([t,key])=>'<div class="'+(key==='complete'?'complete':'')+'">'+esc(names[key]||key)+'<b>'+t+' ms</b></div>').join('');
+   const summary=sample.plans.filter(p=>p.observed).map(p=>p.steps+' 步计划，本地用时 '+p.elapsed_ms+' 毫秒').join('。');
+   $('#traceInfo').textContent=(sample.passed?'通过。':'未通过。')+(sample.reason||'')+'上方是从提交指令起算的累计时间。本次规划与复查共请求模型 '+sample.calls+' 次。'+(summary?summary+'。':'');
+ };
+ $('#pick').onchange=e=>show(Number(e.target.value));show(0);
+}
+function events(v,prefix='查看 '){
+ const text={input:'输入',keydown:'按键',click:'点击',pointerdown:'按下',drop:'放下',wheel:'滚动',change:'内容变化',grade:'判分'};
+ return '<details><summary>'+prefix+v.events.length+' 条事件 ↗</summary><table class="events"><tbody>'+v.events.map(e=>'<tr><td>'+e[0]+' ms</td><td>'+esc(text[e[1]]||e[1])+'</td><td>'+esc(e[1]==='grade'?e[2]+'/'+e[3]+(e[4]?' · 累计错误 '+e[4]:''):e[2])+'</td></tr>').join('')+'</tbody></table></details>';
+}
+function shot(who,p){
+ const v=p[who],label=names[who]+' · '+(v.passed?'完成':'未完成');
+ return '<article class="'+who+'"><h4>'+symbol(who)+label+'</h4><a href="'+esc(v.view)+'" target="_blank" rel="noopener"><img width="1280" height="560" style="height:auto" loading="lazy" src="'+esc(v.view)+'" alt="'+esc(p.task.title+' · '+label+'的最终画面')+'"></a><div class="timing"><span>首次操作 '+timing(v.first_ms)+'</span><span>完成 '+timing(v.verified_ms)+'</span>'+(v.interface && v.interface.first_idle_ms!=null?'<span>指令栏恢复空闲约 '+timing(v.interface.first_idle_ms)+'</span>':'')+'</div>'+(v.note?'<p>'+esc(v.note)+'</p>':'')+(v.original?events(v,'按日期复核 · ')+events(v.original,'原始记录 · '):events(v))+'</article>';
+}
+function chart(){
+ const expanded=new Set([...document.querySelectorAll('#chart>details[open]')].map(el=>el.dataset.id));
+ const tasks=rounds[round].cases;
+ const limit=Math.max(1000,...tasks.flatMap(p=>[p.d[mode]||0,p.s[mode]||0]));
+ $('#chart').innerHTML=tasks.map((p,i)=>'<details data-id="'+esc(p.id)+'" '+(expanded.has(p.id)?'open':'')+'><summary class="row"><div class="task"><i>'+String(i+1).padStart(2,'0')+'</i><strong>'+esc(p.task.name)+'</strong><small>'+esc(p.task.title)+'</small></div><div class="series">'+lane('d',p.d,limit)+lane('s',p.s,limit)+'</div></summary><section class="plate"><h4>'+esc(p.task.prompt)+'</h4><p>'+esc(p.task.rule)+'　'+names[p.task.first]+' 先操作。</p><div class="shots">'+shot('d',p)+shot('s',p)+'</div></section></details>').join('');
+ $('#fine').textContent=(mode==='verified_ms'?'没有完成时间的任务仍计入通过率。':'首个事件可能是误点，完成与否仍以最终判分为准。')+'同一轮所有色条按相同时间比例绘制，最长为 '+timing(limit)+'。';
+ document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===mode)));
+}
+function compare(){
+ const r=rounds[round],t=Number($('#budget').value);
+ $('#seconds').textContent=String(t);
+ $('#budget').setAttribute('aria-valuetext',t+' 秒');
+ $('#compare').innerHTML=['d','s'].map(w=>{
+  const n=r.cases.filter(p=>p[w].passed&&p[w].verified_ms<=1000*t).length;
+  return '<span class="'+w+'">'+symbol(w)+names[w]+' '+n+' / '+r.cases.length+'</span>';
+ }).join('');
+}
+$('#budget').addEventListener('input',compare);
+function render(){
+ const r=rounds[round],n=r.cases.length,win=r.cases.flatMap(c=>[c.d.enter_window_ms,c.s.enter_window_ms]);
+ const rawCounts=['d','s'].map(w=>r.cases.filter(x=>(x[w].original||x[w]).passed).length+'/'+n);
+ $('#review').hidden=!r.review;
+ $('#review').textContent=r.review?'发布公告题已经复核。'+r.review+' 原始通过数为 Doudive '+rawCounts[0]+'、Skydive '+rawCounts[1]+'。下方展示复核结果，展开该题可对照原始记录。':'';
+ $('#lead').textContent=n+' 道新题 · 同页同指令 · 双方各试一次';
+ $('#rounds').innerHTML=rounds.map((x,i)=>'<button data-round="'+i+'" aria-pressed="'+(i===round)+'">v'+esc(x.build.version)+'</button>').join('');
+ $('#seal').textContent='北京时间 '+date(r.build.sealed_utc)+' 记录签名程序和源码的摘要，'+date(r.draw)+' 生成题目。每道题使用新页面。不同版本的题目不同，不能据此计算版本提升幅度。';
+ $('#trial').textContent='同一台 Mac，1280 × 560 的离线测试窗口。Doudive 先做 '+r.cases.filter(p=>p.task.first==='d').length+' 题，其余由 Skydive 先做。每个任务限时 '+r.deadline+' 秒。没有补做，也没有用脚本代替任一客户端操作页面。';
+ $('#clock').textContent='发送回车的调用耗时为 '+Math.min(...win)+'–'+Math.max(...win)+' 毫秒，已计入。差距接近这一范围时不宜判断快慢。小样本只反映这些任务，无法推断其他应用、真人语音或长期成功率。';
+ if(r.cases.some(x=>x.d.interface||x.s.interface))$('#clock').textContent+=' 每题详情另列指令栏恢复空闲的抽样时间，约每 0.4 秒观察一次。空闲不表示完成。';
+ $('#version').textContent='Doudive '+r.build.version+' ('+r.build.build+')  ·  Skydive '+r.reference;
+ $('#links').innerHTML=[['build','程序摘要'],['draw','抽题清单'],['results','页面事件'],['metrics','专项计时']].map(([file,title])=>'<a href="'+r.prefix+file+'.json">'+title+' ↗</a>').join('');
+ if(r.review)$('#links').innerHTML+='<a href="'+r.prefix+'review.json">日期复核 ↗</a>';
+ checks(r.checks);
+ $('#voice').textContent=r.voice||'语音测试记录见项目验收说明。';
+ $('#links').innerHTML+='<a href="README.md">验收说明 ↗</a>';
+ if(r.detail)$('#links').innerHTML+='<a href="'+r.prefix+'README.md">当轮分析 ↗</a>';
+ $('#budget').max=r.deadline;
+ cards(r.cases);chart();compare();
+}
+$('#rounds').addEventListener('click',e=>{if(e.target.dataset.round!=null){round=Number(e.target.dataset.round);render()}});
+$('.tabs').addEventListener('click',e=>{if(e.target.dataset.mode){mode=e.target.dataset.mode;chart()}});
+render();
+function wire(data){
+ if(!data.length)return;
+ $('#wsPanel').hidden=false;
+ const key=i=>median(data.map(r=>r[i])).toFixed(1);
+ const delta=median(data.map(([c,f])=>f-c)).toFixed(1);
+ const limit=Math.max(1,...data.flatMap(([c,f])=>[c,f]));
+ $('#wsStats').innerHTML=data.length+' 组实测，<b>直接探测往返中位数 '+key(0)+' 毫秒</b>，<b>发图后探测 '+key(1)+' 毫秒</b>。逐对相减，中位数为 '+delta+' 毫秒。';
+ const display=(i)=>{
+  $('#wsLine').textContent=labels[i];
+  buttons.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
+ };
+ const labels=data.map(([c,f,n],i)=>'第 '+(i+1)+' 组　直接 '+c.toFixed(1)+' ms　发图后 '+f.toFixed(1)+' ms　相差 '+(f>c?'+':'')+(f-c).toFixed(1)+' ms　JPEG '+(n/1024).toFixed(1)+' KiB');
+ const buttons=data.map(([c,f],i)=>{
+   const b=document.createElement('button');b.className='rttbar';b.setAttribute('aria-label',labels[i]);
+   b.innerHTML=[c,f].map(t=>'<i style="height:'+Math.max(1,100*t/limit)+'%"></i>').join('');
+   b.onpointerenter=b.onfocus=b.onclick=()=>display(i);
+   b.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();buttons[Math.max(0,Math.min(buttons.length-1,i+(e.key==='ArrowRight'?1:-1)))].focus()};
+   $('#wsPlot').append(b);return b;
+ });
+ display(0);
+}
+wire(/*WSS*/[]);
+</script>
+</body></html>

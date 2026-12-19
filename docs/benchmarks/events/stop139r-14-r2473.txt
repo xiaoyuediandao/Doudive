@@ -1,0 +1,8 @@
+1797587555941 sample {"rows":[{"name":"云图志","slot":"上午","talk":false,"cost":13,"people":111},{"name":"南方草木","slot":"晚间","talk":false,"cost":7,"people":108},{"name":"雾港","slot":"午后","talk":true,"cost":9,"people":132},{"name":"画框外","slot":"晚间","talk":false,"cost":4,"people":86},{"name":"十二号线","slot":"上午","talk":false,"cost":7,"people":65},{"name":"长岛","slot":"傍晚","talk":false,"cost":11,"people":83},{"name":"清晨来信","slot":"傍晚","talk":false,"cost":7,"people":90},{"name":"信使","slot":"午后","talk":false,"cost":5,"people":154}],"budget":25,"updated":20}
+1797587559218 choice {"budget":25,"cost":7,"people":108,"names":["南方草木"]}
+1797587559485 choice {"budget":25,"cost":16,"people":240,"names":["南方草木","雾港"]}
+1797587559691 choice {"budget":25,"cost":23,"people":330,"names":["南方草木","雾港","清晨来信"]}
+1797587560160 update {"budget":25,"cost":23,"people":330,"names":["南方草木","雾港","清晨来信"]}
+1797587562494 choice {"budget":20,"cost":16,"people":222,"names":["雾港","清晨来信"]}
+1797587562776 choice {"budget":20,"cost":20,"people":308,"names":["雾港","画框外","清晨来信"]}
+1797587564608 preview {"budget":20,"cost":20,"people":308,"names":["雾港","画框外","清晨来信"]}

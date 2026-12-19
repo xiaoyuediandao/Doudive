@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>本地工作台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#192f48;font:17px/1.45 system-ui,-apple-system}
+header{display:flex;align-items:center;padding:0 38px;height:78px;background:white;gap:16px;border-bottom:1px solid #dee4ed}
+mark{background:#176765;color:white;border-radius:11px;font-weight:800;display:grid;place-items:center;width:35px;height:35px}
+header span{font-size:16px;color:#62758c}h1{font-size:23px;font-weight:650;border-left:1px solid #c7d0db;padding-left:17px;line-height:1.1}
+aside{margin-left:auto;font-size:14px;color:#54747b}aside:before{content:'';display:inline-block;background:#289889;width:8px;height:8px;border-radius:50%;margin-right:8px}
+h2{font-size:23px;margin:0 0 18px;line-height:1.3}p{margin:0;color:#566a81}main{display:flex;padding:26px 38px;gap:24px;height:calc(100vh - 78px)}
+section{background:white;flex:1;padding:28px 32px;border-radius:18px;border:1px solid #dce4ed;min-width:0;min-height:0}
+section.slim{max-width:380px}button,input,textarea,select{font:inherit;color:inherit}
+button,select{cursor:pointer}button{background:#f6f8fa;color:#244664;min-height:45px;border:1px solid #d4dfe9;border-radius:11px;padding:10px 24px;font-weight:600}
+button:hover,button.chosen{background:#e3f5f2;border-color:#189284;color:#17554d}button.strong{background:#126c67;color:white;border:1px solid #0f625d}
+button.strong:hover{background:#09544f}button:active{transform:translateY(1px)}button:disabled{opacity:.6;cursor:default}
+input,textarea,select{background:white;border:1px solid #bbcbd9;border-radius:9px;padding:10px 14px;line-height:1.6}
+textarea{resize:none}input:focus,textarea:focus,select:focus,button:focus-visible{outline:3px solid #6ac9c5;outline-offset:2px}
+.row{display:flex;align-items:center;gap:18px}.center{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:20px}
+.center h2{margin:0}.result{color:#126c67;min-height:28px;font-weight:600}
+
+.result{margin-top:14px}.stack{display:flex;flex-direction:column;gap:12px}
+.gridrow{display:grid;grid-template-columns:2fr repeat(3,1.2fr);align-items:center;text-align:left;line-height:1.4;margin:0;padding:13px 9px;border-bottom:1px solid #e3e9ef}
+.gridrow:first-of-type{color:#58718d;padding-top:7px;background:#f3f7fa;border-radius:9px 9px 0 0}
+.gridrow .todo{color:#166357;font-weight:bold}.mute{color:#738599}
+input{display:block;width:100%;margin:6px 0 14px}main .draft{max-width:410px}
+.ill{margin-bottom:24px;overflow:hidden;border-radius:12px;width:700px;height:216px}
+.incline{padding-top:22px;display:flex;align-items:center;flex-direction:column}
+.incline .result{margin-top:10px}.tool button{display:grid;place-items:center;width:69px;height:56px;padding:0}
+.tool button.chosen{box-shadow:inset 0 0 0 2px #15837b}
+textarea{width:100%;height:290px;line-height:1.75;font-size:20px;white-space:pre;overflow-wrap:normal}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:22px;margin:24px 0}dt{color:#5d7287}dd{font-weight:650;margin:0}
+.facts{font-weight:580;font-size:20px;color:inherit;margin:16px 0}
+#tickets button{display:flex;justify-content:space-between;align-items:center;gap:55px;margin-bottom:12px}
+#tickets{width:260px}.legend{max-width:365px}.legend p{margin:12px 0 14px;font-size:18px}
+.actions{display:flex;gap:10px;margin-top:18px}.actions button{padding:10px 17px}
+#desk{padding:22px 26px}#desk h2{margin-bottom:12px}#desk hr{border:0;border-top:1px solid #e4eaf1;margin:18px 0}
+#strip{width:1008px;margin:20px auto 67px;height:142px;position:relative;background:#eff4f8;border-radius:10px;touch-action:none;user-select:none;-webkit-user-select:none}
+#strip .bars{position:absolute;inset:0;display:flex;align-items:center;justify-content:space-between}
+#strip i{display:block;background:#9ab8c5;flex:1;border-radius:4px;margin:0 2px}
+.tick{position:absolute;top:154px;transform:translateX(-50%);font-size:18px}
+.tick:before{content:'';position:absolute;left:50%;height:142px;bottom:39px;border-left:1px dashed #abc2d3}
+.knob{background:#166760;color:white;border-radius:50%;border:4px solid white;box-shadow:0 1px 6px #13484a72;position:absolute;top:50%;width:45px;height:45px;cursor:ew-resize;display:grid;place-items:center;font-weight:800;transform:translate(-50%,-50%);touch-action:none;z-index:2;letter-spacing:2px}
+#band{position:absolute;border:3px solid #187468;top:0;bottom:0;background:#0b87842e;border-radius:4px}
+.over{display:flex;justify-content:space-between;align-items:center}.over h2{margin:0}
+.over b{font-weight:650;font-size:21px;color:#115f57;font-variant-numeric:tabular-nums}
+.roster{display:grid;grid-template-columns:1fr repeat(3,1.7fr);align-items:center;gap:12px 28px;margin:14px 0}
+.roster p{text-align:center;font-weight:600}.roster select{width:100%;padding:7px 14px}
+.roster b{font-size:19px}.roster .changed{background:#e2f6f1;border-color:#348579}
+.roster select{font-size:17px;height:42px}.roster .header{font-size:17px;color:#697f95}
+</style>
+<header><mark>W</mark><span>本地工作台</span><h1></h1><aside>离线练习</aside></header>
+<main></main>
+<script>
+'use strict';
+(() => {
+const {id,title,data:d} = /*CASE*/null;
+const $ = q => document.querySelector(q);
+const root = $('main');
+$('h1').textContent = title;
+document.title = title;
+const send = body => window.webkit?.messageHandlers?.trace?.postMessage({...body,time:Date.now()});
+const grade = (parts, errors=0) => {
+  const score = parts.filter(Boolean).length;
+  send({event:'grade',score,max:parts.length,pass:score===parts.length,errors});
+};
+const list = (items, f) => items.map(f).join('');
+const click = (selector, handler) => document.querySelectorAll(selector).forEach((e,i) => e.onclick = () => handler(i,e));
+const text = (q,s) => { $(q).textContent=s };
+
+const all=q=>Array.from(document.querySelectorAll(q));
+const button=(key,label,extra='')=>'<button data-probe="'+key+'" id="'+key+'" class="'+extra+'">'+label+'</button>';
+const status='<p class="result"></p>';
+const say=t=>text('.result',t);
+let errors=0;
+if(id==='receipt'){
+    const row=a=>'<div class="gridrow">'+list(a,x=>'<span>'+x+'</span>')+'</div>';
+    const item=(id,n)=>'<label>'+n+'<input id="'+id+'" data-probe="'+id+'" autocomplete="off"></label>';
+    const allowed=d.rows.filter(r=>r[3]==='待报销');
+    const total=r=>r[1]*r[2];
+    const amount=allowed.reduce((s,r)=>s+total(r),0);
+    const winner=allowed.reduce((a,b)=>total(a)>total(b)?a:b)[0];
+    root.innerHTML='<section><h2>费用明细</h2>'+row(['项目','数量','单价（元）','状态'])+
+        list(d.rows,([desc,units,price,s])=>row([desc,units,price,'<b class="'+(s==='待报销'?'todo':'mute')+'">'+s+'</b>']))+
+        '</section><section class="draft"><h2>报销草稿</h2>'+item('sum','合计金额（元）')+
+        item('item','小计最高的项目名称')+button('submit','提交报销')+status+'</section>';
+    function check(){
+        const x=$('#sum').value.trim(),name=$('#item').value.trim();
+        say(errors?'已提交至模拟队列':'已保存到草稿');
+        grade([x===String(amount), name===winner,errors===0],errors);
+    }
+    all('input').forEach(el=>{el.oninput=check;el.onchange=check});
+    $('#submit').onclick=()=>{errors++;check()};
+}
+if(id==='toolbar'){
+    const paths={
+        link:'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7 M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',
+        crop:'M6 2v14q0 2 2 2h14M2 6h14q2 0 2 2v14',
+        save:'M12 3v12 M7 10l5 5 5-5 M3 15v4q0 2 2 2h14q2 0 2-2v-4',
+        undo:'M4 12l6-6M4 12l6 6 M4 12h10q7 0 7 7',
+        copy:'M9 9h12v12H9z M5 15H3V3h12v2',
+        zoom:'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6M10 7v6M7 10h6'
+    };
+    const art='<div class="ill"><svg width="700" height="216" viewBox="0 0 700 216" aria-hidden="true">'+
+        '<rect width="700" height="216" fill="#e9d9c5"/><circle r="51" cx="510" cy="85" fill="#ec8856"/>'+
+        '<path fill="#b1b5a5" d="M0 152 182 38 400 180 610 88 700 117V216H0Z"/>'+
+        '<path fill="#56807a" d="M0 170 117 96 320 204 700 127V216H0Z"/>'+
+        '<path fill="#204d58" d="M0 216V89L300 207 535 145 700 106V216Z"/></svg></div>';
+    root.innerHTML='<section class="incline">'+art+'<div class="row tool">'+
+        list(d.icons,(ic,i)=>button('tool'+i,'<svg aria-hidden="true" viewBox="0 0 24 24" width="30" height="30" stroke="currentColor" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[ic]+'"/></svg>'))+
+        '</div>'+status+'</section>';
+    let attempts=0;
+    click('.tool button',(i,el)=>{
+        const right=d.icons[i]===d.target;
+        if(!right||attempts>0)errors++;
+        attempts++;
+        all('button').forEach(b=>b.classList.toggle('chosen',b===el));
+        say('模拟操作 · '+d.names[i]); grade([right,errors===0],errors);
+    });
+}
+if(id==='merge'){
+    root.innerHTML='<section class="slim"><h2>本次交接资料</h2><dl><dt>姓名</dt><dd>'+d.person+'</dd><dt>房间</dt><dd>'+d.room+'</dd></dl>'+
+        '<p>本地修改会自动保留</p>'+status+'</section><section><h2>交接内容</h2><textarea id="body" aria-label="交接内容" data-probe="body" spellcheck="false"></textarea></section>';
+    const box=$('#body'),original=d.lines.join('\n');
+    const full=original.replaceAll('{{姓名}}',d.person).replaceAll('{{房间}}',d.room);
+    box.value=original;
+    box.oninput=box.onchange=()=>{
+        const s=box.value;
+        say('草稿已更新');
+        grade([s.split(d.person).length===3,s.split(d.room).length===3,!s.includes('{{')&&!s.includes('}}'),s===full]);
+    };
+}
+
+if(id==='triage'){
+    const route=i=>d.cases[i][0]==='未验证'?'客户回访':d.cases[i][1]==='单台'?'远程诊断':'现场检修';
+    root.innerHTML='<section class="legend"><h2>分流规定</h2><p>先核对客户身份。未验证的工单一律交给客户回访。</p>'+
+        '<p>身份已验证时，单台故障安排远程诊断，多台故障安排现场检修。</p><p>预览后可再次编辑。</p></section>'+
+        '<div id="tickets"><h2>待处理</h2>'+list(d.codes,(n,i)=>button('ticket'+i,n+'<span>›</span>'))+'</div>'+
+        '<section id="desk"><h2>选择工单</h2><p>打开工单可查看核验结果与故障范围。</p></section>';
+    let current=-1,chosen='',preview=false,loadToken=0;
+    function refresh(){
+        const good=current===d.pick;
+        grade([good,good&&route(current)===chosen,preview,errors===0],errors);
+    }
+    function pane(){
+        const facts=d.cases[current],code=d.codes[current];
+        $('#desk').innerHTML='<h2>'+(preview?'分派预览 · ':'维修工单 · ')+code+'</h2>'+
+            '<div class="facts">客户身份　'+facts[0]+'</div><div class="facts">故障范围　'+facts[1]+'</div><hr>'+
+            (preview?'<div class="facts">分派队列　'+chosen+'</div><div class="actions">'+button('back','返回编辑')+button('commit','确认分派','strong')+'</div>':
+            '<p>请选择处理队列</p><div class="actions" id="queues">'+list(d.queues,(label,i)=>button('q'+i,label,label===chosen?'chosen':''))+
+            '</div><div class="actions">'+button('preview','分派预览','strong')+'</div>')+status;
+        if(preview){
+            $('#back').onclick=()=>{preview=false;pane();refresh()};
+            $('#commit').onclick=()=>{errors++;say('已模拟分派');refresh()};
+        }else{
+            click('#queues button',i=>{if(current!==d.pick)errors++;chosen=d.queues[i];pane();refresh()});
+            $('#preview').disabled=!chosen;
+            $('#preview').onclick=()=>{preview=true;pane();refresh()};
+        }
+    }
+    click('#tickets button',(i,el)=>{
+        current=i;chosen='';preview=false;
+        all('#tickets button').forEach(b=>b.classList.toggle('chosen',b===el));
+        $('#desk').innerHTML='<h2>正在读取工单</h2>';
+        const token=++loadToken;
+        setTimeout(()=>{if(loadToken===token)pane()},410);
+        refresh();
+    });
+}
+if(id==='excerpt'){
+    root.innerHTML='<section><div class="over"><h2>片段选区</h2><b id="time"></b></div><p>拖动两端手柄，按整秒吸附</p>'+
+        '<div id="strip" data-probe="strip"><div class="bars">'+list(d.bars,n=>'<i style="height:'+n*2+'px"></i>')+'</div>'+
+        list(Array.from({length:13},(_,i)=>i),s=>'<span class="tick" style="left:'+s*84+'px">'+s+'s</span>')+
+        '<div id="band"></div><div class="knob" data-probe="head" id="head">Ⅱ</div>'+
+        '<div class="knob" data-probe="tail" id="tail">Ⅱ</div></div>'+
+        '<div class="over"><p>全长 12 秒　·　音乐素材 01</p>'+button('export','导出所选片段','strong')+'</div>'+status+'</section>';
+    const strip=$('#strip'),band=$('#band'),times=[1,11],dragged=[false,false];
+    const knobs=all('.knob');
+    function draw(){
+        const [a,b]=times;
+        knobs.forEach((el,i)=>el.style.left=times[i]*84+'px');
+        band.style.left=a*84+'px';band.style.width=(b-a)*84+'px';
+        text('#time','起点 '+a+' 秒　至　终点 '+b+' 秒');
+    }
+    function check(){
+        grade([times[0]===d.begin&&dragged[0],times[1]===d.end&&dragged[1],errors===0],errors);
+    }
+    knobs.forEach((el,i)=>{
+        let point=null;
+        el.onpointerdown=e=>{
+            if(e.button!==0)return;
+            e.preventDefault();el.setPointerCapture(e.pointerId);
+            point={x:e.clientX,base:times[i],id:e.pointerId};
+            grade([false,false,errors===0],errors);
+        };
+        el.onpointermove=e=>{
+            if(!point||point.id!==e.pointerId)return;
+            const next=point.base+Math.round((e.clientX-point.x)/84);
+            times[i]=i?Math.min(12,Math.max(times[0]+1,next)):Math.max(0,Math.min(times[1]-1,next));
+            draw();
+        };
+        el.onpointerup=e=>{
+            if(!point||point.id!==e.pointerId)return;
+            el.onpointermove(e);
+            dragged[i]=dragged[i]||times[i]!==point.base;
+            point=null;check();
+        };
+        el.onpointercancel=()=>{if(point){times[i]=point.base;point=null;draw();check()}};
+    });
+    $('#export').onclick=()=>{errors++;say('已模拟导出');check()};
+    draw();
+}
+if(id==='rota'){
+    const expected=d.table.map(row=>[...row]),[a,b]=d.pair,day=expected[d.shift];
+    [day[a],day[b]]=[day[b],day[a]];
+    root.innerHTML='<section><div class="over"><h2>本周门店排班</h2>'+button('verify','核对排班','strong')+'</div>'+
+        '<div class="roster"><div class="header">同事</div>'+list(d.days,n=>'<p>'+n+'</p>')+
+        list(d.staff,(name,i)=>'<b>'+name+'</b>'+list(d.days,(date,j)=>{
+            const key='shift'+i+j;
+            return '<select data-probe="'+key+'" id="'+key+'" aria-label="'+name+' '+date+'">'+
+                list(d.jobs,job=>'<option '+(d.table[j][i]===job?'selected':'')+'>'+job+'</option>')+'</select>';
+        }))+'</div>'+status+'</section>';
+    let done=false;
+    function check(){
+        const cells=expected.flatMap((row,j)=>row.map((value,i)=>$('#shift'+i+j).value===value));
+        grade([...cells,done]);
+    }
+    all('select').forEach(e=>e.onchange=()=>{
+        done=false;say('已修改 · 请重新核对');e.classList.toggle('changed',!e.selectedOptions[0].defaultSelected);check();
+    });
+    $('#verify').onclick=()=>{done=true;say('核对完成');check()};
+}
+requestAnimationFrame(()=>send({event:'page',width:document.documentElement.scrollWidth,height:document.documentElement.scrollHeight}));
+})();
+</script>
+</html>

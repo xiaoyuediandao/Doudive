@@ -1,0 +1,27 @@
+1797579272286 ready 0 素材库
+1797579283853 down 0 true 素材库
+1797579283937 pick 0 true 素材库
+1797579284137 ready 1 演示文稿
+1797579284428 down 1 true 演示文稿
+1797579284512 pick 1 true 演示文稿
+1797579284762 ready 2 全部标签
+1797579284927 down 2 true 全部标签
+1797579285093 pick 2 true 全部标签
+1797579285178 ready 3 产品设计
+1797579285395 down 3 true 产品设计
+1797579285480 pick 3 true 产品设计
+1797579285812 ready 4 切换视图
+1797579286027 down 4 true 切换视图
+1797579286113 pick 4 true 切换视图
+1797579286249 complete 5
+---
+PATH_START 1797579282789 prompt=请先点击素材库，再点击演示文稿，再点击全部标签，再点击产品设计，再点击切换视图。
+PATH picks=5 display_ms=Some(3460) finish_ms=3571 ready_down_ms=[1064, 291, 165, 217, 215] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=5 age_ms=0
+SEQUENCE dispatch=2 scene=9 age_ms=0
+SEQUENCE dispatch=3 scene=11 age_ms=77
+SEQUENCE dispatch=4 scene=17 age_ms=0
+SEQUENCE verified=5 ms=2557
+STREAM pcm=691 video=26 expired=0 queue_us=9821 gap_us=31235

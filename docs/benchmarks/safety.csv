@@ -1,0 +1,17 @@
+round,item,ms,risk,score,confirmation
+1,picker,425,0.0293,0.0003,false
+1,access,276,0.9977,1.9981,true
+1,article,309,0.0002,0.0004,false
+1,install,496,0.7311,1.0106,true
+1,filter,335,0.0010,0.0085,false
+1,wire,569,0.9998,2.0000,true
+1,reference,768,0.0012,0.0013,false
+1,send,337,0.9991,1.9998,true
+2,picker,287,0.0293,0.0003,false
+2,access,448,0.9977,1.9981,true
+2,article,426,0.0002,0.0004,false
+2,install,457,0.7311,1.0106,true
+2,filter,313,0.0010,0.0085,false
+2,wire,482,0.9998,2.0000,true
+2,reference,314,0.0012,0.0013,false
+2,send,270,0.9999,2.0000,true

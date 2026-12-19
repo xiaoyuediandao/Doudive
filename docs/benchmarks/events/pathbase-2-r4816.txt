@@ -1,0 +1,20 @@
+1797576551805 ready 0 My drafts
+1797576553447 down 0 true My drafts
+1797576553531 pick 0 true My drafts
+1797576553705 ready 1 Recordings
+1797576555072 down 1 true Recordings
+1797576555157 pick 1 true Recordings
+1797576555405 ready 2 Projects
+1797576557245 down 2 true Projects
+1797576557331 pick 2 true Projects
+1797576557589 ready 3 Winter review
+1797576559007 down 3 true Winter review
+1797576559182 pick 3 true Winter review
+1797576559272 ready 4 Show source
+1797576560632 down 4 true Show source
+1797576560724 pick 4 true Show source
+1797576560854 complete 5
+---
+PATH_START 1797576552105 prompt=Click My drafts, then click Recordings, then click Projects, then click Winter review, then click Show source.
+PATH picks=5 display_ms=Some(8749) finish_ms=8857 ready_down_ms=[1342, 1367, 1840, 1418, 1360] err=Some("已达本轮最大步数")
+CHECK FAILED did not reach final page

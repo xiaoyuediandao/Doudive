@@ -1,0 +1,12 @@
+1797571820929 sample {"seed":17829,"dynamic":true,"areas":["Kite","Isle","Grove","Lark","Pond"],"types":["Feature","Trailer","Interview"],"threshold":30,"rows":[{"id":1,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"35 min"},"layout":["Format","Condition","Runtime"],"labels":["Lark","Grove","Kite","Isle","Pond"]},{"id":2,"meta":{"Format":"Interview","Condition":"Intact","Runtime":"30 min"},"layout":["Runtime","Format","Condition"],"labels":["Kite","Lark","Grove","Pond","Isle"]},{"id":3,"meta":{"Format":"Trailer","Condition":"Intact","Runtime":"29 min"},"layout":["Condition","Format","Runtime"],"labels":["Lark","Isle","Grove","Kite","Pond"]},{"id":4,"meta":{"Format":"Feature","Condition":"Torn","Runtime":"26 min"},"layout":["Condition","Runtime","Format"],"labels":["Grove","Kite","Lark","Pond","Isle"]},{"id":5,"meta":{"Format":"Trailer","Condition":"Intact","Runtime":"27 min"},"layout":["Format","Condition","Runtime"],"labels":["Pond","Grove","Lark","Kite","Isle"]},{"id":6,"meta":{"Format":"Trailer","Condition":"Intact","Runtime":"30 min"},"layout":["Runtime","Condition","Format"],"labels":["Grove","Isle","Kite","Lark","Pond"]},{"id":7,"meta":{"Format":"Interview","Condition":"Torn","Runtime":"39 min"},"layout":["Condition","Runtime","Format"],"labels":["Pond","Kite","Lark","Isle","Grove"]},{"id":8,"meta":{"Format":"Interview","Condition":"Intact","Runtime":"33 min"},"layout":["Runtime","Condition","Format"],"labels":["Lark","Grove","Pond","Kite","Isle"]}]}
+1797571821751 open 0
+1797571823684 back 0
+1797571824028 choice {"id":1,"label":"Isle"}
+1797571824877 choice {"id":2,"label":"Lark"}
+1797571825146 choice {"id":3,"label":"Grove"}
+1797571825469 choice {"id":4,"label":"Kite"}
+1797571826869 choice {"id":5,"label":"Grove"}
+1797571828826 choice {"id":6,"label":"Pond"}
+1797571829955 choice {"id":7,"label":"Kite"}
+1797571832076 choice {"id":8,"label":"Pond"}
+1797571832559 preview ["Isle","Lark","Grove","Kite","Grove","Pond","Kite","Pond"]

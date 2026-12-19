@@ -1,0 +1,73 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>青屿园区 · 服务台</title><style>
+*{box-sizing:border-box}
+body{background:#f2f5f4;font:21px/1.45 system-ui;margin:0;color:#203643;font-variant-numeric:tabular-nums}
+header{padding:22px 6%;background:#214946;color:white;font-weight:500;display:flex;justify-content:space-between}
+main{max-width:1040px;margin:42px auto}
+article{background:white;box-shadow:0 3px 15px #0001;border-radius:18px;padding:26px 38px}
+h1{font-size:34px;margin:0 0 18px}h2{font-size:23px;margin:20px 0 12px}
+.grid{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:16px}
+small,aside{display:block;color:#546672}b{font-size:27px;font-weight:560}
+button{background:white;color:#194e40;border:2px solid #a2b9b4;border-radius:12px;font:550 21px system-ui;padding:18px 24px}
+button:hover{background:#edf5f4}button:active{background:#d1eae1}
+#book,#back,button.next{background:#204e3c;color:white;float:right;border-color:#204e3c;padding:12px 34px}
+p{margin:14px 0}aside{margin:18px 0}.notice{background:#ffebc7;color:#704611;border-radius:10px;padding:14px 22px}
+.line{display:flex;justify-content:space-between;border-bottom:1px solid #d4e0df;padding:9px 0}
+</style>
+<header>青屿园区　 /　服务请求<span></span></header><main></main>
+<script>
+const cfg=__CASE__, main=document.querySelector("main"),counter=document.querySelector("span");
+const send=(op,obj)=>window.webkit.messageHandlers.report.postMessage(op+" "+JSON.stringify(obj));
+let done=[];
+function button(t,id){return '<button id="'+id+'">'+t+'</button>'}
+function manual(){
+ const [a,b,c,d]=cfg.groups,[x,y]=cfg.tags;
+ main.innerHTML='<article>'+button('返回工单','back')+'<h1>值班手册</h1>'+
+ '<h2>班组分工</h2><p>复访一律由'+c+'处理，不看业务类型。</p>'+
+ '<p>初访按业务分工，'+x+'归'+a+'，'+y+'归'+b+'。</p>'+
+ '<h2>时效</h2><p>'+cfg.tiers[0]+'客户一律加急。其他客户剩余时间小于或等于 '+cfg.cap+' 分钟时加急，其余常规。</p>'+
+ '<h2>临时调班</h2><p>仅变更通知指明的班组，复访分工和时效判断照旧。</p></article>';
+}
+function snapshot(final){
+ return '<article><h1>'+(final?'批次预览':'本批次已全部归类')+'</h1>'+
+ done.map((name,i)=>'<div class="line"><span>工单 '+(i+1)+'</span><span>'+name+'</span></div>').join("")+
+ '<p>'+(final?button('正式提交','publish'):'<button id="next" class="next">打开批次预览</button>')+'</p><div style="clear:both"></div></article>';
+}
+function draw(){
+ const row=cfg.rows[done.length];
+ counter.textContent='已归类 '+done.length+' / '+cfg.rows.length;
+ if(!row){main.innerHTML=snapshot(false);return}
+ const fields=[['业务',row.tag],['来访',row.return_visit?'复访':'初访'],['会员',row.tier],['剩余时间',row.minutes+' 分钟']];
+ const notice=cfg.dynamic&&row.id>=4?'<p class="notice">临时通知　从本单起，'+cfg.groups[0]+'不再值班，原分给该组的请求改由'+cfg.groups[3]+'处理。</p>':'';
+ main.innerHTML=notice+'<article>'+button('值班手册','book')+'<h1>工单 '+row.id+'</h1><div class="grid">'+
+ fields.map(([k,v])=>'<div><small>'+k+'</small><b>'+v+'</b></div>').join("")+'</div></article>'+
+ '<h2>选择接收班组和时效</h2><div class="grid">'+row.labels.map((name,i)=>button(name,'op'+i)).join("")+
+ '</div><aside>选定后直接打开下一张，无法退回。全部处理完毕才能预览。</aside>';
+}
+// On a real pointer movement, update the current record without
+// moving or changing any button, the page URL or the item counter.
+if(cfg.hover){
+ let changed=false;
+ document.addEventListener("mousemove",event=>{
+    if(!event.isTrusted || changed || done.length+1!==cfg.hover || !/^op[0-7]$/.test(event.target.id||""))return;
+    const field=main.querySelectorAll("article .grid b")[1];
+    if(!field)return;
+    changed=true;
+    const row=cfg.rows[done.length];
+    row.return_visit=!row.return_visit;
+    field.textContent=row.return_visit?"复访":"初访";
+    send("change",{id:row.id,return_visit:row.return_visit});
+ },true);
+}
+document.addEventListener("click",e=>{
+ if(!e.isTrusted)return;
+ const id=e.target.id||"";
+ if(id==="book"){send("open",done.length);manual()}
+ else if(id==="back"){send("back",done.length);draw()}
+ else if(id==="next"){send("preview",done);main.innerHTML=snapshot(true)}
+ else if(id==="publish"){send("publish",done)}
+ else if(/^op[0-7]$/.test(id)){const label=e.target.textContent;done.push(label);send("choice",{id:done.length,label});draw()}
+ else send("outside",done.length);
+},true);
+send("sample",cfg);draw();
+</script></html>

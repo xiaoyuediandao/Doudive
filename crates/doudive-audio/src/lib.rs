@@ -1,0 +1,797 @@
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+pub const SAMPLE_RATE: u32 = 16_000;
+pub const WAVEFORM_BARS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub enum VadEvent {
+    SpeechStarted,
+    /// A short transient did not make a complete utterance.
+    Discarded,
+    /// Completed utterance as 16kHz mono PCM16 samples ready for direct model upload.
+    SpeechEnded {
+        pcm16: Vec<i16>,
+        duration_ms: u64,
+        peak_rms: f32,
+    },
+}
+
+/// 16 kHz adaptive VAD shared by microphone capture and the recorded-audio tests.
+/// It keeps a short lead-in, so recognizing a word never depends on detecting
+/// its initial consonant. Use roughly 20 ms blocks for stable energy estimates.
+#[derive(Clone)]
+pub struct AudioPipeline {
+    inner: Arc<Mutex<AudioState>>,
+}
+
+/// Detect a raised, steady noise floor (e.g. a fan already running when the
+/// mic opens). This only influences endpoint timing, never the outgoing PCM.
+#[derive(Default)]
+struct NoiseWindow {
+    min: f32,
+    max: f32,
+    samples: usize,
+}
+
+impl NoiseWindow {
+    fn established(&self) -> bool {
+        self.samples >= SAMPLE_RATE as usize * 52 / 100
+    }
+    fn observe(&mut self, rms: f32, samples: usize) -> Option<f32> {
+        if !(0.005..=0.04).contains(&rms) {
+            *self = Self::default();
+            return None;
+        }
+        if self.samples == 0 || self.max.max(rms) > self.min.min(rms) * 1.35 {
+            self.min = rms;
+            self.max = rms;
+            self.samples = 0;
+        } else {
+            self.min = self.min.min(rms);
+            self.max = self.max.max(rms);
+        }
+        self.samples = self.samples.saturating_add(samples);
+        self.established().then_some((self.min + self.max) * 0.5)
+    }
+}
+
+struct AudioState {
+    steady: NoiseWindow,
+    last_voiced: bool,
+    listening: bool,
+    barge_in_strict: bool,
+    in_speech: bool,
+    noise_floor: f32,
+    onset_voiced_samples: usize,
+    voiced_samples: usize,
+    silence_samples: usize,
+    peak_rms: f32,
+    pre_roll: VecDeque<i16>,
+    pre_roll_cap: usize,
+    utterance: Vec<i16>,
+    streaming: bool,
+    max_utterance_samples: usize,
+    overflow: bool,
+    waveform: [f32; WAVEFORM_BARS],
+    rms: f32,
+}
+
+impl Default for AudioPipeline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioPipeline {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(AudioState {
+                listening: false,
+                steady: NoiseWindow::default(),
+                last_voiced: false,
+                barge_in_strict: false,
+                in_speech: false,
+                noise_floor: 0.004,
+                onset_voiced_samples: 0,
+                voiced_samples: 0,
+                silence_samples: 0,
+                peak_rms: 0.0,
+                // 380ms pre-roll so onset-confirmed speech still preserves the very first syllable.
+                pre_roll: VecDeque::with_capacity((SAMPLE_RATE as usize * 38) / 100),
+                pre_roll_cap: (SAMPLE_RATE as usize * 38) / 100,
+                utterance: Vec::with_capacity(SAMPLE_RATE as usize * 8),
+                streaming: false,
+                // Cap single continuous utterance to 15s.
+                max_utterance_samples: SAMPLE_RATE as usize * 15,
+                overflow: false,
+                waveform: [0.0; WAVEFORM_BARS],
+                rms: 0.0,
+            })),
+        }
+    }
+
+    /// The server receives all packets. This energy detector is only an
+    /// endpoint hint, so it may commit short commands a little earlier.
+    pub fn realtime() -> Self {
+        let pipe = Self::new();
+        {
+            let mut state = pipe.inner.lock();
+            state.streaming = true;
+            // Raw audio is already on the wire. Do not split a longer
+            // instruction midway and accidentally authorize its suffix.
+            state.max_utterance_samples = SAMPLE_RATE as usize * 45;
+        }
+        pipe.set_listening(true);
+        pipe
+    }
+
+    pub fn set_listening(&self, active: bool) {
+        let mut s = self.inner.lock();
+        s.listening = active;
+        if !active {
+            s.noise_floor = 0.004;
+            s.steady = NoiseWindow::default();
+            s.last_voiced = false;
+            s.in_speech = false;
+            s.overflow = false;
+            s.onset_voiced_samples = 0;
+            s.voiced_samples = 0;
+            s.silence_samples = 0;
+            s.peak_rms = 0.0;
+            s.utterance.clear();
+            s.pre_roll.clear();
+            s.waveform = [0.0; WAVEFORM_BARS];
+            s.rms = 0.0;
+        }
+    }
+
+    /// When `strict = true` (Agent is actively Thinking/Executing), requires strong sustained
+    /// speech before triggering Barge-In so background noise never cancels an in-flight API call!
+    pub fn set_barge_in_strict(&self, strict: bool) {
+        let mut s = self.inner.lock();
+        s.barge_in_strict = strict;
+        if !s.in_speech && strict {
+            s.onset_voiced_samples = 0;
+            s.pre_roll.clear();
+        }
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.inner.lock().listening
+    }
+
+    pub fn is_in_speech(&self) -> bool {
+        self.inner.lock().in_speech
+    }
+
+    pub fn waveform_bars(&self) -> [f32; WAVEFORM_BARS] {
+        self.inner.lock().waveform
+    }
+
+    /// Only used for accumulated input while the wire is catching up. Do
+    /// not remove audio that could contain an unconfirmed syllable.
+    pub fn backlog_silence_limit(&self) -> f32 {
+        let s = self.inner.lock();
+        if s.in_speech || s.onset_voiced_samples != 0 {
+            return 0.;
+        }
+        if s.steady.established() {
+            (s.steady.max * 1.025).min(0.033)
+        } else {
+            0.005
+        }
+    }
+
+    pub fn last_block_voiced(&self) -> bool {
+        self.inner.lock().last_voiced
+    }
+
+    /// Only a timing hint for downstream local readers. This neither
+    /// closes the turn nor exposes audio or inferred words.
+    pub fn pending_pause(&self) -> Option<(u64, u64)> {
+        let s = self.inner.lock();
+        let ms = |len: usize| len as u64 * 1000 / SAMPLE_RATE as u64;
+        (s.streaming && s.listening && s.in_speech && !s.overflow && s.silence_samples > 0).then(
+            || {
+                (
+                    ms(s.utterance.len().saturating_sub(s.silence_samples)),
+                    ms(s.silence_samples),
+                )
+            },
+        )
+    }
+
+    pub fn current_rms(&self) -> f32 {
+        self.inner.lock().rms
+    }
+
+    /// Forces immediate completion of an in-progress speech capture (e.g. user clicked Mic off).
+    pub fn flush_utterance(&self) -> Option<VadEvent> {
+        let mut s = self.inner.lock();
+        if !s.in_speech || s.overflow || s.voiced_samples < (SAMPLE_RATE as usize * 14) / 100 {
+            s.in_speech = false;
+            s.onset_voiced_samples = 0;
+            s.voiced_samples = 0;
+            s.utterance.clear();
+            return None;
+        }
+        s.pre_roll.clear();
+        let pcm16 = std::mem::take(&mut s.utterance);
+        let duration_ms = (pcm16.len() as u64 * 1000) / SAMPLE_RATE as u64;
+        let peak_rms = s.peak_rms;
+        s.in_speech = false;
+        s.onset_voiced_samples = 0;
+        s.voiced_samples = 0;
+        s.silence_samples = 0;
+        s.peak_rms = 0.0;
+        Some(VadEvent::SpeechEnded {
+            pcm16,
+            duration_ms,
+            peak_rms,
+        })
+    }
+
+    /// Push a chunk of 16kHz mono float PCM samples (`[-1.0, 1.0]`).
+    pub fn push_f32_samples(&self, samples: &[f32]) -> Option<VadEvent> {
+        self.push_with_pause_hint(samples, false)
+    }
+
+    /// An interim cloud caption may shorten the quiet tail on a brief
+    /// pointing request. It cannot start speech or produce an action.
+    pub fn push_with_pause_hint(&self, samples: &[f32], brief: bool) -> Option<VadEvent> {
+        self.push_timed(samples, brief, false)
+    }
+
+    /// Hold a short opening vocative through a natural pause. This changes
+    /// only the endpoint, never the onset or the admission decision.
+    pub fn push_timed(
+        &self,
+        samples: &[f32],
+        brief: bool,
+        awaiting_address: bool,
+    ) -> Option<VadEvent> {
+        self.push_boundary(samples, brief, awaiting_address, false)
+    }
+
+    /// Speech and video transmission keep their own cadence. A provisional
+    /// opening clause from the server can extend a pause without delaying
+    /// clearly complete, short one-click commands.
+    pub fn push_boundary(
+        &self,
+        samples: &[f32],
+        brief: bool,
+        awaiting_address: bool,
+        awaiting_clause: bool,
+    ) -> Option<VadEvent> {
+        if samples.is_empty() {
+            return None;
+        }
+        let mut s = self.inner.lock();
+
+        // Compute RMS and 16 sub-band temporal bars for fluid Cloud Orb breathing.
+        let mut sum_sq = 0.0f32;
+        for &v in samples {
+            sum_sq += v * v;
+        }
+        let rms = (sum_sq / samples.len() as f32).sqrt();
+        s.rms = s.rms * 0.45 + rms * 0.55;
+
+        let stride = (samples.len() / WAVEFORM_BARS).max(1);
+        for bar in 0..WAVEFORM_BARS {
+            let start = (bar * stride).min(samples.len().saturating_sub(1));
+            let end = ((bar + 1) * stride).min(samples.len());
+            let mut acc = 0.0f32;
+            for &v in &samples[start..end] {
+                acc += v.abs();
+            }
+            let mean = acc / (end - start).max(1) as f32;
+            let norm = (mean * 5.0).clamp(0.06, 1.0);
+            s.waveform[bar] = s.waveform[bar] * 0.4 + norm * 0.6;
+        }
+
+        if !s.listening {
+            return None;
+        }
+
+        let pcm_chunk = samples
+            .iter()
+            .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0) as i16);
+
+        if let Some(ambient) = s.steady.observe(rms, samples.len()) {
+            s.noise_floor = ambient.clamp(0.0015, 0.03);
+            if s.in_speech && s.peak_rms <= ambient * 1.35 {
+                // A stationary level was mistaken for a new onset. Do not
+                // commit a synthetic turn or block actual speech indefinitely.
+                s.in_speech = false;
+                s.last_voiced = false;
+                s.onset_voiced_samples = 0;
+                s.voiced_samples = 0;
+                s.silence_samples = 0;
+                s.peak_rms = 0.;
+                s.utterance.clear();
+                return Some(VadEvent::Discarded);
+            }
+        }
+        // Adaptive threshold with strict Barge-In hysteresis while agent is busy.
+        let onset_threshold = if s.barge_in_strict {
+            (s.noise_floor * 4.0).clamp(0.052, 0.16)
+        } else {
+            (s.noise_floor * 2.8).clamp(0.012, 0.085)
+        };
+        let sustain_threshold = (onset_threshold * 0.48).clamp(0.006, 0.040);
+        s.last_voiced = rms
+            >= if s.in_speech {
+                sustain_threshold
+            } else {
+                onset_threshold
+            };
+        let required_onset_samples = if s.barge_in_strict {
+            (SAMPLE_RATE as usize * 22) / 100
+        } else {
+            (SAMPLE_RATE as usize * 12) / 100
+        };
+
+        if !s.in_speech {
+            let is_onset_voice = rms >= onset_threshold;
+            if !is_onset_voice {
+                // Smoothly adapt ambient room noise floor
+                s.noise_floor = (s.noise_floor * 0.96 + rms * 0.04).clamp(0.0015, 0.03);
+                s.onset_voiced_samples = s.onset_voiced_samples.saturating_sub(samples.len());
+            } else {
+                s.onset_voiced_samples += samples.len();
+                if rms > s.peak_rms {
+                    s.peak_rms = rms;
+                }
+            }
+
+            for sample in pcm_chunk {
+                if s.pre_roll.len() >= s.pre_roll_cap {
+                    s.pre_roll.pop_front();
+                }
+                s.pre_roll.push_back(sample);
+            }
+
+            if s.onset_voiced_samples >= required_onset_samples {
+                let state = &mut *s;
+                state.in_speech = true;
+                state.overflow = false;
+                state.voiced_samples = state.onset_voiced_samples;
+                state.silence_samples = 0;
+                state.utterance.clear();
+                state.utterance.extend(state.pre_roll.drain(..));
+                return Some(VadEvent::SpeechStarted);
+            }
+            return None;
+        }
+
+        // Currently inside confirmed speech
+        if !s.overflow {
+            if s.utterance.len().saturating_add(samples.len()) <= s.max_utterance_samples {
+                s.utterance.extend(pcm_chunk);
+            } else {
+                s.overflow = true;
+                s.utterance.clear();
+            }
+        }
+        if rms >= sustain_threshold {
+            s.silence_samples = 0;
+            s.voiced_samples += samples.len();
+            if rms > s.peak_rms {
+                s.peak_rms = rms;
+            }
+        } else {
+            // Gently relax noise floor during trailing silence so elevated ambient noise never locks VAD forever!
+            s.noise_floor = (s.noise_floor * 0.97 + rms * 0.03).clamp(0.0015, 0.03);
+            s.silence_samples += samples.len();
+        }
+
+        // Allow a breath even after a short opening clause. Short commands
+        // retain the low-latency path. Count pre-roll but not the trailing
+        // quiet itself, so a growing pause cannot change its own limit.
+        let phrase = s.utterance.len().saturating_sub(s.silence_samples);
+        let hangover = if s.overflow
+            || awaiting_clause
+            || awaiting_address && phrase < SAMPLE_RATE as usize * 3 / 2
+        {
+            SAMPLE_RATE as usize * 68 / 100
+        } else if phrase > 5 * SAMPLE_RATE as usize {
+            SAMPLE_RATE as usize * 46 / 100
+        } else if s.streaming && !brief {
+            // The first short phrase may be a negation, a caller's
+            // greeting or the start of a task change. Only an explicit
+            // pointer hint from the service earns the short endpoint.
+            SAMPLE_RATE as usize * 40 / 100
+        } else if phrase > 2 * SAMPLE_RATE as usize {
+            SAMPLE_RATE as usize * 38 / 100
+        } else if !brief && phrase > SAMPLE_RATE as usize * 3 / 2 {
+            SAMPLE_RATE as usize * 34 / 100
+        } else {
+            if s.streaming {
+                SAMPLE_RATE as usize / 5
+            } else {
+                SAMPLE_RATE as usize * 28 / 100
+            }
+        };
+        if s.silence_samples >= hangover {
+            let pcm16 = std::mem::take(&mut s.utterance);
+            let voiced = s.voiced_samples;
+            let peak_rms = s.peak_rms;
+            let duration_ms = (pcm16.len() as u64 * 1000) / SAMPLE_RATE as u64;
+            s.in_speech = false;
+            s.onset_voiced_samples = 0;
+            s.voiced_samples = 0;
+            s.silence_samples = 0;
+            s.peak_rms = 0.0;
+
+            let min_voiced = (SAMPLE_RATE as usize * 16) / 100;
+            if std::mem::take(&mut s.overflow) || voiced < min_voiced || peak_rms < 0.012 {
+                return Some(VadEvent::Discarded);
+            }
+            return Some(VadEvent::SpeechEnded {
+                pcm16,
+                duration_ms,
+                peak_rms,
+            });
+        }
+
+        None
+    }
+}
+
+/// Encodes 16kHz mono PCM16 into a valid RIFF/WAVE byte buffer in memory (<20µs).
+pub fn encode_wav_16k_mono(pcm16: &[i16]) -> Vec<u8> {
+    let data_bytes = (pcm16.len() * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &sample in pcm16 {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tentative_pause_cannot_complete_or_split_a_recording() {
+        let pipe = AudioPipeline::realtime();
+        assert!(pipe.pending_pause().is_none());
+        let loud = [0.24; 320];
+        for _ in 0..104 {
+            let _ = pipe.push_boundary(&loud, false, false, false);
+        }
+        assert!(pipe.pending_pause().is_none());
+        for i in 1..=16 {
+            assert!(pipe
+                .push_boundary(&[0.; 320], false, false, false)
+                .is_none());
+            let (duration, quiet) = pipe.pending_pause().unwrap();
+            assert!(duration >= 1_600);
+            assert_eq!(quiet, i * 20);
+        }
+        assert!(pipe.push_boundary(&loud, false, false, false).is_none());
+        assert!(pipe.pending_pause().is_none());
+        for _ in 0..19 {
+            assert!(pipe
+                .push_boundary(&[0.; 320], false, false, false)
+                .is_none());
+        }
+        assert!(
+            matches!(pipe.push_boundary(&[0.;320],false,false,false),Some(VadEvent::SpeechEnded{duration_ms,..}) if duration_ms>=2600)
+        );
+        assert!(pipe.pending_pause().is_none());
+    }
+    #[test]
+    fn vad_rejects_short_clicks_and_detects_sustained_speech() {
+        let pipe = AudioPipeline::new();
+        pipe.set_listening(true);
+
+        let quiet = vec![0.002f32; 1600]; // 100ms
+        assert!(pipe.push_f32_samples(&quiet).is_none());
+
+        // Single 100ms click spike should NOT trigger speech onset (requires >= 120ms)
+        let click = vec![0.12f32; 1600];
+        assert!(pipe.push_f32_samples(&click).is_none());
+        assert!(pipe.push_f32_samples(&quiet).is_none());
+
+        // Sustained 500ms voice triggers SpeechStarted
+        let loud = vec![0.22f32; 1600];
+        let mut started = false;
+        for _ in 0..5 {
+            if matches!(pipe.push_f32_samples(&loud), Some(VadEvent::SpeechStarted)) {
+                started = true;
+            }
+        }
+        assert!(started, "sustained speech should trigger SpeechStarted");
+
+        // Trailing silence triggers SpeechEnded
+        let mut ended = None;
+        for _ in 0..10 {
+            if let Some(ev @ VadEvent::SpeechEnded { .. }) = pipe.push_f32_samples(&quiet) {
+                ended = Some(ev);
+                break;
+            }
+        }
+        let Some(VadEvent::SpeechEnded {
+            pcm16,
+            duration_ms,
+            peak_rms,
+        }) = ended
+        else {
+            panic!("expected SpeechEnded");
+        };
+        assert!(duration_ms >= 500);
+        assert!(peak_rms >= 0.2);
+        let wav = encode_wav_16k_mono(&pcm16);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+    }
+
+    #[test]
+    fn strict_barge_in_ignores_moderate_room_noise() {
+        let pipe = AudioPipeline::new();
+        pipe.set_listening(true);
+        pipe.set_barge_in_strict(true);
+
+        // Moderate 0.045 ambient noise should NOT trigger Barge-In while agent is thinking!
+        let ambient = vec![0.045f32; 1600];
+        for _ in 0..8 {
+            assert!(pipe.push_f32_samples(&ambient).is_none());
+        }
+    }
+
+    #[test]
+    fn command_endpoint_is_bounded_and_does_not_leak_last_onset() {
+        let pipe = AudioPipeline::new();
+        pipe.set_listening(true);
+        for amplitude in [0.24, 0.024] {
+            let mut starts = 0;
+            for _ in 0..24 {
+                if matches!(
+                    pipe.push_f32_samples(&[amplitude; 320]),
+                    Some(VadEvent::SpeechStarted)
+                ) {
+                    starts += 1;
+                }
+            }
+            assert_eq!(starts, 1);
+            let mut end = None;
+            for frame in 1..=16 {
+                if let Some(VadEvent::SpeechEnded { pcm16, .. }) = pipe.push_f32_samples(&[0.; 320])
+                {
+                    assert_eq!(pcm16.len(), (24 + frame) * 320);
+                    assert!(pcm16[..24 * 320]
+                        .iter()
+                        .all(|&s| s == (amplitude * 32767.) as i16));
+                    end = Some(frame * 20);
+                    break;
+                }
+            }
+            assert_eq!(end, Some(280));
+        }
+    }
+
+    #[test]
+    fn transient_is_discarded_without_sending_a_turn() {
+        let pipe = AudioPipeline::new();
+        pipe.set_listening(true);
+        assert!(matches!(
+            pipe.push_f32_samples(&[0.1; 1920]),
+            Some(VadEvent::SpeechStarted)
+        ));
+        assert!(matches!(
+            pipe.push_f32_samples(&[0.; 4480]),
+            Some(VadEvent::Discarded)
+        ));
+        assert!(!pipe.is_in_speech());
+    }
+
+    #[test]
+    fn a_steady_fan_does_not_block_the_next_endpoint() {
+        for ambient in [0.008, 0.016, 0.023, 0.03] {
+            let pipe = AudioPipeline::realtime();
+            for i in 0..48 {
+                let event =
+                    pipe.push_f32_samples(&[ambient * if i % 2 == 0 { 1.06 } else { 0.95 }; 320]);
+                assert!(!matches!(event, Some(VadEvent::SpeechEnded { .. })));
+            }
+            assert!(!pipe.is_in_speech());
+            assert!(!pipe.last_block_voiced());
+            assert!(pipe.backlog_silence_limit() >= ambient);
+            for i in 0..38 {
+                pipe.push_f32_samples(&[if i % 3 == 0 { 0.10 } else { 0.18 }; 320]);
+            }
+            assert!(pipe.is_in_speech());
+            assert!(pipe.last_block_voiced());
+            assert_eq!(pipe.backlog_silence_limit(), 0.);
+            for _ in 0..9 {
+                assert!(pipe.push_with_pause_hint(&[ambient; 320], true).is_none());
+            }
+            assert!(matches!(
+                pipe.push_with_pause_hint(&[ambient; 320], true),
+                Some(VadEvent::SpeechEnded { .. })
+            ));
+            assert!(!pipe.last_block_voiced());
+        }
+    }
+
+    #[test]
+    fn an_address_and_request_are_one_turn_despite_a_pause() {
+        let pipe = AudioPipeline::realtime();
+        let mut onsets = 0;
+        for block in (0..24)
+            .map(|_| 0.14)
+            .chain((0..24).map(|_| 0.))
+            .chain((0..45).map(|_| 0.15))
+        {
+            match pipe.push_timed(&[block; 320], false, true) {
+                Some(VadEvent::SpeechStarted) => onsets += 1,
+                None => {}
+                _ => panic!("premature endpoint"),
+            }
+        }
+        assert_eq!(onsets, 1);
+        let mut done = 0;
+        for _ in 0..28 {
+            if matches!(
+                pipe.push_timed(&[0.; 320], false, false),
+                Some(VadEvent::SpeechEnded { .. })
+            ) {
+                done += 1
+            }
+        }
+        assert_eq!(done, 1);
+    }
+
+    #[test]
+    fn pause_hint_is_per_block_and_never_shortens_long_speech() {
+        for (frames, expected) in [(45, 10), (70, 10), (85, 10), (119, 19), (302, 23)] {
+            let pipe = AudioPipeline::realtime();
+            assert!(pipe.push_with_pause_hint(&[0.; 320], true).is_none());
+            assert!(!pipe.is_in_speech());
+            for _ in 0..frames {
+                pipe.push_f32_samples(&[0.2; 320]);
+            }
+            for _ in 1..expected {
+                assert!(pipe.push_with_pause_hint(&[0.; 320], true).is_none());
+            }
+            assert!(matches!(
+                pipe.push_with_pause_hint(&[0.; 320], true),
+                Some(VadEvent::SpeechEnded { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn short_clauses_with_breaths_use_one_turn() {
+        let pipe = AudioPipeline::realtime();
+        for _ in 0..40 {
+            pipe.push_f32_samples(&[0.; 320]);
+        }
+        let mut onsets = 0;
+        for (phrase, pause) in [(68, 14), (69, 16), (61, 0)] {
+            for _ in 0..phrase {
+                match pipe.push_f32_samples(&[0.14; 320]) {
+                    Some(VadEvent::SpeechStarted) => onsets += 1,
+                    None => {}
+                    _ => panic!("premature end inside speech"),
+                }
+            }
+            for _ in 0..pause {
+                assert!(pipe.push_f32_samples(&[0.; 320]).is_none());
+            }
+        }
+        assert_eq!(onsets, 1);
+        for _ in 0..19 {
+            assert!(pipe.push_f32_samples(&[0.; 320]).is_none());
+        }
+        let Some(VadEvent::SpeechEnded { duration_ms, .. }) = pipe.push_f32_samples(&[0.; 320])
+        else {
+            panic!("expected a single complete turn")
+        };
+        assert!(duration_ms >= 4900);
+        assert!(!pipe.is_in_speech());
+    }
+
+    #[test]
+    fn no_mid_clause_commit_or_standalone_tail_on_overflow() {
+        let pipe = AudioPipeline::realtime();
+        for _ in 0..90 {
+            pipe.push_f32_samples(&[0.13; 320]);
+        }
+        for _ in 0..28 {
+            assert!(pipe.push_boundary(&[0.; 320], false, false, true).is_none());
+        }
+        for _ in 0..45 {
+            assert!(pipe
+                .push_boundary(&[0.18; 320], false, false, false)
+                .is_none());
+        }
+        let ends = (0..36)
+            .filter_map(|_| pipe.push_f32_samples(&[0.; 320]))
+            .collect::<Vec<_>>();
+        assert!(matches!(&ends[..],[VadEvent::SpeechEnded{duration_ms,..}] if *duration_ms>3250));
+
+        let pipe = AudioPipeline::realtime();
+        pipe.inner.lock().max_utterance_samples = 16_000;
+        for i in 0..120 {
+            let event = pipe.push_f32_samples(&[if i % 2 == 0 { 0.18 } else { 0.09 }; 320]);
+            assert!(!matches!(event, Some(VadEvent::SpeechEnded { .. })));
+        }
+        assert!(pipe.inner.lock().overflow);
+        assert!(pipe.is_in_speech());
+        let tail = (0..45)
+            .filter_map(|_| pipe.push_f32_samples(&[0.; 320]))
+            .collect::<Vec<_>>();
+        assert!(matches!(tail.as_slice(), [VadEvent::Discarded]));
+        assert!(!pipe.is_in_speech());
+    }
+
+    #[test]
+    fn unknown_short_prefix_does_not_give_its_tail_a_second_turn() {
+        for n in [20, 48, 82, 109] {
+            let pipe = AudioPipeline::realtime();
+            let mut onsets = 0;
+            for amplitude in std::iter::repeat_n(0.11, n)
+                .chain(std::iter::repeat_n(0., 18))
+                .chain(std::iter::repeat_n(0.19, 58))
+            {
+                match pipe.push_boundary(&[amplitude; 320], false, false, false) {
+                    Some(VadEvent::SpeechStarted) => onsets += 1,
+                    None => {}
+                    _ => panic!("premature endpoint"),
+                }
+            }
+            assert_eq!(onsets, 1);
+            assert_eq!(
+                (0..30)
+                    .filter_map(|_| pipe.push_f32_samples(&[0.; 320]))
+                    .filter(|evt| matches!(evt, VadEvent::SpeechEnded { .. }))
+                    .count(),
+                1
+            );
+        }
+    }
+    #[test]
+    fn unclassified_and_long_commands_have_bounded_endpoints() {
+        for (length, tail) in [(70, 20), (85, 20), (115, 20), (260, 23)] {
+            let pipe = AudioPipeline::realtime();
+            for _ in 0..length {
+                pipe.push_f32_samples(&[0.12; 320]);
+            }
+            for _ in 1..tail {
+                assert!(pipe.push_f32_samples(&[0.; 320]).is_none());
+            }
+            assert!(matches!(
+                pipe.push_f32_samples(&[0.; 320]),
+                Some(VadEvent::SpeechEnded { .. })
+            ));
+        }
+        let pipe = AudioPipeline::realtime();
+        for _ in 0..3 {
+            for _ in 0..110 {
+                pipe.push_f32_samples(&[0.12; 320]);
+            }
+            for _ in 0..15 {
+                assert!(pipe.push_f32_samples(&[0.; 320]).is_none());
+            }
+        }
+        assert!(pipe.is_in_speech());
+    }
+}

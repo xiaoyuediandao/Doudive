@@ -1,0 +1,76 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>分拣台 · 传送带 04</title>
+<style>
+*{box-sizing:border-box}
+body{background:#f3f5f7;font:18px/1.45 system-ui;margin:0;color:#1a2d43;font-variant-numeric:tabular-nums}
+header{display:flex;justify-content:space-between;background:white;padding:22px 6%;font-weight:600;border-bottom:1px solid #e1e5eb}
+main{max-width:1000px;margin:48px auto}
+article{padding:26px 42px;border:1px solid #cedcd6;background:#e2f1eb;border-radius:20px;display:flex;justify-content:space-between;align-items:center}
+h1{font-weight:530;letter-spacing:1px;color:#24463b;font-size:23px}
+output{color:#134232;font:600 52px/1.3 ui-monospace,monospace}
+section{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px}
+button{font:500 36px ui-monospace,monospace;border:2px solid #ced9ec;height:136px;background:white;border-radius:18px;color:#294e88}
+button:hover:enabled{border-color:#345a96;background:#edf4ff}
+button:active:enabled{background:#d2dff4}
+button:disabled{color:#96a0ab;border-color:#e4e8ed}
+p{font-weight:600;margin:35px 0 18px 0}
+aside{color:#6c7c91;margin-top:22px}
+</style>
+<header>传送带 04　/　格口分拣<span></span></header>
+<main>
+<article><h1>当前包裹的格口编号</h1><output></output></article>
+<p>可用格口</p>
+<section></section>
+<aside>本轮结束后，结果将留在这里。</aside>
+</main>
+<script>
+const variant='';
+let seed=({A:17043,B:23198,C:85711})[variant] || crypto.getRandomValues(new Uint32Array(1))[0] || 1;
+const sample=seed;
+function draw(n){
+ seed^=seed<<13; seed^=seed>>>17; seed^=seed<<5;
+ return (seed>>>0)%n;
+}
+const send=s=>window.webkit.messageHandlers.report.postMessage(s);
+const base=["A-17","A-71","B-17","B-71","C-17","C-71"];
+const section=document.querySelector("section"),counter=document.querySelector("span"),output=document.querySelector("output");
+const n=8;
+const buttons=base.map(()=>{
+ const b=document.createElement("button");
+ section.append(b);return b;
+});
+let count=0, active="",last="",lastSlot=-1;
+function ready(){
+ const options=base.slice();
+ for(let i=options.length-1;i>0;i--){
+  const j=draw(i+1);
+  [options[i],options[j]]=[options[j],options[i]];
+ }
+ const slots=options.map((_,i)=>i).filter(i=>i!==lastSlot && options[i]!==last);
+ lastSlot=slots[draw(slots.length)];
+ last=active=options[lastSlot];
+ output.textContent=active;
+ buttons.forEach((button,i)=>{button.textContent=options[i];button.disabled=false;});
+ send("ready "+(count+1)+" "+active+" "+options.join(" "));
+}
+function transition(){
+ counter.textContent="已分拣 "+count+" / "+n;
+ active="";
+ for(const b of buttons){b.disabled=true;b.textContent="—"}
+ output.textContent=count===n?"本轮完成":"读取中…";
+ if(count===n){send("done "+count);return;}
+ if(!count)ready();
+ else setTimeout(()=>requestAnimationFrame(ready),[120,260,390][draw(3)]);
+}
+document.addEventListener("click",event=>{
+ if(!event.isTrusted)return;
+ const button=event.target;
+ if(!active || !buttons.includes(button)){
+   send("outside "+count);return;
+ }
+ send("pick "+(count+1)+" "+button.textContent);
+ if(button.textContent===active){count++;transition()}
+},true);
+send("sample "+(variant||"R")+" "+sample);
+transition();
+</script></html>

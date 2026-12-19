@@ -1,0 +1,7 @@
+1797590589093 sample A 205
+---
+COPY first=None complete=None checked=None stop=3001ms writes=0 error=None
+CHECK FAILED not an exact, preserved copy
+ENDPOINT preserving voice tail
+RECOVERY compared left=45 right=43 match=false
+RECOVERY checked=false ms=1081

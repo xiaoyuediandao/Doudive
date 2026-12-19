@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'">
+<title>Library / Shelf guides</title>
+<style>
+*{box-sizing:border-box}
+body{font:20px/1.5 system-ui;color:#293844;background:#f5f3ec;margin:0}
+main{display:grid;grid-template-columns:260px 470px;justify-content:center;gap:54px;margin-top:102px}
+section{display:flex;flex-direction:column;gap:16px}
+button{height:94px;background:#fcfcf9;border:2px solid #ddd6c6;border-radius:12px;font:500 32px ui-monospace,monospace;color:inherit}
+button:hover{background:#fffcf2;border-color:#885911}
+button:disabled{opacity:.55}
+article{background:#263b38;color:white;border-radius:13px;padding:35px}
+h1{font-size:23px;font-weight:500;margin:0 0 55px}
+output{font:600 54px ui-monospace,monospace;display:block;padding:21px 0;border-bottom:1px solid #547068}
+footer{margin-top:60px;font-size:18px;color:#bbd8ce}
+</style>
+<main><section></section><article><h1>Library · Current shelf code</h1><output></output><footer></footer></article></main>
+<script>
+const send=message=>window.webkit.messageHandlers.report.postMessage(message);
+const choices=document.querySelector("section"),cue=document.querySelector("output"),statusLabel=document.querySelector("footer");
+const stalled=false;
+const draw=n=>crypto.getRandomValues(new Uint32Array(1))[0]%n;
+const prefix=String.fromCharCode(75+draw(14));
+const labels=[".307",".370","_370","_307"].map(s=>prefix+s);
+const buttons=labels.map(()=>choices.appendChild(document.createElement("button")));
+let i=0,pending=true,prior=-1,active="";
+function place(){
+ let pos=(prior+1+draw(3))%4;
+ const options=labels.filter(t=>t!==active);
+ if(i!==2)active=options[draw(options.length)];
+ const rest=labels.filter(t=>t!==active);
+ prior=pos;
+ buttons.forEach((b,j)=>{
+  b.textContent=j===pos?active:rest.splice(draw(rest.length),1)[0];
+  b.disabled=false;
+ });
+ cue.textContent=active;
+ pending=false;
+ send("ready "+(i+1)+" "+active+" "+buttons.map(b=>b.textContent).join(" "));
+}
+function advance(){
+ statusLabel.textContent="Catalogued "+i+" / 5";
+ pending=true;
+ if(i===5){
+  cue.textContent="Complete";
+  send("done "+i);
+  return;
+ }
+ if(!i){place();return}
+ // Items 1 and 3 leave the old controls and target on screen while
+ // only the progress text advances. Item 3 repeats item 2 at a new slot.
+ if(i%2===0){
+  cue.textContent="Loading…";
+  for(const b of buttons)b.disabled=true;
+ }
+ setTimeout(()=>requestAnimationFrame(place),i%2?430+draw(101):110+draw(81));
+}
+document.addEventListener("click",e=>{
+ if(!e.isTrusted)return;
+ if(pending||!buttons.includes(e.target)){send("outside "+i);return}
+ send("pick "+(i+1)+" "+e.target.textContent);
+ if(e.target.textContent!==active){send("wrong "+i);return}
+ if(stalled){pending=true;return}
+ i++;advance();
+},true);
+advance();
+</script></html>

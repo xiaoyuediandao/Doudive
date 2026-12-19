@@ -1,0 +1,24 @@
+1797579253084 ready 0 素材库
+1797579264253 down 0 true 素材库
+1797579264336 pick 0 true 素材库
+1797579264587 ready 1 历史记录
+1797579264753 down 1 true 历史记录
+1797579264917 pick 1 true 历史记录
+1797579265070 ready 2 收藏夹
+1797579265318 down 2 true 收藏夹
+1797579265403 pick 2 true 收藏夹
+1797579265587 ready 3 财务月报
+1797579265685 down 3 true 财务月报
+1797579265849 pick 3 true 财务月报
+1797579266021 ready 4 查看来源
+---
+PATH_START 1797579263095 prompt=请先点击素材库，再点击历史记录，再点击收藏夹，再点击财务月报，再点击查看来源。
+PATH picks=4 display_ms=None finish_ms=4470 ready_down_ms=[1158, 166, 248, 98] err=Some("没听清最后一个控件的完整名称，已保留当前进度")
+CHECK FAILED did not reach final page
+CLIP simulated
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=5 age_ms=0
+SEQUENCE dispatch=2 scene=9 age_ms=5
+SEQUENCE dispatch=3 scene=11 age_ms=17
+STREAM pcm=707 video=27 expired=0 queue_us=5707 gap_us=32258
+CHECK FAILED did not independently verify the last label exactly once

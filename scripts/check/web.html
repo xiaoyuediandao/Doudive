@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'">
+<title>项目设置</title>
+<style>
+  * {box-sizing:border-box}
+  body {margin:0; font:16px -apple-system,sans-serif; color:#173044; background:#f4f6f8}
+  header {padding:24px 60px; background:#173044; color:#e4ecf7; font-size:17px}
+  main {margin:35px 60px}
+  h1 {font-size:27px;margin-bottom:22px}
+  section {border:1px solid #d9e0e4; border-radius:12px; background:#fff; padding:28px 36px}
+  label {font-weight:500; display:block}
+  button,input,textarea {border-radius:7px; font:inherit; padding:8px 14px}
+  input,textarea {background:#f8fafb; border:1px solid #c7d4dc; display:block; width:100%; margin-top:10px}
+  textarea {height:80px;resize:none}
+  form {display:grid;grid-template-columns:1fr 1fr; gap:24px 34px;margin-top:26px}
+  .wide {grid-column:span 2}
+  button {font-weight:600; cursor:pointer; width:116px; height:40px; border:0; margin-right:14px; color:white}
+  output {font-size:14px;color:#516674;margin-left:16px}
+</style>
+<header>Doudive &nbsp; / &nbsp; 项目管理</header>
+<main>
+<h1>编辑项目</h1>
+<section>
+<button style="background:#cd3939">红色按钮</button>
+<button style="background:#157543">绿色按钮</button>
+<button style="background:#1257c4">蓝色按钮</button>
+<output>尚未选择颜色</output>
+<form autocomplete="off">
+<label>用户名<input aria-label="用户名" placeholder="请输入用户名" data-name="输入"></label>
+<label>项目名称<input aria-label="项目名称" placeholder="请输入项目名称" data-name="项目"></label>
+<label class="wide">备注<textarea aria-label="备注" placeholder="请输入备注" data-name="备注"></textarea></label>
+</form>
+</section>
+</main>
+<script>
+const notify = message => window.webkit.messageHandlers.report.postMessage(message);
+document.querySelectorAll('button').forEach(button => button.onclick = () => {
+    document.querySelector('output').textContent = '已选中 ' + button.textContent;
+    notify(button.textContent);
+});
+document.addEventListener('input', ({target}) => notify(target.dataset.name + ' ' + target.value));
+document.querySelector('form').onsubmit = e => {e.preventDefault(); notify('错误回车');};
+</script>
+</html>

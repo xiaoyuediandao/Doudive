@@ -1,0 +1,107 @@
+{
+ "source_draw": "774c0433f9a4d444f26734fe14be975bfe483c7a923da4b802d9f52749529ba2",
+ "note": "第六轮失败项目在 2.0.8 签名版上回放一次。仅测 Doudive，不计入陌生任务。",
+ "runs": [
+  {
+   "signed_executable": "011db72d3f49b39134781fd033f2bf91e207edb82b01c1e286d0518d520d171d",
+   "changes": "对能验证为空白的具名网页多行框，直接按值写入并读回。测试页确认三行值和顺序正确。",
+   "cases": {
+    "logbook": {
+     "client": "d",
+     "submitted_utc": "2026-12-18T20:32:32.654+00:00",
+     "enter_window_ms": 240,
+     "first_ms": 1674,
+     "verified_ms": 1681,
+     "passed": true,
+     "score": 4,
+     "maximum": 4,
+     "errors": 0,
+     "events": [
+      [
+       1674,
+       "input",
+       "memo"
+      ],
+      [
+       1675,
+       "grade",
+       0,
+       4,
+       0
+      ],
+      [
+       1681,
+       "input",
+       "memo"
+      ],
+      [
+       1681,
+       "grade",
+       4,
+       4,
+       0
+      ],
+      [
+       1681,
+       "input",
+       "memo"
+      ],
+      [
+       1681,
+       "grade",
+       4,
+       4,
+       0
+      ],
+      [
+       1681,
+       "input",
+       "memo"
+      ],
+      [
+       1681,
+       "grade",
+       4,
+       4,
+       0
+      ],
+      [
+       1681,
+       "input",
+       "memo"
+      ],
+      [
+       1681,
+       "grade",
+       4,
+       4,
+       0
+      ],
+      [
+       1681,
+       "input",
+       "memo"
+      ],
+      [
+       1681,
+       "grade",
+       4,
+       4,
+       0
+      ],
+      [
+       4183,
+       "change",
+       "memo"
+      ]
+     ],
+     "interface": {
+      "last_busy_ms": 3158,
+      "first_idle_ms": 3534,
+      "samples": 11
+     }
+    }
+   }
+  }
+ ]
+}

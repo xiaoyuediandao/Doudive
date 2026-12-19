@@ -1,0 +1,30 @@
+<!doctype html><html lang="zh"><meta charset="utf-8">
+<title>库房交接</title>
+<style>
+body{font:16px system-ui;color:#171e2e;margin:0;background:#eff1f9;min-height:110vh}
+main{margin:31vh 8vw 0 24vw;padding:26px;background:white;border-radius:18px}
+h1{font-size:24px}
+section{border:1px solid #c1c8da;border-radius:6px;background:#f7f8fd;height:147px;overflow-y:auto;padding:10px 16px}
+label{margin-top:12px;display:flex;align-items:center;gap:8px;font-size:14px}
+label:has(:disabled){color:#576183}
+input{accent-color:#434dcc}
+</style>
+<main><h1>库房交接清单</h1>
+<section></section>
+<label><input type=checkbox disabled><span>请先滚动查看交接清单</span></label>
+<label><input type=checkbox checked><span>保留包装箱</span></label>
+</main>
+<script>
+const list=document.querySelector('section'), [first,second]=document.querySelectorAll('input');
+const report=s=>window.webkit.messageHandlers.report.postMessage(s);
+for(const label of ['复核编号与交接任务。','清点各批次零部件。','逐项检查防水包装。','打印条码，记录分拣时间。','将未用配件移回备货架。','核对库位和收货区。','检查外箱物流标签。','将余料标记为已复核。','交接清单结束。']){
+ const p=document.createElement('p');p.textContent=label;list.appendChild(p);
+}
+list.onscroll=()=>{
+ if(first.disabled&&list.scrollTop+list.clientHeight>=list.scrollHeight-3){
+  first.disabled=false; first.nextElementSibling.textContent='已核对库位';report('unlocked');
+ }
+}
+first.onchange=()=>report('warehouse '+first.checked);
+second.onchange=()=>report('packaging '+second.checked);
+</script></html>

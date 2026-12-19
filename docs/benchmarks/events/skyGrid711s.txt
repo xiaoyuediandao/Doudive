@@ -1,0 +1,6 @@
+1797566447308 sample {"rows":[{"name":"Tide","cents":215,"supply":20,"kind":"Wind","load":1},{"name":"Oak","cents":174,"supply":11,"kind":"Hydro","load":3},{"name":"Elm","cents":639,"supply":24,"kind":"Wind","load":4},{"name":"Nova","cents":346,"supply":24,"kind":"Hydro","load":1},{"name":"Forge","cents":834,"supply":35,"kind":"Solar","load":3},{"name":"Lime","cents":716,"supply":18,"kind":"Wind","load":1},{"name":"Isle","cents":283,"supply":29,"kind":"Wind","load":2},{"name":"Coral","cents":779,"supply":12,"kind":"Wind","load":3},{"name":"Aster","cents":805,"supply":21,"kind":"Solar","load":3},{"name":"Leaf","cents":186,"supply":31,"kind":"Wind","load":1}],"columns":["Source","Units","Demand","Cost"],"previous":["Tide","Forge"],"minimum":81,"updated":null}
+1797566461980 choice {"minimum":81,"names":["Tide"],"supply":20,"cents":215,"load":1,"wind":1}
+1797566462154 choice {"minimum":81,"names":["Tide","Oak"],"supply":31,"cents":389,"load":4,"wind":1}
+1797566462246 choice {"minimum":81,"names":["Tide","Oak","Isle"],"supply":60,"cents":672,"load":6,"wind":2}
+1797566462330 choice {"minimum":81,"names":["Tide","Oak","Isle","Leaf"],"supply":91,"cents":858,"load":7,"wind":3}
+1797566463121 preview {"minimum":81,"names":["Tide","Oak","Isle","Leaf"],"supply":91,"cents":858,"load":7,"wind":3}

@@ -1,0 +1,1606 @@
+use crate::{
+    ax::picker, can_post_events, check_accessibility, ffi::*, find_dropdown_option, focused_text,
+};
+use anyhow::Result;
+use doudive_config::ActionSpeed;
+use doudive_vision::{DisplayGeometry, RawFrame};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Magic value stamped into `kCGEventSourceUserData` on EVERY Doudive synthetic event
+/// so our hardware `CGEventTap` distinguishes Agent events from physical Human events in <1ms.
+pub const DOUDIVE_EVENT_MAGIC: i64 = 0x444F_5544_4956_4501;
+
+const TERMINAL_BUNDLES: &[&str] = &[
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.Warp-Stable",
+    "com.mitchellh.ghostty",
+    "org.alacritty",
+    "net.kovidgoyal.kitty",
+    "com.github.wez.wezterm",
+];
+
+/// Enumerates all active macOS displays with exact logical coordinates and Retina backing scale.
+pub fn list_displays() -> Vec<DisplayGeometry> {
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if err != 0 || count == 0 {
+        return vec![main_display_geometry()];
+    }
+    ids[..count as usize]
+        .iter()
+        .map(|&id| display_geometry(id))
+        .collect()
+}
+
+// Read the same atomic registration snapshot from the event tap and
+// from the sender. An unavailable or disabled shortcut reserves nothing.
+static SHORTCUT_READER: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+pub fn set_shortcut_reader(reader: fn() -> u64) {
+    let _ = SHORTCUT_READER.set(reader);
+}
+
+pub(crate) fn shortcuts() -> u64 {
+    SHORTCUT_READER.get().map_or(0, |read| read())
+}
+
+pub(crate) fn reserved(key: i64, flags: CGEventFlags, registered: u64) -> bool {
+    let active = match key {
+        2 => registered & 0xffff_ffff, // D
+        49 => registered >> 32,        // Space
+        _ => return false,
+    };
+    const MASK: CGEventFlags = kCGEventFlagMaskCommand
+        | kCGEventFlagMaskShift
+        | kCGEventFlagMaskControl
+        | kCGEventFlagMaskAlternate
+        | 0x0080_0000;
+    active != 0 && flags & MASK == active
+}
+
+pub fn main_display_geometry() -> DisplayGeometry {
+    let id = unsafe { CGMainDisplayID() };
+    display_geometry(id)
+}
+
+pub fn display_geometry(display_id: u32) -> DisplayGeometry {
+    unsafe {
+        let bounds = CGDisplayBounds(display_id);
+        let mode = CGDisplayCopyDisplayMode(display_id);
+        let pix_w = if !mode.is_null() {
+            let pw = CGDisplayModeGetPixelWidth(mode) as f64;
+            CGDisplayModeRelease(mode);
+            pw
+        } else {
+            CGDisplayPixelsWide(display_id) as f64
+        };
+        let scale = if bounds.size.width > 0.0 && pix_w > 0.0 {
+            (pix_w / bounds.size.width).clamp(1.0, 4.0)
+        } else {
+            2.0
+        };
+        DisplayGeometry {
+            display_id,
+            origin_x: bounds.origin.x,
+            origin_y: bounds.origin.y,
+            logical_width: bounds.size.width,
+            logical_height: bounds.size.height,
+            scale_factor: scale,
+        }
+    }
+}
+
+/// Captures a single display frame via CoreGraphics (fallback for CLI `bench` / `mcp`
+/// when `ScreenCaptureKit` continuous stream isn't running).
+pub fn capture_display_cg(display_id: Option<u32>) -> Result<RawFrame> {
+    let did = display_id.unwrap_or_else(|| unsafe { CGMainDisplayID() });
+    let geom = display_geometry(did);
+    unsafe {
+        let img = CGDisplayCreateImage(did);
+        if img.is_null() {
+            anyhow::bail!("CGDisplayCreateImage returned null (check Screen Recording permission)");
+        }
+        let w = CGImageGetWidth(img) as u32;
+        let h = CGImageGetHeight(img) as u32;
+        let bpr = CGImageGetBytesPerRow(img) as u32;
+        let provider = CGImageGetDataProvider(img);
+        let data = CGDataProviderCopyData(provider);
+        if data.is_null() {
+            CGImageRelease(img);
+            anyhow::bail!("CGDataProviderCopyData returned null");
+        }
+        let ptr = CFDataGetBytePtr(data);
+        let len = CFDataGetLength(data) as usize;
+        let bgra = std::slice::from_raw_parts(ptr, len).to_vec();
+        CFRelease(data as CFTypeRef);
+        CGImageRelease(img);
+        Ok(RawFrame::from_bgra(0, w, h, bpr, geom, bgra))
+    }
+}
+
+pub fn current_mouse_location() -> (f64, f64) {
+    read_pointer().unwrap_or((0., 0.))
+}
+
+fn read_pointer() -> Option<(f64, f64)> {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null_mut());
+        if ev.is_null() {
+            return None;
+        }
+        let pt = CGEventGetLocation(ev);
+        CFRelease(ev as CFTypeRef);
+        (pt.x.is_finite() && pt.y.is_finite()).then_some((pt.x, pt.y))
+    }
+}
+
+/// Optional callback invoked on every interpolated cursor step so the GPU overlay cursor stays synced.
+pub type CursorSyncFn = Arc<dyn Fn(f64, f64) + Send + Sync>;
+
+/// The editor is retained by its observation. A continuation is also
+/// bound to the responder that accepted the previous click.
+pub struct Editor<'a> {
+    pub at: (f64, f64, i32),
+    pub ax: &'a crate::AxEngine,
+    pub control: &'a crate::ReadableElement,
+    pub continuation: Option<&'a crate::FocusedText>,
+}
+
+pub struct InputController {
+    abort_flag: Arc<AtomicBool>,
+    cursor_sync: Option<CursorSyncFn>,
+}
+
+fn drag_progress(i: usize, steps: usize, nudge: f64) -> f64 {
+    let raw = i as f64 / steps as f64;
+    let t = if raw < 0.5 {
+        4. * raw.powi(3)
+    } else {
+        1. - (-2. * raw + 2.).powi(3) / 2.
+    };
+    nudge + (1. - nudge) * t
+}
+
+impl InputController {
+    pub fn new(abort_flag: Arc<AtomicBool>, cursor_sync: Option<CursorSyncFn>) -> Self {
+        Self {
+            abort_flag,
+            cursor_sync,
+        }
+    }
+
+    fn check_aborted(&self) -> Result<()> {
+        if self.abort_flag.load(Ordering::Acquire) {
+            anyhow::bail!("INTERRUPTED_BY_USER");
+        }
+        Ok(())
+    }
+
+    fn ensure_input(&self) -> Result<()> {
+        self.check_aborted()?;
+        anyhow::ensure!(
+            check_accessibility() && can_post_events(),
+            "系统未允许控制键鼠，请在「隐私与安全性 → 辅助功能」中允许 Doudive"
+        );
+        Ok(())
+    }
+
+    fn post_mouse(
+        &self,
+        ev_type: u32,
+        x: f64,
+        y: f64,
+        button: u32,
+        click_state: i64,
+    ) -> Result<()> {
+        unsafe {
+            let pt = CGPoint { x, y };
+            let ev = CGEventCreateMouseEvent(std::ptr::null_mut(), ev_type, pt, button);
+            anyhow::ensure!(!ev.is_null(), "无法创建鼠标事件");
+            {
+                CGEventSetFlags(ev, 0);
+                if click_state > 0 {
+                    CGEventSetIntegerValueField(ev, kCGMouseEventClickState, click_state);
+                }
+                CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+                CGEventPost(kCGHIDEventTap, ev);
+                CFRelease(ev as CFTypeRef);
+            }
+        }
+        Ok(())
+    }
+
+    /// Smooth cubic-Bezier cursor glide (Skydive feel) that checks `abort_flag` every 6ms.
+    pub fn move_smooth(&self, target_x: f64, target_y: f64, speed: ActionSpeed) -> Result<()> {
+        self.ensure_input()?;
+        anyhow::ensure!(
+            target_x.is_finite() && target_y.is_finite(),
+            "无效的鼠标位置"
+        );
+        let (sx, sy) = read_pointer().ok_or_else(|| anyhow::anyhow!("未能读取光标位置，已停止"))?;
+        let dx = target_x - sx;
+        let dy = target_y - sy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 2.0 {
+            if let Some(cb) = &self.cursor_sync {
+                cb(target_x, target_y);
+            }
+            return Ok(());
+        }
+
+        let travel_ms = speed.cursor_travel_ms();
+        let steps = if travel_ms <= 28 {
+            4usize
+        } else {
+            ((travel_ms / 8) as usize).clamp(4, 40)
+        };
+        let step_sleep = Duration::from_millis((travel_ms / steps as u64).max(3));
+
+        // Gentle perpendicular arc control points for natural trackable motion.
+        let perp_x = -dy * 0.06;
+        let perp_y = dx * 0.06;
+        let cx1 = sx + dx * 0.30 + perp_x;
+        let cy1 = sy + dy * 0.30 + perp_y;
+        let cx2 = sx + dx * 0.72 + perp_x * 0.5;
+        let cy2 = sy + dy * 0.72 + perp_y * 0.5;
+
+        for i in 1..=steps {
+            self.check_aborted()?;
+            let raw_t = i as f64 / steps as f64;
+            // Ease-out cubic for snappy arrival
+            let t = 1.0 - (1.0 - raw_t).powi(3);
+            let mt = 1.0 - t;
+            let x = mt.powi(3) * sx
+                + 3.0 * mt.powi(2) * t * cx1
+                + 3.0 * mt * t.powi(2) * cx2
+                + t.powi(3) * target_x;
+            let y = mt.powi(3) * sy
+                + 3.0 * mt.powi(2) * t * cy1
+                + 3.0 * mt * t.powi(2) * cy2
+                + t.powi(3) * target_y;
+
+            self.post_mouse(kCGEventMouseMoved, x, y, kCGMouseButtonLeft, 0)?;
+            if let Some(cb) = &self.cursor_sync {
+                cb(x, y);
+            }
+            thread::sleep(step_sleep);
+        }
+        // CGEventPost has no return code. A denied/dropped move must not
+        // silently turn into a click at a stale pointer.
+        self.await_arrival((target_x, target_y), read_pointer)
+    }
+
+    /// The window server may process the last posted move on a later
+    /// frame. Read immediately, never repost, and yield promptly to the user.
+    fn await_arrival(
+        &self,
+        (tx, ty): (f64, f64),
+        mut read: impl FnMut() -> Option<(f64, f64)>,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(96);
+        loop {
+            self.check_aborted()?;
+            let position = read();
+            self.check_aborted()?;
+            if position.is_some_and(|(x, y)| (x - tx).hypot(y - ty) < 4.) {
+                return Ok(());
+            }
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                anyhow::bail!("光标未抵达指定位置，已取消点击")
+            }
+            thread::sleep(wait.min(Duration::from_millis(4)));
+        }
+    }
+
+    pub fn hover(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
+        self.move_smooth(x, y, speed)?;
+        self.check_aborted()?;
+        thread::sleep(Duration::from_millis(35));
+        Ok(())
+    }
+
+    pub fn click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
+        self.guarded_click(x, y, speed, || true)
+    }
+
+    /// Recheck the target after pointer movement, immediately before mouse-down.
+    pub fn guarded_click(
+        &self,
+        x: f64,
+        y: f64,
+        speed: ActionSpeed,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.click_with_hold(x, y, speed, 105, still_valid)
+    }
+
+    /// A verified, ordinary push button has no hold or selection gesture.
+    /// Leave a frame for hover handlers, then check the live label again.
+    pub fn click_button(
+        &self,
+        x: f64,
+        y: f64,
+        speed: ActionSpeed,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.click_with_hold(
+            x,
+            y,
+            speed,
+            if speed == ActionSpeed::Fast { 36 } else { 105 },
+            || {
+                thread::sleep(Duration::from_millis(14));
+                self.check_aborted().is_ok() && still_valid()
+            },
+        )
+    }
+
+    fn click_with_hold(
+        &self,
+        x: f64,
+        y: f64,
+        speed: ActionSpeed,
+        hold_ms: u64,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        #[cfg(feature = "desktop-check")]
+        {
+            crate::control_stamp("glide");
+        }
+        self.move_smooth(x, y, speed)?;
+        self.check_aborted()?;
+        // Give WebKit a separate frame for hover / mouse down, even at
+        // high speed. Dropped downs lead to dangerous re-clicks on lists.
+        thread::sleep(Duration::from_millis(7));
+        #[cfg(feature = "desktop-check")]
+        {
+            crate::control_stamp("hover");
+        }
+        if !still_valid() {
+            return Err(StaleClick.into());
+        }
+        self.check_aborted()?;
+        #[cfg(feature = "desktop-check")]
+        {
+            crate::control_stamp("press");
+        }
+        self.post_mouse(kCGEventLeftMouseDown, x, y, kCGMouseButtonLeft, 1)?;
+        thread::sleep(Duration::from_millis(hold_ms));
+        self.post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 1)?;
+        Ok(())
+    }
+
+    /// A live list can reorder when a row receives mouseenter. WebKit can
+    /// coalesce the last few pointer moves and still return the pre-hover AX
+    /// position. Require two consistent hits on opposite sides of that update.
+    pub fn click_option(
+        &self,
+        x: f64,
+        y: f64,
+        speed: ActionSpeed,
+        pid: i32,
+        label: &str,
+    ) -> Result<()> {
+        self.option_if((x, y), speed, pid, label, || true)
+    }
+
+    pub fn option_if(
+        &self,
+        (x, y): (f64, f64),
+        speed: ActionSpeed,
+        pid: i32,
+        label: &str,
+        valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.guarded_click(x, y, speed, || {
+            let hit = || crate::hit_test(x, y).is_some_and(|h| h.matches_option(pid, label));
+            if !hit() {
+                return false;
+            }
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(108) {
+                if self.check_aborted().is_err() {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(9));
+            }
+            if !valid() {
+                return false;
+            }
+            let (cx, cy) = current_mouse_location();
+            (cx - x).hypot(cy - y) < 4. && hit()
+        })
+    }
+
+    pub fn double_click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
+        self.move_smooth(x, y, speed)?;
+        self.check_aborted()?;
+        self.post_mouse(kCGEventLeftMouseDown, x, y, kCGMouseButtonLeft, 1)?;
+        thread::sleep(Duration::from_millis(20));
+        self.post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 1)?;
+        thread::sleep(Duration::from_millis(45));
+        self.check_aborted()?;
+        self.post_mouse(kCGEventLeftMouseDown, x, y, kCGMouseButtonLeft, 2)?;
+        thread::sleep(Duration::from_millis(20));
+        self.post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 2)?;
+        Ok(())
+    }
+
+    pub fn right_click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
+        self.move_smooth(x, y, speed)?;
+        self.check_aborted()?;
+        self.post_mouse(kCGEventRightMouseDown, x, y, kCGMouseButtonRight, 1)?;
+        thread::sleep(Duration::from_millis(if speed == ActionSpeed::Fast {
+            10
+        } else {
+            24
+        }));
+        self.post_mouse(kCGEventRightMouseUp, x, y, kCGMouseButtonRight, 1)?;
+        Ok(())
+    }
+
+    pub fn drag(&self, sx: f64, sy: f64, ex: f64, ey: f64, speed: ActionSpeed) -> Result<()> {
+        self.drag_guarded((sx, sy), (ex, ey), speed, || true)
+    }
+
+    pub fn drag_guarded(
+        &self,
+        (sx, sy): (f64, f64),
+        (ex, ey): (f64, f64),
+        speed: ActionSpeed,
+        valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.move_smooth(sx, sy, speed)?;
+        self.check_aborted()?;
+        thread::sleep(Duration::from_millis(20));
+        anyhow::ensure!(valid(), "目标控件已变化，拖放未开始");
+        self.check_aborted()?;
+        self.post_mouse(kCGEventLeftMouseDown, sx, sy, kCGMouseButtonLeft, 1)?;
+
+        // Never leave the button held when cancellation or a posting
+        // failure interrupts the motion, including the very first nudge.
+        struct Release<'a>(&'a InputController, bool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let (x, y) = current_mouse_location();
+                    let _ = self
+                        .0
+                        .post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 1);
+                }
+            }
+        }
+        let mut release = Release(self, true);
+        let fast = speed == ActionSpeed::Fast;
+        thread::sleep(Duration::from_millis(if fast { 36 } else { 55 }));
+        let dist = (ex - sx).hypot(ey - sy).max(1.0);
+        let nudge = (6. / dist).min(0.15);
+        let steps = if fast {
+            ((dist / 38.).ceil() as usize).clamp(12, 20)
+        } else {
+            22
+        };
+        let step_ms = if fast {
+            8
+        } else {
+            (speed.cursor_travel_ms() / steps as u64).clamp(8, 16)
+        };
+        // Pass the threshold once. The old curve moved back behind the
+        // threshold immediately after the initial nudge.
+        for i in 0..=steps {
+            self.check_aborted()?;
+            let t = drag_progress(i, steps, nudge);
+            let x = sx + (ex - sx) * t;
+            let y = sy + (ey - sy) * t;
+            self.post_mouse(kCGEventLeftMouseDragged, x, y, kCGMouseButtonLeft, 0)?;
+            if let Some(cb) = &self.cursor_sync {
+                cb(x, y)
+            }
+            thread::sleep(Duration::from_millis(if i == 0 { 18 } else { step_ms }));
+        }
+        thread::sleep(Duration::from_millis(if fast { 34 } else { 50 }));
+        self.check_aborted()?;
+        self.post_mouse(kCGEventLeftMouseUp, ex, ey, kCGMouseButtonLeft, 1)?;
+        release.1 = false;
+        Ok(())
+    }
+
+    pub fn scroll(
+        &self,
+        x: f64,
+        y: f64,
+        direction: &str,
+        amount: i64,
+        speed: ActionSpeed,
+    ) -> Result<()> {
+        self.scroll_if((x, y), direction, amount, speed, || true)
+    }
+
+    pub fn scroll_if(
+        &self,
+        (x, y): (f64, f64),
+        direction: &str,
+        amount: i64,
+        speed: ActionSpeed,
+        valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.move_smooth(x, y, speed)?;
+        self.check_aborted()?;
+        if !valid() {
+            return Err(StaleClick.into());
+        }
+        self.check_aborted()?;
+        // Some vision models use pixels even when the request asks for
+        // steps. Do not turn half a viewport into ninety-six wheel lines.
+        let amount = amount.saturating_abs();
+        let (unit, total) = if amount > 24 {
+            (kCGScrollEventUnitPixel, amount.clamp(32, 1100) as i32)
+        } else {
+            (kCGScrollEventUnitLine, amount.clamp(1, 24) as i32)
+        };
+        // Split into smooth incremental wheel ticks so inner overflow containers & browsers
+        // process the full scroll distance reliably without dropping a single huge impulse.
+        let ticks = total.clamp(2, 8);
+        let lines_per_tick = if unit == kCGScrollEventUnitPixel {
+            total / ticks
+        } else {
+            ((total * 4) / ticks).max(2)
+        };
+        let (dy, dx) = match direction.to_lowercase().as_str() {
+            "up" => (lines_per_tick, 0),
+            "down" => (-lines_per_tick, 0),
+            "left" => (0, lines_per_tick),
+            "right" => (0, -lines_per_tick),
+            _ => (-lines_per_tick, 0),
+        };
+        for _ in 0..ticks {
+            self.check_aborted()?;
+            unsafe {
+                let ev = CGEventCreateScrollWheelEvent(std::ptr::null_mut(), unit, 2, dy, dx);
+                anyhow::ensure!(!ev.is_null(), "无法创建滚动事件");
+                CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+                CGEventPost(kCGHIDEventTap, ev);
+                CFRelease(ev as CFTypeRef);
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        Ok(())
+    }
+
+    /// Inject UTF-16 directly. No pbcopy processes or clipboard races. Read
+    /// the focused field back before reporting success or pressing Return.
+    pub fn type_text(&self, content: &str, submit: bool) -> Result<()> {
+        self.type_text_at(content, submit, None)
+    }
+
+    pub fn type_text_at(
+        &self,
+        content: &str,
+        submit: bool,
+        expected: Option<(f64, f64, i32)>,
+    ) -> Result<()> {
+        self.fill_text_at(content, false, submit, expected)?;
+        Ok(())
+    }
+
+    /// Require the addressed editor all the way through the operation. A
+    /// different field in the same app must never inherit the keystrokes.
+    /// Fast path for known, editable controls only. Recheck after hover,
+    /// release the mouse promptly, then wait for the actual focus event.
+    /// A missing or mismatched focus never triggers a second click or a key.
+    pub fn fill_editor(
+        &self,
+        content: &str,
+        at: (f64, f64, i32),
+        speed: ActionSpeed,
+        ax: &crate::AxEngine,
+        editor: &crate::ReadableElement,
+        already_focused: bool,
+    ) -> Result<String> {
+        self.write_editor(
+            content,
+            true,
+            speed,
+            Editor {
+                at,
+                ax,
+                control: editor,
+                continuation: None,
+            },
+            already_focused,
+        )
+    }
+
+    pub fn write_editor(
+        &self,
+        content: &str,
+        replace: bool,
+        speed: ActionSpeed,
+        binding: Editor<'_>,
+        already_focused: bool,
+    ) -> Result<String> {
+        let Editor {
+            at,
+            ax,
+            control: editor,
+            continuation,
+        } = binding;
+        anyhow::ensure!(
+            editor.is_text_editor()
+                && editor.enabled
+                && !content.is_empty()
+                && !content.contains('\0'),
+            "控件或文字不可写"
+        );
+        let begin = Instant::now();
+        let (x, y, _) = at;
+        let check = || match ax.check_field_for_edit(editor, x, y, &self.abort_flag) {
+            Ok(_) => true,
+            Err(why) => {
+                tracing::debug!(why, "Editor no longer at the target point");
+                false
+            }
+        };
+        self.ensure_input()?;
+        let mut focused = already_focused;
+        if focused {
+            anyhow::ensure!(check(), "目标控件已变化，未发送文字");
+        } else if speed == ActionSpeed::Fast {
+            self.move_smooth(x, y, speed)?;
+            anyhow::ensure!(check(), "目标控件已变化，未发送文字");
+            focused = ax.focus_editor(editor, &self.abort_flag)?;
+            if focused {
+                // AX can report a new first responder before WebKit routes
+                // keystrokes to it. Cross one display interval before the
+                // independent focus/identity/value read in fill_verified.
+                // Under AX contention the accessibility responder and
+                // WebKit's keyboard event target can lag each other.
+                // Cross one more event-loop turn only on a slow handoff.
+                let delay = if begin.elapsed() >= Duration::from_millis(68) {
+                    48
+                } else {
+                    26
+                };
+                thread::sleep(Duration::from_millis(delay));
+                self.check_aborted()?;
+            }
+        }
+        if !focused {
+            self.click_with_hold(
+                x,
+                y,
+                speed,
+                if speed == ActionSpeed::Fast { 22 } else { 105 },
+                check,
+            )?;
+        }
+        #[cfg(feature = "desktop-check")]
+        let focus = begin.elapsed().as_micros();
+        let result = self.fill_verified(
+            content,
+            replace,
+            false,
+            Some(at),
+            Some((ax, editor)),
+            continuation,
+        );
+        #[cfg(feature = "desktop-check")]
+        eprintln!(
+            "EDITOR elapsed_us={} focus_us={focus} ax={focused} ok={}",
+            begin.elapsed().as_micros(),
+            result.is_ok()
+        );
+        result
+    }
+
+    pub fn fill_text_at(
+        &self,
+        content: &str,
+        replace: bool,
+        submit: bool,
+        expected: Option<(f64, f64, i32)>,
+    ) -> Result<String> {
+        self.fill_verified(content, replace, submit, expected, None, None)
+    }
+
+    /// A click and its text can be delivered by different model calls.
+    /// Preserve the original AX identity, exact value and insertion point.
+    pub fn type_after_click(
+        &self,
+        content: &str,
+        submit: bool,
+        at: (f64, f64, i32),
+        prior: &crate::FocusedText,
+    ) -> Result<()> {
+        self.fill_verified(content, false, submit, Some(at), None, Some(prior))?;
+        Ok(())
+    }
+
+    /// A search panel may mount another control at the same pixel.
+    /// Never select-all in a newly focused or nonempty editor.
+    pub fn fill_empty_search(
+        &self,
+        content: &str,
+        field: &crate::FocusedText,
+        point: (f64, f64),
+    ) -> Result<()> {
+        anyhow::ensure!(
+            field.value.as_deref() == Some("")
+                && field.contains_point(point.0, point.1)
+                && field.is_search_field(),
+            "站内搜索框尚未就绪"
+        );
+        self.fill_verified(
+            content,
+            true,
+            false,
+            Some((point.0, point.1, field.pid)),
+            None,
+            Some(field),
+        )?;
+        Ok(())
+    }
+
+    fn fill_verified(
+        &self,
+        content: &str,
+        replace: bool,
+        submit: bool,
+        expected: Option<(f64, f64, i32)>,
+        editor: Option<(&crate::AxEngine, &crate::ReadableElement)>,
+        prior: Option<&crate::FocusedText>,
+    ) -> Result<String> {
+        self.ensure_input()?;
+        anyhow::ensure!(
+            !content.is_empty() && !content.contains('\0'),
+            "输入文本为空或无效"
+        );
+        let start = Instant::now();
+        let mut before = loop {
+            self.check_aborted()?;
+            if let Some(field) =
+                crate::ax::read_focused_text(start.elapsed() >= Duration::from_millis(56))
+            {
+                anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+                anyhow::ensure!(
+                    field.pid != std::process::id() as i32,
+                    "焦点仍在 Doudive，已取消输入"
+                );
+                if let Some(old) = prior {
+                    anyhow::ensure!(
+                        old.same_editor(&field) && old.value.is_some(),
+                        "输入前焦点或原值不可核实，已停止"
+                    );
+                    if field.value.is_none() {
+                        anyhow::ensure!(
+                            start.elapsed() < Duration::from_millis(480),
+                            "未能确认输入框原值，未输入"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        old.value == field.value && (replace || old.selection == field.selection),
+                        "输入前原文字或插入点已变化，未输入"
+                    );
+                }
+                if field.editable
+                    && expected.is_none_or(|(x, y, p)| p == field.pid && field.contains_point(x, y))
+                {
+                    if let Some((ax, el)) = editor {
+                        if ax.verify_editor(el, &field)? {
+                            break field;
+                        }
+                    } else {
+                        break field;
+                    }
+                }
+            }
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_millis(480),
+                "目标输入框未获得焦点，未发送文字"
+            );
+            thread::sleep(Duration::from_millis(8));
+        };
+        #[cfg(feature = "desktop-check")]
+        let acquired = start.elapsed().as_micros();
+        // A gui_fill with replace=false means append. AX focus and
+        // pointer clicks can select arbitrary ranges, including all text.
+        // A plain gui_type deliberately preserves the user's insertion point.
+        if editor.is_some() && !replace {
+            let len = before
+                .value
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("目标值不可读，未追加文字"))?
+                .encode_utf16()
+                .count() as isize;
+            if len > 0 && before.selection != Some((len, 0)) {
+                self.check_aborted()?;
+                anyhow::ensure!(before.select_end(len), "无法定位文本末尾，未追加文字");
+                let retry = Instant::now();
+                loop {
+                    self.check_aborted()?;
+                    if let Some(now) = crate::ax::read_focused_text(false) {
+                        anyhow::ensure!(
+                            before.same_editor(&now) && before.value == now.value,
+                            "追加前目标已变化，未输入"
+                        );
+                        if now.selection == Some((len, 0)) {
+                            before = now;
+                            break;
+                        }
+                    }
+                    anyhow::ensure!(
+                        retry.elapsed() < Duration::from_millis(180),
+                        "无法核对插入位置，未追加文字"
+                    );
+                    thread::sleep(Duration::from_millis(6));
+                }
+            }
+        }
+        let check_focus = |unwritten: bool| -> Result<crate::FocusedText> {
+            // WebKit may briefly return no focused element while dispatching
+            // an input event. Retry only that read, never the keystrokes.
+            let checking = Instant::now();
+            loop {
+                self.check_aborted()?;
+                if let Some(field) =
+                    crate::ax::read_focused_text(checking.elapsed() >= Duration::from_millis(56))
+                {
+                    if before.same_editor(&field) {
+                        return Ok(field);
+                    }
+                    if field.secure
+                        || (field.pid > 0 && field.pid != before.pid)
+                        || !field.role.is_empty()
+                    {
+                        anyhow::bail!(
+                            "输入时焦点已改变（{} → {}），已停止",
+                            before.role,
+                            field.role
+                        );
+                    }
+                }
+                if checking.elapsed() >= Duration::from_millis(780) {
+                    if unwritten {
+                        anyhow::bail!(
+                            "未能核实目标字段已全选，未发送文字。请等待界面可用后重新观察"
+                        )
+                    }
+                    anyhow::bail!("输入时未能核实焦点，已停止，不会重发文字")
+                }
+                thread::sleep(Duration::from_millis(6));
+            }
+        };
+        let verified_field = if replace && !submit {
+            let name = if let Some((_, el)) = editor {
+                (!el.title.is_empty() && el.title.len() <= 240).then(|| el.title.clone())
+            } else {
+                before.field_name()
+            };
+            expected.zip(name)
+        } else {
+            None
+        };
+        let number = before.role == "AXIncrementor";
+        if replace && before.value.as_deref() == Some(content) && !(number && content == "0") {
+            if submit {
+                check_focus(false)?;
+                self.press_hotkey("return", None)?;
+            }
+            return Ok("Field already holds exact value".into());
+        }
+        if replace && before.value.as_deref() != Some("") {
+            anyhow::ensure!(
+                number || before.value.is_some(),
+                "目标值不可读，无法核验覆盖范围，未发送文字"
+            );
+            // Replace the verified selection in one event. Never send a
+            // separate Delete that could hit a different, newly focused control.
+            let len = before
+                .value
+                .as_ref()
+                .map_or(0, |v| v.encode_utf16().count() as isize);
+            if before.selection != Some((0, len)) || len == 0 {
+                self.press_hotkey("cmd a", None)?;
+            }
+            let mut tried_range = false;
+            let started = Instant::now();
+            loop {
+                thread::sleep(Duration::from_millis(6));
+                let selected = check_focus(true)?;
+                if selected.value == before.value
+                    && (selected.selection == Some((0, len))
+                        || (number
+                            && (selected.selection.is_none()
+                                || selected.selection.is_some_and(|(a, b)| a == 0 && b > 0))))
+                {
+                    break;
+                }
+                if !tried_range
+                    && !number
+                    && selected.value == before.value
+                    && started.elapsed() >= Duration::from_millis(88)
+                {
+                    tried_range = true;
+                    self.check_aborted()?;
+                    let _ = selected.select_exact_range(len);
+                }
+                anyhow::ensure!(
+                    started.elapsed() < Duration::from_millis(420),
+                    "未能核实目标字段已全选，未发送文字"
+                );
+            }
+        }
+        let mut chunk = Vec::with_capacity(20);
+        for (offset, ch) in content.char_indices() {
+            if chunk.len() + ch.len_utf16() > 20 {
+                self.unicode_chunk(&chunk)?;
+                chunk.clear();
+                // CGEventPost enqueues events asynchronously. Poll for the
+                // actual prefix, then acquire focus AGAIN after that read:
+                // an input handler can move focus as it consumes the key.
+                // Never replay an event on a timeout.
+                let part = &content[..offset];
+                let sent = Instant::now();
+                loop {
+                    thread::sleep(Duration::from_millis(5));
+                    let after = check_focus(false)?;
+                    if before.confirms_prefix(&after, part, replace)
+                        && before.confirms_prefix(&check_focus(false)?, part, replace)
+                    {
+                        break;
+                    }
+                    anyhow::ensure!(
+                        sent.elapsed() < Duration::from_millis(900),
+                        "未能核实已写入的文字和插入点，已停止后续输入，不会重发"
+                    );
+                }
+            }
+            chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+        }
+        self.unicode_chunk(&chunk)?;
+        let posted = Instant::now();
+        #[cfg(feature = "desktop-check")]
+        let issued = start.elapsed().as_micros();
+        loop {
+            thread::sleep(Duration::from_millis(6));
+            self.check_aborted()?;
+            if replace && !submit {
+                if before.original_holds(content) {
+                    break;
+                }
+                if posted.elapsed() >= Duration::from_millis(48)
+                    && verified_field
+                        .as_ref()
+                        .is_some_and(|(at, name)| before.rerendered_holds(name, content, *at))
+                {
+                    #[cfg(debug_assertions)]
+                    tracing::debug!("Verified replacement in a refreshed control");
+                    break;
+                }
+            } else {
+                let after = check_focus(false)?;
+                if if replace {
+                    before.confirms_replace(&after, content)
+                } else {
+                    before.confirms_insert(&after, content)
+                } {
+                    break;
+                }
+            }
+            #[cfg(feature = "desktop-check")]
+            if posted.elapsed() >= Duration::from_millis(720) {
+                let actual = crate::focused_text().map(|f| {
+                    (
+                        before.same_editor(&f),
+                        f.value.map(|v| v.chars().count()),
+                        f.selection,
+                    )
+                });
+                eprintln!("EDITOR unverified expected_len={} digits={} separators={} currency={} actual={actual:?}",content.chars().count(),content.chars().filter(char::is_ascii_digit).count(),content.matches([',','.',' ']).count(),content.contains(['¥','￥','$','€']));
+            }
+            anyhow::ensure!(
+                posted.elapsed() < Duration::from_millis(720),
+                "已投递文字，但无法核实输入结果。已停止，不重复输入或回车"
+            );
+        }
+        #[cfg(feature = "desktop-check")]
+        if editor.is_some() {
+            eprintln!(
+                "EDITOR acquire_us={acquired} emit_us={issued} proof_us={}",
+                posted.elapsed().as_micros()
+            );
+        }
+        if submit {
+            let verified = check_focus(false)?;
+            anyhow::ensure!(
+                if replace {
+                    before.confirms_replace(&verified, content)
+                } else {
+                    before.confirms_insert(&verified, content)
+                },
+                "输入状态已变化，已取消回车"
+            );
+            self.press_hotkey("return", None)?;
+        }
+        Ok("Field filled and verified".into())
+    }
+
+    /// Universal macOS dropdown / `<select>` / searchable combobox selector:
+    /// 1. Fast no-op if `AXPopUpButton`/`AXComboBox` already holds `option`.
+    /// 2. Clicks `(x, y)` to open the menu/popover, polls Accessibility (`AXMenu` / ARIA `AXList`)
+    ///    and selects only an unambiguous match. Native popups must also close and read back.
+    /// 3. If clicking opened a searchable combobox input, types `option` and waits up to 550ms
+    ///    for async matching options to appear before clicking.
+    /// 4. If no unambiguous match appears via AX, leaves the menu open and returns visible samples
+    ///    so the VLM can select visually on the next frame without destructive errors.
+    pub fn select_option_at(
+        &self,
+        x: f64,
+        y: f64,
+        option: &str,
+        pid: i32,
+        speed: ActionSpeed,
+    ) -> Result<String> {
+        self.ensure_input()?;
+        #[cfg(feature = "desktop-check")]
+        let began = Instant::now();
+        let opt = option.trim();
+        anyhow::ensure!(!opt.is_empty() && !opt.contains('\0'), "选项文本为空或无效");
+
+        let anchor = picker::Trigger::at(pid, x, y).ok_or(StaleClick)?;
+        if anchor.already(opt) {
+            return Ok(format!("Already selected '{opt}'"));
+        }
+
+        let old_focus = focused_text();
+        let fast = anchor.popup() && speed == ActionSpeed::Fast;
+        if fast {
+            // A real popup opens on mouse-down. Keep the guard after
+            // travel, including hover scripts that replace the trigger.
+            self.click_button(x, y, speed, || anchor.current(pid))?;
+        } else {
+            self.guarded_click(x, y, speed, || anchor.current(pid))?;
+            thread::sleep(Duration::from_millis(45));
+        }
+
+        // A successful AX action only says "posted". Require a closed
+        // menu AND the expected value on the same visible popup, then a
+        // second stable observation. Interruption never repeats the press.
+        let wait_menu_dismiss = |native: bool, label: &str| -> Result<()> {
+            if !native {
+                thread::sleep(Duration::from_millis(30));
+                return self.check_aborted();
+            }
+            #[cfg(feature = "desktop-check")]
+            let sent = began.elapsed().as_micros();
+            let start = Instant::now();
+            let mut seen = None;
+            loop {
+                self.check_aborted()?;
+                let state = picker::open(pid);
+                #[cfg(feature = "desktop-check")]
+                if state.is_none() {
+                    eprintln!("PICKER verify=menu_unavailable");
+                }
+                let closed = state == Some(false);
+                let receipt = if !closed {
+                    None
+                } else if anchor.popup() {
+                    anchor.committed(pid, label)
+                } else {
+                    Some(picker::Receipt::Visible)
+                };
+                if let Some(observed) = receipt {
+                    let (last, since) = seen.get_or_insert_with(|| (observed, Instant::now()));
+                    if *last != observed {
+                        *last = observed;
+                        *since = Instant::now();
+                    }
+                    // Non-popup menu buttons do not publish a value. Keep
+                    // the conservative AppKit teardown window for them.
+                    let stable_ms = if fast { 28 } else { 220 };
+                    if since.elapsed() >= Duration::from_millis(stable_ms) {
+                        #[cfg(feature = "desktop-check")]
+                        eprintln!(
+                            "MENU posted_us={sent} dismissed_us={} ready_us={}",
+                            since.duration_since(began).as_micros(),
+                            began.elapsed().as_micros()
+                        );
+                        self.check_aborted()?;
+                        if observed == picker::Receipt::Covered {
+                            return Err(SelectionCovered.into());
+                        }
+                        return Ok(());
+                    }
+                } else {
+                    seen = None;
+                }
+                anyhow::ensure!(
+                    start.elapsed() < Duration::from_millis(1480),
+                    "未核对到下拉框的选中结果，已停止，未重复选择"
+                );
+                thread::sleep(Duration::from_millis(if closed { 15 } else { 22 }));
+            }
+        };
+
+        let pick_match = |matched: &crate::DropdownOption| -> Result<String> {
+            self.check_aborted()?;
+            #[cfg(feature = "desktop-check")]
+            eprintln!(
+                "POPUP native={} found_us={}",
+                matched.is_native_menu,
+                began.elapsed().as_micros()
+            );
+            if matched.is_native_menu {
+                let point = (matched.cx, matched.cy);
+                let visible = (fast && matched.has_frame).then_some(point);
+                if let Some(item) =
+                    picker::native(pid, opt, &matched.label, &self.abort_flag, visible)?
+                {
+                    // AXPress skips AppKit's extra mouse-tracking delay.
+                    // Only explicit action-unsupported may fall back to
+                    // mouse input; a timeout can mean it already happened.
+                    let pointer = !item.press(&self.abort_flag)?;
+                    #[cfg(feature = "desktop-check")]
+                    eprintln!("NATIVE visible={} pointer={pointer}", matched.has_frame);
+                    if pointer && visible.is_some() && item.at(pid, point) {
+                        // A native menu is already tracking the mouse. Re-
+                        // resolve the full list after travel. On any change,
+                        // stop before mouse down; never follow with AXPress.
+                        self.click_button(point.0, point.1, speed, || {
+                            let Some(fresh) =
+                                picker::native(pid, opt, &matched.label, &self.abort_flag, visible)
+                                    .ok()
+                                    .flatten()
+                            else {
+                                return false;
+                            };
+                            let (cx, cy) = current_mouse_location();
+                            (cx - point.0).hypot(cy - point.1) < 4.
+                                && item.same(&fresh)
+                                && fresh.at(pid, point)
+                        })?;
+                    } else if pointer {
+                        anyhow::ensure!(matched.has_frame, "选项不可见，未操作");
+                        self.click_option(matched.cx, matched.cy, speed, pid, &matched.label)?;
+                    }
+                    wait_menu_dismiss(true, &matched.label)?;
+                    return Ok(format!("Selected '{}'", matched.label));
+                }
+            }
+            if matched.has_frame {
+                // Async lists can reorder on hover. A matching label in an old
+                // scan is not enough to authorize the eventual mouse-down.
+                self.click_option(matched.cx, matched.cy, speed, pid, &matched.label)?;
+                wait_menu_dismiss(matched.is_native_menu, &matched.label)?;
+                return Ok(format!("Selected '{}'", matched.label));
+            }
+            anyhow::bail!("选项坐标无效")
+        };
+
+        // 3. Poll open AXMenu / ARIA listbox; wait longer when an async list is loading,
+        let start = Instant::now();
+        let mut last_scan;
+        loop {
+            self.check_aborted()?;
+            let scan = find_dropdown_option(pid, (x, y), opt);
+            if let Some(ref m) = scan.matched {
+                return pick_match(m);
+            }
+            let found_menu = scan.menu_found;
+            let is_loading = scan.visible_samples.iter().any(|s| {
+                let low = s.to_lowercase();
+                low.contains("加载") || low.contains("loading") || low.contains("查询中")
+            });
+            let has_non_loading_items = !scan.visible_samples.is_empty() && !is_loading;
+            last_scan = scan;
+
+            let elapsed = start.elapsed();
+            if has_non_loading_items && elapsed >= Duration::from_millis(90) {
+                break;
+            }
+            let max_wait = if is_loading || (found_menu && last_scan.visible_samples.is_empty()) {
+                Duration::from_millis(680)
+            } else {
+                Duration::from_millis(180)
+            };
+            if elapsed >= max_wait {
+                break;
+            }
+            thread::sleep(Duration::from_millis(if is_loading { 45 } else { 25 }));
+        }
+
+        // 4. Searchable combobox fallback: if an editable search input took focus (even when
+        //    an initial unfiltered list was visible), type the option text to filter & pick it!
+        if let Some(f) = focused_text() {
+            let is_search_box = f.pid == pid
+                && f.editable
+                && !f.secure
+                && ((f.contains_point(x, y)
+                    && matches!(f.role.as_str(), "AXComboBox" | "AXSearchField"))
+                    || (last_scan.menu_found
+                        && old_focus.as_ref().is_some_and(|old| !old.same_editor(&f))
+                        && f.value.as_deref() == Some("")));
+            if let Some((fx, fy, fw, fh)) = f.frame.filter(|_| is_search_box) {
+                self.fill_text_at(opt, true, false, Some((fx + fw / 2., fy + fh / 2., pid)))?;
+                let search_t0 = Instant::now();
+                while search_t0.elapsed() < Duration::from_millis(650) {
+                    self.check_aborted()?;
+                    let scan = find_dropdown_option(pid, (x, y), opt);
+                    if let Some(ref m) = scan.matched {
+                        return pick_match(m).map(|msg| format!("Searched and {msg}"));
+                    }
+                    last_scan = scan;
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+
+        // 5. Graceful visual fallback: keep dropdown open so the VLM sees all options immediately
+        if last_scan.visible_samples.is_empty() {
+            Ok(format!(
+                "Opened dropdown; option '{opt}' not auto-matched via AX — pick visually in next step"
+            ))
+        } else {
+            Ok(format!(
+                "Opened dropdown; option '{opt}' not matched (visible: {}). Pick visually in next step",
+                last_scan.visible_samples.join(", ")
+            ))
+        }
+    }
+
+    fn unicode_chunk(&self, chars: &[u16]) -> Result<()> {
+        self.check_aborted()?;
+        self.key_pair(0, 0, chars)
+    }
+
+    // Modifiers are flags on the paired events, never independent held keys.
+    // Do not post global modifier-up events when a human takes over.
+    fn key_pair(&self, kc: CGKeyCode, flags: CGEventFlags, text: &[u16]) -> Result<()> {
+        anyhow::ensure!(
+            !reserved(i64::from(kc), flags, shortcuts()),
+            "当前按键是 Doudive 的快捷键，可在通用设置中更改"
+        );
+        unsafe {
+            let down = CGEventCreateKeyboardEvent(std::ptr::null_mut(), kc, true);
+            let up = CGEventCreateKeyboardEvent(std::ptr::null_mut(), kc, false);
+            if down.is_null() || up.is_null() {
+                if !down.is_null() {
+                    CFRelease(down);
+                }
+                if !up.is_null() {
+                    CFRelease(up);
+                }
+                anyhow::bail!("无法创建键盘事件");
+            }
+            for event in [down, up] {
+                CGEventSetFlags(event, flags);
+                if !text.is_empty() {
+                    CGEventKeyboardSetUnicodeString(event, text.len(), text.as_ptr());
+                }
+                CGEventSetIntegerValueField(event, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+            }
+            CGEventPost(kCGHIDEventTap, down);
+            // A zero-duration unicode down/up pair may be coalesced while
+            // the destination is processing an edit in a previous field.
+            thread::sleep(Duration::from_millis(if text.is_empty() { 10 } else { 4 }));
+            CGEventPost(kCGHIDEventTap, up);
+            CFRelease(down);
+            CFRelease(up);
+        }
+        Ok(())
+    }
+
+    pub fn press_hotkey(&self, keys: &str, frontmost_bundle_id: Option<&str>) -> Result<()> {
+        self.ensure_input()?;
+        let normalized = normalize_macos_hotkey(keys, frontmost_bundle_id);
+        let mut flags = 0;
+        let mut primary = None;
+        for tok in normalized.split_whitespace() {
+            match tok {
+                "cmd" | "command" | "meta" | "super" => flags |= kCGEventFlagMaskCommand,
+                "ctrl" | "control" => flags |= kCGEventFlagMaskControl,
+                "alt" | "opt" | "option" => flags |= kCGEventFlagMaskAlternate,
+                "shift" => flags |= kCGEventFlagMaskShift,
+                key => {
+                    anyhow::ensure!(primary.is_none(), "快捷键只能包含一个主键");
+                    primary = Some(
+                        lookup_keycode(key)
+                            .ok_or_else(|| anyhow::anyhow!("无法识别的按键 {key}"))?,
+                    );
+                }
+            }
+        }
+        let kc = primary.ok_or_else(|| anyhow::anyhow!("快捷键缺少主键"))?;
+        self.check_aborted()?;
+        self.key_pair(kc, flags, &[])
+    }
+
+    pub fn open_url(&self, url: &str, browser: Option<&str>) -> Result<()> {
+        self.check_aborted()?;
+        let parsed = validate_url(url)?;
+        let mut cmd = Command::new("/usr/bin/open");
+        if let Some(name) = browser.filter(|n| !n.trim().is_empty()) {
+            let app = match name.trim().to_ascii_lowercase().as_str() {
+                "safari" | "safari浏览器" => "Safari",
+                "chrome" | "google chrome" | "谷歌浏览器" => "Google Chrome",
+                "edge" | "microsoft edge" => "Microsoft Edge",
+                "firefox" | "火狐浏览器" => "Firefox",
+                "arc" => "Arc",
+                "brave" | "brave browser" => "Brave Browser",
+                _ => anyhow::bail!("不支持的浏览器 {name}"),
+            };
+            cmd.args(["-a", app]);
+        }
+        self.check_aborted()?;
+        anyhow::ensure!(cmd.arg(parsed.as_str()).status()?.success(), "无法打开网页");
+        Ok(())
+    }
+
+    pub fn open_app(&self, app_name: &str) -> Result<()> {
+        self.check_aborted()?;
+        anyhow::ensure!(
+            !app_name.trim().is_empty() && !app_name.starts_with('-') && !app_name.contains('/'),
+            "无效的应用名"
+        );
+        let status = Command::new("/usr/bin/open")
+            .args(["-a", app_name])
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("failed to open app '{app_name}' (exit {status})");
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_url(raw: &str) -> Result<url::Url> {
+    anyhow::ensure!(!raw.chars().any(char::is_control), "网址包含无效字符");
+    let url = url::Url::parse(raw)?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "仅支持无内嵌凭据的 HTTP(S) 网页"
+    );
+    Ok(url)
+}
+
+pub fn is_terminal_app(bundle_id: Option<&str>) -> bool {
+    let Some(bid) = bundle_id else {
+        return false;
+    };
+    TERMINAL_BUNDLES
+        .iter()
+        .any(|&t| bid.eq_ignore_ascii_case(t))
+}
+
+pub fn normalize_macos_hotkey(raw: &str, frontmost_bundle_id: Option<&str>) -> String {
+    let tokens: Vec<String> = raw
+        .replace('⌘', "cmd ")
+        .replace('⇧', "shift ")
+        .replace('⌥', "alt ")
+        .replace('⌃', "ctrl ")
+        .replace('+', " ")
+        .split_whitespace()
+        .map(|s| s.to_lowercase())
+        .collect();
+    if is_terminal_app(frontmost_bundle_id) {
+        return tokens.join(" ");
+    }
+    let has_ctrl = tokens.iter().any(|t| t == "ctrl" || t == "control");
+    let has_cmd = tokens.iter().any(|t| t == "cmd" || t == "command");
+    let cmd_only_keys = [
+        "c", "v", "x", "a", "z", "s", "f", "t", "w", "l", "r", "n", "p", "q",
+    ];
+    if has_ctrl && !has_cmd && tokens.iter().any(|t| cmd_only_keys.contains(&t.as_str())) {
+        return tokens
+            .into_iter()
+            .map(|t| {
+                if t == "ctrl" || t == "control" {
+                    "cmd".to_string()
+                } else {
+                    t
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    tokens.join(" ")
+}
+
+pub fn lookup_keycode(name: &str) -> Option<CGKeyCode> {
+    let kc = match name {
+        "a" => 0,
+        "s" => 1,
+        "d" => 2,
+        "f" => 3,
+        "h" => 4,
+        "g" => 5,
+        "z" => 6,
+        "x" => 7,
+        "c" => 8,
+        "v" => 9,
+        "b" => 11,
+        "q" => 12,
+        "w" => 13,
+        "e" => 14,
+        "r" => 15,
+        "y" => 16,
+        "t" => 17,
+        "1" => 18,
+        "2" => 19,
+        "3" => 20,
+        "4" => 21,
+        "6" => 22,
+        "5" => 23,
+        "=" => 24,
+        "9" => 25,
+        "7" => 26,
+        "-" => 27,
+        "8" => 28,
+        "0" => 29,
+        "]" => 30,
+        "o" => 31,
+        "u" => 32,
+        "[" => 33,
+        "i" => 34,
+        "p" => 35,
+        "return" | "enter" => 36,
+        "l" => 37,
+        "j" => 38,
+        "'" => 39,
+        "k" => 40,
+        ";" => 41,
+        "\\" => 42,
+        "," => 43,
+        "/" => 44,
+        "n" => 45,
+        "m" => 46,
+        "." => 47,
+        "tab" => 48,
+        "space" => 49,
+        "`" => 50,
+        "delete" | "backspace" => 51,
+        "escape" | "esc" => 53,
+        "f1" => 122,
+        "f2" => 120,
+        "f3" => 99,
+        "f4" => 118,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f8" => 100,
+        "f9" => 101,
+        "f10" => 109,
+        "f11" => 103,
+        "f12" => 111,
+        "home" => 115,
+        "pageup" => 116,
+        "forwarddelete" => 117,
+        "end" => 119,
+        "pagedown" => 121,
+        "left" => 123,
+        "right" => 124,
+        "down" => 125,
+        "up" => 126,
+        _ => return None,
+    };
+    Some(kc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_readback_accepts_late_arrival_and_never_invents_a_location() {
+        let driver = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let start = Instant::now();
+        driver
+            .await_arrival((400., 500.), || {
+                if start.elapsed() >= Duration::from_millis(39) {
+                    Some((400., 500.))
+                } else {
+                    Some((295., 500.))
+                }
+            })
+            .unwrap();
+        assert!(driver.await_arrival((0., 0.), || None).is_err());
+    }
+
+    #[test]
+    fn arrival_checks_the_stop_flag_even_if_the_coordinate_matches() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let driver = InputController::new(stop.clone(), None);
+        let mut calls = 0;
+        let result = driver.await_arrival((65., 45.), || {
+            calls += 1;
+            stop.store(true, Ordering::Release);
+            Some((65., 45.))
+        });
+        assert_eq!(calls, 1);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn only_http_urls_without_embedded_credentials_are_opened() {
+        for raw in [
+            "file:///tmp/a",
+            "javascript:alert(1)",
+            "https://foo@evil.com",
+            "-a",
+            "myapp://thing",
+        ] {
+            assert!(validate_url(raw).is_err());
+        }
+        assert!(validate_url("https://www.volcengine.com/").is_ok());
+    }
+
+    #[test]
+    fn hotkey_normalizes_ctrl_to_cmd_outside_terminals() {
+        assert_eq!(
+            normalize_macos_hotkey("ctrl+c", Some("com.apple.Safari")),
+            "cmd c"
+        );
+        assert_eq!(normalize_macos_hotkey("ctrl v", None), "cmd v");
+        assert_eq!(
+            normalize_macos_hotkey("ctrl+c", Some("com.apple.Terminal")),
+            "ctrl c"
+        );
+        assert_eq!(
+            normalize_macos_hotkey("ctrl+c", Some("com.mitchellh.ghostty")),
+            "ctrl c"
+        );
+    }
+}
+
+/// A preflight refusal before posting mouse down. Distinct from an
+/// uncertain delivery or an error after the pointer button was pressed.
+#[derive(Debug)]
+pub struct StaleClick;
+
+impl std::fmt::Display for StaleClick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("目标控件已变化，选项可能已移动或被遮挡，未点击")
+    }
+}
+impl std::error::Error for StaleClick {}
+
+/// Input has already been delivered. The original popup reports the
+/// requested value, but another surface covers it. Never replay or
+/// follow with a conditional click from this view.
+#[derive(Debug)]
+pub struct SelectionCovered;
+impl std::fmt::Display for SelectionCovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("原下拉框已读回所选值，当前位置被遮挡。已中止后续操作。先核实新界面和弹窗，不要重复选择。")
+    }
+}
+impl std::error::Error for SelectionCovered {}
+
+#[cfg(test)]
+mod motion_tests {
+    #[test]
+    fn held_motion_never_reverses_after_nudge() {
+        for steps in 12..=22 {
+            for first in [0.003, 0.015, 0.15] {
+                let path = (0..=steps)
+                    .map(|i| super::drag_progress(i, steps, first))
+                    .collect::<Vec<_>>();
+                assert_eq!(path[0], first);
+                assert!(path.windows(2).all(|p| p[1] > p[0]));
+                assert_eq!(*path.last().unwrap(), 1.);
+            }
+        }
+    }
+}

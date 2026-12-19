@@ -1,0 +1,19 @@
+1797595290484 sample A 205
+1797595305266 input notes 0
+1797595305266 result 001
+1797595305274 input notes 205
+1797595305274 result 011
+1797595305380 input code 0
+1797595305380 result 011
+1797595305380 input code 11
+1797595305381 result 111
+1797595305718 result 111
+1797595305719 checked 1
+---
+COPY_START 1797595301657
+COPY first=Some(3609) complete=Some(3724) checked=Some(4062) stop=4533ms writes=2 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+FOLLOW proposed step=2
+FOLLOW verified step=3
+RECEIPT verified step=4

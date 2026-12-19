@@ -1,0 +1,5 @@
+1797546853689 grade 0/40 idle
+1797546855632 action pointerdown
+1797546855758 action pointerup
+1797546855758 action click
+1797546856020 grade 0/40 running

@@ -1,0 +1,27 @@
+1797579289805 ready 0 最近使用
+1797579290417 down 0 true 最近使用
+1797579290500 pick 0 true 最近使用
+1797579290774 ready 1 会议录音
+1797579291046 down 1 true 会议录音
+1797579291128 pick 1 true 会议录音
+1797579291225 ready 2 使用记录
+1797579291874 down 2 true 使用记录
+1797579292039 pick 2 true 使用记录
+1797579292132 ready 3 财务月报
+1797579292335 down 3 true 财务月报
+1797579292418 pick 3 true 财务月报
+1797579292683 ready 4 查看来源
+1797579292850 down 4 true 查看来源
+1797579293014 pick 4 true 查看来源
+1797579293299 complete 5
+---
+PATH_START 1797579290089 prompt=请依次点击「最近使用」、「会议录音」、「使用记录」、「财务月报」、「查看来源」。
+PATH resumed after two clicks
+PATH picks=5 display_ms=Some(3210) finish_ms=3214 ready_down_ms=[328, 272, 649, 203, 167] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=6 age_ms=0
+SEQUENCE dispatch=2 scene=1 age_ms=0
+SEQUENCE dispatch=3 scene=2 age_ms=1
+SEQUENCE dispatch=4 scene=8 age_ms=0
+SEQUENCE verified=5 ms=1490

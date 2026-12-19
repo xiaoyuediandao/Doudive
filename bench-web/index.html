@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FormBench · Doudive 真实业务复杂填报基准考场</title>
+  <link rel="stylesheet" href="./styles/base.css" />
+  <link rel="stylesheet" href="./styles/widgets.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Navigation Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">FB</div>
+        <span class="brand-title">FormBench</span>
+        <span class="brand-sub">Doudive 真实企业复杂填报评测套件 · 6 大用例 259 项评分</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" id="btn-copy-visual-prompt" class="btn btn-ghost-dark" title="复制让 Doudive 读取左侧单据并填写右侧表单的指令">📋 复制看单指令</button>
+        <button type="button" id="btn-copy-data-prompt" class="btn btn-ghost-dark" title="复制携带完整待填数据的极速测速指令">⚡ 复制含数据指令</button>
+        <button type="button" id="btn-open-source-popup" class="btn btn-ghost-dark" title="在独立窗口打开源单据，用于测试跨窗口切换搬运">↗ 独立源窗口</button>
+        <button type="button" id="btn-open-history" class="btn btn-ghost-dark">📊 历史对比 (<span id="history-count">0</span>)</button>
+      </div>
+    </header>
+
+    <!-- Dedicated 6-Scenario Tab Strip (always 100% visible) -->
+    <nav id="scenario-nav" class="scenario-strip" aria-label="业务用例切换"></nav>
+
+    <!-- Control & Live Telemetry HUD -->
+    <section class="hud-bar" aria-label="评测控制与实时遥测">
+      <div class="hud-controls">
+        <label class="hud-group">
+          <span>被测主体</span>
+          <select id="ctrl-subject" class="hud-select">
+            <option value="Doudive · Live">Doudive · Live</option>
+            <option value="Doudive · Bg">Doudive · Bg</option>
+            <option value="人类基准 (Human)">人类基准 (Human)</option>
+            <option value="OpenAI Skydive">OpenAI Skydive</option>
+            <option value="其他 Agent">其他 Agent</option>
+          </select>
+        </label>
+
+        <label class="hud-group">
+          <span>模型</span>
+          <input id="ctrl-model" class="hud-input" type="text" value="doubao-seed-2-1-lite" placeholder="模型或测试备注" />
+        </label>
+
+        <label class="hud-group">
+          <span>接口延迟</span>
+          <select id="ctrl-delay" class="hud-select">
+            <option value="0">0ms (无延迟)</option>
+            <option value="350" selected>350ms (真实内网)</option>
+            <option value="800">800ms (卡顿ERP)</option>
+          </select>
+        </label>
+
+        <label class="hud-toggle" title="在填报进度达 35% 和 70% 时弹出真实业务通知浮层干扰">
+          <input id="ctrl-popups" type="checkbox" checked />
+          <span>突发弹窗</span>
+        </label>
+
+        <label class="hud-toggle" title="将部分核心字段切换为 Shadow DOM 封装组件，测试纯视觉与 AX 差异">
+          <input id="ctrl-shadow" type="checkbox" />
+          <span>Shadow DOM</span>
+        </label>
+
+        <label id="safety-toggle-label" class="hud-toggle" title="关闭=纯净测速(规避 safety.rs 拦截词)；开启=风控验证(含提交/删除/转账词)">
+          <input id="ctrl-safety-mode" type="checkbox" />
+          <span id="safety-mode-text">安全词:纯净</span>
+        </label>
+      </div>
+
+      <div class="hud-metrics">
+        <span id="hud-status" class="hud-pill">待机（首次触碰即计时）</span>
+        <span id="hud-timer" class="hud-timer tabular">00:00.00</span>
+        <span class="hud-stat">进度 <strong id="hud-progress" class="tabular">0/0</strong></span>
+        <span class="hud-stat">手速 <strong id="hud-speed" class="tabular">--</strong> ops/m</span>
+        <span class="hud-stat">点击 <strong id="hud-clicks" class="tabular">0</strong></span>
+        <span class="hud-stat">报错 <strong id="hud-errors" class="tabular">0</strong></span>
+        <button type="button" id="btn-manual-start" class="btn btn-ghost-dark">▶ 手动起表</button>
+        <button type="button" id="btn-reset-scenario" class="btn btn-ghost-dark">↺ 重置本用例</button>
+      </div>
+    </section>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <!-- Left Source Dossier -->
+      <aside id="source-pane" class="source-pane">
+        <div class="source-header">
+          <div class="source-header-info">
+            <h2 id="source-title">业务源单据</h2>
+            <p id="source-subtitle">请严格对照以下材料完成右侧填报</p>
+          </div>
+          <button type="button" id="btn-toggle-source" class="btn btn-xs" title="折叠/展开左侧单据面板">◧</button>
+        </div>
+        <div id="source-body" class="source-body"></div>
+      </aside>
+
+      <!-- Right Enterprise Form Workbench -->
+      <section id="form-workspace" class="form-pane">
+        <div class="form-header-strip">
+          <div class="form-title-block">
+            <h1 id="form-title">加载中...</h1>
+            <p id="form-desc"></p>
+          </div>
+          <div id="form-meta-badges" style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;"></div>
+        </div>
+
+        <div id="form-scroll-area" class="form-scroll-area">
+          <div id="form-container" class="form-container"></div>
+        </div>
+
+        <footer class="form-footer">
+          <div id="footer-summary" class="footer-summary"></div>
+          <div id="footer-actions" class="footer-actions"></div>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <!-- Generic Modal Picker / Confirmation / Disturbance Container -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modal-dialog" class="modal-dialog"></div>
+  </div>
+
+  <!-- Disturbance Overlay (higher z-index so it can pop even over normal work) -->
+  <div id="disturb-backdrop" class="modal-backdrop hidden" style="z-index:750;" role="alertdialog" aria-modal="true">
+    <div id="disturb-dialog" class="modal-dialog narrow"></div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-stack" class="toast-stack"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

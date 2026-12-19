@@ -1,0 +1,114 @@
+[
+  {
+    "id": "old120-1-overlapbase",
+    "client": "Doudive",
+    "build": "c24f2a9353bef65309217ec80e9e321ea9ac9196ca321570f763874b090f7917",
+    "variant": "old",
+    "stage": "development"
+  },
+  {
+    "id": "old120-2-overlapbase",
+    "client": "Doudive",
+    "build": "c24f2a9353bef65309217ec80e9e321ea9ac9196ca321570f763874b090f7917",
+    "variant": "old",
+    "stage": "development"
+  },
+  {
+    "id": "old120-3-overlapbase",
+    "client": "Doudive",
+    "build": "c24f2a9353bef65309217ec80e9e321ea9ac9196ca321570f763874b090f7917",
+    "variant": "old",
+    "stage": "development"
+  },
+  {
+    "id": "stream122-1-overlap",
+    "client": "Doudive",
+    "build": "6bbc63d7bc87aa0fe16c9a0062cd7717f32b7f1faef250c1ef877fc797402ba8",
+    "variant": "local",
+    "stage": "development"
+  },
+  {
+    "id": "stream122-2-overlapbase",
+    "client": "Doudive",
+    "build": "6bbc63d7bc87aa0fe16c9a0062cd7717f32b7f1faef250c1ef877fc797402ba8",
+    "variant": "cached",
+    "stage": "development"
+  },
+  {
+    "id": "stream122-7-overlap",
+    "client": "Doudive",
+    "build": "6bbc63d7bc87aa0fe16c9a0062cd7717f32b7f1faef250c1ef877fc797402ba8",
+    "variant": "local",
+    "stage": "development"
+  },
+  {
+    "id": "stream122-8-overlap",
+    "client": "Doudive",
+    "build": "6bbc63d7bc87aa0fe16c9a0062cd7717f32b7f1faef250c1ef877fc797402ba8",
+    "variant": "local",
+    "stage": "development"
+  },
+  {
+    "id": "control122-1-overlap",
+    "client": "Doudive",
+    "build": "171d6c53aee219260565139ef7be1a8b20667f8dfd33f21e2a9b25a25384eef1",
+    "variant": "local",
+    "stage": "release"
+  },
+  {
+    "id": "control122-2-overlapbase",
+    "client": "Doudive",
+    "build": "171d6c53aee219260565139ef7be1a8b20667f8dfd33f21e2a9b25a25384eef1",
+    "variant": "cached",
+    "stage": "release"
+  },
+  {
+    "id": "control122-3-overlap",
+    "client": "Doudive",
+    "build": "171d6c53aee219260565139ef7be1a8b20667f8dfd33f21e2a9b25a25384eef1",
+    "variant": "local",
+    "stage": "release"
+  },
+  {
+    "id": "control122-8-overlap",
+    "client": "Doudive",
+    "build": "171d6c53aee219260565139ef7be1a8b20667f8dfd33f21e2a9b25a25384eef1",
+    "variant": "local",
+    "stage": "release"
+  },
+  {
+    "id": "control124-23-overlap",
+    "client": "Doudive",
+    "build": "58ebbb0f5953b48efa5cd75efe7c60c86dd9225679046ab1a3cb58fd1fd18c40",
+    "variant": "local",
+    "stage": "release"
+  },
+  {
+    "id": "control124-24-overlapbase",
+    "client": "Doudive",
+    "build": "58ebbb0f5953b48efa5cd75efe7c60c86dd9225679046ab1a3cb58fd1fd18c40",
+    "variant": "cached",
+    "stage": "release"
+  },
+  {
+    "id": "control124-26-overlap",
+    "client": "Doudive",
+    "build": "58ebbb0f5953b48efa5cd75efe7c60c86dd9225679046ab1a3cb58fd1fd18c40",
+    "variant": "local",
+    "stage": "release"
+  },
+  {
+    "id": "control125-8-overlap",
+    "client": "Doudive",
+    "build": "812f0b86ce727c998802ed7f1cda6770b5a109c1d4aada9dbf8e518b5c8545ce",
+    "variant": "local",
+    "stage": "release"
+  },
+  {
+    "id": "control125-9-overlapbase",
+    "client": "Doudive",
+    "build": "812f0b86ce727c998802ed7f1cda6770b5a109c1d4aada9dbf8e518b5c8545ce",
+    "variant": "cached",
+    "stage": "release"
+  }
+]

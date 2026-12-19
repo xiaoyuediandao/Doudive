@@ -1,0 +1,15 @@
+1797600261663 operation down
+1797600261663 down P-475-2C
+1797600261746 notes P-475-2C
+1797600262073 operation down
+1797600262163 preview P-475-2C P-475-2C VZ-ZA5HTD5X7UC0TL3RH
+---
+endpoint tail_ms=Some(457) queue_ms=0 fast=false open=false caption_chars=57
+FORECAST started
+CONTROL admitted at_us=1797600260108410
+FORECAST check goal=false grid=true age=741
+FORECAST discarded
+RANK resolved step=1
+CONTINUATION exact_fields=2 step=2
+RECEIPT verified step=4
+STREAM pcm=883 video=34 expired=0 queue_us=6091 gap_us=30952

@@ -1,0 +1,173 @@
+{
+  "source_draw": "237b5d841432ceca05d2c8e44dcb6a4206d1b58ac178ab568641c8887e9c4d5d",
+  "note": "第四轮旧题单独复测。只记录首次结果，不计入新题。",
+  "runs": [
+    {
+      "signed_executable": "3c644cbed59f1099f0e9fe7b187e3228a7fffa154cfe8510e4a68dc28b18c2d6",
+      "changes": "明确手势次数上限，动作送达确认及异步坐标回读",
+      "cases": {
+        "depot": {
+          "client": "d",
+          "submitted_utc": "2026-12-18T19:44:03.214+00:00",
+          "enter_window_ms": 256,
+          "first_ms": 2479,
+          "verified_ms": 2520,
+          "passed": true,
+          "score": 1,
+          "maximum": 1,
+          "errors": 0,
+          "events": [
+            [
+              2479,
+              "pointerdown",
+              "pick1"
+            ],
+            [
+              2519,
+              "click",
+              "pick1"
+            ],
+            [
+              2520,
+              "grade",
+              1,
+              1,
+              0
+            ]
+          ],
+          "interface": {
+            "last_busy_ms": 3903,
+            "first_idle_ms": 4290,
+            "samples": 13
+          }
+        },
+        "profile": {
+          "client": "d",
+          "submitted_utc": "2026-12-18T19:44:12.681+00:00",
+          "enter_window_ms": 231,
+          "first_ms": 1548,
+          "verified_ms": 4458,
+          "passed": true,
+          "score": 4,
+          "maximum": 4,
+          "errors": 0,
+          "events": [
+            [
+              1548,
+              "pointerdown",
+              "options"
+            ],
+            [
+              1590,
+              "click",
+              "options"
+            ],
+            [
+              1590,
+              "grade",
+              1,
+              4,
+              0
+            ],
+            [
+              2791,
+              "pointerdown",
+              "fmt"
+            ],
+            [
+              3242,
+              "input",
+              "fmt"
+            ],
+            [
+              3242,
+              "change",
+              "fmt"
+            ],
+            [
+              3242,
+              "grade",
+              2,
+              4,
+              0
+            ],
+            [
+              3418,
+              "keydown",
+              "scale"
+            ],
+            [
+              3419,
+              "input",
+              "scale"
+            ],
+            [
+              3419,
+              "grade",
+              3,
+              4,
+              0
+            ],
+            [
+              4422,
+              "change",
+              "scale"
+            ],
+            [
+              4457,
+              "click",
+              "check"
+            ],
+            [
+              4458,
+              "grade",
+              4,
+              4,
+              0
+            ]
+          ],
+          "interface": {
+            "last_busy_ms": 6471,
+            "first_idle_ms": 6862,
+            "samples": 20
+          }
+        },
+        "series": {
+          "client": "d",
+          "submitted_utc": "2026-12-18T19:43:54.141+00:00",
+          "enter_window_ms": 228,
+          "first_ms": 3658,
+          "verified_ms": null,
+          "passed": false,
+          "score": 0,
+          "maximum": 1,
+          "errors": 1,
+          "events": [
+            [
+              3658,
+              "pointerdown",
+              "graph3"
+            ],
+            [
+              3691,
+              "click",
+              "graph3"
+            ],
+            [
+              3692,
+              "grade",
+              0,
+              1,
+              1
+            ]
+          ],
+          "interface": {
+            "last_busy_ms": 3554,
+            "first_idle_ms": 3973,
+            "samples": 12
+          }
+        }
+      }
+    }
+  ]
+}

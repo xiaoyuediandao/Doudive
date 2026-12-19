@@ -1,0 +1,4 @@
+
+---
+COPY first=None complete=None checked=None stop=36292ms writes=0 error=None
+CHECK FAILED not an exact, preserved copy

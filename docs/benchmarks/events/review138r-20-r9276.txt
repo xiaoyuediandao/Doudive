@@ -1,0 +1,27 @@
+1797586988701 ready 0 草稿箱
+1797587000039 down 0 true 草稿箱
+1797587000206 pick 0 true 草稿箱
+1797587000294 ready 1 历史记录
+1797587000504 down 1 true 历史记录
+1797587000587 pick 1 true 历史记录
+1797587000728 ready 2 全部标签
+1797587000893 down 2 true 全部标签
+1797587000977 pick 2 true 全部标签
+1797587001179 ready 3 运营周报
+1797587001314 down 3 true 运营周报
+1797587001477 pick 3 true 运营周报
+1797587001561 ready 4 查看来源
+1797587001771 down 4 true 查看来源
+1797587001852 pick 4 true 查看来源
+1797587002096 complete 5
+---
+PATH_START 1797586999051 prompt=请先点击草稿箱，再点击历史记录，再点击全部标签，再点击运营周报，再点击查看来源。
+PATH picks=5 display_ms=Some(3045) finish_ms=3150 ready_down_ms=[988, 210, 165, 135, 210] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=2 age_ms=203
+SEQUENCE dispatch=1 scene=4 age_ms=0
+SEQUENCE dispatch=2 scene=9 age_ms=0
+SEQUENCE dispatch=3 scene=12 age_ms=0
+SEQUENCE dispatch=4 scene=13 age_ms=75
+SEQUENCE verified=5 ms=2224
+STREAM pcm=659 video=25 expired=0 queue_us=5193 gap_us=60510

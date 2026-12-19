@@ -1,0 +1,34 @@
+1797590628708 sample A 205
+1797590644925 input code 11
+1797590644925 result 101
+1797590645217 input notes 20
+1797590645217 result 101
+1797590645402 input notes 40
+1797590645403 result 101
+1797590645507 input notes 60
+1797590645507 result 101
+1797590645607 input notes 80
+1797590645607 result 101
+1797590645813 input notes 100
+1797590645813 result 101
+1797590645916 input notes 120
+1797590645916 result 101
+1797590646110 input notes 140
+1797590646110 result 101
+1797590646216 input notes 160
+1797590646216 result 101
+1797590646411 input notes 180
+1797590646412 result 101
+1797590646516 input notes 200
+1797590646516 result 101
+1797590646707 input notes 205
+1797590646708 result 111
+1797590649311 result 111
+1797590649311 checked 1
+---
+COPY first=Some(5034) complete=Some(6817) checked=Some(9420) stop=9812ms writes=11 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+RECOVERY compared left=46 right=43 match=true
+RECOVERY checked=true ms=993
+RECEIPT verified step=5

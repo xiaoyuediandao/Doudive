@@ -1,0 +1,16 @@
+1797601869110 operation down
+1797601869110 down X8522-G11
+1797601869199 notes X8522-G11
+1797601869506 operation down
+1797601869674 preview X8522-G11 X8522-G11 TG-67CKXSQ8OEBID
+---
+FORECAST started early=true
+endpoint tail_ms=Some(460) queue_ms=10 fast=false open=false caption_chars=53
+CONTROL admitted at_us=1797601868993839
+FORECAST check goal=true grid=true age=5106 early=true
+FORECAST received ms=877 empty=false parsed=true
+FORECAST adopted ms=5106 early=true
+RANK resolved step=1
+CONTINUATION exact_fields=2 step=2
+RECEIPT verified step=4
+STREAM pcm=812 video=31 expired=0 queue_us=5729 gap_us=29444

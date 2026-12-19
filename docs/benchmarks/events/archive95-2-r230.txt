@@ -1,0 +1,14 @@
+1797568885215 sample {"seed":230,"dynamic":true,"areas":["Maple","Dawn","Grove","Oak","Lark"],"types":["Newsreel","Feature","Interview"],"threshold":36,"rows":[{"id":1,"meta":{"Format":"Interview","Condition":"Intact","Runtime":"36 min"},"layout":["Format","Runtime","Condition"],"labels":["Lark","Oak","Grove","Dawn","Maple"]},{"id":2,"meta":{"Format":"Newsreel","Condition":"Intact","Runtime":"41 min"},"layout":["Condition","Format","Runtime"],"labels":["Maple","Grove","Oak","Dawn","Lark"]},{"id":3,"meta":{"Format":"Newsreel","Condition":"Torn","Runtime":"32 min"},"layout":["Format","Runtime","Condition"],"labels":["Oak","Maple","Grove","Dawn","Lark"]},{"id":4,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"35 min"},"layout":["Condition","Runtime","Format"],"labels":["Grove","Lark","Oak","Dawn","Maple"]},{"id":5,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"33 min"},"layout":["Condition","Format","Runtime"],"labels":["Maple","Dawn","Grove","Lark","Oak"]},{"id":6,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"36 min"},"layout":["Runtime","Format","Condition"],"labels":["Grove","Oak","Lark","Maple","Dawn"]},{"id":7,"meta":{"Format":"Interview","Condition":"Intact","Runtime":"39 min"},"layout":["Condition","Format","Runtime"],"labels":["Lark","Grove","Oak","Dawn","Maple"]},{"id":8,"meta":{"Format":"Interview","Condition":"Torn","Runtime":"45 min"},"layout":["Condition","Runtime","Format"],"labels":["Grove","Dawn","Oak","Lark","Maple"]}]}
+1797568887550 open 0
+1797568889239 back 0
+1797568895617 choice {"id":1,"label":"Oak"}
+1797568898133 choice {"id":2,"label":"Dawn"}
+1797568900474 open 2
+1797568902041 back 2
+1797568906192 choice {"id":3,"label":"Maple"}
+1797568908431 choice {"id":4,"label":"Grove"}
+1797568912364 choice {"id":5,"label":"Grove"}
+1797568913814 choice {"id":6,"label":"Lark"}
+1797568915351 choice {"id":7,"label":"Lark"}
+1797568916808 choice {"id":8,"label":"Maple"}
+1797568918292 preview ["Oak","Dawn","Maple","Grove","Grove","Lark","Lark","Maple"]

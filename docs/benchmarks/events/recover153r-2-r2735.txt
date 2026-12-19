@@ -1,0 +1,16 @@
+1797591242852 ready 0 草稿箱
+1797591254362 down 0 true 草稿箱
+1797591254452 pick 0 true 草稿箱
+1797591254687 ready 1 演示文稿
+1797591254944 down 1 true 演示文稿
+1797591255030 pick 1 true 演示文稿
+1797591255337 ready 2 收藏夹
+---
+PATH_START 1797591253278 prompt=请先点击草稿箱，再点击演示文稿，再点击收藏夹，再点击品牌宣传，再点击查看来源。
+PATH picks=2 display_ms=None finish_ms=3511 ready_down_ms=[1084, 257] err=Some("下一步控件名称与原声不一致，已保留当前进度")
+CHECK FAILED did not reach final page
+HOMOPHONE simulated
+SEQUENCE dispatch=0 scene=2 age_ms=226
+SEQUENCE dispatch=1 scene=5 age_ms=0
+STREAM pcm=683 video=26 expired=0 queue_us=5476 gap_us=30832
+CHECK FAILED no exact independent step review

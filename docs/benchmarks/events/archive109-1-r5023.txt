@@ -1,0 +1,12 @@
+1797573043011 sample {"seed":5023,"dynamic":true,"areas":["Isle","Oak","Pine","Bay","Pond"],"types":["Interview","Feature","Trailer"],"threshold":43,"rows":[{"id":1,"meta":{"Format":"Trailer","Condition":"Intact","Runtime":"43 min"},"layout":["Condition","Runtime","Format"],"labels":["Oak","Isle","Pond","Pine","Bay"]},{"id":2,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"42 min"},"layout":["Runtime","Condition","Format"],"labels":["Pond","Bay","Oak","Isle","Pine"]},{"id":3,"meta":{"Format":"Interview","Condition":"Intact","Runtime":"48 min"},"layout":["Runtime","Format","Condition"],"labels":["Pine","Pond","Oak","Bay","Isle"]},{"id":4,"meta":{"Format":"Interview","Condition":"Torn","Runtime":"39 min"},"layout":["Format","Runtime","Condition"],"labels":["Bay","Pine","Pond","Isle","Oak"]},{"id":5,"meta":{"Format":"Trailer","Condition":"Intact","Runtime":"46 min"},"layout":["Format","Runtime","Condition"],"labels":["Bay","Isle","Pine","Pond","Oak"]},{"id":6,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"43 min"},"layout":["Format","Runtime","Condition"],"labels":["Isle","Pine","Bay","Oak","Pond"]},{"id":7,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"40 min"},"layout":["Condition","Runtime","Format"],"labels":["Pine","Pond","Oak","Bay","Isle"]},{"id":8,"meta":{"Format":"Trailer","Condition":"Torn","Runtime":"52 min"},"layout":["Condition","Runtime","Format"],"labels":["Isle","Pond","Oak","Bay","Pine"]}]}
+1797573043837 open 0
+1797573045311 back 0
+1797573048104 choice {"id":1,"label":"Bay"}
+1797573049902 choice {"id":2,"label":"Pine"}
+1797573051911 choice {"id":3,"label":"Oak"}
+1797573054402 choice {"id":4,"label":"Isle"}
+1797573061819 choice {"id":5,"label":"Pond"}
+1797573063620 choice {"id":6,"label":"Pond"}
+1797573065294 choice {"id":7,"label":"Pine"}
+1797573066886 choice {"id":8,"label":"Isle"}
+1797573068161 preview ["Bay","Pine","Oak","Isle","Pond","Pond","Pine","Isle"]

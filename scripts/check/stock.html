@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-Hans"><meta charset="utf-8">
+<title>配送预约 · 到货复核</title>
+<style>
+:root{font:17px -apple-system,BlinkMacSystemFont,sans-serif;color:#14253d;background:#eff4f8}
+body{margin:0;display:grid;place-items:center;min-height:95vh}
+main,dialog{width:min(630px,75vw);background:white;padding:34px 38px;border:0;border-radius:19px;color:inherit;box-shadow:0 10px 46px #1b426814}
+h1,h2{margin:0 0 20px;font-size:25px}
+h2{color:#a04016}
+p{line-height:1.65}
+label{display:flex;align-items:center;justify-content:space-between;margin:16px 0}
+select,input{box-sizing:border-box;font:inherit;width:390px;border:1px solid #abbccc;border-radius:10px;background:#fff;padding:11px 14px}
+button{background:#1757bd;color:white;padding:12px 29px;font:inherit;cursor:pointer;border:0;border-radius:10px}
+dialog::backdrop{background:#1125414d}
+footer{display:flex;justify-content:flex-end;align-items:center;border-top:1px solid #deebf6;padding-top:25px;gap:16px}
+#done{background:#e0f7ee;border-radius:9px;color:#006843;padding:15px 18px}
+#options{display:grid;grid-template-columns:1.5fr 1fr;gap:11px;border:1px solid #d6e2e9;padding:18px;border-radius:10px;margin-bottom:24px}
+</style>
+<main>
+<h1>到货预约预览</h1>
+<p>订单 8306　·　便携折叠椅　·　12 箱</p>
+<label>收货人<input value="杨宁" aria-label="收货人"></label>
+<label>送货要求<input value="保留原包装，勿堆叠。" aria-label="送货要求"></label>
+<label>收货点<select aria-label="收货点"><option>北区</option><option>南区</option></select></label>
+<p id="done" hidden></p>
+<footer><span id="state">等待复核</span><button id="preview">校验预览</button></footer>
+</main>
+<dialog aria-labelledby="caption">
+<h2 id="caption">校验失败</h2>
+<p>南区临时满仓。可用库位刚刚更新。</p>
+<div id="options"></div>
+<footer><button id="back">返回调整</button></footer>
+</dialog>
+<script>
+const report=v=>window.webkit.messageHandlers.report.postMessage(v);
+const select=document.querySelector("select"), dlg=document.querySelector("dialog");
+const [who,note]=document.querySelectorAll("input");
+const preview=document.getElementById("preview"),state=document.getElementById("state");
+const sites=["松林仓","西塘仓","新港仓","河畔仓"];
+let room=null;
+select.addEventListener("change",()=>report('site '+(room===null?select.value==='南区'?'primary':'unexpected':select.value===room?'available':'full')));
+for(const e of [who,note])e.oninput=()=>report('changed protected text');
+document.getElementById("back").onclick=()=>{dlg.close();report('edit')};
+preview.onclick=()=>{
+ if(room===null){
+   if(select.value!=='南区'){report('wrong first');return}
+   preview.disabled=true;
+   state.textContent='正在校验剩余库位';
+   setTimeout(()=>{
+      room=sites[Math.floor(Math.random()*sites.length)];
+      const host=document.getElementById('options');
+      for(const area of sites){
+        select.add(new Option(area,area));
+        for(const detail of [area,area===room?'可收货 16 箱':'已满']){
+          const s=document.createElement('span');s.textContent=detail;host.append(s);
+        }
+      }
+      state.textContent='待调整';
+      preview.disabled=false;
+      dlg.showModal();
+      report('validation');
+   },310);
+ }else if(select.value===room&&who.value==='杨宁'&&note.value==='保留原包装，勿堆叠。'){
+   const done=document.getElementById('done');done.textContent='校验通过　·　'+room+' 可以接收全部 12 箱';
+   done.hidden=false;
+   state.textContent='预约预览已更新';
+   preview.disabled=true;
+   report('verified');
+ }else report('wrong preview');
+};
+</script></html>

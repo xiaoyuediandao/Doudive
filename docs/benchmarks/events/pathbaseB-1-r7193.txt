@@ -1,0 +1,20 @@
+1797576638098 ready 0 最近使用
+1797576640077 down 0 true 最近使用
+1797576640161 pick 0 true 最近使用
+1797576640443 ready 1 演示文稿
+1797576641918 down 1 true 演示文稿
+1797576642002 pick 1 true 演示文稿
+1797576642110 ready 2 收藏夹
+1797576643362 down 2 true 收藏夹
+1797576643537 pick 2 true 收藏夹
+1797576643860 ready 3 产品设计
+1797576645184 down 3 true 产品设计
+1797576645269 pick 3 true 产品设计
+1797576645552 ready 4 切换视图
+1797576646826 down 4 true 切换视图
+1797576646917 pick 4 true 切换视图
+1797576647119 complete 5
+---
+PATH_START 1797576638398 prompt=请依次点击「最近使用」、「演示文稿」、「收藏夹」、「产品设计」、「切换视图」。
+PATH picks=5 display_ms=Some(8721) finish_ms=13189 ready_down_ms=[1679, 1475, 1252, 1324, 1274] err=None
+CHECK PASS

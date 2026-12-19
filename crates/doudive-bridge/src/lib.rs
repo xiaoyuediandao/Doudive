@@ -1,0 +1,719 @@
+mod text;
+use doudive_vision::DisplayGeometry;
+use libc::c_char;
+use std::ffi::{CStr, CString};
+use std::sync::OnceLock;
+pub use text::{may_review_qualifier, menu_text, same_mandarin_reading, screen_text, ScreenLine};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawCallbacks {
+    on_frame_bgra: extern "C" fn(*const u8, u32, u32, u32, u32, f64, f64, f64, f64, f64),
+    on_audio_pcm: extern "C" fn(*const f32, u32),
+    on_clip_ready: extern "C" fn(*const u8, u32),
+    on_text_submit: extern "C" fn(*const c_char),
+    on_editor_focus: extern "C" fn(bool),
+    on_stop_clicked: extern "C" fn(),
+    on_toggle_voice: extern "C" fn(bool),
+    on_cycle_mode: extern "C" fn(),
+    on_clear_memory: extern "C" fn(),
+    on_clear_annotations: extern "C" fn(),
+    on_test_connection: extern "C" fn(),
+    on_confirm_decision: extern "C" fn(bool),
+    on_settings_json: extern "C" fn(*const c_char),
+    on_save_api_key: extern "C" fn(*const c_char),
+    on_save_realtime_key: extern "C" fn(*const c_char),
+    on_open_permission: extern "C" fn(i32),
+    on_refresh_permissions: extern "C" fn(),
+    on_capture_stopped: extern "C" fn(),
+}
+
+extern "C" {
+    fn doudive_bridge_init(callbacks: RawCallbacks);
+    fn doudive_app_run();
+    fn doudive_app_quit();
+    fn doudive_request_stop();
+    fn doudive_capture_start(display_id: u32) -> bool;
+    fn doudive_capture_stop();
+    fn doudive_capture_interaction(entering: bool);
+    fn doudive_clip_start() -> bool;
+    fn doudive_clip_stop();
+    fn doudive_other_mic_inputs(active: *mut u32, capacity: u32) -> i32;
+    fn doudive_audio_start() -> bool;
+    fn doudive_audio_stop();
+    fn doudive_encode_aac(samples: *const i16, count: u32, output: *mut u8, capacity: u32) -> u32;
+    fn doudive_mic_permission_status() -> i32;
+    fn doudive_mic_request_permission();
+    fn doudive_frontmost_bundle_id(buf: *mut c_char, buf_len: usize) -> bool;
+    fn doudive_frontmost_app_info(
+        out_pid: *mut i32,
+        name_buf: *mut c_char,
+        name_len: usize,
+    ) -> bool;
+
+    fn doudive_ui_toggle_pill();
+    fn doudive_pill_pass_through(enabled: bool);
+    fn doudive_ui_set_task_caption(caption: *const c_char);
+    fn doudive_ui_set_status(state_code: i32, status_text: *const c_char);
+    fn doudive_registered_shortcuts() -> u64;
+    fn doudive_ui_set_held(paused: bool);
+    fn doudive_ui_set_voice_mode(voice_mode: bool);
+    fn doudive_ui_set_mode_label(mode_short_label: *const c_char);
+    fn doudive_ui_set_model_label(model_id: *const c_char);
+    fn doudive_ui_set_waveform(bars16: *const f32);
+    fn doudive_ui_set_telemetry(telemetry_line: *const c_char);
+    fn doudive_ui_append_log(line: *const c_char);
+    fn doudive_ui_sync_settings_json(settings_json: *const c_char);
+    fn doudive_ui_set_permissions(screen_ok: bool, ax_ok: bool, mic_ok: bool);
+    fn doudive_ui_show_confirm(
+        title: *const c_char,
+        detail: *const c_char,
+        risk_pct: f64,
+        countdown_secs: i32,
+    );
+    fn doudive_ui_hide_confirm();
+
+    fn doudive_overlay_move_cursor(lx: f64, ly: f64, visible: bool);
+    fn doudive_overlay_click_ripple(lx: f64, ly: f64);
+    fn doudive_overlay_add_circle(lx: f64, ly: f64, radius: f64, label: *const c_char);
+    fn doudive_overlay_add_box(
+        lx1: f64,
+        ly1: f64,
+        lx2: f64,
+        ly2: f64,
+        label: *const c_char,
+        dashed_dry_run: bool,
+    );
+    fn doudive_overlay_add_arrow(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: *const c_char);
+    fn doudive_overlay_add_spotlight(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: *const c_char);
+    fn doudive_visible_marker() -> u64;
+    fn doudive_overlay_point(
+        epoch: u64,
+        l: f64,
+        t: f64,
+        r: f64,
+        b: f64,
+        style: i32,
+        text: *const c_char,
+        rects: *const f64,
+        count: i32,
+    );
+    fn doudive_overlay_tip(text: *const c_char);
+    fn doudive_overlay_add_note(lx: f64, ly: f64, text: *const c_char);
+    fn doudive_overlay_set_theme(
+        bg_hex: *const c_char,
+        text_hex: *const c_char,
+        accent_hex: *const c_char,
+    );
+    fn doudive_overlay_flash_border();
+    fn doudive_overlay_clear();
+}
+
+#[derive(Debug, Clone)]
+pub enum BridgeEvent {
+    FrameBgra {
+        bgra: Vec<u8>,
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+        geometry: DisplayGeometry,
+    },
+    AudioPcm(Vec<f32>),
+    ClipReady(Option<Vec<u8>>),
+    TextSubmit(String),
+    EditorFocus(bool),
+    StopClicked,
+    ToggleVoice(bool),
+    CycleMode,
+    ClearMemory,
+    ClearAnnotations,
+    TestConnection,
+    ConfirmDecision(bool),
+    SettingsPatchJson(String),
+    SaveApiKey(String),
+    SaveRealtimeKey(String),
+    OpenPermission(i32),
+    RefreshPermissions,
+    CaptureStopped,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PillStatusCode {
+    Idle = 0,
+    Listening = 1,
+    Thinking = 2,
+    Executing = 3,
+    Guiding = 4,
+    Confirming = 5,
+}
+
+type EventHandler = Box<dyn Fn(BridgeEvent) + Send + Sync>;
+
+static HANDLER: OnceLock<EventHandler> = OnceLock::new();
+
+fn emit(ev: BridgeEvent) {
+    // Audio, screen capture and AppKit may re-enter one another. Never hold a
+    // global callback lock while starting/stopping AVAudioEngine.
+    if let Some(cb) = HANDLER.get() {
+        cb(ev);
+    }
+}
+
+extern "C" fn cb_frame(
+    bgra: *const u8,
+    width: u32,
+    height: u32,
+    bpr: u32,
+    display_id: u32,
+    ox: f64,
+    oy: f64,
+    lw: f64,
+    lh: f64,
+    scale: f64,
+) {
+    if bgra.is_null() || width == 0 || height == 0 || bpr == 0 {
+        return;
+    }
+    let len = (bpr as usize).saturating_mul(height as usize);
+    let slice = unsafe { std::slice::from_raw_parts(bgra, len) };
+    emit(BridgeEvent::FrameBgra {
+        bgra: slice.to_vec(),
+        width,
+        height,
+        bytes_per_row: bpr,
+        geometry: DisplayGeometry {
+            display_id,
+            origin_x: ox,
+            origin_y: oy,
+            logical_width: lw,
+            logical_height: lh,
+            scale_factor: scale,
+        },
+    });
+}
+
+extern "C" fn cb_audio(samples: *const f32, count: u32) {
+    if samples.is_null() || count == 0 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(samples, count as usize) };
+    emit(BridgeEvent::AudioPcm(slice.to_vec()));
+}
+
+extern "C" fn cb_clip(mp4: *const u8, len: u32) {
+    if mp4.is_null() || len == 0 {
+        emit(BridgeEvent::ClipReady(None));
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(mp4, len as usize) };
+        emit(BridgeEvent::ClipReady(Some(slice.to_vec())));
+    }
+}
+
+fn cstr_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+}
+
+extern "C" fn cb_text(s: *const c_char) {
+    emit(BridgeEvent::TextSubmit(cstr_to_string(s)));
+}
+extern "C" fn cb_focus(editing: bool) {
+    emit(BridgeEvent::EditorFocus(editing));
+}
+extern "C" fn cb_stop() {
+    emit(BridgeEvent::StopClicked);
+}
+extern "C" fn cb_voice(active: bool) {
+    emit(BridgeEvent::ToggleVoice(active));
+}
+extern "C" fn cb_cycle_mode() {
+    emit(BridgeEvent::CycleMode);
+}
+extern "C" fn cb_clear_mem() {
+    emit(BridgeEvent::ClearMemory);
+}
+extern "C" fn cb_clear_ann() {
+    emit(BridgeEvent::ClearAnnotations);
+}
+extern "C" fn cb_test_conn() {
+    emit(BridgeEvent::TestConnection);
+}
+extern "C" fn cb_confirm(ok: bool) {
+    emit(BridgeEvent::ConfirmDecision(ok));
+}
+extern "C" fn cb_settings(s: *const c_char) {
+    emit(BridgeEvent::SettingsPatchJson(cstr_to_string(s)));
+}
+extern "C" fn cb_save_key(s: *const c_char) {
+    emit(BridgeEvent::SaveApiKey(cstr_to_string(s)));
+}
+extern "C" fn cb_realtime_key(s: *const c_char) {
+    emit(BridgeEvent::SaveRealtimeKey(cstr_to_string(s)));
+}
+extern "C" fn cb_open_perm(kind: i32) {
+    emit(BridgeEvent::OpenPermission(kind));
+}
+extern "C" fn cb_capture_stopped() {
+    emit(BridgeEvent::CaptureStopped);
+}
+extern "C" fn cb_refresh_perm() {
+    emit(BridgeEvent::RefreshPermissions);
+}
+
+pub fn init_bridge<F>(handler: F)
+where
+    F: Fn(BridgeEvent) + Send + Sync + 'static,
+{
+    assert!(
+        HANDLER.set(Box::new(handler)).is_ok(),
+        "duplicate bridge registration"
+    );
+
+    let raw = RawCallbacks {
+        on_frame_bgra: cb_frame,
+        on_audio_pcm: cb_audio,
+        on_clip_ready: cb_clip,
+        on_text_submit: cb_text,
+        on_editor_focus: cb_focus,
+        on_stop_clicked: cb_stop,
+        on_toggle_voice: cb_voice,
+        on_cycle_mode: cb_cycle_mode,
+        on_clear_memory: cb_clear_mem,
+        on_clear_annotations: cb_clear_ann,
+        on_test_connection: cb_test_conn,
+        on_confirm_decision: cb_confirm,
+        on_settings_json: cb_settings,
+        on_save_api_key: cb_save_key,
+        on_save_realtime_key: cb_realtime_key,
+        on_open_permission: cb_open_perm,
+        on_refresh_permissions: cb_refresh_perm,
+        on_capture_stopped: cb_capture_stopped,
+    };
+    unsafe { doudive_bridge_init(raw) };
+}
+
+pub fn run_cocoa_app() {
+    unsafe { doudive_app_run() };
+}
+
+pub fn request_stop() {
+    unsafe { doudive_request_stop() }
+}
+
+pub fn quit_app() {
+    unsafe { doudive_app_quit() };
+}
+
+/// Raise the existing stream's local update ceiling while speaking or
+/// controlling the desktop. Cancellation and task replacement release
+/// independent leases. A lease by itself never starts screen capture.
+#[must_use]
+pub struct InteractionRate(());
+impl InteractionRate {
+    pub fn request() -> Self {
+        unsafe { doudive_capture_interaction(true) };
+        Self(())
+    }
+}
+impl Drop for InteractionRate {
+    fn drop(&mut self) {
+        unsafe { doudive_capture_interaction(false) }
+    }
+}
+
+pub fn start_screen_capture(display_id: u32) -> bool {
+    unsafe { doudive_capture_start(display_id) }
+}
+
+pub fn stop_screen_capture() {
+    unsafe { doudive_capture_stop() };
+}
+
+/// Encode one finished, bounded voice clip. Never used on the streaming path.
+/// Fail closed on unsupported codecs, incomplete PCM, or a larger payload.
+pub fn encode_aac_16k_mono(samples: &[i16]) -> Option<Vec<u8>> {
+    if !(16_000..=21 * 16_000).contains(&samples.len()) {
+        return None;
+    }
+    let mut out = vec![0; std::mem::size_of_val(samples)];
+    // SAFETY: exclusive writable output and immutable PCM remain live until
+    // the synchronous converter returns. Neither allocation escapes.
+    let n = unsafe {
+        doudive_encode_aac(
+            samples.as_ptr(),
+            samples.len() as u32,
+            out.as_mut_ptr(),
+            out.len() as u32,
+        )
+    } as usize;
+    if n == 0 || n >= out.len() {
+        return None;
+    }
+    out.truncate(n);
+    Some(out)
+}
+
+pub fn start_video_audio_clip() -> bool {
+    unsafe { doudive_clip_start() }
+}
+
+pub fn stop_video_audio_clip() {
+    unsafe { doudive_clip_stop() };
+}
+
+/// Ephemeral identifiers only. Never log these or provide them to a model.
+pub fn other_mic_inputs() -> Option<Vec<u32>> {
+    let mut ids = [0u32; 32];
+    let count = unsafe { doudive_other_mic_inputs(ids.as_mut_ptr(), ids.len() as u32) };
+    ids.get(..usize::try_from(count).ok()?).map(<[u32]>::to_vec)
+}
+
+pub fn start_mic_capture() -> bool {
+    unsafe { doudive_audio_start() }
+}
+
+pub fn stop_mic_capture() {
+    unsafe { doudive_audio_stop() };
+}
+
+pub fn request_mic_permission() {
+    unsafe {
+        if doudive_mic_permission_status() == 0 {
+            doudive_mic_request_permission();
+        }
+    }
+}
+
+pub fn mic_permission_granted() -> bool {
+    unsafe { doudive_mic_permission_status() == 2 }
+}
+
+pub fn frontmost_bundle_id() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let ok = unsafe { doudive_frontmost_bundle_id(buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if ok {
+        let s = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+pub fn frontmost_app_info() -> Option<(i32, String)> {
+    let mut pid: i32 = 0;
+    let mut buf = [0u8; 256];
+    let ok =
+        unsafe { doudive_frontmost_app_info(&mut pid, buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if ok && pid > 0 {
+        let s = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned();
+        Some((pid, s))
+    } else {
+        None
+    }
+}
+
+/// Created only on the input worker. Even a cancelled operation must restore
+/// hit testing for the stop button.
+pub struct PillPassThrough;
+impl PillPassThrough {
+    pub fn acquire() -> Self {
+        unsafe { doudive_pill_pass_through(true) };
+        Self
+    }
+}
+impl Drop for PillPassThrough {
+    fn drop(&mut self) {
+        unsafe { doudive_pill_pass_through(false) };
+    }
+}
+
+pub fn toggle_pill() {
+    unsafe { doudive_ui_toggle_pill() };
+}
+
+/// Only the app's fixed display phrases may go to the desktop badge.
+pub fn set_task_caption(text: Option<&'static str>) {
+    if let Ok(s) = CString::new(text.unwrap_or("")) {
+        unsafe { doudive_ui_set_task_caption(s.as_ptr()) }
+    }
+}
+
+pub fn set_status(code: PillStatusCode, text: &str) {
+    if let Ok(c) = CString::new(text) {
+        unsafe { doudive_ui_set_status(code as i32, c.as_ptr()) };
+    }
+}
+
+/// Atomic AppKit modifier flags for the currently registered D and
+/// space keys. Safe to sample on an input event tap, no main-thread wait.
+pub fn registered_shortcuts() -> u64 {
+    unsafe { doudive_registered_shortcuts() }
+}
+
+pub fn set_held(paused: bool) {
+    unsafe { doudive_ui_set_held(paused) }
+}
+
+pub fn set_voice_mode(voice: bool) {
+    unsafe { doudive_ui_set_voice_mode(voice) };
+}
+
+pub fn set_mode_label(label: &str) {
+    if let Ok(c) = CString::new(label) {
+        unsafe { doudive_ui_set_mode_label(c.as_ptr()) };
+    }
+}
+
+pub fn set_model_label(model_id: &str) {
+    if let Ok(c) = CString::new(model_id) {
+        unsafe { doudive_ui_set_model_label(c.as_ptr()) };
+    }
+}
+
+pub fn set_waveform(bars: &[f32; 16]) {
+    unsafe { doudive_ui_set_waveform(bars.as_ptr()) };
+}
+
+static MIRROR_LOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_mirror_logs_to_stdout(enabled: bool) {
+    MIRROR_LOGS.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+pub fn set_telemetry(line: &str) {
+    if MIRROR_LOGS.load(std::sync::atomic::Ordering::Acquire) {
+        println!("[TELEMETRY] {line}");
+    }
+    if let Ok(c) = CString::new(line) {
+        unsafe { doudive_ui_set_telemetry(c.as_ptr()) };
+    }
+}
+
+pub fn append_log(line: &str) {
+    // The HUD can contain dictated text. Never persist it to a shared /tmp log.
+    if MIRROR_LOGS.load(std::sync::atomic::Ordering::Acquire) {
+        println!("[LOG] {line}");
+    }
+    if let Ok(c) = CString::new(line) {
+        unsafe { doudive_ui_append_log(c.as_ptr()) };
+    }
+}
+
+pub fn sync_settings_json(json: &str) {
+    if let Ok(c) = CString::new(json) {
+        unsafe { doudive_ui_sync_settings_json(c.as_ptr()) };
+    }
+}
+
+pub fn set_permissions_ui(screen_ok: bool, ax_ok: bool, mic_ok: bool) {
+    unsafe { doudive_ui_set_permissions(screen_ok, ax_ok, mic_ok) };
+}
+
+pub fn show_confirm_banner(title: &str, detail: &str, risk_pct: f64, countdown_secs: i32) {
+    if let (Ok(t), Ok(d)) = (CString::new(title), CString::new(detail)) {
+        unsafe { doudive_ui_show_confirm(t.as_ptr(), d.as_ptr(), risk_pct, countdown_secs) };
+    }
+}
+
+pub fn hide_confirm_banner() {
+    unsafe { doudive_ui_hide_confirm() };
+}
+
+pub fn overlay_move_cursor(lx: f64, ly: f64, visible: bool) {
+    unsafe { doudive_overlay_move_cursor(lx, ly, visible) };
+}
+
+pub fn overlay_click_ripple(lx: f64, ly: f64) {
+    unsafe { doudive_overlay_click_ripple(lx, ly) };
+}
+
+pub fn overlay_add_circle(lx: f64, ly: f64, radius: f64, label: &str) {
+    if let Ok(c) = CString::new(label) {
+        unsafe { doudive_overlay_add_circle(lx, ly, radius, c.as_ptr()) };
+    }
+}
+
+pub fn overlay_add_box(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str, dashed_dry_run: bool) {
+    if let Ok(c) = CString::new(label) {
+        unsafe { doudive_overlay_add_box(lx1, ly1, lx2, ly2, c.as_ptr(), dashed_dry_run) };
+    }
+}
+
+pub fn overlay_add_arrow(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str) {
+    if let Ok(c) = CString::new(label) {
+        unsafe { doudive_overlay_add_arrow(lx1, ly1, lx2, ly2, c.as_ptr()) };
+    }
+}
+
+pub fn overlay_add_spotlight(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str) {
+    if let Ok(c) = CString::new(label) {
+        unsafe { doudive_overlay_add_spotlight(lx1, ly1, lx2, ly2, c.as_ptr()) };
+    }
+}
+
+pub fn visible_marker() -> u64 {
+    unsafe { doudive_visible_marker() }
+}
+pub fn overlay_point(epoch: u64, rect: [f64; 4], style: i32, text: &str, obstacles: &[[f64; 4]]) {
+    if let Ok(c) = CString::new(text) {
+        let [l, t, r, b] = rect;
+        unsafe {
+            doudive_overlay_point(
+                epoch,
+                l,
+                t,
+                r,
+                b,
+                style,
+                c.as_ptr(),
+                obstacles.as_ptr().cast(),
+                obstacles.len().min(192) as i32,
+            )
+        };
+    }
+}
+#[cfg(feature = "desktop-check")]
+pub fn guide_fixture(preview: Option<(&std::path::Path, &std::path::Path)>) -> Option<[f64; 13]> {
+    extern "C" {
+        fn doudive_guide_test(out: *mut f64, image: *const c_char, path: *const c_char) -> bool;
+    }
+    let (image, path) = if let Some((a, b)) = preview {
+        (
+            Some(CString::new(a.as_os_str().as_encoded_bytes()).ok()?),
+            Some(CString::new(b.as_os_str().as_encoded_bytes()).ok()?),
+        )
+    } else {
+        (None, None)
+    };
+    let mut state = [0.; 13];
+    unsafe {
+        doudive_guide_test(
+            state.as_mut_ptr(),
+            image.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        )
+    }
+    .then_some(state)
+}
+
+pub fn overlay_tip(text: &str) {
+    if let Ok(c) = CString::new(text) {
+        unsafe { doudive_overlay_tip(c.as_ptr()) };
+    }
+}
+
+pub fn overlay_add_note(lx: f64, ly: f64, text: &str) {
+    if let Ok(c) = CString::new(text) {
+        unsafe { doudive_overlay_add_note(lx, ly, c.as_ptr()) };
+    }
+}
+
+pub fn overlay_set_theme(bg_hex: &str, text_hex: &str, accent_hex: &str) {
+    if let (Ok(bg), Ok(tx), Ok(ac)) = (
+        CString::new(bg_hex),
+        CString::new(text_hex),
+        CString::new(accent_hex),
+    ) {
+        unsafe { doudive_overlay_set_theme(bg.as_ptr(), tx.as_ptr(), ac.as_ptr()) };
+    }
+}
+
+pub fn overlay_flash_border() {
+    unsafe { doudive_overlay_flash_border() };
+}
+
+pub fn overlay_clear() {
+    unsafe { doudive_overlay_clear() };
+}
+
+#[cfg(feature = "desktop-check")]
+pub fn fixture_confirmation_visible() -> bool {
+    extern "C" {
+        fn doudive_fixture_confirmation_visible() -> bool;
+    }
+    unsafe { doudive_fixture_confirmation_visible() }
+}
+#[cfg(feature = "desktop-check")]
+pub fn fixture_command(command: Option<&str>) {
+    extern "C" {
+        fn doudive_fixture_command(text: *const c_char);
+    }
+    let text = command.map(|value| CString::new(value).unwrap());
+    unsafe { doudive_fixture_command(text.as_ref().map_or(std::ptr::null(), |s| s.as_ptr())) }
+}
+
+#[cfg(feature = "desktop-check")]
+pub fn fixture_edit(phase: i32) -> bool {
+    extern "C" {
+        fn doudive_fixture_edit(phase: i32) -> bool;
+    }
+    unsafe { doudive_fixture_edit(phase) }
+}
+
+#[cfg(feature = "desktop-check")]
+pub fn fixture_preview(dir: &std::path::Path, page: i32, dark: bool) -> bool {
+    extern "C" {
+        fn doudive_fixture_preview(dir: *const c_char, page: i32, dark: bool) -> bool;
+    }
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    unsafe { doudive_fixture_preview(path.as_ptr(), page, dark) }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unbounded_audio_and_partial_encodings() {
+        for len in [0, 15999, 21 * 16_000 + 1] {
+            assert!(encode_aac_16k_mono(&vec![7; len]).is_none());
+        }
+        let samples = vec![1i16; 16001];
+        let mut out = [0xa5; 9];
+        // SAFETY: both buffers are live for the call and the output cap is
+        // deliberately smaller than the actual allocation.
+        let n = unsafe {
+            doudive_encode_aac(samples.as_ptr(), samples.len() as u32, out.as_mut_ptr(), 6)
+        };
+        assert_eq!(n, 0);
+        assert_eq!(out, [0xa5; 9]);
+    }
+
+    #[test]
+    fn validates_adts_framing_and_drains_partial_tail() {
+        // Prime and flush must work across a non-aligned last packet.
+        let pcm = (0..41_987)
+            .map(|i| (10_000. * (0.1 * i as f32).sin()) as i16)
+            .collect::<Vec<_>>();
+        let Some(bytes) = encode_aac_16k_mono(&pcm) else {
+            // The optional codec can be unavailable under the build sandbox.
+            // hearing_edges --codec requires the encoder and fails in that case.
+            return;
+        };
+        let mut tail = bytes.as_slice();
+        let mut frames = 0;
+        while !tail.is_empty() {
+            assert!(tail.len() >= 7);
+            assert_eq!(&tail[..3], &[0xff, 0xf1, 0x60]);
+            assert_eq!(tail[3] & 0xfc, 0x40);
+            assert_eq!(tail[6], 0xfc);
+            let len = ((tail[3] as usize & 3) << 11)
+                | ((tail[4] as usize) << 3)
+                | (tail[5] >> 5) as usize;
+            assert!((8..=tail.len()).contains(&len));
+            tail = &tail[len..];
+            frames += 1;
+        }
+        assert!((pcm.len().div_ceil(1024)..=pcm.len() / 1024 + 7).contains(&frames));
+        assert!(bytes.len() < pcm.len());
+    }
+}

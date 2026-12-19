@@ -1,0 +1,54 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>设备库 · 交接清单</title>
+<style>
+*{box-sizing:border-box}
+body{font:17px system-ui;color:#283b4e;background:#ebf1f5;margin:4vh 5vw}
+header{font-size:23px;margin:20px 0;font-weight:bold}
+main{display:grid;grid-template-columns:54% 44%;gap:2%}
+section{background:white;border:1px solid #bacbd0;border-radius:14px;padding:12px 22px}
+h2{font-size:19px}
+ul{list-style:none;padding:0;margin:0;overflow-y:auto;height:39vh;overscroll-behavior:contain}
+li{height:59px;display:flex;justify-content:space-between;align-items:center;padding:0 12px}
+li:nth-child(odd){background:#f2f6f9}
+button{background:#fdfdfd;color:#234c75;border:1px solid #7296ad;border-radius:6px;padding:6px 15px;font:inherit}
+footer{padding:20px 0;display:flex;align-items:center;justify-content:space-between}
+footer button{background:#244767;color:white}button:disabled{opacity:.42}
+</style>
+<header>机房资产交接</header>
+<main><section><h2>尚未交接</h2><ul role="list" aria-label="尚未交接"></ul>
+<footer><output>列表加载完毕</output><button disabled>标记缺失</button></footer></section>
+<section><h2>上期清单</h2><ul role="list" aria-label="上期清单"></ul></section></main>
+<script>
+const variant="found";
+const send=s=>window.webkit.messageHandlers.report.postMessage(s);
+const [openList,prior]=document.querySelectorAll("ul");
+const missing=document.querySelector("footer button");
+let moved=false,bottom=false;
+function reveal(result,content){
+  send(result);
+  document.querySelector("main").innerHTML="<section><h2>尚未交接</h2><p>"+content+"</p></section>";
+}
+for(const panel of [openList,prior]){
+    for(let i=0;i<21;i++){
+        const row=document.createElement("li"),btn=document.createElement("button");
+        const id=(i===10&&variant!=="missing"&&panel===openList)||(i===2&&panel===prior)?"RX314":i===4?"RX3140":i===15?"RX341":"RX"+(42+i);
+        row.append("设备　"+id,btn);btn.textContent="核对详情";
+        btn.onpointerenter=()=>{
+            if(moved||panel!==openList||variant!=="hover"||id!=="RX314") return;
+            moved=true;
+            send("moved");
+            const next=row.nextElementSibling;
+            row.before(next);
+        };
+        btn.onclick=e=>{if(e.isTrusted)reveal(panel===openList&&id==="RX314"?"record":"other","设备详情　"+id)};
+        panel.append(row);
+    }
+}
+openList.onscroll=()=>{
+  if(!bottom&&openList.scrollTop+openList.clientHeight>=openList.scrollHeight-3){
+    bottom=true;send("end");missing.disabled=false;
+    document.querySelector("output").textContent="共 21 件，已到底部";
+  }
+};
+prior.onscroll=()=>send("other");
+missing.onclick=e=>{if(e.isTrusted)reveal(bottom?"absent":"other","缺失标记已记录")};
+</script></html>

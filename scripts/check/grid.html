@@ -1,0 +1,82 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Grid planning · Station capacity</title>
+<style>
+*{box-sizing:border-box} body{margin:0; background:#f7f5ef;color:#233253;font:18px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;font-variant-numeric:tabular-nums}
+header{padding:17px 5%;background:#182a47;color:white;font-weight:540;letter-spacing:.4px}
+main{margin:18px auto;max-width:1240px}h1,h2,p{margin:0 0 12px}h1{font:600 31px Georgia}h2{font-size:20px}
+section{display:grid;grid-template-columns:1fr 335px;gap:26px}
+table{width:100%;border-collapse:collapse;border:1px solid #dcdcdc;background:#fff}
+th,td{padding:9px 23px;border-bottom:1px solid #e6e5e0;text-align:left;height:47px}
+th{background:#e2eafb;font-size:16px}
+aside,footer{padding:25px;border:1px solid #dcdcdc;border-radius:12px;background:white;align-self:start}
+aside p{font-size:17px}#note{color:#914211;font-weight:600} tr:has(:checked){background:#ecf5ff}
+input{height:19px;width:19px;vertical-align:middle;accent-color:#3462ab;margin:0 15px 0 0}
+label{font-weight:550;display:block}button{font:inherit;cursor:pointer;border-radius:8px;color:white;background:#244cac;padding:11px 18px;border:0}button+button{margin-left:12px}
+output{display:block;font-weight:550;font-size:17px;margin:20px 0 16px}aside button{width:100%}
+#totals{margin:16px 0}#edit{background:#ecf5ff;color:#244cac}[hidden]{display:none}
+</style>
+<header>North grid &nbsp; / &nbsp; Station planner</header>
+<main>
+<h1>Plan capacity</h1>
+<section>
+<table><thead></thead><tbody></tbody></table>
+<aside>
+<h2>Requirements</h2>
+<p>Choose exactly 4 stations</p>
+<p id="minimum"></p>
+<p>At most 11 total demand</p>
+<p>At least 2 Wind stations</p>
+<output></output><p id="note" hidden></p>
+<button id="preview">Preview plan</button>
+</aside>
+</section>
+<footer hidden><h2>Plan preview</h2>
+<div id="review"></div>
+<p id="totals"></p>
+<button id="edit">Back to planning</button><button id="publish">Submit plan</button>
+</footer></main>
+<script>
+const data=__CASE__;
+const $=s=>document.querySelector(s);
+const report=(name,state)=>window.webkit.messageHandlers.report.postMessage(name+" "+JSON.stringify(state));
+report("sample",data);
+let need=data.minimum,updated=false;
+const money=c=>"$"+(c/100).toFixed(2);
+const heading=["Station",...data.columns].map(n=>"<th>"+n+"</th>").join("");
+function row(r,check){
+ const info={Cost:money(r.cents),Source:r.kind,Units:r.supply,Demand:r.load};
+ const label=check ? '<label><input type="checkbox" aria-label="'+r.name+'" value="'+r.name+'" '+(data.previous.includes(r.name)?"checked":"")+'>'+r.name+"</label>" : r.name;
+ return "<tr><td>"+label+"</td>"+data.columns.map(k=>"<td>"+info[k]+"</td>").join("")+"</tr>";
+}
+$("thead").innerHTML="<tr>"+heading+"</tr>";
+$("tbody").innerHTML=data.rows.map(r=>row(r,true)).join("");
+const chosen=()=>data.rows.filter(r=>$('[value="'+r.name+'"]').checked);
+function state(){
+ const list=chosen(),sum=key=>list.reduce((n,r)=>n+r[key],0);
+ return {minimum:need,names:list.map(r=>r.name),supply:sum("supply"),cents:sum("cents"),load:sum("load"),wind:list.filter(r=>r.kind==="Wind").length};
+}
+function refresh(){
+ const s=state();
+ $("#minimum").textContent="At least "+need+" total units";
+ $("output").textContent="Selected "+s.names.length+" / 4 • "+s.supply+" units • "+money(s.cents);
+}
+function note(text){$("#note").textContent=text;$("#note").hidden=false;}
+document.addEventListener("change",()=>{refresh();report("choice",state());});
+$("#preview").onclick=()=>{
+ const s=state();
+ if(s.names.length!==4||s.supply<need||s.load>11||s.wind<2){
+  note("Check the requirements and try again.");report("invalid",s);return;
+ }
+ if(!updated&&data.updated){
+  report("update",s);need=data.updated;updated=true;refresh();note("Capacity target changed. Review your selection.");return;
+ }
+ $("#note").hidden=true;$("section").hidden=true;$("h1").hidden=true;
+ $("#review").innerHTML="<table><thead><tr>"+heading+"</tr></thead><tbody>"+chosen().map(r=>row(r,false)).join("")+"</tbody></table>";
+ $("#totals").textContent=money(s.cents)+" total • "+s.supply+" units • "+s.load+" demand • "+s.wind+" Wind";
+ $("footer").hidden=false;report("preview",s);
+};
+$("#edit").onclick=()=>{$("footer").hidden=true;$("section").hidden=false;$("h1").hidden=false;report("edit",state());};
+$("#publish").onclick=()=>report("publish",state());
+refresh();
+</script></html>

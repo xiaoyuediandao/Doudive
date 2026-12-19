@@ -1,0 +1,4 @@
+---
+CHECK FAILED marker remained visible
+focus occupied=false route=locate
+focus occupied=false route=marked control

@@ -1,0 +1,29 @@
+1797587493874 ready 0 最近使用
+1797587507115 down 0 true 最近使用
+1797587507286 pick 0 true 最近使用
+1797587507598 ready 1 演示文稿
+1797587507751 down 1 true 演示文稿
+1797587507915 pick 1 true 演示文稿
+1797587508250 ready 2 全部标签
+1797587508417 down 2 true 全部标签
+1797587508583 pick 2 true 全部标签
+1797587508784 ready 3 品牌宣传
+1797587508942 down 3 true 品牌宣传
+1797587509027 pick 3 true 品牌宣传
+1797587509200 ready 4 查看来源
+1797587509351 down 4 true 查看来源
+1797587509518 pick 4 true 查看来源
+1797587509838 complete 5
+---
+PATH_START 1797587504772 prompt=请先点击最近使用，再点击演示文稿，再点击全部标签，再点击品牌宣传，再点击查看来源。
+PATH picks=5 display_ms=Some(5066) finish_ms=5190 ready_down_ms=[2343, 153, 167, 158, 151] err=None
+CHECK PASS
+SPLIT simulated prefix=true
+SPLIT verified=true
+SEQUENCE dispatch=0 scene=1 age_ms=0
+SEQUENCE dispatch=1 scene=5 age_ms=0
+SEQUENCE dispatch=2 scene=10 age_ms=0
+SEQUENCE dispatch=3 scene=14 age_ms=0
+SEQUENCE dispatch=4 scene=17 age_ms=0
+SEQUENCE verified=5 ms=2866
+STREAM pcm=791 video=30 expired=0 queue_us=6300 gap_us=28006

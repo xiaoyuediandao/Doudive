@@ -1,0 +1,17 @@
+1797568452794 sample {"seed":553,"dynamic":true,"areas":["Isle","Grove","Pond","Kite","Lark"],"types":["Newsreel","Feature","Interview"],"threshold":59,"rows":[{"id":1,"meta":{"Format":"Newsreel","Condition":"Intact","Runtime":"64 min"},"layout":["Format","Condition","Runtime"],"labels":["Pond","Kite","Lark","Isle","Grove"]},{"id":2,"meta":{"Format":"Newsreel","Condition":"Torn","Runtime":"55 min"},"layout":["Format","Runtime","Condition"],"labels":["Grove","Kite","Pond","Isle","Lark"]},{"id":3,"meta":{"Format":"Interview","Condition":"Intact","Runtime":"59 min"},"layout":["Condition","Format","Runtime"],"labels":["Lark","Kite","Grove","Pond","Isle"]},{"id":4,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"58 min"},"layout":["Runtime","Condition","Format"],"labels":["Isle","Lark","Grove","Pond","Kite"]},{"id":5,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"59 min"},"layout":["Condition","Runtime","Format"],"labels":["Isle","Lark","Kite","Grove","Pond"]},{"id":6,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"56 min"},"layout":["Format","Condition","Runtime"],"labels":["Lark","Kite","Grove","Pond","Isle"]},{"id":7,"meta":{"Format":"Interview","Condition":"Intact","Runtime":"62 min"},"layout":["Runtime","Format","Condition"],"labels":["Isle","Lark","Kite","Pond","Grove"]},{"id":8,"meta":{"Format":"Interview","Condition":"Torn","Runtime":"68 min"},"layout":["Format","Runtime","Condition"],"labels":["Lark","Kite","Grove","Pond","Isle"]}]}
+1797568455240 open 0
+1797568456706 back 0
+1797568458199 choice {"id":1,"label":"Grove"}
+1797568459714 choice {"id":2,"label":"Isle"}
+1797568461299 choice {"id":3,"label":"Kite"}
+1797568463165 open 3
+1797568464848 back 3
+1797568466489 choice {"id":4,"label":"Pond"}
+1797568468016 choice {"id":5,"label":"Lark"}
+1797568469508 choice {"id":6,"label":"Pond"}
+1797568471240 open 6
+1797568472749 back 6
+1797568474141 choice {"id":7,"label":"Lark"}
+1797568475698 choice {"id":8,"label":"Isle"}
+1797568477307 preview ["Grove","Isle","Kite","Pond","Lark","Pond","Lark","Isle"]
+1797568478949 outside 8

@@ -1,0 +1,14 @@
+1797597609462 operation down
+1797597609463 down Q-149-R1
+1797597609548 notes Q-149-R1
+1797597610851 operation key
+1797597611132 operation key
+1797597612348 operation down
+1797597612433 preview Q-149-R1 Q-149-R1 VZ-LUUXLEPJLSVTSUEWV
+---
+PREFETCH head_start_ms=360
+FORECAST started
+TAIL simulated
+TAIL checked=true old=58 review=61 prefix=adjunct
+FORECAST check goal=false grid=true age=1393
+FORECAST discarded

@@ -1,0 +1,11 @@
+1797565654749 sample {"rows":[{"name":"Elm","cents":859,"supply":29,"kind":"Hydro","load":3},{"name":"Lime","cents":710,"supply":12,"kind":"Hydro","load":1},{"name":"Oak","cents":448,"supply":23,"kind":"Hydro","load":2},{"name":"Forge","cents":157,"supply":35,"kind":"Wind","load":4},{"name":"Isle","cents":647,"supply":16,"kind":"Wind","load":1},{"name":"Nova","cents":643,"supply":34,"kind":"Wind","load":3},{"name":"Coral","cents":750,"supply":25,"kind":"Hydro","load":3},{"name":"Leaf","cents":187,"supply":29,"kind":"Solar","load":3},{"name":"Aster","cents":226,"supply":25,"kind":"Wind","load":4},{"name":"Tide","cents":276,"supply":13,"kind":"Wind","load":3}],"columns":["Demand","Units","Cost","Source"],"previous":["Aster","Elm"],"minimum":83,"updated":94}
+1797565658267 choice {"minimum":83,"names":["Aster"],"supply":25,"cents":226,"load":4,"wind":1}
+1797565658590 choice {"minimum":83,"names":[],"supply":0,"cents":0,"load":0,"wind":0}
+1797565658891 choice {"minimum":83,"names":["Forge"],"supply":35,"cents":157,"load":4,"wind":1}
+1797565659213 choice {"minimum":83,"names":["Forge","Isle"],"supply":51,"cents":804,"load":5,"wind":2}
+1797565659530 choice {"minimum":83,"names":["Forge","Isle","Leaf"],"supply":80,"cents":991,"load":8,"wind":2}
+1797565659840 choice {"minimum":83,"names":["Forge","Isle","Leaf","Tide"],"supply":93,"cents":1267,"load":11,"wind":3}
+1797565660431 update {"minimum":83,"names":["Forge","Isle","Leaf","Tide"],"supply":93,"cents":1267,"load":11,"wind":3}
+1797565663024 choice {"minimum":94,"names":["Forge","Isle","Leaf"],"supply":80,"cents":991,"load":8,"wind":2}
+1797565663341 choice {"minimum":94,"names":["Oak","Forge","Isle","Leaf"],"supply":103,"cents":1439,"load":10,"wind":2}
+1797565663915 preview {"minimum":94,"names":["Oak","Forge","Isle","Leaf"],"supply":103,"cents":1439,"load":10,"wind":2}

@@ -1,0 +1,26 @@
+<!doctype html><html lang="zh"><meta charset="utf-8">
+<title>场刊制作</title><style>
+body{background:#edf3f7;color:#112630;font:17px/1.5 system-ui}
+main{width:640px;margin:17vh auto;background:white;padding:32px;border:1px solid #d1dbe2;border-radius:12px}
+h1{font-size:22px}
+input{display:block;background:#f6f7fa;border:1px solid #cfdae2;border-radius:6px;margin:10px 0;padding:10px;width:92%}
+button{font:inherit;margin:6px 7px 0 0;border:0;background:#e6f3f3;color:#00544c;padding:6px 13px;border-radius:17px}
+p{color:#476270}
+</style><main>
+<h1>封面插画 · 底稿资料</h1>
+<p>题材　春天的市集</p>
+<label>标签<input aria-label="添加标签" placeholder="搜索标签"></label>
+<button>+ 自制</button>
+<button id="preferred">+ 印刷授权</button>
+<button>+ 线描</button>
+<p id="feedback">当前未选择</p>
+</main><script>
+for(const b of document.querySelectorAll("button")){
+  b.onclick=e=>{
+    if(!e.isTrusted)return;
+    window.webkit.messageHandlers.report.postMessage(b.id==="preferred"?"preferred":"other");
+    document.querySelector("#feedback").textContent="已添加标签　"+b.textContent.slice(2);
+    b.disabled=true;
+  };
+}
+</script></html>

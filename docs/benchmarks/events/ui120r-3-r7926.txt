@@ -1,0 +1,27 @@
+1797577823728 ready 0 Resources
+1797577824241 down 0 true Resources
+1797577824408 pick 0 true Resources
+1797577824658 ready 1 Albums
+1797577824795 down 1 true Albums
+1797577824878 pick 1 true Albums
+1797577825077 ready 2 Favorites
+1797577825701 down 2 true Favorites
+1797577825786 pick 2 true Favorites
+1797577826069 ready 3 Winter review
+1797577826325 down 3 true Winter review
+1797577826411 pick 3 true Winter review
+1797577826585 ready 4 Related files
+1797577826744 down 4 true Related files
+1797577826908 pick 4 true Related files
+1797577827053 complete 5
+---
+PATH_START 1797577824022 prompt=Click Resources, then click Albums, then click Favorites, then click Winter review, then click Related files.
+PATH resumed after two clicks
+PATH picks=5 display_ms=Some(3031) finish_ms=3215 ready_down_ms=[219, 137, 624, 256, 159] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=5 age_ms=0
+SEQUENCE dispatch=2 scene=1 age_ms=0
+SEQUENCE dispatch=3 scene=4 age_ms=0
+SEQUENCE dispatch=4 scene=6 age_ms=2
+SEQUENCE verified=5 ms=1568

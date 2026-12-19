@@ -1,0 +1,21 @@
+1797596343886 sample B 218
+1797596359113 input code 0
+1797596359114 result 001
+1797596359116 input code 11
+1797596359116 result 101
+1797596359323 input notes 0
+1797596359324 result 101
+1797596359331 input notes 218
+1797596359331 result 111
+1797596359612 result 111
+1797596359612 checked 1
+---
+COPY_START 1797596355093
+COPY first=Some(4020) complete=Some(4238) checked=Some(4519) stop=4920ms writes=2 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+RECOVERY compared left=46 right=43 match=true
+RECOVERY checked=true ms=1116
+FOLLOW proposed step=1
+FOLLOW verified step=2
+RECEIPT verified step=3

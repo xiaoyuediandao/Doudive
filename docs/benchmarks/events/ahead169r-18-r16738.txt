@@ -1,0 +1,16 @@
+1797600887489 operation down
+1797600887489 down Q-289-T1
+1797600887577 notes Q-289-T1
+1797600887887 operation down
+1797600887977 preview Q-289-T1 Q-289-T1 VZ-Z0YKSQNSFHQP8KLDG
+---
+FORECAST started early=true
+endpoint tail_ms=Some(461) queue_ms=20 fast=false open=false caption_chars=67
+CONTROL admitted at_us=1797600887293216
+FORECAST check goal=true grid=true age=4983 early=true
+FORECAST received ms=944 empty=false parsed=true
+FORECAST adopted ms=4983 early=true
+RANK resolved step=1
+CONTINUATION exact_fields=2 step=2
+RECEIPT verified step=4
+STREAM pcm=961 video=37 expired=0 queue_us=6569 gap_us=26614

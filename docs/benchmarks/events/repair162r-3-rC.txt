@@ -1,0 +1,36 @@
+1797596658368 sample C 190
+1797596672885 input code 0
+1797596672885 result 001
+1797596672887 input code 11
+1797596672887 result 101
+1797596673009 input notes 0
+1797596673009 result 101
+1797596673022 input notes 190
+1797596673022 result 111
+1797596673022 input notes 190
+1797596673022 result 111
+1797596673022 input notes 190
+1797596673022 result 111
+1797596673022 input notes 190
+1797596673022 result 111
+1797596673023 input notes 190
+1797596673023 result 111
+1797596673023 input notes 190
+1797596673023 result 111
+1797596673023 input notes 190
+1797596673023 result 111
+1797596673023 input notes 190
+1797596673023 result 111
+1797596673333 result 111
+1797596673333 checked 1
+---
+COPY_START 1797596669562
+COPY first=Some(3323) complete=Some(3460) checked=Some(3771) stop=4282ms writes=9 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+RECOVERY simulated interruption
+RECOVERY compared left=46 right=43 match=true
+RECOVERY checked=true ms=1069
+FOLLOW proposed step=1
+FOLLOW verified step=2
+RECEIPT verified step=3

@@ -1,0 +1,375 @@
+#import "doudive_bridge.h"
+#import <AVFoundation/AVFoundation.h>
+#import <Foundation/Foundation.h>
+#import <AudioToolbox/AudioToolbox.h>
+
+#include <stdatomic.h>
+#import <CoreAudio/CoreAudio.h>
+#include <unistd.h>
+
+// Optional bandwidth reduction for an already completed utterance. This
+// converter never runs in the input tap and never opens a stream or file.
+typedef struct {
+    const int16_t *samples;
+    UInt32 left;
+} ReviewPCM;
+
+static OSStatus reviewFeed(AudioConverterRef converter, UInt32 *packets,
+                           AudioBufferList *buffers,
+                           AudioStreamPacketDescription **desc, void *context) {
+    (void)converter;
+    ReviewPCM *input = context;
+    UInt32 n = MIN(input->left, *packets);
+    buffers->mNumberBuffers = 1;
+    buffers->mBuffers[0] = (AudioBuffer){1, n * 2, (void *)input->samples};
+    *packets = n; // noErr + zero input drains the encoder, including the tail.
+    if (desc) *desc = NULL;
+    input->samples += n;
+    input->left -= n;
+    return noErr;
+}
+
+uint32_t doudive_encode_aac(const int16_t *samples, uint32_t count,
+                           uint8_t *output, uint32_t capacity) {
+    if (!samples || !output || !count || count > 16000 * 21) return 0;
+    AudioStreamBasicDescription src = {
+        .mSampleRate = 16000, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        .mBitsPerChannel = 16, .mChannelsPerFrame = 1, .mFramesPerPacket = 1,
+        .mBytesPerFrame = 2, .mBytesPerPacket = 2
+    };
+    AudioStreamBasicDescription dst = {
+        .mFormatID = kAudioFormatMPEG4AAC, .mChannelsPerFrame = 1, .mSampleRate = 16000
+    };
+    UInt32 size = sizeof(dst);
+    if (AudioFormatGetProperty(kAudioFormatProperty_FormatInfo, 0, NULL, &size, &dst)
+          || dst.mFramesPerPacket != 1024 || dst.mSampleRate != 16000
+          || dst.mChannelsPerFrame != 1) return 0;
+    AudioConverterRef encoder = NULL;
+    if (AudioConverterNew(&src, &dst, &encoder)) return 0;
+    UInt32 bitrate = 48000, used = 0, result = 0;
+    uint8_t packet[8192];
+    ReviewPCM feed = {samples, count};
+    if (AudioConverterSetProperty(encoder, kAudioConverterEncodeBitRate, sizeof(bitrate), &bitrate))
+        goto finish;
+
+    for (UInt32 i = 0; i < count / 1024 + 8; i++) {
+        AudioBufferList out = {1, {{1, sizeof(packet), packet}}};
+        AudioStreamPacketDescription range = {0};
+        UInt32 packets = 1;
+        if (AudioConverterFillComplexBuffer(encoder, reviewFeed, &feed, &packets, &out, &range))
+            break;
+        if (!packets) {
+            if (!feed.left && i * 1024 >= count) result = used;
+            break;
+        }
+        UInt32 n = range.mDataByteSize;
+        if (packets != 1 || range.mStartOffset || !n || n > 8191 - 7 ||
+            n > out.mBuffers[0].mDataByteSize || n + 7 > capacity - used) break;
+        // ADTS: MPEG-4 AAC LC, 16 kHz (index 8), mono, no CRC, one frame.
+        UInt32 length = n + 7;
+        const uint8_t header[] = {
+            0xff, 0xf1, 0x60, 0x40 | (length >> 11),
+            (length >> 3) & 0xff, ((length & 7) << 5) | 0x1f, 0xfc
+        };
+        memcpy(output + used, header, sizeof(header));
+        memcpy(output + used + sizeof(header), packet, n);
+        used += length;
+    }
+finish:
+    AudioConverterDispose(encoder);
+    return result;
+}
+
+// Read only volatile Core Audio object IDs for other processes with active
+// input streams. Never open an input, query process names, or tap audio.
+// Called off the audio callback. Return -1 on a partial/unavailable read.
+int32_t doudive_other_mic_inputs(uint32_t *active, uint32_t capacity) {
+    if (!active || !capacity) return -1;
+    @autoreleasepool {
+        AudioObjectPropertyAddress list = {
+            kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        UInt32 bytes=0;
+        const AudioObjectID system=kAudioObjectSystemObject;
+        if (!AudioObjectHasProperty(system,&list) ||
+            AudioObjectGetPropertyDataSize(system,&list,0,NULL,&bytes)!=noErr) return -1;
+        AudioObjectID objects[512];
+        if (bytes>sizeof(objects)) return -1;
+        if (!bytes) return 0;
+        bytes=sizeof(objects);
+        if (AudioObjectGetPropertyData(system,&list,0,NULL,&bytes,objects)!=noErr ||
+            bytes>sizeof(objects) || bytes%sizeof(AudioObjectID)) return -1;
+        const AudioObjectPropertyAddress running = {
+            kAudioProcessPropertyIsRunningInput, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        const AudioObjectPropertyAddress identity = {
+            kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+        };
+        const pid_t me=getpid();
+        uint32_t count=0;
+        for (uint32_t i=0;i<bytes/sizeof(AudioObjectID);i++) {
+            UInt32 value=0, size=sizeof(value);
+            if (AudioObjectGetPropertyData(objects[i],&running,0,NULL,&size,&value)!=noErr ||
+                size!=sizeof(value)) return -1;
+            if (!value) continue;
+            pid_t pid=0;
+            size=sizeof(pid);
+            if (AudioObjectGetPropertyData(objects[i],&identity,0,NULL,&size,&pid)!=noErr ||
+                size!=sizeof(pid)) return -1;
+            if (pid<=0 || pid==me) continue;
+            if (count>=capacity) return -1;
+            active[count++]=objects[i];
+        }
+        return (int32_t)count;
+    }
+    return -1;
+}
+
+// One hardware producer, one serial conversion worker. The device callback
+// only copies native samples. It never calls Rust, allocates or takes a lock.
+#define DD_RING_SIZE 32768
+typedef struct {
+    atomic_uint_fast64_t read;
+    atomic_uint_fast64_t write;
+    float data[DD_RING_SIZE];
+} DDAudioRing;
+
+static OSStatus copyNative(DDAudioRing *ring, UInt32 count, const AudioBufferList *input) {
+    if (!input || !input->mNumberBuffers || !input->mBuffers[0].mData || !count ||
+        input->mBuffers[0].mDataByteSize < count*sizeof(float)) return noErr;
+    uint64_t w=atomic_load_explicit(&ring->write,memory_order_relaxed);
+    uint64_t r=atomic_load_explicit(&ring->read,memory_order_acquire);
+    if (count > DD_RING_SIZE || w-r>DD_RING_SIZE-count) return noErr;
+    UInt32 offset=(UInt32)(w%DD_RING_SIZE);
+    UInt32 head=MIN(count,DD_RING_SIZE-offset);
+    const float *in=input->mBuffers[0].mData;
+    memcpy(ring->data+offset,in,head*sizeof(float));
+    if (count>head) memcpy(ring->data,in+head,(count-head)*sizeof(float));
+    atomic_store_explicit(&ring->write,w+count,memory_order_release);
+    return noErr;
+}
+
+@interface DoudiveAudioManager : NSObject
+@property (nonatomic, assign) AudioQueueRef inputQueue;
+@property (nonatomic, strong) AVAudioEngine *engine;
+@property (nonatomic, strong) AVAudioSinkNode *sink;
+@property (nonatomic, strong) NSMutableData *nativeStorage;
+@property (nonatomic, strong) dispatch_queue_t conversionQueue;
+@property (nonatomic, strong) dispatch_source_t pump;
+@property (nonatomic, strong) AVAudioFormat *targetFormat;
+@property (atomic, assign) BOOL running;
+@end
+
+static DoudiveAudioManager *gAudio = nil;
+
+// Keep the same 16 kHz mono PCM contract for both drivers. No audio output
+// queue or player is created. AudioQueue handles alternative device formats.
+static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer,
+                         const AudioTimeStamp *time, UInt32 count, const AudioStreamPacketDescription *desc) {
+    (void)time; (void)count; (void)desc;
+    @autoreleasepool {
+        DoudiveAudioManager *owner=(__bridge DoudiveAudioManager *)context;
+        if (!owner.running) return;
+        const int16_t *pcm=buffer->mAudioData;
+        UInt32 n=MIN(320, buffer->mAudioDataByteSize/sizeof(int16_t));
+        if (n>0) {
+            float samples[320];
+            for (UInt32 i=0;i<n;i++) samples[i]=pcm[i]/32768.f;
+            DoudiveCallbacks cbs=doudive_get_callbacks();
+            if (cbs.on_audio_pcm) cbs.on_audio_pcm(samples,n);
+            doudive_capture_append_audio_pcm16(pcm,n);
+        }
+        if (owner.running) AudioQueueEnqueueBuffer(queue,buffer,0,NULL);
+    }
+}
+
+@implementation DoudiveAudioManager
+
+- (BOOL)startQueue {
+    AudioStreamBasicDescription format={
+        .mSampleRate=16000, .mFormatID=kAudioFormatLinearPCM,
+        .mFormatFlags=kLinearPCMFormatFlagIsSignedInteger|kAudioFormatFlagIsPacked|kAudioFormatFlagsNativeEndian,
+        .mBytesPerPacket=2, .mFramesPerPacket=1, .mBytesPerFrame=2, .mChannelsPerFrame=1, .mBitsPerChannel=16
+    };
+    AudioQueueRef queue=NULL;
+    if (AudioQueueNewInput(&format,receiveAudio,(__bridge void *)self,NULL,NULL,0,&queue)!=noErr) return NO;
+    for (int i=0;i<5;i++){
+        AudioQueueBufferRef buffer=NULL;
+        if (AudioQueueAllocateBuffer(queue,640,&buffer)!=noErr || AudioQueueEnqueueBuffer(queue,buffer,0,NULL)!=noErr) {
+            AudioQueueDispose(queue,true);
+            return NO;
+        }
+    }
+    self.inputQueue=queue;
+    self.running=YES;
+    if (AudioQueueStart(queue,NULL)==noErr) return YES;
+    self.running=NO;
+    self.inputQueue=NULL;
+    AudioQueueDispose(queue,true);
+    return NO;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _conversionQueue = dispatch_queue_create("com.doudive.mic.converter",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+        _targetFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+                                                         sampleRate:16000.0
+                                                           channels:1
+                                                        interleaved:NO];
+    }
+    return self;
+}
+
+- (BOOL)startMic {
+    if (self.running) return YES;
+
+    AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (auth == AVAuthorizationStatusDenied || auth == AVAuthorizationStatusRestricted) {
+        return NO;
+    }
+    if (auth == AVAuthorizationStatusNotDetermined) {
+        // Permission can arrive after Stop. Require a fresh mic gesture.
+        doudive_mic_request_permission();
+        return NO;
+    }
+    @try {
+        if ([self startSink]) return YES;
+    } @catch (NSException *exception) {
+        (void)exception;
+    }
+    [self stopSink];
+    return [self startQueue];
+}
+
+- (BOOL)startSink {
+    self.engine=[AVAudioEngine new];
+    AVAudioInputNode *input=self.engine.inputNode;
+    AVAudioFormat *format=[input outputFormatForBus:0];
+    if (!format || format.channelCount!=1 || format.commonFormat!=AVAudioPCMFormatFloat32 ||
+        format.sampleRate<8000 || format.sampleRate>192000) return NO;
+    AVAudioConverter *converter=[[AVAudioConverter alloc] initFromFormat:format toFormat:self.targetFormat];
+    if (!converter) return NO;
+    converter.primeMethod=AVAudioConverterPrimeMethod_None;
+    converter.sampleRateConverterQuality=AVAudioQualityMedium;
+    UInt32 count=(UInt32)round(format.sampleRate*0.010);
+    AVAudioPCMBuffer *chunk=[[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:count];
+    AVAudioPCMBuffer *mono=[[AVAudioPCMBuffer alloc] initWithPCMFormat:self.targetFormat frameCapacity:192];
+    if (!chunk || !mono) return NO;
+    // Keep storage alive for as long as either the sink or the pump can use it.
+    NSMutableData *storage=[NSMutableData dataWithLength:sizeof(DDAudioRing)];
+    self.nativeStorage=storage;
+    DDAudioRing *ring=(DDAudioRing *)storage.mutableBytes;
+    atomic_init(&ring->write,0);
+    atomic_init(&ring->read,0);
+    self.sink=[[AVAudioSinkNode alloc] initWithReceiverBlock:^OSStatus(
+        const AudioTimeStamp *time, AVAudioFrameCount n, const AudioBufferList *buffers){
+        (void)time;
+        return copyNative(ring,n,buffers);
+    }];
+    [self.engine attachNode:self.sink];
+    [self.engine connect:input to:self.sink format:format];
+    [self.engine prepare];
+    NSError *error=nil;
+    if (![self.engine startAndReturnError:&error]) return NO;
+    self.running=YES;
+    self.pump=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self.conversionQueue);
+    __weak DoudiveAudioManager *weakSelf=self;
+    dispatch_source_set_event_handler(self.pump,^{
+        @autoreleasepool {
+            DoudiveAudioManager *owner=weakSelf;
+            if (!owner || !owner.running) return;
+            DDAudioRing *buf=storage.mutableBytes;
+            uint64_t r=atomic_load_explicit(&buf->read,memory_order_relaxed);
+            uint64_t w=atomic_load_explicit(&buf->write,memory_order_acquire);
+            while (w-r>=count && owner.running) {
+                UInt32 pos=(UInt32)(r%DD_RING_SIZE);
+                UInt32 first=MIN(count,DD_RING_SIZE-pos);
+                float *out=chunk.floatChannelData[0];
+                memcpy(out,buf->data+pos,first*sizeof(float));
+                if (first<count) memcpy(out+first,buf->data,(count-first)*sizeof(float));
+                chunk.frameLength=count;
+                r+=count;
+                atomic_store_explicit(&buf->read,r,memory_order_release);
+                __block BOOL supplied=NO;
+                NSError *err=nil;
+                mono.frameLength=0;
+                [converter convertToBuffer:mono error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount packets,AVAudioConverterInputStatus *status){
+                    (void)packets;
+                    if (supplied){*status=AVAudioConverterInputStatus_NoDataNow;return nil;}
+                    *status=AVAudioConverterInputStatus_HaveData;
+                    supplied=YES;
+                    return chunk;
+                }];
+                if (err || !mono.frameLength || !owner.running) continue;
+                const float *pcm=mono.floatChannelData[0];
+                UInt32 n=mono.frameLength;
+                DoudiveCallbacks callbacks=doudive_get_callbacks();
+                if (callbacks.on_audio_pcm) callbacks.on_audio_pcm(pcm,n);
+                int16_t raw[192];
+                for (UInt32 i=0;i<n;i++) raw[i]=(int16_t)(fminf(1,fmaxf(-1,pcm[i]))*32767.f);
+                doudive_capture_append_audio_pcm16(raw,n);
+            }
+        }
+    });
+    dispatch_source_set_timer(self.pump,dispatch_time(DISPATCH_TIME_NOW,0),5*NSEC_PER_MSEC,1*NSEC_PER_MSEC);
+    dispatch_resume(self.pump);
+    return YES;
+}
+
+- (void)stopSink {
+    self.running=NO;
+    [self.engine stop];
+    self.engine=nil;
+    self.sink=nil;
+    if (self.pump) {
+        dispatch_source_cancel(self.pump);
+        dispatch_sync(self.conversionQueue,^{});
+        self.pump=nil;
+    }
+    self.nativeStorage=nil;
+}
+
+- (void)stopMic {
+    if (!self.running) return;
+    self.running = NO;
+    if (self.inputQueue) {
+        AudioQueueRef queue=self.inputQueue;
+        self.inputQueue=NULL;
+        AudioQueueStop(queue,true);
+        AudioQueueDispose(queue,true);
+        return;
+    }
+    [self stopSink];
+}
+
+@end
+
+static DoudiveAudioManager *ensureAudio(void) {
+    if (!gAudio) gAudio = [[DoudiveAudioManager alloc] init];
+    return gAudio;
+}
+
+bool doudive_audio_start(void) {
+    return [ensureAudio() startMic];
+}
+
+void doudive_audio_stop(void) {
+    [ensureAudio() stopMic];
+}
+
+int32_t doudive_mic_permission_status(void) {
+    AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (st == AVAuthorizationStatusAuthorized) return 2;
+    if (st == AVAuthorizationStatusDenied || st == AVAuthorizationStatusRestricted) return 1;
+    return 0;
+}
+
+void doudive_mic_request_permission(void) {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+        (void)granted;
+        DoudiveCallbacks cbs = doudive_get_callbacks();
+        if (cbs.on_refresh_permissions) cbs.on_refresh_permissions();
+    }];
+}

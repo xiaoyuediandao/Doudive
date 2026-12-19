@@ -1,0 +1,12 @@
+1797580124364 sample {"seed":9732,"dynamic":true,"areas":["Dawn","Lark","Grove","Maple","Bay"],"types":["Feature","Newsreel","Trailer"],"threshold":33,"rows":[{"id":1,"meta":{"Format":"Newsreel","Condition":"Intact","Runtime":"32 min"},"layout":["Condition","Format","Runtime"],"labels":["Bay","Lark","Maple","Dawn","Grove"]},{"id":2,"meta":{"Format":"Feature","Condition":"Torn","Runtime":"29 min"},"layout":["Condition","Runtime","Format"],"labels":["Grove","Maple","Dawn","Bay","Lark"]},{"id":3,"meta":{"Format":"Trailer","Condition":"Intact","Runtime":"33 min"},"layout":["Format","Condition","Runtime"],"labels":["Lark","Maple","Bay","Grove","Dawn"]},{"id":4,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"38 min"},"layout":["Condition","Runtime","Format"],"labels":["Grove","Maple","Bay","Lark","Dawn"]},{"id":5,"meta":{"Format":"Newsreel","Condition":"Intact","Runtime":"33 min"},"layout":["Runtime","Condition","Format"],"labels":["Dawn","Lark","Maple","Grove","Bay"]},{"id":6,"meta":{"Format":"Trailer","Condition":"Intact","Runtime":"36 min"},"layout":["Condition","Format","Runtime"],"labels":["Lark","Bay","Maple","Grove","Dawn"]},{"id":7,"meta":{"Format":"Trailer","Condition":"Torn","Runtime":"42 min"},"layout":["Runtime","Format","Condition"],"labels":["Grove","Maple","Lark","Bay","Dawn"]},{"id":8,"meta":{"Format":"Newsreel","Condition":"Intact","Runtime":"30 min"},"layout":["Condition","Runtime","Format"],"labels":["Grove","Dawn","Lark","Maple","Bay"]}]}
+1797580125136 open 0
+1797580127809 back 0
+1797580128120 choice {"id":1,"label":"Grove"}
+1797580128404 choice {"id":2,"label":"Dawn"}
+1797580128694 choice {"id":3,"label":"Maple"}
+1797580128992 choice {"id":4,"label":"Lark"}
+1797580131043 choice {"id":5,"label":"Bay"}
+1797580131370 choice {"id":6,"label":"Bay"}
+1797580131652 choice {"id":7,"label":"Dawn"}
+1797580131920 choice {"id":8,"label":"Grove"}
+1797580132186 preview ["Grove","Dawn","Maple","Lark","Bay","Bay","Dawn","Grove"]

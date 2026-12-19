@@ -1,0 +1,16 @@
+1797600585586 operation down
+1797600585586 down Q-716-R9
+1797600585670 notes Q-716-R9
+1797600585992 operation down
+1797600586079 preview Q-716-R9 Q-716-R9 VZ-VYCD5JGVITFSKTPL0
+---
+FORECAST started early=true
+endpoint tail_ms=Some(461) queue_ms=10 fast=false open=false caption_chars=62
+CONTROL admitted at_us=1797600585414266
+FORECAST check goal=true grid=true age=5277 early=true
+FORECAST received ms=1018 empty=false parsed=true
+FORECAST adopted ms=5277 early=true
+RANK resolved step=1
+CONTINUATION exact_fields=2 step=2
+RECEIPT verified step=4
+STREAM pcm=853 video=32 expired=0 queue_us=5402 gap_us=29762

@@ -1,0 +1,15 @@
+1797603282114 operation down
+1797603282114 down X6133-G51
+1797603282205 notes X6133-G51
+1797603282513 preview X6133-G51 X6133-G51 TG-CC5SWT1U64DBN
+---
+FORECAST started early=true
+endpoint tail_ms=Some(460) queue_ms=20 fast=false open=false caption_chars=60
+CONTROL admitted at_us=1797603281958162
+FORECAST check goal=true grid=true age=3693 early=true
+FORECAST received ms=955 empty=false parsed=true
+FORECAST adopted ms=3694 early=true
+RANK resolved step=1
+CONTINUATION exact_fields=2 step=2
+RECEIPT verified step=4
+STREAM pcm=821 video=31 expired=0 queue_us=5410 gap_us=29502

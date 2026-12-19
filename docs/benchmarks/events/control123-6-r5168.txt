@@ -1,0 +1,27 @@
+1797578879089 ready 0 Dashboard
+1797578880122 down 0 true Dashboard
+1797578880207 pick 0 true Dashboard
+1797578880386 ready 1 History
+1797578880529 down 1 true History
+1797578880692 pick 1 true History
+1797578880819 ready 2 Favorites
+1797578881677 down 2 true Favorites
+1797578881762 pick 2 true Favorites
+1797578882027 ready 3 Marketing
+1797578882309 down 3 true Marketing
+1797578882394 pick 3 true Marketing
+1797578882727 ready 4 Show source
+1797578882954 down 4 true Show source
+1797578883045 pick 4 true Show source
+1797578883246 complete 5
+---
+PATH_START 1797578879568 prompt=Click Dashboard, then click History, then click Favorites, then click Marketing, then click Show source.
+PATH resumed after two clicks
+PATH picks=5 display_ms=Some(3678) finish_ms=4050 ready_down_ms=[554, 143, 858, 282, 227] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=3 age_ms=0
+SEQUENCE dispatch=2 scene=1 age_ms=47
+SEQUENCE dispatch=3 scene=3 age_ms=32
+SEQUENCE dispatch=4 scene=7 age_ms=0
+SEQUENCE verified=5 ms=2025

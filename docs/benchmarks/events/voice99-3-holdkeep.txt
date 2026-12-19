@@ -1,0 +1,25 @@
+1797570190684 sample R 2896173491
+1797570190684 ready 1 C-71 A-17 A-71 C-17 B-71 C-71 B-17
+1797570194059 pick 1 C-71
+1797570194320 ready 2 B-17 B-17 A-71 A-17 C-17 C-71 B-71
+1797570203982 pick 2 B-17
+1797570204171 ready 3 B-71 C-71 B-71 A-17 A-71 B-17 C-17
+1797570204699 pick 3 B-71
+1797570205133 ready 4 C-71 C-17 B-71 A-17 B-17 A-71 C-71
+1797570205549 pick 4 C-71
+1797570205940 ready 5 A-71 B-71 A-71 A-17 C-71 B-17 C-17
+1797570206508 pick 5 A-71
+1797570206769 ready 6 B-17 C-71 C-17 B-17 A-71 A-17 B-71
+1797570207183 pick 6 B-17
+1797570207574 ready 7 C-17 B-17 C-17 B-71 A-17 C-71 A-71
+1797570208016 pick 7 C-17
+1797570208335 ready 8 A-17 A-71 B-71 C-71 B-17 C-17 A-17
+1797570208699 pick 8 A-17
+1797570208699 done 8
+---
+STEER mode=holdkeep initial=1 new=2 transition=839ms picks_before=1
+STEER end=18541ms picks=8 stats=0 err=None
+focus occupied=false route=forward
+focus occupied=false route=ignore
+focus occupied=false route=resume
+CHECK FAILED did not verify the clipped phrase

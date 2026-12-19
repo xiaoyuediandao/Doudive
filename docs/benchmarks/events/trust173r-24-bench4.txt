@@ -1,0 +1,11 @@
+1797603516988 grade 0/51 idle
+1797603519463 action input
+1797603519604 grade 1/51 running
+1797603519613 action change
+1797603519724 action input
+1797603519854 grade 2/51 running
+1797603521442 action change
+1797603525712 action pointerdown
+1797603526147 action input
+1797603526147 action change
+1797603526249 grade 3/51 running

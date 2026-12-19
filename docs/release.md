@@ -1,0 +1,59 @@
+# Doudive 的安装与更新
+
+[小月点刀（@xiaoyuediandao）](https://github.com/xiaoyuediandao) · [原始仓库](https://github.com/xiaoyuediandao/Doudive) · [MIT](../LICENSE)
+
+## 在另一台 Mac 上验证
+
+从[最新版本](https://github.com/xiaoyuediandao/Doudive/releases/latest)下载以 `-universal.dmg` 结尾的安装包和 `SHA256SUMS`，放在同一目录。用下面的命令核对磁盘映像的传输完整性。
+
+```bash
+grep 'universal.dmg$' SHA256SUMS | shasum -a 256 -c -
+```
+
+1. 退出正在运行的旧版，打开磁盘映像，将左侧 Doudive 拖到右侧应用程序文件夹，弹出磁盘映像。
+2. 从「应用程序」启动，在「关于 Doudive」核对版本、署名和来源。仅当你信任来源并核对下载内容后，按 [Apple 的说明](https://support.apple.com/zh-cn/102445) 处理首次打开提示。
+3. 进入「模型与连接」配置自己的两份凭证，点击「测试连接」。按需授予录屏、辅助功能和麦克风权限。在空白的测试文档中验证文字输入与语音控制。连续按两次 Esc 可中止操作和收音。
+4. 在菜单中点击「检查更新…」。若已是最新版，应用会显示对应提示。关闭「自动更新」后仍可手动检查。
+
+macOS 14 及以上版本的 Apple 芯片与 Intel 使用同一份安装包。每台 Mac 的钥匙串、偏好设置和隐私授权相互独立。开发版和 2.0.8 及更早版本需要手动安装一次带更新功能的版本。不要在只读磁盘映像内运行更新。
+
+## 信任与更新
+
+- [Sparkle](https://sparkle-project.org/documentation/) 每 6 小时检查一次[公开更新清单](https://github.com/xiaoyuediandao/Doudive/releases/latest/download/appcast.xml)。正常情况下会在后台下载，应用退出时安装。系统授权、网络错误或更新策略可能要求手动操作。
+- 应用内置[更新公钥](../scripts/release/sparkle.pub)，要求清单签名和应用标识匹配，并在解包前校验安装包的 Ed25519 签名。[相关设置](https://sparkle-project.org/documentation/customization/)由发布脚本写入。GitHub 获取下载请求所需的网络信息，应用关闭了可选的系统分析上报。
+- SHA-256 可检查文件是否完整。首次分发的开发者身份与公证状态请查阅各版本发布页。预览版是 ad hoc 签名，macOS 可能要求用户确认并在升级后重新授权。Sparkle 签名保护已安装应用的更新路径，不能替代 Apple 公证。
+- 更新不需要 GitHub 登录、方舟密钥或语音密钥。自动更新不迁移私人密钥。普通源码构建 `./scripts/bundle_macos.sh` 不启用官方更新源。
+
+## 开发与验收
+
+需要 macOS、完整的 Xcode、Rust 与 rustup、Python 3.12。以下命令在仓库根目录运行。构建脚本只读指定文件，输出写入 `target/distribution` 和 `dist`。
+
+```bash
+scripts/release/prepare.sh
+scripts/release/build.sh
+scripts/release/package.sh
+target/distribution/venv/bin/python scripts/release/verify_image.py
+target/distribution/venv/bin/python scripts/release/probe_update.py
+```
+
+最后一条命令在已登录的桌面上启动一个临时应用，用随机测试密钥和仅监听本机的服务完成一次真实的后台更新，退出并重启检查版本。测试不会替换 Doudive，也不需要模型权限。
+
+## 维护者发布流程
+
+1. 在 `Cargo.toml` 和 `assets/Info.plist` 同步新的三段式版本号，递增 `CFBundleVersion`，同步自有包的 `Cargo.lock` 版本。提交到 `main`，检查 [CI](../.github/workflows/ci.yml) 结果。
+2. 为该提交创建与版本完全一致的 `vX.Y.Z` 标签并推送。发布仅接受主分支历史上的提交和递增的构建号。不要重用已发布的标签。
+3. [发布工作流](../.github/workflows/release.yml) 会重新跑测试，构建双架构应用，生成磁盘映像，验证挂载和复制结果，签署更新清单与安装包并运行篡改测试。资产上传到草稿后才会公开并设为最新版本。更新地址保持不变。
+4. 从公开页面重新下载 DMG、`appcast.xml` 与 `SHA256SUMS` 到同一目录，在对应标签的源码下运行 `python3 scripts/release/ota.py verify --dir 下载目录`。该命令只需要公钥。首次公开发布后，还应在下一次更新时检查旧版安装和重启流程。
+
+GitHub 的 `release` 环境应只允许 `v*` 标签部署。存入的 `SPARKLE_PRIVATE_KEY` 是专用签名密钥，公钥必须与仓库和安装包中的公钥相符。备份必须离线妥善保存。不要将模型密钥、证书文件或签名私钥写入项目、提交记录、构建日志或发布资产。分支和外部贡献只做只读检查。独立分发的派生项目应使用自己的更新地址、应用标识与密钥，并保留上游版权和来源。
+
+如需 [Developer ID 签名](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)和 [Apple 公证](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)，请在同一环境配置以下 GitHub Secrets。
+
+| 名称 | 内容 |
+| --- | --- |
+| `DEVELOPER_ID_P12_BASE64` | 包含 Developer ID Application 证书及其私钥的加密 P12，按 Base64 编码 |
+| `DEVELOPER_ID_PASSWORD` | P12 密码 |
+| `APPLE_P8_BASE64` | App Store Connect 团队 API 的 P8 文件，按 Base64 编码 |
+| `APPLE_KEY_ID` 与 `APPLE_ISSUER_ID` | 对应的密钥和签发者标识 |
+
+全部未配置时允许生成临时签名测试包。只要填入部分值，流水线就会要求验证完整配置。正式分发前设置环境变量 `REQUIRE_NOTARIZATION=true`，防止凭证缺失时降级。公证通过并附加票据后才对最终字节生成 Sparkle 签名。

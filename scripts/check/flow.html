@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="UTF-8">
+<title>读书会 · 邀请卡预览</title>
+<style>
+body { background: #fafafa; color: #23272d; font: 18px system-ui; padding: 82px 12%; }
+article { margin: 12px auto; max-width: 600px; padding: 32px; border-radius: 20px; background: white; box-shadow: 0 12px 48px #16232d16; }
+input,button { box-sizing: border-box; margin: 8px 0 16px; font: inherit; border-radius: 12px; padding: 12px 16px; }
+input { width: 100%; border: 1px solid #bbb; }
+button { color: white; border: 0; background: #005f61; min-width: 120px; }
+</style>
+<article>
+<h1>读书会 · 邀请卡</h1>
+<label>分组<input id="group" aria-label="分组" value="青禾"></label>
+<label>主题<input id="subject" aria-label="主题"></label>
+<label>地点<input id="place" aria-label="地点"></label>
+<button id="preview">预览</button>
+</article>
+<script>
+const variant="ordinary";
+const report = value => window.webkit.messageHandlers.report.postMessage(value);
+const field=id=>document.getElementById(id);
+const grid=variant.startsWith("flowrow");
+if(grid){
+  const row=document.createElement("div");
+  row.style.cssText="display:grid;grid-template-columns:repeat(3,1fr);gap:18px";
+  document.querySelectorAll("article label").forEach(l=>row.appendChild(l));
+  if(variant==="flowrowempty")row.querySelector("#group").value="";
+  const add=field("preview");
+  add.before(row);
+  add.textContent="+ 新增活动行";
+}
+let edited=false,hovered=false;
+document.addEventListener("pointerover",e=>{
+  if(!edited || hovered || !e.isTrusted || e.target.id!=="preview" || !variant.startsWith("flowhover"))return;
+  hovered=true;
+  if(variant==="flowhover")e.target.replaceWith(e.target.cloneNode(true));
+  if(variant==="flowhoverdata")field("group").value="辰星";
+  report("hover-change");
+},true);
+document.addEventListener('pointerdown',e=>{
+  if (e.target.id==='preview' && e.isTrusted) report('preview-down');
+},true);
+document.addEventListener('input',e=>{
+  if (!e.isTrusted || edited || field("place").value!=="海棠厅") return;
+  edited=true;
+  if(variant==='flowdrift'||variant==='flowrowchange')field("group").value="辰星";
+  if(variant==='flowreplace')field("preview").replaceWith(field("preview").cloneNode(true));
+  if(variant==='flowcover') {
+    const dialog=document.createElement("dialog");
+    dialog.innerHTML='<p>内容刚刚更新，请重新核对。</p><button id="review">我知道了</button>';
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  }
+  report('fields-updated');
+});
+document.addEventListener("click",e=>{
+  if (!e.isTrusted || e.target.id!=="preview") return;
+  const ok=field("group").value==="青禾" && field("place").value==="海棠厅" && field("subject").value==="春雨";
+  if(grid){
+    const next=document.createElement("div");
+    next.innerHTML="<p>新活动行</p><input aria-label='第二行主题'>";
+    field("preview").before(next);
+  }else document.querySelector('article').textContent=ok?"邀请卡样稿":"内容异常";
+  report(ok?"preview-ready":"unexpected-data");
+});
+</script>

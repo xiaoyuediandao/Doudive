@@ -1,0 +1,27 @@
+1797586407263 ready 0 草稿箱
+1797586418778 down 0 true 草稿箱
+1797586418864 pick 0 true 草稿箱
+1797586419059 ready 1 会议录音
+1797586419226 down 1 true 会议录音
+1797586419393 pick 1 true 会议录音
+1797586419559 ready 2 项目进度
+1797586419801 down 2 true 项目进度
+1797586419886 pick 2 true 项目进度
+1797586420144 ready 3 产品设计
+1797586420394 down 3 true 产品设计
+1797586420486 pick 3 true 产品设计
+1797586420660 ready 4 查看来源
+1797586420818 down 4 true 查看来源
+1797586420981 pick 4 true 查看来源
+1797586421062 complete 5
+---
+PATH_START 1797586417439 prompt=请先点击草稿箱，再点击会议录音，再点击项目进度，再点击产品设计，再点击查看来源。
+PATH picks=5 display_ms=Some(3623) finish_ms=3750 ready_down_ms=[1339, 167, 242, 250, 158] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=3 age_ms=184
+SEQUENCE dispatch=1 scene=5 age_ms=0
+SEQUENCE dispatch=2 scene=9 age_ms=3
+SEQUENCE dispatch=3 scene=13 age_ms=65
+SEQUENCE dispatch=4 scene=15 age_ms=1
+SEQUENCE verified=5 ms=2564
+STREAM pcm=682 video=26 expired=0 queue_us=2594 gap_us=34719

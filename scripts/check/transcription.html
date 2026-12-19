@@ -1,0 +1,66 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>工坊 · 设备登记</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6f9;color:#213343;font:17px/1.65 system-ui}
+header{padding:20px 5%;font-weight:650;border-bottom:1px solid #dce2ec;background:white}
+main{display:grid;grid-template-columns:1fr 1fr;gap:22px;margin:32px auto;width:91%}
+article,section{padding:26px 30px;border-radius:14px;border:1px solid #dce2ec;background:white}
+h1{font-size:22px;margin:0 0 17px}
+small,label{display:block;color:#506478;font-size:15px;margin:16px 0 4px}
+p{margin:0;white-space:pre-wrap}
+input,textarea{font:inherit;width:100%;padding:6px 12px;border:1px solid #bdc7d5;border-radius:8px}
+textarea{height:295px;resize:none}
+#tag,output{color:#006653;font-weight:600}footer{display:flex;align-items:center;justify-content:space-between}
+button{color:white;font:inherit;border:0;background:#3057a6;border-radius:8px;padding:7px 22px;cursor:pointer}
+aside{color:#66788c;font-size:14px;margin-top:24px}
+</style>
+<header>工坊　 /　 仪器维护　 /　 核对交接资料</header>
+<main>
+<article>
+ <h1>封存原稿</h1>
+ <small>设备标识</small><p id="tag"></p>
+ <small>维护说明</small><p id="source"></p>
+ <aside>上个批次的设备已返库，旧的发运日期暂不调整。</aside>
+</article>
+<section>
+ <h1>待校对草稿</h1>
+ <label for="code">设备标识</label><input id="code" autocomplete="off">
+ <label for="notes">维护说明</label><textarea id="notes">请核对原稿。</textarea>
+ <label for="date">发运日期</label><input id="date" value="2027-05-29">
+ <footer><output></output><button>核对草稿</button></footer>
+</section>
+</main>
+<script>
+const find=id=>document.getElementById(id);
+const variant='';
+const batch=({A:4607,B:1285,C:7962})[variant] || crypto.getRandomValues(new Uint32Array(1))[0]%8000+1000;
+const id="SQ-"+batch+"-01A";
+const words=variant==="B"
+ ? "标识 "+id+" 的收纳箱放在 B-12 架，旧标识 SQ-"+batch+"-01 已停用。透明盖板 6 件，内衬 06 套，封条 006 张。用标签“木纹 / 浅胡桃 · v2.0”区分样式。复核 A1 与 AⅠ 时，以右侧字母为准，保留大小写及空格。蓝色卡写 08:05–09:30，米色卡写 15:00–16:25。小数 1.20 不改写为 1.2，零件名同时保留 O、0、I 和 l。入库后将本次清点结果与上周版本分别归档。"
+ :variant==="C"
+ ? "试装记录  "+id+"  /  第 03 组\n复核顺序为木框、衬纸和标签。左、右两侧各留出 12 mm，背面两张小卡请分开放置。编号 SQ-"+batch+"-01 对应旧样，勿与本次混淆。\n\n改版说明\n新版用了 3 种纸张，色样编号从 A-007 到 A-009。浅灰纸上印“雾蓝 / 02”，米白纸上印“落日 / 03”。版本栏写作 2.10，前导零和空行均为原稿的一部分。"
+ : "对比批次 SQ-"+batch+"-01 和 "+id+"，仅后者需要保温。开箱时，先在 18.5 °C 环境静置 45 分钟，再检查接缝与固定架。试验前逐一核对刻度、零点和限位器；异常项须附照片，复核通过后再签字。未见渗漏时以 0.085 MPa 低压复测，两次读数之差应小于 0.002 MPa。留存编号 T-"+(batch+7)+"，记录费用 10,080.50 元（含税）。附件栏保留 “rev.B / 07” 标签。";
+const code=find("code"),notes=find("notes"),date=find("date");
+find("tag").textContent=id;
+find("source").textContent=words;
+code.value="SQ-"+batch+"-01";
+const send=message=>window.webkit.messageHandlers.report.postMessage(message);
+if(variant)send("sample "+variant+" "+words.length);
+const record=()=>{
+ const result=[code.value===id,notes.value===words,date.value==="2027-05-29"].map(Number).join("");
+ send("result "+result);
+ return result;
+};
+document.addEventListener("input",event=>{
+ if(!event.isTrusted)return;
+ send("input "+event.target.id+" "+event.target.value.length);
+ record();
+},true);
+document.querySelector("button").onclick=event=>{
+ if(!event.isTrusted)return;
+ const ok=record()==="111";
+ document.querySelector("output").textContent=ok?"与原稿一致":"请重新核对";
+ send("checked "+Number(ok));
+};
+</script></html>

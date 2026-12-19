@@ -1,0 +1,16 @@
+1797569588463 sample R 1294248643
+1797569588463 ready 1 A-17 B-71 B-17 A-17 C-71 C-17 A-71
+1797569591857 pick 1 A-17
+1797569592118 ready 2 C-71 A-17 B-17 B-71 C-17 A-71 C-71
+1797569592513 pick 2 C-71
+1797569592680 ready 3 C-17 C-17 C-71 B-17 B-71 A-71 A-17
+1797569593165 pick 3 C-17
+1797569593334 ready 4 A-17 C-17 B-17 A-71 C-71 A-17 B-71
+---
+PAUSE elapsed=901ms
+STEER mode=hold initial=1 new=1 transition=4510ms picks_before=3
+CHECK FAILED no timely direction change
+focus occupied=false route=forward
+focus occupied=true route=pause
+focus occupied=false route=guide
+focus occupied=false route=ignore

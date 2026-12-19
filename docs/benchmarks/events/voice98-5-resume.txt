@@ -1,0 +1,9 @@
+1797569920827 sample R 1479756205
+1797569920827 ready 1 B-71 A-71 C-17 C-71 B-71 A-17 B-17
+1797569924262 pick 1 B-71
+1797569924523 ready 2 C-17 C-71 B-71 A-17 B-17 A-71 C-17
+---
+STEER mode=resume initial=1 new=1 transition=4513ms picks_before=1
+CHECK FAILED no timely direction change
+focus occupied=false route=forward
+focus occupied=false route=ignore

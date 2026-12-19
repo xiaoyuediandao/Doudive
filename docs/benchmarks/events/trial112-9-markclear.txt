@@ -1,0 +1,5 @@
+---
+CHECK PASS
+focus occupied=false route=locate
+focus occupied=false route=clear
+focus occupied=false route=marked control

@@ -1,0 +1,139 @@
+1797546859819 grade 8/28 idle
+1797546861894 action pointerdown
+1797546861929 action pointerup
+1797546861930 action click
+1797546862149 grade 8/28 running
+1797546862156 action input
+1797546862284 action pointerdown
+1797546862284 action change
+1797546862410 action pointerup
+1797546862410 action click
+1797546862412 grade 9/28 running
+1797546862443 action input
+1797546862697 grade 10/28 running
+1797546863975 action pointerdown
+1797546863976 action change
+1797546864098 action pointerup
+1797546864098 action click
+1797546865927 action pointerdown
+1797546865952 action pointerup
+1797546865952 action click
+1797546866312 grade 11/28 running
+1797546867610 action pointerdown
+1797546867634 action pointerup
+1797546867634 action click
+1797546869583 action pointerdown
+1797546869710 action pointerup
+1797546869710 action click
+1797546871143 action pointerdown
+1797546871269 action pointerup
+1797546871269 action click
+1797546871378 grade 12/28 running
+1797546872808 action wheel
+1797546872810 action wheel
+1797546876844 action pointerdown
+1797546876896 action pointerup
+1797546876896 action click
+1797546877105 action input
+1797546877109 grade 13/28 running
+1797546877235 action pointerdown
+1797546877235 action change
+1797546877359 action pointerup
+1797546877359 action click
+1797546877387 action input
+1797546877516 grade 14/28 running
+1797546879077 action pointerdown
+1797546879077 action change
+1797546879199 action pointerup
+1797546879199 action click
+1797546881652 action pointerdown
+1797546881671 action pointerup
+1797546881671 action click
+1797546881797 action input
+1797546881911 grade 15/28 running
+1797546882043 action pointerdown
+1797546882044 action change
+1797546882076 action pointerup
+1797546882076 action click
+1797546882183 action input
+1797546882197 action input
+1797546882300 grade 16/28 running
+1797546882434 action pointerdown
+1797546882434 action change
+1797546882467 action pointerup
+1797546882467 action click
+1797546882581 action input
+1797546882589 action input
+1797546882819 action pointerdown
+1797546882819 action change
+1797546882843 action pointerup
+1797546882844 action click
+1797546882957 grade 17/28 running
+1797546885034 action pointerdown
+1797546885078 action pointerup
+1797546885078 action click
+1797546885086 action input
+1797546885211 grade 18/28 running
+1797546887002 action pointerdown
+1797546887003 action change
+1797546887128 action pointerup
+1797546887128 action click
+1797546888936 action pointerdown
+1797546889074 action pointerup
+1797546889074 action click
+1797546889190 action input
+1797546889320 grade 19/28 running
+1797546890749 action wheel
+1797546890751 action wheel
+1797546892192 action pointerdown
+1797546892193 action change
+1797546892308 action pointerup
+1797546892308 action click
+1797546892339 action input
+1797546892458 grade 20/28 running
+1797546892575 action pointerdown
+1797546892576 action change
+1797546892602 action pointerup
+1797546892602 action click
+1797546892717 action input
+1797546892834 grade 21/28 running
+1797546894395 action pointerdown
+1797546894395 action change
+1797546894418 action pointerup
+1797546894419 action click
+1797546894786 grade 22/28 running
+1797546896218 action pointerdown
+1797546896250 action pointerup
+1797546896250 action click
+1797546898162 action pointerdown
+1797546898291 action pointerup
+1797546898291 action click
+1797546898295 action input
+1797546898553 grade 23/28 running
+1797546898554 action pointerdown
+1797546898555 action change
+1797546898587 action pointerup
+1797546898587 action click
+1797546898687 action input
+1797546898941 grade 24/28 running
+1797546898943 action pointerdown
+1797546898943 action change
+1797546898972 action input
+1797546898976 action pointerup
+1797546898976 action click
+1797546899202 grade 25/28 running
+1797546899204 action pointerdown
+1797546899204 action change
+1797546899329 action pointerup
+1797546899329 action click
+1797546899335 action input
+1797546899590 grade 27/28 running
+1797546900894 action pointerdown
+1797546900894 action change
+1797546900917 action pointerup
+1797546900917 action click
+1797546902994 action pointerdown
+1797546903122 action pointerup
+1797546903123 action click
+1797546903123 grade 27/28 finished
+1797546903123 score {"clicks":27,"grade":"A","handled":2,"invalid":0,"miss":0,"ms":41151,"score":95.8,"shown":2}

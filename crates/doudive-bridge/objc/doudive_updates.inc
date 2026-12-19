@@ -1,0 +1,72 @@
+// Imported inside DoudiveUIController. A developer build has no release feed.
+- (void)showDoudiveAbout:(id)sender {
+    NSBundle *app = NSBundle.mainBundle;
+    NSString *source = [app objectForInfoDictionaryKey:@"DoudiveSourceURL"];
+    NSMutableAttributedString *credits = [[NSMutableAttributedString alloc] initWithString:@"MIT  ·  "];
+    if (source.length) {
+        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:source
+            attributes:@{NSLinkAttributeName: [NSURL URLWithString:source]}]];
+    }
+    NSURL *notices = [app URLForResource:@"THIRD_PARTY_NOTICES" withExtension:@"txt"];
+    if (notices) {
+        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n第三方许可"
+            attributes:@{NSLinkAttributeName:notices}]];
+    }
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.alignment = NSTextAlignmentCenter;
+    [credits addAttributes:@{NSParagraphStyleAttributeName:style, NSFontAttributeName:[NSFont systemFontOfSize:11]}
+                     range:NSMakeRange(0, credits.length)];
+    [NSApp activateIgnoringOtherApps:YES];
+    [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionCredits:credits}];
+}
+
+- (void)startUpdates {
+#ifdef DOUDIVE_SPARKLE
+    if (![NSBundle.mainBundle objectForInfoDictionaryKey:@"SUFeedURL"]) return;
+    self.updates = [[SPUStandardUpdaterController alloc] initWithStartingUpdater:YES
+                                                              updaterDelegate:self
+                                                           userDriverDelegate:nil];
+#endif
+}
+
+- (void)addAboutAndUpdatesToMenu:(NSMenu *)menu icons:(BOOL)icons {
+    NSMenuItem *about = [menu addItemWithTitle:@"关于 Doudive" action:@selector(showDoudiveAbout:) keyEquivalent:@""];
+    about.target = self;
+    if (icons) about.image = DDSymbol(@"info.circle", 14, NSFontWeightRegular);
+#ifdef DOUDIVE_SPARKLE
+    if (self.updates) {
+        NSMenuItem *check = [menu addItemWithTitle:@"检查更新…" action:@selector(checkForUpdates:) keyEquivalent:@""];
+        check.target = self.updates;
+        if (icons) check.image = DDSymbol(@"arrow.triangle.2.circlepath", 14, NSFontWeightRegular);
+        NSMenuItem *automatic = [menu addItemWithTitle:@"自动更新" action:@selector(toggleUpdates:) keyEquivalent:@""];
+        automatic.target = self;
+        automatic.toolTip = @"后台检查并下载，退出应用时安装";
+    }
+#endif
+    [menu addItem:NSMenuItem.separatorItem];
+}
+
+#ifdef DOUDIVE_SPARKLE
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(toggleUpdates:)) {
+        SPUUpdater *updater = self.updates.updater;
+        item.state = updater.automaticallyChecksForUpdates && updater.automaticallyDownloadsUpdates
+            ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    return YES;
+}
+
+- (void)toggleUpdates:(NSMenuItem *)item {
+    SPUUpdater *updater = self.updates.updater;
+    BOOL enable = item.state != NSControlStateValueOn;
+    if (enable) updater.automaticallyChecksForUpdates = YES;
+    updater.automaticallyDownloadsUpdates = enable;
+    if (!enable) updater.automaticallyChecksForUpdates = NO;
+}
+
+// A manual relaunch must not cut off a command, active mic or confirmation.
+// Sparkle can still finish installing on a normal quit.
+- (BOOL)updaterShouldRelaunchApplication:(SPUUpdater *)updater {
+    return !self.voiceMode && !self.bar.active && !self.confirmPanel.isVisible;
+}
+#endif

@@ -1,0 +1,12 @@
+1797596808298 operation down
+1797596808298 down Q-556-R7
+1797596808386 notes Q-556-R7
+1797596809860 operation down
+1797596809950 preview Q-556-R7 Q-556-R7 VZ-I8ENWE6B4WAJ6W4W5
+---
+PREFETCH head_start_ms=359
+FORECAST started
+TAIL simulated
+TAIL checked=true old=59 review=58 prefix=adjunct
+FORECAST check goal=false grid=true age=1489
+FORECAST discarded

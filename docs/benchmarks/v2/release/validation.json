@@ -1,0 +1,33 @@
+{
+  "signed_executable": "011db72d3f49b39134781fd033f2bf91e207edb82b01c1e286d0518d520d171d",
+  "checks_binary": "8a477099eb5844e6cb6a209640de1bf1a2daed2107dd71f4dce0acd92e0c6f09",
+  "source": "4cff0141f2824e39271d5b717b11c410ae24416bc129b05c1c25871f1994fa53",
+  "cargo_fmt": true,
+  "clippy_deny_warnings": true,
+  "rust": {
+    "passed": 369,
+    "failed": 0,
+    "ignored": 0
+  },
+  "python_passed": 69,
+  "permissions_at_test": [
+    "Screen Recording",
+    "Accessibility",
+    "Microphone",
+    "CGEvent posting"
+  ],
+  "seed_realtime_handshake": true,
+  "ark_connected": true,
+  "ui_states_per_theme": 16,
+  "compared_pngs": {
+    "settings": "693bd1e06a96f1ea563e36f834cde2f4ace921e8bbe270c0043ccb107010e536",
+    "models": "698cdaedd2eb52ec6ea061b61913096c32d4457fc469c9a8b191cede4398ef20",
+    "voice": "38b2ccbea69fda2e683908aed66a5290f1cc9c1e3b995c6e4a993e9731ee2d60",
+    "privacy": "d77913a611efd8623937df93e58e6ecedd9de89945d081028ffea9aece91bb98",
+    "command": "60bca44fc8eefb8dbc98fedca9ed56c50307c9eef4831beacacbcafa4f33ea87",
+    "editing": "2508e8faffc93c4ba55e50518f18aaa8ea341e22f0ed21c1c9e0516ed0b22801",
+    "menu": "a114aca82c0227e1b995ef3a4e0d697ab2db7dd7cb4b67a822fc66a83af58288",
+    "listening": "0c8d2abfec74748ac42b0c259bc7c287e79e6d486aed4673628bd8d71e39ec66",
+    "models-dark": "66207486db629e2ef4ce2cfae2b86de2af14ade05920eb04d244d982b404d79b"
+  }
+}

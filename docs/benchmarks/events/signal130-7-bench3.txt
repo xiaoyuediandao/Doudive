@@ -1,0 +1,134 @@
+1797581322830 grade 8/28 idle
+1797581325048 action input
+1797581325053 grade 9/28 running
+1797581325174 action change
+1797581325317 action input
+1797581325691 grade 10/28 running
+1797581327253 action pointerdown
+1797581327253 action change
+1797581327276 action pointerup
+1797581327277 action click
+1797581327411 action wheel
+1797581327413 action wheel
+1797581333888 action pointerdown
+1797581333910 action pointerup
+1797581333911 action click
+1797581335338 action pointerdown
+1797581335460 action pointerup
+1797581335460 action click
+1797581337916 action input
+1797581338048 action change
+1797581338175 grade 11/28 running
+1797581338183 action input
+1797581338333 action change
+1797581338434 grade 12/28 running
+1797581338464 action input
+1797581338695 action change
+1797581338830 grade 13/28 running
+1797581338956 action input
+1797581338983 action input
+1797581339106 grade 14/28 running
+1797581340662 action pointerdown
+1797581340662 action change
+1797581340663 action pointerup
+1797581340663 action click
+1797581342469 action input
+1797581342478 action input
+1797581342594 grade 15/28 running
+1797581343910 action pointerdown
+1797581343910 action change
+1797581344022 action pointerup
+1797581344022 action click
+1797581345487 action pointerdown
+1797581345602 action pointerup
+1797581345602 action click
+1797581347435 action pointerdown
+1797581347556 action pointerup
+1797581347556 action click
+1797581347791 grade 16/28 running
+1797581349351 action wheel
+1797581349353 action wheel
+1797581350683 action wheel
+1797581350691 action wheel
+1797581350782 action wheel
+1797581350787 action wheel
+1797581352228 action pointerdown
+1797581352344 action pointerup
+1797581352344 action click
+1797581352603 grade 17/28 running
+1797581353924 action input
+1797581354163 grade 18/28 running
+1797581354165 action change
+1797581354295 action input
+1797581354443 grade 19/28 running
+1797581355628 action pointerdown
+1797581355628 action change
+1797581355739 action pointerup
+1797581355739 action click
+1797581357316 action wheel
+1797581357412 action wheel
+1797581357412 action wheel
+1797581359105 action pointerdown
+1797581359130 action pointerup
+1797581359130 action click
+1797581361061 action pointerdown
+1797581361187 action pointerup
+1797581361187 action click
+1797581361475 grade 20/28 running
+1797581363166 action wheel
+1797581363260 action wheel
+1797581363262 action wheel
+1797581364697 action wheel
+1797581366283 action wheel
+1797581366380 action wheel
+1797581366381 action wheel
+1797581369399 action wheel
+1797581369408 action wheel
+1797581369502 action wheel
+1797581369504 action wheel
+1797581371205 action input
+1797581371330 action change
+1797581371458 grade 21/28 running
+1797581371475 action input
+1797581371720 grade 22/28 running
+1797581373145 action pointerdown
+1797581373145 action change
+1797581373170 action pointerup
+1797581373170 action click
+1797581373401 grade 23/28 running
+1797581374710 action pointerdown
+1797581374834 action pointerup
+1797581374834 action click
+1797581376283 action input
+1797581376424 action change
+1797581376528 grade 24/28 running
+1797581376542 action input
+1797581376658 action change
+1797581376692 action input
+1797581376914 grade 26/28 running
+1797581376917 action change
+1797581377044 action input
+1797581377178 grade 28/28 running
+1797581378374 action wheel
+1797581378383 action wheel
+1797581378470 action wheel
+1797581378472 action wheel
+1797581380199 action wheel
+1797581380292 action wheel
+1797581380294 action wheel
+1797581381625 action wheel
+1797581381633 action wheel
+1797581381721 action wheel
+1797581381725 action wheel
+1797581383449 action wheel
+1797581383544 action wheel
+1797581383546 action wheel
+1797581385502 action pointerdown
+1797581385502 action change
+1797581385622 action pointerup
+1797581385622 action click
+1797581387210 action pointerdown
+1797581387334 action pointerup
+1797581387334 action click
+1797581387477 grade 28/28 finished
+1797581387477 score {"clicks":15,"grade":"S","handled":2,"invalid":0,"miss":2,"ms":62335,"score":100,"shown":2}

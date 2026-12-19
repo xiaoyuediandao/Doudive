@@ -1,0 +1,35 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>批量登记台</title>
+<style>
+body{background:#f5f6f9;color:#233748;font:18px/1.4 system-ui;margin:34px 48px}
+main{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px 22px}
+h1{font-size:23px}
+</style>
+<h1>试装记录 · 批次登记</h1>
+<main></main>
+<script>
+const report=msg=>window.webkit.messageHandlers.report.postMessage(msg);
+const fields=[];
+for(let i=0;i<48;i++){
+ const kind=['份数','标记','工位','版本'][i%4];
+ const name=kind+(i+1);
+ const host=document.createElement('div');
+ const label=document.createElement('label');
+ label.textContent=name;
+ const field=document.createElement('input');
+ field.setAttribute('aria-label',name);
+ field.style.cssText='display:block;width:100%;box-sizing:border-box;font:16px system-ui;padding:7px 11px;border:1px solid #b1c0cf;border-radius:6px';
+ field.type=i%4===0?'number':'text';
+ label.append(field);
+ const holder=i%4===1?host.attachShadow({mode:'open'}):host;
+ holder.append(label);
+ document.querySelector('main').append(host);
+ fields.push(field);
+ for (const event of ['focus','keydown','input','blur']) {
+  field.addEventListener(event,e=>{
+   if(!e.isTrusted)return;
+   report([event,i,field.value.length,Math.round(performance.now())].join(' '));
+  });
+ }
+}
+</script></html>

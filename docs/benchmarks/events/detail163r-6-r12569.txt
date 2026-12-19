@@ -1,0 +1,12 @@
+1797597662579 operation down
+1797597662580 down Q-556-R7
+1797597662663 notes Q-556-R7
+1797597664116 operation down
+1797597664207 preview Q-556-R7 Q-556-R7 VZ-I8ENWE6B4WAJ6W4W5
+---
+PREFETCH head_start_ms=359
+FORECAST started
+TAIL simulated
+TAIL checked=true old=59 review=58 prefix=adjunct
+FORECAST check goal=true grid=true age=1271
+FORECAST adopted ms=1271

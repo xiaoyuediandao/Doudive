@@ -1,0 +1,27 @@
+1797577324794 ready 0 草稿箱
+1797577335969 down 0 true 草稿箱
+1797577336055 pick 0 true 草稿箱
+1797577336330 ready 1 历史记录
+1797577336480 down 1 true 历史记录
+1797577336644 pick 1 true 历史记录
+1797577336929 ready 2 收藏夹
+1797577337027 down 2 true 收藏夹
+1797577337112 pick 2 true 收藏夹
+1797577337362 ready 3 产品设计
+1797577337569 down 3 true 产品设计
+1797577337653 pick 3 true 产品设计
+1797577337945 ready 4 展开摘要
+1797577338087 down 4 true 展开摘要
+1797577338253 pick 4 true 展开摘要
+1797577338530 complete 5
+---
+PATH_START 1797577334748 prompt=请先点击草稿箱，再点击历史记录，再点击收藏夹，再点击产品设计，再点击展开摘要。
+PATH picks=5 display_ms=Some(3782) finish_ms=3890 ready_down_ms=[1221, 150, 98, 207, 142] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=5 age_ms=0
+SEQUENCE dispatch=2 scene=9 age_ms=1
+SEQUENCE dispatch=3 scene=13 age_ms=0
+SEQUENCE dispatch=4 scene=17 age_ms=71
+SEQUENCE verified=5 ms=2795
+STREAM pcm=679 video=26 expired=0 queue_us=7687 gap_us=34612

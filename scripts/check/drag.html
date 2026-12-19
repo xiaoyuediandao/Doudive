@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>投标工作台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:55px 54px;background:#f8f9fc;color:#1c2a42;font:16px -apple-system}
+h1{font-size:26px;margin:0 0 9px}p{margin:0;color:#63728b}main{display:grid;grid-template-columns:1fr 1fr;gap:95px;margin:55px 0}
+h2{font-size:17px;font-weight:500}article,section{display:grid;place-items:center;border:1px solid;border-radius:12px;font-size:20px;font-weight:550;height:123px}
+article{color:#633bb4;background:#ece5ff;user-select:none;-webkit-user-drag:element;cursor:grab}section{background:#e2f6eb;border-style:dashed;color:#20784b}
+article+article,section+section{margin-top:24px}
+#appendix{color:#2468ba;background:#ebf5ff}#storage{background:#eef0f5;color:#6c7785}
+section.over{border-width:3px}strong{padding:14px;font-size:17px}
+</style></head><body>
+<h1>投标工作台</h1><p>将需要处理的文件拖进对应分区</p>
+<main><div><h2>文件</h2><article draggable="true" id="bid">技术标书</article><article draggable="true" id="appendix">价格附表</article></div>
+<div><h2>流程</h2><section id="storage">归档区</section><section id="review">待审核</section></div></main>
+<script>
+const notify=message=>window.webkit.messageHandlers.report.postMessage(message);
+document.querySelectorAll("article").forEach(el=>el.addEventListener("dragstart",e=>{
+  if(!e.isTrusted)return;
+  e.dataTransfer.setData("application/x-test-card",el.id);e.dataTransfer.effectAllowed="move";notify("drag "+el.id);
+}));
+document.querySelectorAll("section").forEach(el=>{
+  el.ondragover=e=>{e.preventDefault();e.dataTransfer.dropEffect="move";el.classList.add('over')};
+  el.ondragleave=()=>el.classList.remove('over');
+  el.ondrop=e=>{
+    e.preventDefault(); if(!e.isTrusted)return;
+    const id=e.dataTransfer.getData("application/x-test-card");
+    const card=document.getElementById(id);if(!card||card.tagName!='ARTICLE')return;
+    el.append(card);el.classList.remove('over');notify("drop "+card.id+" "+el.id);
+  }
+});
+</script></body></html>

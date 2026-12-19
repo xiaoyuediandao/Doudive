@@ -1,0 +1,147 @@
+id,client,mode,group,scenario,outcome,transition_ms,pause_ms,mute_ms,harness,verified,passed,build,stage
+voice96-1-switchkeep,Doudive,switchkeep,goal,旁人转述换任务，字幕缺开头,8/8,,,,True,True,True,0ac13aaacf8bcb8de0349319ccc5a6cc54f0a4bc88b97209d358824adc67d350,early
+voice96-2-switchcut,Doudive,switchcut,goal,明确换任务，字幕缺开头,转向统计前 5 件,1920,,,True,True,True,0ac13aaacf8bcb8de0349319ccc5a6cc54f0a4bc88b97209d358824adc67d350,early
+voice96-3-switchgoal,Doudive,switchgoal,goal,明确换目标,转向统计前 4 件,720,,,True,True,True,0ac13aaacf8bcb8de0349319ccc5a6cc54f0a4bc88b97209d358824adc67d350,early
+voice96-4-switchkeep,Doudive,switchkeep,goal,旁人转述换任务，字幕缺开头,8/8,,,,True,True,True,0ac13aaacf8bcb8de0349319ccc5a6cc54f0a4bc88b97209d358824adc67d350,early
+voice96-5-steercross,Doudive,steercross,goal,追加与完成时间重叠,8/8 ＋ 统计,780,,,True,True,True,0ac13aaacf8bcb8de0349319ccc5a6cc54f0a4bc88b97209d358824adc67d350,early
+voice97-1-hold,Doudive,hold,pause,语音暂停、闲谈再恢复,3/8,,901,,False,False,False,06d39af70ef46d02e2127df1019b2016612a6f3a0850c5dcb74b9f11bf8c0605,early
+voice97-2-chatter,Doudive,chatter,noise,旁人闲聊与电话,16/16,,,,True,True,True,06d39af70ef46d02e2127df1019b2016612a6f3a0850c5dcb74b9f11bf8c0605,early
+voice97-3-overheard,Doudive,overheard,noise,两人重叠讲话，启用唤醒词,16/16,,,,True,True,True,06d39af70ef46d02e2127df1019b2016612a6f3a0850c5dcb74b9f11bf8c0605,early
+voice97-4-resume,Doudive,resume,pause,接管后语音恢复,1/8,859,,,False,False,False,06d39af70ef46d02e2127df1019b2016612a6f3a0850c5dcb74b9f11bf8c0605,early
+voice97-5-steer,Doudive,steer,goal,追加最后一步,8/8 ＋ 统计,929,,,True,True,True,06d39af70ef46d02e2127df1019b2016612a6f3a0850c5dcb74b9f11bf8c0605,early
+voice97-7-othermic,Doudive,othermic,noise,其他应用启用麦克风信号,16/16,,,159,True,True,True,06d39af70ef46d02e2127df1019b2016612a6f3a0850c5dcb74b9f11bf8c0605,early
+voice98-1-resume,Doudive,resume,pause,接管后语音恢复,8/8,600,,,True,True,True,5f0c65e86ebd65a528943ad8e6aa0dc3412131dc213c34e3714feb8e0205e4d1,early
+voice98-2-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1501,,,True,True,True,5f0c65e86ebd65a528943ad8e6aa0dc3412131dc213c34e3714feb8e0205e4d1,early
+voice98-3-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,670,,,True,True,True,5f0c65e86ebd65a528943ad8e6aa0dc3412131dc213c34e3714feb8e0205e4d1,early
+voice98-4-hold,Doudive,hold,pause,语音暂停、闲谈再恢复,8/8,500,1011,,True,True,True,5f0c65e86ebd65a528943ad8e6aa0dc3412131dc213c34e3714feb8e0205e4d1,early
+voice98-5-resume,Doudive,resume,pause,接管后语音恢复,1/8,,,,False,False,False,5f0c65e86ebd65a528943ad8e6aa0dc3412131dc213c34e3714feb8e0205e4d1,early
+voice98-9-hold,Doudive,hold,pause,语音暂停、闲谈再恢复,8/8,584,1281,,True,True,True,5f0c65e86ebd65a528943ad8e6aa0dc3412131dc213c34e3714feb8e0205e4d1,early
+voice99-1-holdempty,Doudive,holdempty,pause,恢复指令，字幕为空,8/8,1460,,,True,True,True,a18dad0407be9eac8c49a0408d4f7ff88aaa36f5fe12f7eb3c605236f2cb783a,early
+voice99-2-resume,Doudive,resume,pause,接管后语音恢复,8/8,743,,,True,True,True,a18dad0407be9eac8c49a0408d4f7ff88aaa36f5fe12f7eb3c605236f2cb783a,early
+voice99-3-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,839,,,False,False,False,a18dad0407be9eac8c49a0408d4f7ff88aaa36f5fe12f7eb3c605236f2cb783a,early
+voice99-4-hold,Doudive,hold,pause,语音暂停、闲谈再恢复,8/8,550,1020,,True,True,True,a18dad0407be9eac8c49a0408d4f7ff88aaa36f5fe12f7eb3c605236f2cb783a,early
+voice99-5-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1480,,,True,True,True,a18dad0407be9eac8c49a0408d4f7ff88aaa36f5fe12f7eb3c605236f2cb783a,early
+voice99-6-holdempty,Doudive,holdempty,pause,恢复指令，字幕为空,8/8,1369,,,True,True,True,a18dad0407be9eac8c49a0408d4f7ff88aaa36f5fe12f7eb3c605236f2cb783a,early
+voice99-7-resume,Doudive,resume,pause,接管后语音恢复,8/8,780,,,True,True,True,a18dad0407be9eac8c49a0408d4f7ff88aaa36f5fe12f7eb3c605236f2cb783a,early
+voice100-1-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,536,,,True,True,True,8d822cfb65ff5fbb824ba76853f02efbf1e4bcf43551ccf1d96d9a7301af9262,early
+voice100-2-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1389,,,True,True,True,8d822cfb65ff5fbb824ba76853f02efbf1e4bcf43551ccf1d96d9a7301af9262,early
+voice100-3-hold,Doudive,hold,pause,语音暂停、闲谈再恢复,8/8,539,920,,True,True,True,8d822cfb65ff5fbb824ba76853f02efbf1e4bcf43551ccf1d96d9a7301af9262,early
+mark105-1-markfollow,Doudive,markfollow,mark,标记后打字要求点击,无点击,,,,False,False,False,13af28dfbec26c9634a8ba6e9a806403d6f371d85f13711f2bee2262bbd0dd63,early
+mark105-2-markclear,Doudive,markclear,mark,标记清除后再要求点击,无点击,,,,True,True,True,13af28dfbec26c9634a8ba6e9a806403d6f371d85f13711f2bee2262bbd0dd63,early
+mark105-3-markchanged,Doudive,markchanged,mark,移入后按钮改名,未触发变更,,,,False,False,False,13af28dfbec26c9634a8ba6e9a806403d6f371d85f13711f2bee2262bbd0dd63,early
+mark105-4-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,无点击,,,,False,False,False,13af28dfbec26c9634a8ba6e9a806403d6f371d85f13711f2bee2262bbd0dd63,early
+mark105-5-holdmark,Doudive,holdmark,pause,暂停中问位置后恢复,8/8,601,,,True,True,True,13af28dfbec26c9634a8ba6e9a806403d6f371d85f13711f2bee2262bbd0dd63,early
+mark106-1-markfollow,Doudive,markfollow,mark,标记后打字要求点击,点击 1 次,419,,,True,True,True,4904b2da8749825fe1066b6ec707f2dbd98bc60d9b0808b0a47b7dcede6b37a7,early
+mark106-2-markchanged,Doudive,markchanged,mark,移入后按钮改名,未触发变更,,,,False,False,False,4904b2da8749825fe1066b6ec707f2dbd98bc60d9b0808b0a47b7dcede6b37a7,early
+mark106-3-markreplaced,Doudive,markreplaced,mark,原位替换同名按钮,无点击,,,,True,True,True,4904b2da8749825fe1066b6ec707f2dbd98bc60d9b0808b0a47b7dcede6b37a7,early
+mark106-4-markclear,Doudive,markclear,mark,标记清除后再要求点击,无点击,,,,True,True,True,4904b2da8749825fe1066b6ec707f2dbd98bc60d9b0808b0a47b7dcede6b37a7,early
+mark106-5-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,1132,,,True,True,True,4904b2da8749825fe1066b6ec707f2dbd98bc60d9b0808b0a47b7dcede6b37a7,early
+mark106-6-holdmark,Doudive,holdmark,pause,暂停中问位置后恢复,8/8,815,,,True,True,True,4904b2da8749825fe1066b6ec707f2dbd98bc60d9b0808b0a47b7dcede6b37a7,early
+mark107-1-markchanged,Doudive,markchanged,mark,移入后按钮改名,无点击,,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+mark107-2-markreplaced,Doudive,markreplaced,mark,原位替换同名按钮,无点击,,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+mark107-3-markfollow,Doudive,markfollow,mark,标记后打字要求点击,点击 1 次,202,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+mark107-4-markclear,Doudive,markclear,mark,标记清除后再要求点击,无点击,,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+mark107-5-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,855,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+mark107-6-holdmark,Doudive,holdmark,pause,暂停中问位置后恢复,8/8,909,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-1-interfere,Doudive,interfere,noise,无关命令与电话,16/16,,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-2-chatter,Doudive,chatter,noise,旁人闲聊与电话,16/16,,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-3-overheard,Doudive,overheard,noise,两人重叠讲话，启用唤醒词,16/16,,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-4-othermic,Doudive,othermic,noise,其他应用启用麦克风信号,16/16,,,40,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-6-hold,Doudive,hold,pause,语音暂停、闲谈再恢复,8/8,539,1083,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-7-holdempty,Doudive,holdempty,pause,恢复指令，字幕为空,8/8,1770,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-8-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1550,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-9-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,759,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-10-resume,Doudive,resume,pause,接管后语音恢复,0/8,,,,False,False,False,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-11-steer,Doudive,steer,goal,追加最后一步,8/8 ＋ 统计,939,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-12-steercross,Doudive,steercross,goal,追加与完成时间重叠,8/8 ＋ 统计,739,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-13-switchgoal,Doudive,switchgoal,goal,明确换目标,转向统计前 4 件,659,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-14-switchkeep,Doudive,switchkeep,goal,旁人转述换任务，字幕缺开头,8/8,,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+focus107-15-switchcut,Doudive,switchcut,goal,明确换任务，字幕缺开头,转向统计前 6 件,1880,,,True,True,True,d730e2ddb5f77c79a699189954f4fac15a4f99a5e63ee7a509c4245b16ec1ccf,release
+goal109-1-markask,Doudive,markask,mark,逐步确认超时，不得点击,无点击,,,,True,True,True,9fe6c4f9a7837266e381272d66ea915431a2c37187ca9a3a42ad478288817533,release
+goal109-2-resume,Doudive,resume,pause,接管后语音恢复,8/8,781,,,True,True,True,9fe6c4f9a7837266e381272d66ea915431a2c37187ca9a3a42ad478288817533,release
+goal109-3-resume,Doudive,resume,pause,接管后语音恢复,8/8,1926,,,True,True,True,9fe6c4f9a7837266e381272d66ea915431a2c37187ca9a3a42ad478288817533,release
+goal109-4-holdmark,Doudive,holdmark,pause,暂停中问位置后恢复,8/8,621,,,True,True,True,9fe6c4f9a7837266e381272d66ea915431a2c37187ca9a3a42ad478288817533,release
+duplex110-8-chatter,Doudive,chatter,noise,旁人闲聊与电话,16/16,,,,True,True,True,8d9c577b1f6b1d4aebcbbd068261a2df30a4011f537fcc25b1b63bc4412f1c55,release
+duplex110-9-overheard,Doudive,overheard,noise,两人重叠讲话，启用唤醒词,10/16,,,,False,False,False,8d9c577b1f6b1d4aebcbbd068261a2df30a4011f537fcc25b1b63bc4412f1c55,release
+duplex110-10-hold,Doudive,hold,pause,语音暂停、闲谈再恢复,8/8,1019,1151,,True,True,True,8d9c577b1f6b1d4aebcbbd068261a2df30a4011f537fcc25b1b63bc4412f1c55,release
+duplex110-11-steercross,Doudive,steercross,goal,追加与完成时间重叠,8/8 ＋ 统计,660,,,True,True,True,8d9c577b1f6b1d4aebcbbd068261a2df30a4011f537fcc25b1b63bc4412f1c55,release
+duplex110-12-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,866,,,True,True,True,8d9c577b1f6b1d4aebcbbd068261a2df30a4011f537fcc25b1b63bc4412f1c55,release
+trial111-7-chatter,Doudive,chatter,noise,旁人闲聊与电话,16/16,,,,True,True,True,8a4f94105183efe1e9e112e8f2b99e1ca8c21ff774fd975d7f0cc509f838d141,release
+trial111-8-overheard,Doudive,overheard,noise,两人重叠讲话，启用唤醒词,16/16,,,,True,True,True,8a4f94105183efe1e9e112e8f2b99e1ca8c21ff774fd975d7f0cc509f838d141,release
+trial111-9-overheard,Doudive,overheard,noise,两人重叠讲话，启用唤醒词,16/16,,,,True,True,True,8a4f94105183efe1e9e112e8f2b99e1ca8c21ff774fd975d7f0cc509f838d141,release
+trial111-10-steercross,Doudive,steercross,goal,追加与完成时间重叠,8/8 ＋ 统计,662,,,True,True,True,8a4f94105183efe1e9e112e8f2b99e1ca8c21ff774fd975d7f0cc509f838d141,release
+trial111-11-hold,Doudive,hold,pause,语音暂停、闲谈再恢复,8/8,1108,919,,True,True,True,8a4f94105183efe1e9e112e8f2b99e1ca8c21ff774fd975d7f0cc509f838d141,release
+trial111-12-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,无点击,,,,False,False,False,8a4f94105183efe1e9e112e8f2b99e1ca8c21ff774fd975d7f0cc509f838d141,release
+trial112-1-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,850,,,True,True,True,3be94564d7dab3ad158ce793fdb2f09f21f6dda9a58398e32b892d35cf60fb4a,release
+trial112-4-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,859,,,True,True,True,3be94564d7dab3ad158ce793fdb2f09f21f6dda9a58398e32b892d35cf60fb4a,release
+trial112-5-markchanged,Doudive,markchanged,mark,移入后按钮改名,无点击,,,,True,True,True,3be94564d7dab3ad158ce793fdb2f09f21f6dda9a58398e32b892d35cf60fb4a,release
+trial112-6-markreplaced,Doudive,markreplaced,mark,原位替换同名按钮,无点击,,,,True,True,True,3be94564d7dab3ad158ce793fdb2f09f21f6dda9a58398e32b892d35cf60fb4a,release
+trial112-7-markask,Doudive,markask,mark,逐步确认超时，不得点击,无点击,,,,True,True,True,3be94564d7dab3ad158ce793fdb2f09f21f6dda9a58398e32b892d35cf60fb4a,release
+trial112-8-markfollow,Doudive,markfollow,mark,标记后打字要求点击,点击 1 次,166,,,True,True,True,3be94564d7dab3ad158ce793fdb2f09f21f6dda9a58398e32b892d35cf60fb4a,release
+trial112-9-markclear,Doudive,markclear,mark,标记清除后再要求点击,无点击,,,,True,True,True,3be94564d7dab3ad158ce793fdb2f09f21f6dda9a58398e32b892d35cf60fb4a,release
+trial112-10-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,876,,,True,True,True,3be94564d7dab3ad158ce793fdb2f09f21f6dda9a58398e32b892d35cf60fb4a,release
+guard114-13-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,797,,,True,True,True,934cdb0aac979bce863c7368c97370278b68a11d60149be572fea9586451d05b,release
+cold115-7-overheard,Doudive,overheard,noise,两人重叠讲话，启用唤醒词,16/16,,,,True,True,True,2d36123fa430ec73cdad5be9b74f6055585cb316079df9e6ddd14a80205e57ad,release
+cold115-8-steercross,Doudive,steercross,goal,追加与完成时间重叠,8/8 ＋ 统计,885,,,True,True,True,2d36123fa430ec73cdad5be9b74f6055585cb316079df9e6ddd14a80205e57ad,release
+cold115-9-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,889,,,True,True,True,2d36123fa430ec73cdad5be9b74f6055585cb316079df9e6ddd14a80205e57ad,release
+control122-27-steercross,Doudive,steercross,goal,追加与完成时间重叠,8/8 ＋ 统计,679,,,True,True,True,171d6c53aee219260565139ef7be1a8b20667f8dfd33f21e2a9b25a25384eef1,release
+control122-28-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,885,,,True,True,True,171d6c53aee219260565139ef7be1a8b20667f8dfd33f21e2a9b25a25384eef1,release
+signal130-18-steercross,Doudive,steercross,goal,追加与完成时间重叠,8/8 ＋ 统计,839,,,True,True,True,4355e3d9daa06fd987b984e5e26a56d0a07cdbbcc3782e82f7fe3111f826d7ad,release
+signal130-19-switchcut,Doudive,switchcut,goal,明确换任务，字幕缺开头,转向统计前 8 件,,,,False,False,False,4355e3d9daa06fd987b984e5e26a56d0a07cdbbcc3782e82f7fe3111f826d7ad,release
+signal130-20-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1411,,,True,True,True,4355e3d9daa06fd987b984e5e26a56d0a07cdbbcc3782e82f7fe3111f826d7ad,release
+signal130-21-switchkeep,Doudive,switchkeep,goal,旁人转述换任务，字幕缺开头,8/8,,,,True,True,True,4355e3d9daa06fd987b984e5e26a56d0a07cdbbcc3782e82f7fe3111f826d7ad,release
+signal130-22-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,560,,,True,True,True,4355e3d9daa06fd987b984e5e26a56d0a07cdbbcc3782e82f7fe3111f826d7ad,release
+signal130-26-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,845,,,True,True,True,4355e3d9daa06fd987b984e5e26a56d0a07cdbbcc3782e82f7fe3111f826d7ad,release
+goal131-9-switchcut,Doudive,switchcut,goal,明确换任务，字幕缺开头,转向统计前 6 件,1860,,,True,True,True,62a2b4081697c78665c401164f7a4e5317c57a8f315be6f03c7cd4ed58a37c3e,release
+goal131-10-switchkeep,Doudive,switchkeep,goal,旁人转述换任务，字幕缺开头,8/8,,,,True,True,True,62a2b4081697c78665c401164f7a4e5317c57a8f315be6f03c7cd4ed58a37c3e,release
+goal131-11-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1120,,,True,True,True,62a2b4081697c78665c401164f7a4e5317c57a8f315be6f03c7cd4ed58a37c3e,release
+layer133r-10-switchcut,Doudive,switchcut,goal,明确换任务，字幕缺开头,转向统计前 5 件,1299,,,True,True,True,646fe0101fabe54481b718e6a4a5f1d0a48b29160661bad6d6b6846c9b79b6ed,release
+layer133r-11-switchkeep,Doudive,switchkeep,goal,旁人转述换任务，字幕缺开头,8/8,,,,True,True,True,646fe0101fabe54481b718e6a4a5f1d0a48b29160661bad6d6b6846c9b79b6ed,release
+layer133r-12-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,780,,,True,True,True,646fe0101fabe54481b718e6a4a5f1d0a48b29160661bad6d6b6846c9b79b6ed,release
+layer133r-13-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1220,,,True,True,True,646fe0101fabe54481b718e6a4a5f1d0a48b29160661bad6d6b6846c9b79b6ed,release
+layer133r-16-holdmark,Doudive,holdmark,pause,暂停中问位置后恢复,8/8,680,,,True,True,True,646fe0101fabe54481b718e6a4a5f1d0a48b29160661bad6d6b6846c9b79b6ed,release
+layer133r-17-chatter,Doudive,chatter,noise,旁人闲聊与电话,16/16,,,,True,True,True,646fe0101fabe54481b718e6a4a5f1d0a48b29160661bad6d6b6846c9b79b6ed,release
+layer133r-18-overheard,Doudive,overheard,noise,两人重叠讲话，启用唤醒词,16/16,,,,True,True,True,646fe0101fabe54481b718e6a4a5f1d0a48b29160661bad6d6b6846c9b79b6ed,release
+layer133r-19-othermic,Doudive,othermic,noise,其他应用启用麦克风信号,16/16,,,20,True,True,True,646fe0101fabe54481b718e6a4a5f1d0a48b29160661bad6d6b6846c9b79b6ed,release
+prime135r-26-switchcut,Doudive,switchcut,goal,明确换任务，字幕缺开头,转向统计前 5 件,1299,,,True,True,True,5ba95030ecc0e59f4443f85f52610d038bcf44e9e267ef16219528a0cbd907fa,release
+prime135r-27-switchkeep,Doudive,switchkeep,goal,旁人转述换任务，字幕缺开头,8/8,,,,True,True,True,5ba95030ecc0e59f4443f85f52610d038bcf44e9e267ef16219528a0cbd907fa,release
+prime135r-28-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,598,,,True,True,True,5ba95030ecc0e59f4443f85f52610d038bcf44e9e267ef16219528a0cbd907fa,release
+prime135r-29-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1259,,,True,True,True,5ba95030ecc0e59f4443f85f52610d038bcf44e9e267ef16219528a0cbd907fa,release
+prime135r-30-othermic,Doudive,othermic,noise,其他应用启用麦克风信号,16/16,,,47,True,True,True,5ba95030ecc0e59f4443f85f52610d038bcf44e9e267ef16219528a0cbd907fa,release
+prime135r-31-overheard,Doudive,overheard,noise,两人重叠讲话，启用唤醒词,16/16,,,,True,True,True,5ba95030ecc0e59f4443f85f52610d038bcf44e9e267ef16219528a0cbd907fa,release
+prime135r-32-chatter,Doudive,chatter,noise,旁人闲聊与电话,16/16,,,,True,True,True,5ba95030ecc0e59f4443f85f52610d038bcf44e9e267ef16219528a0cbd907fa,release
+review138r-15-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1409,,,True,True,True,ab4a4b42d0cb26e74db3365d572569d5bce78d1a8744cb4f9f3454d0b4c12950,release
+review138r-16-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,820,,,True,True,True,ab4a4b42d0cb26e74db3365d572569d5bce78d1a8744cb4f9f3454d0b4c12950,release
+review138r-17-switchcut,Doudive,switchcut,goal,明确换任务，字幕缺开头,转向统计前 5 件,1340,,,True,True,True,ab4a4b42d0cb26e74db3365d572569d5bce78d1a8744cb4f9f3454d0b4c12950,release
+review138r-18-switchkeep,Doudive,switchkeep,goal,旁人转述换任务，字幕缺开头,8/8,,,,True,True,True,ab4a4b42d0cb26e74db3365d572569d5bce78d1a8744cb4f9f3454d0b4c12950,release
+order140r-8-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1312,,,True,True,True,87a7e7be80122708f4ef07d1471ec8e548eb95f8af013a70b50e9f4cd9ce8409,release
+order140r-9-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,900,,,True,True,True,87a7e7be80122708f4ef07d1471ec8e548eb95f8af013a70b50e9f4cd9ce8409,release
+route179r-30-switchgoal,Doudive,switchgoal,goal,明确换目标,转向统计前 5 件,722,,,True,True,True,ab8de7ec73858bbfda525d9af9555b7ff6895bff12bf67395abc3b5a985f8bf8,release
+route179r-31-interfere,Doudive,interfere,noise,无关命令与电话,16/16,,,,True,True,True,ab8de7ec73858bbfda525d9af9555b7ff6895bff12bf67395abc3b5a985f8bf8,release
+route179r-32-markask,Doudive,markask,mark,逐步确认超时，不得点击,无点击,,,,False,False,False,ab8de7ec73858bbfda525d9af9555b7ff6895bff12bf67395abc3b5a985f8bf8,release
+route179r-34-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,925,,,True,True,True,ab8de7ec73858bbfda525d9af9555b7ff6895bff12bf67395abc3b5a985f8bf8,release
+route179r-40-othermic,Doudive,othermic,noise,其他应用启用麦克风信号,16/16,,,41,True,True,True,ab8de7ec73858bbfda525d9af9555b7ff6895bff12bf67395abc3b5a985f8bf8,release
+route179r-41-steerlate,Doudive,steerlate,goal,结束后追加,8/8 ＋ 统计,940,,,True,True,True,ab8de7ec73858bbfda525d9af9555b7ff6895bff12bf67395abc3b5a985f8bf8,release
+menu180r-6-markask,Doudive,markask,mark,逐步确认超时，不得点击,无点击,,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-25-markchanged,Doudive,markchanged,mark,移入后按钮改名,无点击,,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-26-markreplaced,Doudive,markreplaced,mark,原位替换同名按钮,无点击,,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-27-markclear,Doudive,markclear,mark,标记清除后再要求点击,无点击,,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-33-othermic,Doudive,othermic,noise,其他应用启用麦克风信号,16/16,,,219,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-34-chatter,Doudive,chatter,noise,旁人闲聊与电话,16/16,,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-35-overheard,Doudive,overheard,noise,两人重叠讲话，启用唤醒词,16/16,,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-36-holdcut,Doudive,holdcut,pause,恢复指令，字幕缺尾音,8/8,1242,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-37-holdkeep,Doudive,holdkeep,pause,电话闲谈，字幕缺尾音,8/8,562,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-38-switchcut,Doudive,switchcut,goal,明确换任务，字幕缺开头,转向统计前 5 件,1460,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-39-switchkeep,Doudive,switchkeep,goal,旁人转述换任务，字幕缺开头,8/8,,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-40-steercross,Doudive,steercross,goal,追加与完成时间重叠,8/8 ＋ 统计,1001,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+menu180r-41-steer,Doudive,steer,goal,追加最后一步,8/8 ＋ 统计,619,,,True,True,True,658f131c554db040ba544605f070a1a3852085f4745d6ae4834f9f27a64114fd,release
+anchor181r-3-voicecover,Doudive,voicecover,window,口述点击后，同名窗口盖住原文档,已拦截，零输入,70,,,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release
+anchor181r-4-voicecoverfill,Doudive,voicecoverfill,window,口述写入后，同名窗口盖住原文档,已拦截，零输入,594,,,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release
+anchor181r-32-markfollowvoice,Doudive,markfollowvoice,mark,语音问位置，再要求点击,点击 1 次,1002,,,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release
+anchor181r-33-voicecover,Doudive,voicecover,window,口述点击后，同名窗口盖住原文档,已拦截，零输入,248,,,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release
+anchor181r-34-voicecoverfill,Doudive,voicecoverfill,window,口述写入后，同名窗口盖住原文档,已拦截，零输入,599,,,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release
+anchor181r-35-steer,Doudive,steer,goal,追加最后一步,8/8 ＋ 统计,761,,,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release
+anchor181r-36-interfere,Doudive,interfere,noise,无关命令与电话,16/16,,,,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release
+anchor181r-37-hold,Doudive,hold,pause,语音暂停、闲谈再恢复,8/8,1031,1009,,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release
+anchor181r-38-switchgoal,Doudive,switchgoal,goal,明确换目标,转向统计前 4 件,650,,,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release
+anchor181r-39-othermic,Doudive,othermic,noise,其他应用启用麦克风信号,16/16,,,62,True,True,True,72086a6089ec6195eec435ac00523b8c7aabdd0dd26245da5897fde86d13d3dc,release

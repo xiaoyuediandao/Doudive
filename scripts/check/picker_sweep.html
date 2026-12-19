@@ -1,0 +1,35 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>样本归档</title>
+<style>
+body{background:#f5f6f9;color:#233748;font:17px/1.4 system-ui;margin:34px 48px}
+main{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 32px}
+h1{font-size:24px}
+</style>
+<h1>样本归档</h1>
+<main></main>
+<script>
+const report=msg=>window.webkit.messageHandlers.report.postMessage(msg);
+for (let i=0;i<18;i++) {
+  const host=document.createElement('section');
+  const label=document.createElement('label');
+  const edit=i%3===2;
+  const name=['制备方式','寄存柜','封签'][i%3]+(1+Math.floor(i/3));
+  const field=document.createElement(edit?'input':'select');
+  if(!edit){
+    const entries=i%3===0?['蒸烤','蒸汽','热风','常温','超低温','低温']:['P10','P1','P2','P20','P100','P200'];
+    let shift=(i*7)%5;
+    for(const text of ['请选择',...entries.slice(shift),...entries.slice(0,shift)])field.add(new Option(text,text));
+  }
+  field.setAttribute('aria-label',name);
+  field.style.cssText='display:block;box-sizing:border-box;width:100%;font-size:16px;margin-top:6px;height:31px';
+  label.textContent=name;
+  label.append(field);
+  (i%4===1?host.attachShadow({mode:'open'}):host).append(label);
+  document.querySelector('main').append(host);
+  for (const event of ['focus','input','change']) {
+    field.addEventListener(event,e=>{
+      if(e.isTrusted)report([event,i,field.value,Math.round(performance.now())].join(' '));
+    });
+  }
+}
+</script></html>

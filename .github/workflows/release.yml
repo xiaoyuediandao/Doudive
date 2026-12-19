@@ -1,0 +1,67 @@
+name: Publish Doudive
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: doudive-stable
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+  release:
+    needs: checks
+    runs-on: macos-26
+    timeout-minutes: 50
+    environment: release
+    permissions:
+      contents: write
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Validate release tag and source
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          python3 scripts/release/audit_source.py
+      - name: Build Universal app
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          scripts/release/prepare.sh
+          scripts/release/build.sh
+          python3 scripts/release/audit_source.py target/distribution/Doudive.app
+      - name: Sign and package
+        id: package
+        env:
+          REQUIRE_NOTARIZATION: ${{ vars.REQUIRE_NOTARIZATION }}
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+          APPLE_P8_BASE64: ${{ secrets.APPLE_P8_BASE64 }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
+        run: scripts/release/ci_package.sh
+      - name: Mount image and verify installation
+        run: target/distribution/venv/bin/python scripts/release/verify_image.py
+      - name: Sign the DMG and appcast for Sparkle
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: python3 scripts/release/ota.py sign
+      - name: Recheck with public key and reject tampering
+        run: |
+          python3 scripts/release/ota.py verify
+          python3 scripts/release/test_ota.py
+      - name: Publish verified artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTARIZED: ${{ steps.package.outputs.notarized }}
+        run: scripts/release/publish.sh

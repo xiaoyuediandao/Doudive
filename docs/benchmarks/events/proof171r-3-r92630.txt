@@ -1,0 +1,16 @@
+1797601824111 operation down
+1797601824112 down X5829-H37
+1797601824196 notes X5829-H37
+1797601824519 operation down
+1797601824691 preview X5829-H37 X5829-H37 TG-CCZ1W6Y50Q91Y
+---
+FORECAST started early=true
+endpoint tail_ms=Some(460) queue_ms=20 fast=false open=false caption_chars=71
+CONTROL admitted at_us=1797601823934826
+FORECAST check goal=true grid=true age=5090 early=true
+FORECAST received ms=913 empty=false parsed=true
+FORECAST adopted ms=5094 early=true
+RANK resolved step=1
+CONTINUATION exact_fields=2 step=2
+RECEIPT verified step=4
+STREAM pcm=973 video=37 expired=0 queue_us=8598 gap_us=38067

@@ -1,0 +1,30 @@
+1797587434318 ready 0 最近使用
+1797587445817 down 0 true 最近使用
+1797587445901 pick 0 true 最近使用
+1797587446141 ready 1 团队相册
+1797587446292 down 1 true 团队相册
+1797587446454 pick 1 true 团队相册
+1797587446591 ready 2 收藏夹
+1797587446833 down 2 true 收藏夹
+1797587446917 pick 2 true 收藏夹
+1797587447192 ready 3 运营周报
+1797587447408 down 3 true 运营周报
+1797587447492 pick 3 true 运营周报
+1797587447825 ready 4 查看详情
+1797587449117 down 4 true 查看详情
+1797587449208 pick 4 true 查看详情
+1797587449520 complete 5
+---
+PATH_START 1797587444778 prompt=请先点击最近使用，再点击团队相册，再点击收藏夹，再点击运营周报，再点击查看详情。
+PATH picks=5 display_ms=Some(4742) finish_ms=4950 ready_down_ms=[1039, 151, 242, 216, 1292] err=None
+CHECK PASS
+CLIP simulated
+SEQUENCE dispatch=0 scene=3 age_ms=85
+SEQUENCE dispatch=1 scene=7 age_ms=0
+SEQUENCE dispatch=2 scene=11 age_ms=1
+SEQUENCE dispatch=3 scene=15 age_ms=1
+CLIP synthetic transcript="请先点击最近使用再点击团队相册再点击收藏家再点击运营周报再点击查看详情"
+CLIP corrected=true
+SEQUENCE dispatch=4 scene=23 age_ms=0
+SEQUENCE verified=5 ms=4065
+STREAM pcm=756 video=29 expired=0 queue_us=5042 gap_us=31708

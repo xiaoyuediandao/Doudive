@@ -1,0 +1,42 @@
+{
+  "sky5": {
+    "exact": 50,
+    "score": 100,
+    "ms": 77890,
+    "clicks": 42,
+    "miss": 0,
+    "invalid": 0,
+    "shown": 2,
+    "handled": 2
+  },
+  "sky5b": {
+    "exact": 50,
+    "score": 100,
+    "ms": 65650,
+    "clicks": 36,
+    "miss": 2,
+    "invalid": 0,
+    "shown": 2,
+    "handled": 2
+  },
+  "skyPaper5": {
+    "exact": 50,
+    "score": 100,
+    "ms": 76870,
+    "clicks": 35,
+    "miss": 0,
+    "invalid": 0,
+    "shown": 2,
+    "handled": 2
+  },
+  "sky1": {
+    "exact": 39,
+    "score": 98.4,
+    "ms": 95950,
+    "clicks": 65,
+    "miss": 1,
+    "invalid": 0,
+    "shown": 2,
+    "handled": 2
+  }
+}

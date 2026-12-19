@@ -1,0 +1,44 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>归档状态</title>
+<style>
+body{background:#f5f6f9;color:#233748;font:18px/1.45 system-ui;margin:100px 70px}
+main{display:flex;gap:35px;justify-content:center}
+select{display:block;font:18px system-ui;margin:12px 0;width:230px;height:48px}
+</style>
+<main>
+<label>新样本<select id=sample aria-label="新样本"><option>等待</option><option>薄片</option></select></label>
+<label>已归档<select id=archive aria-label="已归档"><option>等待</option><option>低温</option><option>超低温</option></select></label>
+<label>样品去向<select id=swap aria-label="样品去向"><option>待定</option><option>保藏</option></select></label>
+<label>合同复核<select id=layer aria-label="合同复核"><option>待定</option><option>二次复核</option></select></label>
+</main>
+<script>
+const report=msg=>window.webkit.messageHandlers.report.postMessage(msg);
+const sample=document.querySelector('#sample');
+sample.onpointerenter=()=>{
+  const replacement=sample.cloneNode(true);
+  sample.replaceWith(replacement);
+  report('replaced');
+};
+document.addEventListener('pointerdown',e=>{if(e.isTrusted)report('press '+e.target.id)},true);
+document.addEventListener('change',e=>{
+  if(e.isTrusted){
+    report('changed '+e.target.id+' '+e.target.value);
+    if(e.target.id==='swap'){
+      const newer=e.target.cloneNode(true);
+      newer.selectedIndex=e.target.selectedIndex;
+      e.target.replaceWith(newer);
+      report('swapped');
+    }else if(e.target.id==='layer'){
+      const dialog=document.createElement('div');
+      dialog.role='dialog';
+      dialog.style.cssText='position:fixed;inset:0;background:#31374333;z-index:9;padding:20vh 20vw';
+      dialog.innerHTML='<article style="padding:40px;background:white">审核状态有变，请核对。<button>查看详情</button></article>';
+      document.body.append(dialog);
+      report('covered');
+    }else{
+      e.target.selectedIndex=0;
+      report('reverted');
+    }
+  }
+},true);
+</script></html>

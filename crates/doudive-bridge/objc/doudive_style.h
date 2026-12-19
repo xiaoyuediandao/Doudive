@@ -1,0 +1,262 @@
+// Small, appearance-aware AppKit controls shared by the menu and preferences.
+#pragma once
+#import "doudive_theme.h"
+
+// Place the intrinsic line box on the row's centre. Extra height in an
+// NSTextField normally accumulates below the baseline, even in a flipped view.
+static NSRect DDCenteredLine(NSTextField *label, NSRect box) {
+    CGFloat height = MIN(NSHeight(box), label.intrinsicContentSize.height);
+    return NSMakeRect(NSMinX(box), NSMidY(box) - height / 2, NSWidth(box), height);
+}
+
+static void DDRedraw(NSView *view) {
+    [view setNeedsDisplay:YES];
+    for (NSView *child in view.subviews) DDRedraw(child);
+}
+
+static NSImage *DDSymbol(NSString *name, CGFloat size, NSFontWeight weight){
+    NSImage *img=[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    return [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:weight]];
+}
+
+// The menu mask, settings logo and task marker use the same silhouette.
+// Coordinates are in a centred, 18-point square with y pointing upwards.
+static NSBezierPath *DDPetals(void) {
+    NSBezierPath *p=[NSBezierPath bezierPath];
+    for (NSInteger i=0; i<6; i++) {
+        CGFloat a=M_PI_2+i*M_PI/3.;
+        [p appendBezierPathWithOvalInRect:NSMakeRect(4.1*cos(a)-4.75,4.1*sin(a)-4.75,9.5,9.5)];
+    }
+    return p;
+}
+static NSBezierPath *DDPointer(void) {
+    NSBezierPath *p=[NSBezierPath bezierPath];
+    [p moveToPoint:NSMakePoint(-1.5,3)];
+    [p appendBezierPathWithArcFromPoint:NSMakePoint(5,1) toPoint:NSMakePoint(-1.7,-5.15) radius:1.05];
+    [p appendBezierPathWithArcFromPoint:NSMakePoint(-1.7,-5.15) toPoint:NSMakePoint(-4.4,4) radius:1.05];
+    [p appendBezierPathWithArcFromPoint:NSMakePoint(-4.4,4) toPoint:NSMakePoint(5,1) radius:1.05];
+    [p closePath];
+    return p;
+}
+static void DDMarkTransform(NSRect rect, BOOL flipped) {
+    CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
+    CGContextTranslateCTM(ctx,NSMidX(rect),NSMidY(rect));
+    CGFloat scale=MIN(NSWidth(rect),NSHeight(rect))/18.;
+    CGContextScaleCTM(ctx,scale,flipped?-scale:scale);
+}
+static NSImage *DDMenuMark(void) {
+    NSImage *mark=[NSImage imageWithSize:NSMakeSize(19,19) flipped:NO drawingHandler:^BOOL(NSRect rect){
+        [NSGraphicsContext saveGraphicsState];
+        DDMarkTransform(NSInsetRect(rect,.5,.5),NO);
+        [NSColor.blackColor setFill]; [DDPetals() fill];
+        CGContextSetBlendMode(NSGraphicsContext.currentContext.CGContext,kCGBlendModeClear);
+        [DDPointer() fill];
+        [NSGraphicsContext restoreGraphicsState];
+        return YES;
+    }];
+    mark.template=YES;
+    return mark;
+}
+
+static void DDDrawLogo(NSRect rect, DDPalette palette, BOOL dark, BOOL flipped) {
+    [NSGraphicsContext saveGraphicsState];
+    DDMarkTransform(rect,flipped);
+    NSGradient *gradient=[[NSGradient alloc] initWithStartingColor:DDPaletteColor(palette,DDBrandDeep,dark)
+        endingColor:DDPaletteColor(palette,DDBrandLight,dark)];
+    [gradient drawInBezierPath:DDPetals() angle:54];
+    [DDColor(DDOnAccent) setFill]; [DDPointer() fill];
+    [NSGraphicsContext restoreGraphicsState];
+}
+
+@interface DDLogoView : NSView
+@end
+@implementation DDLogoView
+- (void)drawRect:(NSRect)rect {
+    DDDrawLogo(self.bounds,DDCurrentPalette(),DDDark(self.effectiveAppearance),self.isFlipped);
+}
+@end
+
+@interface DDPane : NSView
+@property(nonatomic,strong) NSColor *tint;
+@property(nonatomic,strong) NSColor *stroke;
+@property(nonatomic) CGFloat radius;
+@end
+@implementation DDPane
+- (BOOL)isFlipped { return YES; }
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self setNeedsDisplay:YES]; }
+- (void)drawRect:(NSRect)dirty {
+    if(!self.tint && !self.stroke) return;
+    NSRect rect=self.stroke?NSInsetRect(self.bounds,.5,.5):self.bounds;
+    NSBezierPath *path=[NSBezierPath bezierPathWithRoundedRect:rect xRadius:self.radius yRadius:self.radius];
+    if(self.tint){[self.tint setFill];[path fill];}
+    if(self.stroke){[self.stroke setStroke];path.lineWidth=1;[path stroke];}
+}
+@end
+
+// Give the padded area the same focus behaviour as the centred editor.
+@interface DDEntryPanel : DDPane
+@property(nonatomic,weak) NSTextField *field;
+- (void)layoutField;
+@end
+@implementation DDEntryPanel
+- (void)mouseDown:(NSEvent *)event { [self.window makeFirstResponder:self.field]; }
+- (void)layoutField {
+    NSTextField *field=self.field;
+    NSRect inset=NSInsetRect(self.bounds,9,5);
+    NSSize size=[field.cell cellSizeForBounds:NSMakeRect(0,0,NSWidth(inset),CGFLOAT_MAX)];
+    CGFloat h=MIN(NSHeight(inset),MAX(ceil(size.height),ceil(field.font.ascender-field.font.descender)));
+    field.frame=NSMakeRect(NSMinX(inset),NSMidY(inset)-h/2,NSWidth(inset),h);
+}
+@end
+
+static DDPane *DDPanel(NSView *parent, NSRect frame, NSColor *fill, CGFloat radius){
+    DDPane *p=[[DDPane alloc] initWithFrame:frame];
+    p.tint=fill; p.radius=radius;
+    [parent addSubview:p]; return p;
+}
+static DDPane *DDCard(NSView *parent, CGFloat y,CGFloat h){
+    DDPane *panel=DDPanel(parent,NSMakeRect(32,y,572,h),DDColor(DDSurface),14);
+    panel.stroke=DDColor(DDBorder);
+    return panel;
+}
+static void DDDivider(NSView *panel, CGFloat y) {
+    DDPanel(panel,NSMakeRect(18,y,panel.bounds.size.width-36,1),DDColor(DDSeparator),0);
+}
+static NSTextField *DDText(NSView *p, NSString *text, NSRect r, CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSTextField *l=[NSTextField labelWithString:text?:@""];
+    l.font=[NSFont systemFontOfSize:size weight:weight]; l.textColor=color?:DDColor(DDInk);
+    l.lineBreakMode=NSLineBreakByTruncatingTail;
+    l.maximumNumberOfLines=1; l.usesSingleLineMode=YES;
+    l.frame=DDCenteredLine(l,r);
+    [p addSubview:l];return l;
+}
+@interface DDWrapLabel : NSTextField
+@property(nonatomic) NSRect slot;
+@end
+@implementation DDWrapLabel
+- (void)setStringValue:(NSString *)value {
+    [super setStringValue:value];
+    if (NSIsEmptyRect(self.slot)) return;
+    NSSize size=[self.cell cellSizeForBounds:NSMakeRect(0,0,NSWidth(self.slot),CGFLOAT_MAX)];
+    CGFloat h=MIN(NSHeight(self.slot),ceil(size.height));
+    self.frame=NSMakeRect(NSMinX(self.slot),NSMidY(self.slot)-h/2,NSWidth(self.slot),h);
+}
+@end
+static NSTextField *DDWrap(NSView *p, NSString *text, NSRect r, CGFloat size) {
+    DDWrapLabel *l=[DDWrapLabel wrappingLabelWithString:@""];
+    l.font=[NSFont systemFontOfSize:size];l.textColor=DDMuted();
+    l.slot=r; l.stringValue=text;
+    [p addSubview:l];return l;
+}
+static NSImageView *DDIcon(NSView *p,NSString *name, NSRect frame, CGFloat size, NSColor *color){
+    NSImageView *v=[[NSImageView alloc] initWithFrame:frame];
+    v.image=DDSymbol(name,size,NSFontWeightMedium); v.imageAlignment=NSImageAlignCenter; v.contentTintColor=color; v.imageScaling=NSImageScaleProportionallyDown;
+    [p addSubview:v]; return v;
+}
+static void DDRow(NSView *p,CGFloat y,NSString *title,NSString *detail){
+    DDText(p,title,NSMakeRect(18,y+(detail?12:22),275,21),13,NSFontWeightMedium,nil);
+    if(detail) DDText(p,detail,NSMakeRect(18,y+33,420,18),11.5,NSFontWeightRegular,DDMuted());
+}
+
+@interface DDNavButton : NSButton
+@property(strong) NSTextField *caption;
+@property(strong) NSImageView *glyph;
+@property(nonatomic) BOOL selected;
+@property BOOL hovering;
+@property(strong) NSTrackingArea *tracking;
+@end
+@implementation DDNavButton
+- (BOOL)isFlipped {return YES;}
+- (NSView *)hitTest:(NSPoint)point {return [super hitTest:point]?self:nil;}
+- (void)setSelected:(BOOL)selected{
+    _selected=selected;
+    self.caption.textColor=selected?DDAccent():DDColor(DDInk);
+    self.caption.font=[NSFont systemFontOfSize:13 weight:selected?NSFontWeightSemibold:NSFontWeightMedium];
+    self.glyph.contentTintColor=selected?DDAccent():DDMuted();
+    [self setAccessibilitySelected:selected];
+    [self setAccessibilityValue:@(selected)];
+    [self setNeedsDisplay:YES];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];if(self.tracking)[self removeTrackingArea:self.tracking];
+    self.tracking=[[NSTrackingArea alloc]initWithRect:NSZeroRect options:NSTrackingActiveInKeyWindow|NSTrackingMouseEnteredAndExited|NSTrackingInVisibleRect owner:self userInfo:nil];
+    [self addTrackingArea:self.tracking];
+}
+- (void)mouseEntered:(NSEvent *)ev{self.hovering=YES;[self setNeedsDisplay:YES];}
+- (void)mouseExited:(NSEvent *)ev{self.hovering=NO;[self setNeedsDisplay:YES];}
+- (void)drawRect:(NSRect)dirty{
+    if(!self.selected && !self.hovering && !self.highlighted)return;
+    NSColor *fill=self.selected?DDColor(DDSelection):[DDColor(DDInk) colorWithAlphaComponent:.052];
+    [(self.highlighted?[DDAccent() colorWithAlphaComponent:.18]:fill) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:10 yRadius:10] fill];
+}
+@end
+
+// AppKit's NSSwitch always inherits the system accent. Use a two-state
+// button so action dispatch, keyboard access and VoiceOver stay native.
+@interface DDToggle : NSButton
+@end
+@implementation DDToggle
+- (instancetype)initWithFrame:(NSRect)rect {
+    if ((self=[super initWithFrame:rect])) {
+        [self setButtonType:NSButtonTypeSwitch];
+        self.title=@""; self.bordered=NO;
+        [self setAccessibilityRole:NSAccessibilityCheckBoxRole];
+        [self setAccessibilitySubrole:NSAccessibilitySwitchSubrole];
+    }
+    return self;
+}
+- (void)drawRect:(NSRect)rect {
+    BOOL on=self.state==NSControlStateValueOn;
+    NSRect track=NSMakeRect(NSMidX(self.bounds)-20,NSMidY(self.bounds)-11,40,22);
+    NSBezierPath *path=[NSBezierPath bezierPathWithRoundedRect:track xRadius:11 yRadius:11];
+    NSColor *fill=on?DDColor(DDAccentFill):[DDMuted() colorWithAlphaComponent:.30];
+    [fill setFill]; [path fill];
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast) {
+        [DDMuted() setStroke]; [path stroke];
+    }
+    CGFloat d=self.highlighted?16:18;
+    CGFloat x=NSMidX(track)+(on?9:-9);
+    NSBezierPath *knob=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-d/2,NSMidY(track)-d/2,d,d)];
+    [[DDColor(DDShadow) colorWithAlphaComponent:.12] setStroke]; [knob stroke];
+    [DDColor(DDOnAccent) setFill]; [knob fill];
+    if (!self.enabled) {
+        [[DDColor(DDSurface) colorWithAlphaComponent:.52] setFill]; [path fill];
+    }
+}
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,2,2) xRadius:11 yRadius:11] fill];
+}
+@end
+
+// The control still owns hit-testing, tracking, keyboard navigation and
+// accessibility. Its native inactive rendering would hide the chosen hue.
+@interface DDSegments : NSSegmentedControl
+@end
+@implementation DDSegments
+- (void)drawRect:(NSRect)dirty {
+    NSInteger count=self.segmentCount;
+    if (!count) return;
+    NSRect track=NSInsetRect(self.bounds,4,0);
+    NSBezierPath *base=[NSBezierPath bezierPathWithRoundedRect:track xRadius:8 yRadius:8];
+    [DDColor(DDControl) setFill]; [base fill];
+    CGFloat width=NSWidth(track)/count;
+    for (NSInteger i=0; i<count; i++) {
+        NSRect item=NSMakeRect(NSMinX(track)+width*i,NSMinY(track),width,NSHeight(track));
+        BOOL on=[self isSelectedForSegment:i];
+        if (on) {
+            [DDColor(DDAccentFill) setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(item,2,2) xRadius:6 yRadius:6] fill];
+        }
+        NSString *text=[self labelForSegment:i];
+        NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:self.font.pointSize
+              weight:on?NSFontWeightSemibold:NSFontWeightMedium],
+            NSForegroundColorAttributeName:DDColor(on?DDOnAccent:DDInk)};
+        NSSize size=[text sizeWithAttributes:attrs];
+        [text drawAtPoint:NSMakePoint(NSMidX(item)-size.width/2,NSMidY(item)-size.height/2) withAttributes:attrs];
+    }
+    if (!self.enabled) {
+        [[DDColor(DDSurface) colorWithAlphaComponent:.52] setFill]; [base fill];
+    }
+}
+@end

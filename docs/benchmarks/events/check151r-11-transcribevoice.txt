@@ -1,0 +1,35 @@
+1797590800102 input code 11
+1797590800102 result 101
+1797590800387 input notes 20
+1797590800387 result 101
+1797590800571 input notes 40
+1797590800571 result 101
+1797590800683 input notes 60
+1797590800683 result 101
+1797590800869 input notes 80
+1797590800869 result 101
+1797590800974 input notes 100
+1797590800974 result 101
+1797590801083 input notes 120
+1797590801083 result 101
+1797590801275 input notes 140
+1797590801275 result 101
+1797590801374 input notes 160
+1797590801374 result 101
+1797590801563 input notes 180
+1797590801563 result 101
+1797590801666 input notes 200
+1797590801666 result 101
+1797590801850 input notes 205
+1797590801851 result 111
+1797590802195 result 111
+1797590802195 checked 1
+---
+COPY first=Some(5078) complete=Some(6827) checked=Some(7171) stop=7741ms writes=11 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+RECOVERY compared left=46 right=43 match=true
+RECOVERY checked=true ms=970
+FOLLOW proposed step=2
+FOLLOW verified step=3
+RECEIPT verified step=4

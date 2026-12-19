@@ -1,0 +1,8 @@
+1797582130079 sample {"rows":[{"name":"长岛","slot":"上午","talk":false,"cost":6,"people":62},{"name":"清晨来信","slot":"晚间","talk":true,"cost":4,"people":113},{"name":"南方草木","slot":"午后","talk":false,"cost":13,"people":112},{"name":"云图志","slot":"傍晚","talk":false,"cost":13,"people":73},{"name":"雾港","slot":"上午","talk":false,"cost":6,"people":132},{"name":"画框外","slot":"晚间","talk":true,"cost":11,"people":140},{"name":"信使","slot":"午后","talk":false,"cost":4,"people":128},{"name":"十二号线","slot":"傍晚","talk":false,"cost":8,"people":133}],"budget":18,"updated":16}
+1797582133129 choice {"budget":18,"cost":4,"people":113,"names":["清晨来信"]}
+1797582133414 choice {"budget":18,"cost":10,"people":245,"names":["清晨来信","雾港"]}
+1797582133673 choice {"budget":18,"cost":18,"people":378,"names":["清晨来信","雾港","十二号线"]}
+1797582134053 update {"budget":18,"cost":18,"people":378,"names":["清晨来信","雾港","十二号线"]}
+1797582136332 choice {"budget":16,"cost":12,"people":246,"names":["清晨来信","十二号线"]}
+1797582136606 choice {"budget":16,"cost":16,"people":374,"names":["清晨来信","信使","十二号线"]}
+1797582136981 preview {"budget":16,"cost":16,"people":374,"names":["清晨来信","信使","十二号线"]}

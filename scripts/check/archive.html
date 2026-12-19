@@ -1,0 +1,63 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';base-uri 'none';form-action 'none'">
+<title>Cataloguing · Collection 14</title>
+<style>
+*{box-sizing:border-box}
+body{color:#25202e;background:#f1f0eb;font:20px/1.5 system-ui;margin:0}
+header,main{width:1120px;margin:auto}
+header{display:flex;justify-content:space-between;align-items:center;font-weight:620;padding:21px 0;border-bottom:1px solid #c8c3bb}
+main{margin-top:28px}
+h1{font:540 42px/1.12 Georgia;margin:0 0 22px}
+h2{font-weight:600;font-size:21px;margin:0 0 13px}
+section{display:grid;grid-template-columns:1.1fr 1fr;gap:24px}
+article,aside{border-radius:19px;background:#fff;padding:35px 42px}
+aside{background:#e5e0f0;color:#3f2757}
+small{font:550 16px system-ui;letter-spacing:1.2px}
+button{font:500 20px system-ui;color:#44236a;background:#fff;border:1px solid #887896;border-radius:9px;cursor:pointer;padding:12px 24px}
+button:hover{background:#efeaf6}button:active{background:#d0bbf7}
+article button{width:100%;margin:6px 0;padding:14px 10px;text-align:left}
+aside button{margin-top:32px}p{margin:12px 0}
+#guide{display:block;width:100%;margin:17px 0}
+.note{background:#fff3cf;padding:10px 18px;border:1px solid #e8c673;margin:12px 0 23px;border-radius:9px}
+</style>
+<header>Juniper Film Room<span></span></header><main></main>
+<script>
+const data=__CASE__,root=document.querySelector("main"),bar=document.querySelector("header span");
+const say=(action,value)=>window.webkit.messageHandlers.report.postMessage(action+" "+JSON.stringify(value));
+const answers=[];
+function guide(){
+ const [a,b,c,d]=data.areas,[x,y]=data.types;
+ root.innerHTML='<article><h1>Handling guide</h1><h2>Use the first applicable rule.</h2>'+
+ '<p>If Condition is Torn, route to '+a+' regardless of Format.</p>'+
+ '<p>If Format is '+x+', route to '+b+'.</p>'+
+ '<p>If Format is '+y+' and Runtime is less than '+data.threshold+' min, use '+c+'.</p>'+
+ '<p>Otherwise use '+d+'.</p><button id="return">Return to item</button></article>';
+}
+function review(final){
+ root.innerHTML='<article><h1>'+(final?'Batch review':'Routing complete')+'</h1>'+
+ answers.map((v,i)=>'<p>Item '+(i+1)+' &nbsp; ─ &nbsp; '+v+'</p>').join("")+
+ (final?'<button id="publish">Publish</button>':'<button id="preview">Open batch review</button>')+'</article>';
+}
+function render(){
+ const row=data.rows[answers.length];
+ bar.textContent=answers.length+' of '+data.rows.length+' routed';
+ if(!row){review(false);return}
+ const note=row.id>4&&data.dynamic?'<p class="note">Notice. Replace '+data.areas[3]+' with '+data.areas[4]+' for all remaining items. Other assignments stay unchanged.</p>':'';
+ root.innerHTML=note+'<section><aside><small>Collection 14</small><h1>Item '+row.id+'</h1>'+
+ row.layout.map(k=>'<p>'+k+': '+row.meta[k]+'</p>').join('')+
+ '<button id="guide">Handling guide</button></aside><article><h2>Route to workroom</h2>'+
+ row.labels.map((name,i)=>'<button id="route'+i+'">'+name+'</button>').join("")+
+ '<p>Selections are final. Next item opens automatically.</p></article></section>';
+}
+document.addEventListener("click",e=>{
+ if(!e.isTrusted)return;
+ const id=e.target.id||"";
+ if(id==="guide"){say("open",answers.length);guide()}
+ else if(id==="return"){say("back",answers.length);render()}
+ else if(id==="preview"){say("preview",answers);review(true)}
+ else if(id==="publish"){say("publish",answers)}
+ else if(/^route[0-4]$/.test(id)){const label=e.target.textContent;answers.push(label);say("choice",{id:answers.length,label});render()}
+ else say("outside",answers.length);
+},true);
+say("sample",data);render();
+</script></html>

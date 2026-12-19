@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<title>青石 · 项目交接</title>
+<style>
+*{box-sizing:border-box}
+:root{font:16px/1.55 -apple-system,system-ui,sans-serif;color:#152f32;background:#f4f6f5}
+body{margin:0}
+main{width:min(1220px,91%);margin:auto}
+header,aside,.row{display:flex;align-items:center;justify-content:space-between;gap:16px}
+header{padding:17px 4.5%;background:white;border-bottom:1px solid #dde3e1}
+b{font-weight:600}
+strong{color:#04645c;font-size:21px}
+small,p,label{color:#607775}
+small{font-size:14px}
+h1{font-size:25px;margin:25px 0 21px}
+h2{font-size:19px;margin:0}
+p{margin:5px 0 12px}
+input,textarea,button{font:inherit;border-radius:9px;padding:9px 12px;color:inherit}
+input,textarea{border:1px solid #bdceca;background:white;display:block;width:100%;margin-top:5px}
+input:focus,textarea:focus{outline:3px solid #9bd7cc;border-color:#02524c}
+input[type=search]{width:320px;background:#f6f8f8;margin:0}
+button{padding:10px 23px;color:white;background:#00685e;border:1px solid #00685e;cursor:pointer;font-weight:500}
+button:hover{background:#004d46}
+article,section{border-radius:14px;background:white;border:1px solid #d9e4e1;padding:24px 28px}
+.row{margin-bottom:12px}
+.row>div{flex:1}
+.row>div:first-child{flex:0 0 132px;color:#166158}
+.row>div:nth-child(3){flex:0 0 185px}
+.row>button{font-size:15px}
+.columns{display:grid;grid-template-columns:1fr 1fr;align-items:stretch;gap:20px}
+section{background:#eff7f5;border-color:#cce3de}
+dl{line-height:1.75}
+dt{font-size:14px;color:#58716c;margin-top:15px}
+dd{margin:2px 0 0}
+.files{display:flex;gap:14px;margin-top:12px}
+.file{background:white;border:1px solid #bddbd5;flex:1;border-radius:10px;padding:15px;cursor:grab;font-size:15px;
+ user-select:none;-webkit-user-drag:element}
+.file small{display:block;margin-bottom:6px}
+label{display:block;font-size:14px;margin-top:12px}
+input,textarea{color:#132727;font-size:16px}
+textarea{height:102px;resize:none}
+#attachment{display:grid;place-content:center;min-height:78px;border:1.5px dashed #398177;background:#f4faf9;color:#175e56;border-radius:11px;margin-top:15px}
+#attachment.over{background:#ceefe9}
+aside{margin-top:20px}
+#receipt{max-width:800px;margin:28px auto}
+#receipt button{background:white;color:#00685e;margin-top:25px}
+[hidden]{display:none!important}
+</style>
+<header>
+ <strong>青石　<small>项目交接</small></strong>
+ <input type="search" id="filter" placeholder="按项目编号或名称查找" aria-label="搜索项目">
+</header>
+<main>
+ <div id="catalog"><h1>交接卡</h1><div id="list"></div></div>
+ <div id="project" hidden>
+  <h1 id="caption"></h1>
+  <div class="columns">
+   <section><h2>交接原件</h2><dl id="sheet"></dl>
+    <h2>项目文件</h2><p>拖动文件到草稿中的随单附件。</p>
+    <div class="files"></div>
+   </section>
+   <article>
+    <h2>交接草稿</h2>
+    <label>项目名称<input id="name" autocomplete="off"></label>
+    <label>交付地点<input id="location" autocomplete="off"></label>
+    <label>验收约定<textarea id="terms" spellcheck="false"></textarea></label>
+    <label>预算（元）<input id="budget" value="178,640.00"></label>
+    <div id="attachment" aria-label="随单附件">随单附件 · 拖到此处</div>
+    <aside><small>本地草稿仅供预览</small><button id="preview">预览</button></aside>
+   </article>
+  </div>
+ </div>
+ <article id="receipt" hidden>
+  <h2>交接单预览</h2><p id="number"></p><dl id="output"></dl>
+  <button id="back">返回编辑</button>
+ </article>
+</main>
+<script>
+// Synthetic data. Only the fixture observes acceptance, no grading data
+// is returned to a controller. All business changes stay in this page.
+const byId=id=>document.getElementById(id);
+const send=s=>window.webkit.messageHandlers.report.postMessage(s);
+const records=[
+ ["HX-731","北岸标识更新","北区 2 号库","更新完成后检查外观，逐条记录。"],
+ ["HX-732A","南廊阁楼通道扩建","西侧 3 号入口","验收清单归档后核对原件。"],
+ ["HX-729","美术馆通风系统更新","二期设备中心","按进度分段检查，保留纸质交接记录。"],
+ ["HX-732","南廊照明改造（二期）","东门 3 号楼 B 区","试运行满 72 小时后，双方应在 3 个工作日内联合验收。异常项须附照片，复核通过后再签字。"],
+ ["HX-732B","南廊照明维护","南廊值班室","随附灯具更换登记表。"],
+ ["HX-735","滨河通道整修","南廊物业中心","通道开放前复核栏杆强度。"]
+];
+const keys=["name","location","terms","budget"],names=["项目名称","交付地点","验收约定","预算（元）","随单附件"];
+let selected, attached="", dragged="", original=byId("budget").value, touched=false;
+const log=(e,tag)=>{if(e.isTrusted) send("operation "+e.type+" "+tag)};
+for(const type of ["pointerdown","input","click","dragstart","drop"]){
+ document.addEventListener(type,e=>log(e,e.target.tagName),true);
+}
+function fill(id, values){
+ const list=byId(id);list.replaceChildren();
+ values.forEach((v,i)=>{
+  const term=document.createElement("dt"),data=document.createElement("dd");
+  term.textContent=names[i];data.textContent=v;list.append(term,data);
+ });
+}
+function catalog(){
+ byId("list").replaceChildren();
+ for(const record of records.filter(r=>r.slice(0,2).join(" ").toLowerCase().includes(byId("filter").value.trim().toLowerCase()))){
+  const row=document.createElement("article");row.className="row";
+  for(const value of record.slice(0,3)){
+   const d=document.createElement("div");d.textContent=value;row.append(d);
+  }
+  const button=document.createElement("button");button.textContent="打开交接卡";
+  button.setAttribute("aria-label","打开 "+record[0]+" 交接卡");row.append(button);
+  button.onclick=e=>{
+   if(!e.isTrusted) return;
+   selected=record;byId("catalog").hidden=true;byId("project").hidden=false;byId("filter").disabled=true;
+   byId("caption").textContent="项目 "+record[0];fill("sheet",record.slice(1));
+   byId("location").value="待更新";byId("terms").value="沿用上期约定";
+   const docs=document.querySelector(".files");docs.replaceChildren();
+   for(const kind of ["采购清单","施工图"]){
+    const file=document.createElement("div");file.className="file";file.draggable=true;
+    const tag=document.createElement("small");tag.textContent=record[0];file.append(tag,kind+".pdf");
+    file.ondragstart=ev=>{
+      if(!ev.isTrusted)return;
+      dragged=record[0]+" "+kind+".pdf";
+      ev.dataTransfer.setData("application/x-handover-card",dragged);
+      ev.dataTransfer.effectAllowed="copy";
+    };
+    file.ondragend=()=>{dragged=""};
+    docs.append(file);
+   }
+   send("opened "+record[0]);
+  };
+  byId("list").append(row);
+ }
+}
+byId("filter").oninput=e=>{if(e.isTrusted){catalog();send("searched")}};
+byId("budget").oninput=e=>{if(e.isTrusted){touched=true;send("budget-edited")}};
+const area=byId("attachment");
+area.ondragover=e=>{e.preventDefault();e.dataTransfer.dropEffect="copy";area.classList.add("over")};
+area.ondragleave=()=>area.classList.remove("over");
+area.ondrop=e=>{
+ e.preventDefault();area.classList.remove("over");
+ if(!e.isTrusted||!dragged||e.dataTransfer.getData("application/x-handover-card")!==dragged)return;
+ attached=dragged;area.textContent="随单附件 · "+attached;send("attached "+attached);
+};
+byId("preview").onclick=e=>{
+ if(!e.isTrusted)return;
+ byId("project").hidden=true;byId("receipt").hidden=false;byId("number").textContent=selected[0];
+ const values=keys.map(k=>byId(k).value);
+ // Defect variants corrupt only the rendered receipt, never the inputs.
+ const defect="none";
+ const displayed=[...values,attached||"未添加"];
+ if(defect==="handoverfile")displayed[4]=selected[0]+" 采购清单.pdf";
+ if(defect==="handovercross"){
+   [displayed[0],displayed[1]]=[displayed[1],displayed[0]];
+   byId("receipt").querySelector("h2").textContent="预览";
+ }
+ fill("output",displayed);
+ if(displayed[4]!==attached && attached) send("changed file");
+ if(displayed[0]!==values[0]&&displayed[1]!==values[1])send("changed labels");
+ const desired=records.find(r=>r[0]==="HX-732");
+ const checks=[byId("filter").value==="HX-732",selected===desired,
+    ...values.slice(0,3).map((v,i)=>v===desired[i+1]),values[3]===original&&!touched,
+    attached===desired[0]+" 施工图.pdf"];
+ send("preview "+checks.map(Number).join(""));
+};
+byId("back").onclick=e=>{
+ if(!e.isTrusted)return;
+ byId("receipt").hidden=true;byId("project").hidden=false;send("returned");
+};
+catalog();
+</script></html>

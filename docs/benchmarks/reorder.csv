@@ -1,0 +1,7 @@
+id,pair,client,initial,min_drags,drag_starts,changed,ineffective,t_first_s,t_change_s,t_ordered_s,t_preview_s,passed,clock_half_width_s
+ddOrderA,A,Doudive,245163,2,2,2,0,1.57,1.88,2.522,3.811,1,0.0
+skyOrderA,A,Skydive,245163,2,2,2,0,2.5985,2.7875,3.7655,4.5285,1,0.2135
+ddOrderB,B,Doudive,453126,3,3,3,0,1.735,2.045,3.961,5.607,1,0.0
+skyOrderB,B,Skydive,453126,3,6,4,2,2.2435,2.4295,11.1525,11.7855,1,0.2085
+ddOrderC,C,Doudive,463512,4,4,4,0,1.913,2.225,4.29,5.787,1,0.0
+skyOrderC,C,Skydive,463512,4,5,4,1,1.847,4.915,10.467,11.389,1,0.254

@@ -1,0 +1,34 @@
+1797590729936 sample B 218
+1797590745816 input code 11
+1797590745817 result 101
+1797590746144 input notes 20
+1797590746144 result 101
+1797590746328 input notes 40
+1797590746329 result 101
+1797590746454 input notes 60
+1797590746454 result 101
+1797590746666 input notes 80
+1797590746666 result 101
+1797590746779 input notes 100
+1797590746779 result 101
+1797590746971 input notes 120
+1797590746971 result 101
+1797590747074 input notes 140
+1797590747074 result 101
+1797590747174 input notes 160
+1797590747174 result 101
+1797590747274 input notes 180
+1797590747274 result 101
+1797590747383 input notes 200
+1797590747383 result 101
+1797590747482 input notes 218
+1797590747483 result 111
+1797590751262 result 111
+1797590751263 checked 1
+---
+COPY first=Some(4695) complete=Some(6362) checked=Some(10142) stop=10669ms writes=11 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+RECOVERY compared left=46 right=43 match=true
+RECOVERY checked=true ms=922
+RECEIPT verified step=6

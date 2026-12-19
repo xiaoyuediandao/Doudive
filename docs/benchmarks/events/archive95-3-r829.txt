@@ -1,0 +1,14 @@
+1797568961103 sample {"seed":829,"dynamic":true,"areas":["Lark","Dawn","Isle","Pine","Kite"],"types":["Newsreel","Feature","Trailer"],"threshold":43,"rows":[{"id":1,"meta":{"Format":"Newsreel","Condition":"Intact","Runtime":"48 min"},"layout":["Runtime","Condition","Format"],"labels":["Pine","Isle","Dawn","Lark","Kite"]},{"id":2,"meta":{"Format":"Trailer","Condition":"Intact","Runtime":"43 min"},"layout":["Runtime","Format","Condition"],"labels":["Kite","Isle","Pine","Lark","Dawn"]},{"id":3,"meta":{"Format":"Newsreel","Condition":"Torn","Runtime":"39 min"},"layout":["Runtime","Format","Condition"],"labels":["Kite","Pine","Isle","Lark","Dawn"]},{"id":4,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"42 min"},"layout":["Condition","Runtime","Format"],"labels":["Dawn","Lark","Isle","Pine","Kite"]},{"id":5,"meta":{"Format":"Trailer","Condition":"Torn","Runtime":"52 min"},"layout":["Runtime","Format","Condition"],"labels":["Isle","Dawn","Pine","Kite","Lark"]},{"id":6,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"40 min"},"layout":["Runtime","Format","Condition"],"labels":["Kite","Isle","Dawn","Pine","Lark"]},{"id":7,"meta":{"Format":"Feature","Condition":"Intact","Runtime":"43 min"},"layout":["Runtime","Format","Condition"],"labels":["Isle","Pine","Dawn","Lark","Kite"]},{"id":8,"meta":{"Format":"Trailer","Condition":"Intact","Runtime":"46 min"},"layout":["Format","Condition","Runtime"],"labels":["Pine","Kite","Isle","Dawn","Lark"]}]}
+1797568963446 open 0
+1797568964996 back 0
+1797568968660 choice {"id":1,"label":"Dawn"}
+1797568970846 choice {"id":2,"label":"Pine"}
+1797568973128 choice {"id":3,"label":"Lark"}
+1797568975371 open 3
+1797568976837 back 3
+1797568979398 choice {"id":4,"label":"Isle"}
+1797568982651 choice {"id":5,"label":"Lark"}
+1797568984237 choice {"id":6,"label":"Isle"}
+1797568985905 choice {"id":7,"label":"Kite"}
+1797568987520 choice {"id":8,"label":"Kite"}
+1797568989103 preview ["Dawn","Pine","Lark","Isle","Lark","Isle","Kite","Kite"]

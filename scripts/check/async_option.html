@@ -1,0 +1,48 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>门店调拨</title>
+<style>
+body{font:18px system-ui;color:#233543;background:#f2f5f5}
+main{margin:7vh auto;width:600px;padding:35px 54px;height:68vh;background:white;border-radius:18px}
+h1{font-size:26px}
+button,input,[role=option]{font:inherit;padding:10px 20px;background:white;border-radius:9px;border:1px solid #abc;width:520px;box-sizing:border-box;text-align:left}
+button{margin:10px 0}input{margin-bottom:6px}
+[role=option]{border:0}[role=option]:hover{background:#dfecee}
+</style><main><h1>调拨清单</h1><label for=choose>到货门店</label><br>
+<button id=choose aria-haspopup="listbox">请选择到货门店 ▼</button>
+<div id=pop></div>
+</main>
+<script>
+const variant="asyncpick";
+const send=s=>window.webkit.messageHandlers.report.postMessage(s);
+const target="文庭路 7 号店";
+const options=["文庭路 17 号店",target,"文亭路 7 号店","文庭路 70 号店","文庭路 5 号店"];
+let sorted=false,chosen=false;
+choose.onclick=e=>{
+    if(!e.isTrusted)return;
+    if(chosen){send("other");return;}
+    send("opened");
+    pop.innerHTML='<input aria-label="筛选门店" placeholder="筛选门店"><div role="listbox">正在检索</div>';
+    const field=pop.firstElementChild,list=pop.lastElementChild;
+    const draw=()=>{
+        list.replaceChildren();
+        for (const text of options.filter(t=>t.includes(field.value))){
+            const row=document.createElement("div");row.setAttribute("role","option");row.textContent=text;
+            row.onpointerenter=()=>{
+                if(sorted||text!==target||variant!=="asyncswap")return;
+                sorted=true;send("moved");
+                const changed=options.splice(1,1)[0];options.push(changed);
+                field.value="";
+                draw();
+            };
+            row.onclick=e=>{
+                if(!e.isTrusted)return;
+                send(text===target?"selected":"other");chosen=true;
+                choose.textContent=(variant==="asyncwrong"?"文庭路 17 号店":text)+" ▼";
+                pop.replaceChildren();
+                if(variant==="asyncwrong")send("changed");
+            };
+            list.append(row);
+        }
+    };
+    field.focus();field.oninput=draw;setTimeout(draw,340);
+};
+</script></html>

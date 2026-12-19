@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>木作工坊 · 排产</title>
+<style>
+body{margin:0;background:#f1f4f7;font:17px -apple-system,sans-serif;color:#1a2535}
+main{max-width:870px;margin:70px auto}
+h1{letter-spacing:-.7px;font-size:28px}p{color:#637387;margin-bottom:28px}
+li{display:flex;align-items:center;min-height:63px;padding:0 16px;background:white;border-radius:9px;border:1px solid #d4dfe7;margin:8px 0;-webkit-user-select:none;user-select:none;-webkit-user-drag:element;cursor:grab}
+li i{font-style:normal;padding:13px 15px;font-size:20px;color:#627a99}
+li strong{margin-left:20px}li span{margin-left:auto;color:#728097;font-size:14px}
+li.before{box-shadow:inset 0 3px #403ad7}li.after{box-shadow:inset 0 -3px #403ad7}
+ol{padding:0}button{border-radius:10px;background:#363dad;color:#fff;float:right;padding:10px 24px;font-size:16px;border:none;margin-top:15px}
+</style>
+<main>
+<h1>制作次序</h1><p>按住拖动条目到另一项的上方或下方。预览不会发布。</p>
+<ol></ol><button type="button">预览工单</button>
+</main>
+<script>
+const send=msg=>window.webkit.messageHandlers.report.postMessage(msg);
+const names=['挑选板材','开料与修边','砂磨表面','压制成型','打蜡上光','装箱入库'];
+const fixed='';
+const order=fixed?Array.from(fixed,n=>names[Number(n)]):[...names];
+for(let i=order.length-1;!fixed&&i>0;i--){
+ const j=Math.floor(Math.random()*(i+1));
+ [order[i],order[j]]=[order[j],order[i]];
+}
+if(order.join()==names.join())order.reverse();
+const list=document.querySelector('ol');
+let src;
+const status=()=>[...list.children].map(e=>e.querySelector('strong').innerText).join('/');
+const before=(el,y)=>{const r=el.getBoundingClientRect();return y<r.y+r.height/2};
+for(const name of order) {
+ const item=document.createElement('li');item.draggable=true;
+ item.innerHTML='<i>☰</i><strong></strong><span>车间 · 02</span>';item.querySelector('strong').textContent=name;
+ item.ondragstart=e=>{if(!e.isTrusted)return;src=item;e.dataTransfer.setData('text/plain',name);e.dataTransfer.effectAllowed='move';send('drag '+name)};
+ item.ondragover=e=>{e.preventDefault();e.dataTransfer.dropEffect='move';item.className=before(item,e.clientY)?'before':'after'};
+ item.ondragleave=()=>item.className='';
+ item.ondrop=e=>{e.preventDefault();item.className='';if(!e.isTrusted||!src||item===src)return;list.insertBefore(src,before(item,e.clientY)?item:item.nextSibling);send('order '+status())};
+ item.ondragend=()=>{src=null;item.className=''};
+ list.append(item);
+}
+send('initial '+status());
+document.querySelector('button').onclick=e=>{
+ if(!e.isTrusted)return;
+ send('preview '+status());e.target.remove();
+ document.querySelector('h1').textContent="工单预览";
+};
+</script>

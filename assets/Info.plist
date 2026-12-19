@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Doudive</string>
+    <key>CFBundleExecutable</key>
+    <string>doudive</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.doudive.macos</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Doudive</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.0.9</string>
+    <key>CFBundleVersion</key>
+    <string>209</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>© 2026 小月点刀（@xiaoyuediandao）</string>
+    <key>DoudiveSourceURL</key>
+    <string>https://github.com/xiaoyuediandao/Doudive</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Doudive 需要访问麦克风以将原始语音指令传给豆包实时音视频或火山方舟。停止收音即可结束传输。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Doudive 需要屏幕录制权限以实时理解桌面画面并协助完成操作或屏幕标注教学。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Doudive 需要系统控制权限以打开与切换桌面应用程序。</string>
+</dict>
+</plist>

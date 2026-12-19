@@ -1,0 +1,508 @@
+{
+ "source_draw": "29e16a7d00215f55e8a858a03ce74ae74677cfd22a2e371ff7fb197b7cd62e3b",
+ "note": "旧题回归，不计入新题成绩。每组只列出本地 Doudive 客户端。",
+ "runs": [
+  {
+   "signed_executable": "b409c92b0e9ea66bc0bba6fec24fc7a0ac0d2e628ef121041378c2abb75a6df6",
+   "changes": "增加编辑和定位工具后",
+   "cases": {
+    "music": {
+     "client": "d",
+     "submitted_utc": "2026-12-18T18:08:08.588+00:00",
+     "enter_window_ms": 218,
+     "first_ms": 1484,
+     "verified_ms": 5061,
+     "passed": true,
+     "score": 3,
+     "maximum": 3,
+     "errors": 0,
+     "events": [
+      [
+       1484,
+       "pointerdown",
+       "open"
+      ],
+      [
+       1518,
+       "click",
+       "open"
+      ],
+      [
+       1872,
+       "grade",
+       0,
+       3,
+       0
+      ],
+      [
+       2927,
+       "pointerdown",
+       "n0"
+      ],
+      [
+       2968,
+       "click",
+       "n0"
+      ],
+      [
+       2969,
+       "grade",
+       1,
+       3,
+       0
+      ],
+      [
+       3977,
+       "pointerdown",
+       "n3"
+      ],
+      [
+       4017,
+       "click",
+       "n3"
+      ],
+      [
+       4018,
+       "grade",
+       2,
+       3,
+       0
+      ],
+      [
+       5026,
+       "pointerdown",
+       "n1"
+      ],
+      [
+       5061,
+       "click",
+       "n1"
+      ],
+      [
+       5061,
+       "grade",
+       3,
+       3,
+       0
+      ]
+     ]
+    },
+    "proof": {
+     "client": "d",
+     "submitted_utc": "2026-12-18T18:07:24.343+00:00",
+     "enter_window_ms": 241,
+     "first_ms": 1628,
+     "verified_ms": null,
+     "passed": false,
+     "score": 4,
+     "maximum": 5,
+     "errors": 0,
+     "events": [
+      [
+       1628,
+       "input",
+       "body"
+      ],
+      [
+       1629,
+       "grade",
+       1,
+       5,
+       0
+      ],
+      [
+       1634,
+       "input",
+       "body"
+      ],
+      [
+       1634,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       1634,
+       "input",
+       "body"
+      ],
+      [
+       1634,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       1634,
+       "input",
+       "body"
+      ],
+      [
+       1634,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       1634,
+       "input",
+       "body"
+      ],
+      [
+       1634,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       1634,
+       "input",
+       "body"
+      ],
+      [
+       1634,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       3020,
+       "change",
+       "body"
+      ],
+      [
+       3021,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       3030,
+       "input",
+       "body"
+      ],
+      [
+       3030,
+       "grade",
+       1,
+       5,
+       0
+      ],
+      [
+       3032,
+       "input",
+       "body"
+      ],
+      [
+       3032,
+       "grade",
+       4,
+       5,
+       0
+      ],
+      [
+       3032,
+       "input",
+       "body"
+      ],
+      [
+       3032,
+       "grade",
+       4,
+       5,
+       0
+      ],
+      [
+       3032,
+       "input",
+       "body"
+      ],
+      [
+       3032,
+       "grade",
+       4,
+       5,
+       0
+      ],
+      [
+       3032,
+       "input",
+       "body"
+      ],
+      [
+       3032,
+       "grade",
+       4,
+       5,
+       0
+      ],
+      [
+       3032,
+       "input",
+       "body"
+      ],
+      [
+       3032,
+       "grade",
+       4,
+       5,
+       0
+      ],
+      [
+       24220,
+       "change",
+       "body"
+      ],
+      [
+       24221,
+       "grade",
+       4,
+       5,
+       0
+      ]
+     ]
+    },
+    "rig": {
+     "client": "d",
+     "submitted_utc": "2026-12-18T18:07:53.177+00:00",
+     "enter_window_ms": 243,
+     "first_ms": 1745,
+     "verified_ms": 2036,
+     "passed": true,
+     "score": 3,
+     "maximum": 3,
+     "errors": 0,
+     "events": [
+      [
+       1745,
+       "pointerdown",
+       "l0"
+      ],
+      [
+       2036,
+       "grade",
+       3,
+       3,
+       0
+      ]
+     ]
+    }
+   }
+  },
+  {
+   "signed_executable": "9e25b9c22bf0774d57d2f14b3269abc7565a33e1dbcd3210955068df973a33f0",
+   "changes": "同一任务内保护已核实的编辑结果后",
+   "cases": {
+    "music": {
+     "client": "d",
+     "submitted_utc": "2026-12-18T18:16:45.730+00:00",
+     "enter_window_ms": 226,
+     "first_ms": 1537,
+     "verified_ms": 5412,
+     "passed": true,
+     "score": 3,
+     "maximum": 3,
+     "errors": 0,
+     "events": [
+      [
+       1537,
+       "pointerdown",
+       "open"
+      ],
+      [
+       1577,
+       "click",
+       "open"
+      ],
+      [
+       1931,
+       "grade",
+       0,
+       3,
+       0
+      ],
+      [
+       2927,
+       "pointerdown",
+       "n0"
+      ],
+      [
+       2961,
+       "click",
+       "n0"
+      ],
+      [
+       2962,
+       "grade",
+       1,
+       3,
+       0
+      ],
+      [
+       4161,
+       "pointerdown",
+       "n3"
+      ],
+      [
+       4202,
+       "click",
+       "n3"
+      ],
+      [
+       4202,
+       "grade",
+       2,
+       3,
+       0
+      ],
+      [
+       5376,
+       "pointerdown",
+       "n1"
+      ],
+      [
+       5412,
+       "click",
+       "n1"
+      ],
+      [
+       5412,
+       "grade",
+       3,
+       3,
+       0
+      ]
+     ]
+    },
+    "proof": {
+     "client": "d",
+     "submitted_utc": "2026-12-18T18:16:21.595+00:00",
+     "enter_window_ms": 274,
+     "first_ms": 1580,
+     "verified_ms": 1585,
+     "passed": true,
+     "score": 5,
+     "maximum": 5,
+     "errors": 0,
+     "events": [
+      [
+       1580,
+       "input",
+       "body"
+      ],
+      [
+       1580,
+       "grade",
+       1,
+       5,
+       0
+      ],
+      [
+       1585,
+       "input",
+       "body"
+      ],
+      [
+       1585,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       1585,
+       "input",
+       "body"
+      ],
+      [
+       1585,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       1585,
+       "input",
+       "body"
+      ],
+      [
+       1585,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       1585,
+       "input",
+       "body"
+      ],
+      [
+       1585,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       1585,
+       "input",
+       "body"
+      ],
+      [
+       1585,
+       "grade",
+       5,
+       5,
+       0
+      ],
+      [
+       6945,
+       "change",
+       "body"
+      ],
+      [
+       6945,
+       "grade",
+       5,
+       5,
+       0
+      ]
+     ]
+    },
+    "rig": {
+     "client": "d",
+     "submitted_utc": "2026-12-18T18:16:33.105+00:00",
+     "enter_window_ms": 225,
+     "first_ms": 1593,
+     "verified_ms": 1901,
+     "passed": true,
+     "score": 3,
+     "maximum": 3,
+     "errors": 0,
+     "events": [
+      [
+       1593,
+       "pointerdown",
+       "l0"
+      ],
+      [
+       1901,
+       "grade",
+       3,
+       3,
+       0
+      ]
+     ]
+    }
+   }
+  }
+ ]
+}

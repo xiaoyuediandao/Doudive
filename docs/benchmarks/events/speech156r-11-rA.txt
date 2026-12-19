@@ -1,0 +1,21 @@
+1797592691778 sample A 205
+1797592706611 input notes 0
+1797592706611 result 001
+1797592706617 input notes 205
+1797592706617 result 011
+1797592706740 input code 0
+1797592706740 result 011
+1797592706740 input code 11
+1797592706740 result 111
+1797592707070 result 111
+1797592707070 checked 1
+---
+COPY_START 1797592702952
+COPY first=Some(3659) complete=Some(3788) checked=Some(4118) stop=4621ms writes=2 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+RECOVERY compared left=45 right=43 match=true
+RECOVERY checked=true ms=1200
+FOLLOW proposed step=1
+FOLLOW verified step=2
+RECEIPT verified step=3

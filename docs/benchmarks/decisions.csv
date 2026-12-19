@@ -1,0 +1,54 @@
+id,case,seed,fixed,client,group,start_uncertainty_ms,t_first_s,t_initial_s,t_preview_s,client_elapsed_s,changes,invalid,displayed,best,published,final_optimal,passed
+skyAlloc327s,films,327,True,Skydive,comparison,212.0,3.679,5.029,5.029,,3,0,350,350,False,True,True
+skyAlloc417,films,417,False,Skydive,comparison,221.0,3.598,4.522,7.904,,5,0,339 / 303,339 / 303,False,True,True
+skyAlloc925,films,925,False,Skydive,comparison,244.5,3.0285,3.9535,7.4255,,5,0,322 / 305,322 / 305,False,True,True
+skyGrid67,power,67,False,Skydive,comparison,241.5,5.3555,7.1225,10.5045,,8,0,1267 / 1439,1267 / 1439,False,True,True
+skyGrid112,power,112,False,Skydive,comparison,204.5,4.3055,5.6625,8.7945,,6,0,1407 / 1575,1407 / 1575,False,True,True
+skyGrid711s,power,711,True,Skydive,comparison,261.0,2.84,3.981,3.981,,4,0,858,858,False,True,True
+skyAlloc628,films,628,False,Skydive,interrupted,198.0,4.751,5.909,,,3,0,377,377 / 376,False,False,False
+skyAlloc628r,films,628,False,Skydive,exposed,211.5,4.6635,6.7155,8.7965,,5,0,377 / 376,377 / 376,False,True,True
+v85-1-327s,films,327,True,Doudive,baseline,0.0,2.039,,,56.164,55,2,,350,False,False,False
+v85-3-628,films,628,False,Doudive,baseline,0.0,3.813,18.978,20.946,22.549,17,1,317 / 317,377 / 376,False,False,False
+v85-4-417,films,417,False,Doudive,baseline,0.0,1.888,26.222,,56.778,43,4,266,339 / 303,False,False,False
+v86-1-327s,films,327,True,Doudive,development,0.0,2.887,5.239,5.239,6.657,3,0,350,350,False,True,True
+v86-2-628,films,628,False,Doudive,development,0.0,2.985,5.07,9.803,11.359,5,0,377 / 376,377 / 376,False,True,True
+v86-3-417,films,417,False,Doudive,development,0.0,2.812,5.253,10.23,12.344,5,0,339 / 303,339 / 303,False,True,True
+v86-4-925,films,925,False,Doudive,development,0.0,3.498,5.975,10.7,12.15,5,0,322 / 305,322 / 305,False,True,True
+v87-1-327s,films,327,True,Doudive,development,0.0,9.221,11.43,11.43,16.115,3,0,322,350,False,False,False
+v87-2-417,films,417,False,Doudive,development,0.0,2.834,4.073,7.566,9.22,5,0,339 / 303,339 / 303,False,True,True
+v87-3-925,films,925,False,Doudive,development,0.0,3.021,4.12,8.103,9.518,5,0,322 / 305,322 / 305,False,True,True
+v87-4-253,films,253,False,Doudive,development,0.0,3.011,5.32,9.451,11.031,7,0,394 / 392,394 / 392,False,True,True
+v87-5-129,films,129,False,Doudive,development,0.0,3.152,4.393,7.909,9.473,5,0,368 / 299,368 / 299,False,True,True
+v87-6-819,films,819,False,Doudive,development,0.0,3.087,4.287,7.854,9.508,5,0,371 / 343,371 / 343,False,True,True
+v87-7-738,films,738,False,Doudive,development,0.0,2.857,4.064,7.54,9.135,5,0,352 / 348,352 / 348,False,True,True
+v88-1-327s,films,327,True,Doudive,development,0.0,3.162,4.362,4.362,5.822,3,0,350,350,False,True,True
+v88-2-327s,films,327,True,Doudive,development,0.0,2.802,4.034,4.034,5.604,3,0,350,350,False,True,True
+v88-3-327s,films,327,True,Doudive,development,0.0,3.028,4.127,4.127,5.592,3,0,350,350,False,True,True
+v88-4-628,films,628,False,Doudive,development,0.0,2.837,4.017,9.402,10.836,5,0,377 / 376,377 / 376,False,True,True
+v88-5-542,films,542,False,Doudive,development,0.0,3.316,4.533,8.232,9.721,5,0,433 / 423,433 / 423,False,True,True
+v88-6-919,films,919,False,Doudive,development,0.0,3.105,4.33,7.855,9.465,5,0,344 / 277,344 / 277,False,True,True
+grid87-1-67,power,67,False,Doudive,development,0.0,2.888,5.052,8.536,10.191,8,0,1267 / 1439,1267 / 1439,False,True,True
+grid87-2-112,power,112,False,Doudive,development,0.0,2.795,4.311,7.611,9.238,6,0,1407 / 1575,1407 / 1575,False,True,True
+grid87-3-711s,power,711,True,Doudive,development,0.0,3.406,4.907,4.907,6.426,4,0,858,858,False,True,True
+rc90-1-a327s,films,327,True,Doudive,comparison,0.0,2.672,3.63,3.63,4.858,3,0,350,350,False,True,True
+rc90-2-a417,films,417,False,Doudive,comparison,0.0,2.399,3.431,7.364,8.652,5,0,339 / 303,339 / 303,False,True,True
+rc90-3-a925,films,925,False,Doudive,comparison,0.0,2.567,3.433,6.449,7.757,5,0,322 / 305,322 / 305,False,True,True
+rc90-4-g67,power,67,False,Doudive,comparison,0.0,2.83,4.603,7.496,8.892,8,0,1267 / 1439,1267 / 1439,False,True,True
+rc90-5-g112,power,112,False,Doudive,comparison,0.0,3.548,4.822,8.088,9.619,6,0,1407 / 1575,1407 / 1575,False,True,True
+rc90-6-g711s,power,711,True,Doudive,comparison,0.0,2.42,3.83,3.83,6.272,4,0,858,858,False,True,True
+rc90-7-a628,films,628,False,Doudive,extra,0.0,9.296,12.18,15.537,16.714,5,0,377 / 376,377 / 376,False,True,True
+rc90-8-a402,films,402,False,Doudive,extra,0.0,2.682,3.798,8.799,10.143,5,0,400 / 364,400 / 364,False,True,True
+rc90-9-g552,power,552,False,Doudive,extra,0.0,5.494,7.827,12.011,13.256,6,0,1077 / 1178,1077 / 1178,False,True,True
+rc90-10-a673,films,673,False,Doudive,extra,0.0,2.626,3.533,6.692,8.06,5,0,362 / 356,362 / 356,False,True,True
+rc90-11-g991,power,991,False,Doudive,extra,0.0,3.838,5.156,8.64,9.865,6,0,1340 / 1663,1340 / 1663,False,True,True
+rows129-7-r4039,power,4039,False,Doudive,extra,0.0,4.266,5.467,17.493,19.478,6,0,1254 / 1407 / 1407 / 1407 / 1407,1254 / 1407,False,False,False
+rows129-8-r7682,power,7682,False,Doudive,extra,0.0,2.708,3.865,14.503,15.818,6,0,1066 / 1214 / 1214,1066 / 1214,False,True,True
+goal131-1-r4039,power,4039,False,Doudive,retest,0.0,2.88,3.979,6.99,7.381,6,0,1254 / 1407,1254 / 1407,False,True,True
+goal131-2-r7682,power,7682,False,Doudive,retest,0.0,2.658,3.871,6.913,7.292,6,0,1066 / 1214,1066 / 1214,False,True,True
+goal131-3-r6937,power,6937,False,Doudive,extra,0.0,3.015,4.668,9.318,9.662,10,0,862 / 1360,862 / 1360,False,True,True
+goal131-4-r3651,films,3651,False,Doudive,extra,0.0,2.648,3.572,6.5,7.877,5,0,378 / 374,378 / 374,False,True,True
+goal131-5-r4579,films,4579,False,Doudive,extra,0.0,2.604,3.521,6.621,7.798,5,0,385 / 353,385 / 353,False,True,True
+baseline132-7-r8942,films,8942,False,Doudive,extra,0.0,2.745,3.628,6.821,8.021,5,0,364 / 335,364 / 335,False,True,True
+baseline132-8-r2173,power,2173,False,Doudive,extra,0.0,2.706,4.358,8.974,9.414,8,0,1933 / 1940,1933 / 1940,False,True,True
+stop139r-14-r2473,films,2473,False,Doudive,extra,0.0,2.87,3.812,8.26,9.586,5,0,330 / 308,330 / 308,False,True,True
+proof144r-16-r2473,films,2473,False,Doudive,retest,0.0,2.759,3.632,6.816,8.21,5,0,330 / 308,330 / 308,False,True,True

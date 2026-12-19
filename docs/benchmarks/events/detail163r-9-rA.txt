@@ -1,0 +1,26 @@
+1797597710351 sample A 205
+1797597728025 input code 0
+1797597728025 result 001
+1797597728027 input code 11
+1797597728027 result 101
+1797597728158 input notes 0
+1797597728158 result 101
+1797597728165 input notes 205
+1797597728165 result 111
+1797597728455 result 111
+1797597728455 checked 1
+---
+COPY_START 1797597721551
+COPY first=Some(6474) complete=Some(6614) checked=Some(6904) stop=7401ms writes=2 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+RECOVERY simulated interruption
+RECOVERY audio_agreement=true admitted=true current=true
+RECOVERY pairs=0 reviewed=0
+RECOVERY scope_confirmed=false
+RECOVERY late final
+RECOVERY compared left=46 right=43 match=true
+RECOVERY checked=true ms=2674
+FOLLOW proposed step=2
+FOLLOW verified step=3
+RECEIPT verified step=4

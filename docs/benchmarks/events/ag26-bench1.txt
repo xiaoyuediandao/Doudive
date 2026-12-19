@@ -1,0 +1,44 @@
+1797546678268 grade 0/40 idle
+1797546680359 action pointerdown
+1797546680482 action pointerup
+1797546680482 action click
+1797546680494 grade 0/40 running
+1797546680617 action input
+1797546680750 action pointerdown
+1797546680750 action change
+1797546680753 grade 1/40 running
+1797546680870 action pointerup
+1797546680871 action click
+1797546680897 action input
+1797546681135 grade 2/40 running
+1797546681135 action pointerdown
+1797546681135 action change
+1797546681166 action pointerup
+1797546681167 action click
+1797546681263 action input
+1797546681393 grade 3/40 running
+1797546681400 action pointerdown
+1797546681400 action change
+1797546681427 action pointerup
+1797546681427 action click
+1797546681528 action input
+1797546681786 grade 4/40 running
+1797546681786 action pointerdown
+1797546681787 action change
+1797546681810 action pointerup
+1797546681810 action click
+1797546681917 action input
+1797546682043 grade 5/40 running
+1797546682059 action pointerdown
+1797546682060 action change
+1797546682175 action pointerup
+1797546682175 action click
+1797546682188 action input
+1797546682431 grade 6/40 running
+1797546682433 action pointerdown
+1797546682434 action change
+1797546682458 action pointerup
+1797546682459 action click
+1797546682464 action input
+1797546682567 action input
+1797546682693 grade 7/40 running

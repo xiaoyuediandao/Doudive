@@ -1,0 +1,15 @@
+1797600089250 operation down
+1797600089250 down P-534-2E
+1797600089335 notes P-534-2E
+1797600089557 operation down
+1797600089724 preview P-534-2E P-534-2E VZ-J6OFBJ7OKNGR09B15
+---
+endpoint tail_ms=Some(460) queue_ms=10 fast=false open=false caption_chars=59
+FORECAST started
+CONTROL admitted at_us=1797600087620634
+FORECAST check goal=true grid=true age=384
+FORECAST fallback
+RANK resolved step=1
+CONTINUATION exact_fields=2 step=2
+RECEIPT verified step=4
+STREAM pcm=861 video=33 expired=0 queue_us=3626 gap_us=28520

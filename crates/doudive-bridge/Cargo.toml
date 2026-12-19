@@ -1,0 +1,23 @@
+[package]
+name = "doudive-bridge"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[build-dependencies]
+cc = "1.2"
+
+[dependencies]
+anyhow.workspace = true
+doudive-config = { path = "../doudive-config" }
+doudive-vision = { path = "../doudive-vision" }
+libc.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[features]
+desktop-check = []

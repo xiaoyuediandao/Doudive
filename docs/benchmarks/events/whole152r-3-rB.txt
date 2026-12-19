@@ -1,0 +1,16 @@
+1797590938348 sample B 218
+1797590952298 input code 11
+1797590952298 result 101
+1797590952510 input notes 0
+1797590952510 result 101
+1797590952518 input notes 218
+1797590952518 result 111
+1797590952800 result 111
+1797590952800 checked 1
+---
+COPY first=Some(2743) complete=Some(2963) checked=Some(3245) stop=3651ms writes=2 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+FOLLOW proposed step=1
+FOLLOW verified step=2
+RECEIPT verified step=3

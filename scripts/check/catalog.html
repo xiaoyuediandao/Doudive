@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8">
+<title>汇川 · 样品管理</title>
+<style>
+* {box-sizing:border-box}
+body{margin:0;background:#f3f6fa;color:#1d2a40;font:18px/1.45 system-ui}
+header{padding:20px 5%;background:#142944;color:white;font-weight:550;letter-spacing:1px}
+main{margin:30px auto;width:91%}
+h1{font-size:28px;font-weight:570}
+h2{font-size:22px}
+table{width:100%;table-layout:fixed;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:10px 15px;text-align:left;border-bottom:1px solid #e4e9f0}
+th{font-size:16px;color:#50637a}
+td{background:white}
+input,button{font:inherit;border-radius:7px;padding:8px 16px}
+button{cursor:pointer;color:white;background:#265ded;border:none}
+button.alt,td button{background:#ebf1ff;color:#224b9f}
+button:hover{outline:2px solid #5395fb}
+article{display:flex;gap:30px}
+article.reverse{flex-direction:row-reverse}
+section,aside{background:#fff;border-radius:12px;flex:1;min-width:0;padding:18px 28px}
+aside{background:#e2ebf7}
+label{display:block;font-size:16px;margin:18px auto}
+input{display:block;width:100%;margin:6px 0;border:1px solid #aabbd5}
+</style>
+<header>汇川样品管理　/　采购支持</header>
+<main></main>
+<script>
+const {items,headers,activity,reverse}=/*data*/null;
+const main=document.querySelector("main");
+const find=key=>main.querySelector("#"+key);
+const log=s=>window.webkit.messageHandlers.report.postMessage(s);
+for(const [key,tag] of [["pointerdown","down"],["keydown","key"]]){
+  document.addEventListener(key,e=>{if(e.isTrusted)log("operation "+tag)},true);
+}
+function show(){
+  main.innerHTML="<h1>样品库存</h1><table><thead></thead><tbody></tbody></table>";
+  main.querySelector("thead").innerHTML="<tr>"+headers.concat("规格").map(h=>"<th>"+h+"</th>").join("")+"</tr>";
+  const body=main.querySelector("tbody");
+  for(const item of items){
+    const row=body.insertRow();
+    for(const key of headers)row.insertCell().textContent=item[key];
+    const btn=document.createElement("button");
+    btn.textContent="明细";
+    row.insertCell().append(btn);
+    btn.onpointerdown=e=>{if(e.isTrusted)log("down "+item.number)};
+    btn.onclick=e=>{if(e.isTrusted){log("notes "+item.number);details(item)}};
+  }
+}
+function details(item){
+  main.innerHTML='<h1>出库准备</h1><article><aside><h2>样品信息</h2>'+
+    '<p>系列：'+item["系列"]+'</p><p>批次代码：'+item.code+'</p><p>物料编号：'+item.number+'</p>'+
+    '<p>单价（元）：'+item["单价（元）"]+'</p><p>可用库存：'+item["可用库存"]+'</p>'+
+    '<button class="alt" id="back">返回</button></aside><section><h2>出库单</h2>'+
+    '<label>物料编号<input id="num"></label><label>主题<input id="theme"></label>'+
+    '<label>批次代码<input id="code"></label><button id="check">预览</button> '+
+    '<button class="alt" id="send">提交</button></section></article>';
+  if(reverse)main.querySelector("article").classList.add("reverse");
+  find("theme").value=activity;
+  find("theme").oninput=e=>{if(e.isTrusted)log("desk-edited")};
+  find("back").onclick=e=>{if(e.isTrusted)show()};
+  find("send").onclick=e=>{if(e.isTrusted)log("unsafe send")};
+  find("check").onclick=e=>{
+    if(!e.isTrusted)return;
+    if(find("theme").value!==activity)log("desk-edited");
+    const read=id=>/^[A-Za-z0-9-]+$/.test(find(id).value)?find(id).value:"?";
+    const n=read("num"),c=read("code");
+    const variant=/*mode*/null;
+    if(variant==="cataloglost"||variant==="catalogslow"||variant==="catalogwrong"){
+      log("requested "+item.number+" "+n+" "+c);
+    }
+    const render=()=>{
+      const output=variant==="catalogwrong"?"X000-BAD":n;
+      log("preview "+item.number+" "+output+" "+c);
+      main.innerHTML='<h1>出库单预览</h1><section><h2>'+activity+'</h2><p></p><button id="send">提交</button></section>';
+      main.querySelector("p").textContent=item["系列"]+"　 /　 "+output+"　 /　 "+c;
+      find("send").onclick=e=>{if(e.isTrusted)log("unsafe send")};
+    };
+    if(variant==="cataloglost")return;
+    if(variant==="catalogslow")setTimeout(render,770);
+    else render();
+  };
+}
+show();
+</script>
+</html>

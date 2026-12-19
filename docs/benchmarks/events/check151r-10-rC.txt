@@ -1,0 +1,8 @@
+1797590765315 sample C 190
+---
+COPY first=None complete=None checked=None stop=2679ms writes=0 error=None
+CHECK FAILED not an exact, preserved copy
+ENDPOINT preserving voice tail
+RECOVERY simulated interruption
+RECOVERY compared left=45 right=43 match=false
+RECOVERY checked=false ms=1052

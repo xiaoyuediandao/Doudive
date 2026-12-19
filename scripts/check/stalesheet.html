@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>预览图册</title>
+<style>
+body { font: 19px system-ui; margin: 7vw; background: #f8f9fe; }
+#memo, dialog { position: fixed; width: 430px; inset: 0; margin: auto; padding: 18px; border-radius: 19px; border: 1px solid #abc; }
+#memo { height: 190px; background: white; font: inherit; }
+dialog { height: 280px; box-shadow: 0 12px 32px #15305227; }
+dialog::backdrop { background: #17244890; }
+button { position: absolute; inset: 0; margin: auto; height: 56px; width: 180px; font: inherit; border: none; background: #1b50da; color: white; border-radius: 13px; }
+</style>
+<h1>设计稿</h1>
+<textarea aria-label="本页备注" id="memo"></textarea>
+<dialog id="sheet" aria-label="选择素材">
+  <p>要使用哪张封面？</p>
+  <button>选取蓝图</button>
+</dialog>
+<script>
+const report = value => window.webkit.messageHandlers.report.postMessage(value);
+const dialog = document.querySelector('dialog');
+dialog.showModal();
+document.addEventListener('pointerdown', e => {
+  if (e.isTrusted) report(e.target.tagName === 'BUTTON' ? 'sheet-down' : 'unexpected-down');
+}, true);
+document.querySelector('button').onclick = e => {
+  if (!e.isTrusted) return;
+  dialog.close();
+  dialog.remove();
+  document.querySelector('h1').textContent = '已选蓝图';
+  report('sheet-choice');
+};
+</script>

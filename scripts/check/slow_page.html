@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-Hans"><meta charset="utf-8">
+<title>库存表核对</title>
+<style>
+:root{font:16px -apple-system,sans-serif;background:#f0f4f8;color:#223658}
+main,dialog{width:min(1100px,82vw);margin:auto;padding:30px 36px;border:0;border-radius:18px}
+main p,article p{display:grid;grid-template-columns:2fr 3fr 3fr 1fr;gap:20px}
+dialog{box-shadow:0 14px 52px #1239;color:#223658}
+dialog::backdrop{background:#172b4680}
+article{overflow:auto;height:42vh;border-block:1px solid #cbd7e5}
+button{border:0;padding:12px 24px;background:#2356be;border-radius:9px;color:white;font-size:16px}
+footer{display:flex;justify-content:space-between;align-items:center;margin-top:20px}
+</style>
+<main aria-label="编辑库存"></main>
+<dialog aria-labelledby="heading">
+<h2 id="heading">盘点差异复核</h2>
+<article></article>
+<footer><span>复核后请回到当前清单。</span><button>返回清单</button></footer>
+</dialog>
+<script>
+const main=document.querySelector("main"), article=document.querySelector("article");
+const modal=document.querySelector("dialog"), button=modal.querySelector("button");
+for (let i=1;i<=170;i++) {
+    const count=100+i*4;
+    main.insertAdjacentHTML("beforeend", "<p><label>库位 "+i+"</label><input aria-label='库存' value='"+count+"'><span>可用</span><button>修改</button></p>");
+    article.insertAdjacentHTML("beforeend","<p><span>库位 "+i+"</span><span>系统库存 "+count+"</span><span>实盘数量 "+count+"</span><span>相符</span></p>");
+}
+modal.showModal();
+// Imitate a busy renderer. Bounded layout work, no remote resources.
+const work=setInterval(()=>{
+    let until=performance.now()+51;
+    while(performance.now()<until) {
+        article.style.paddingLeft=article.style.paddingLeft==="1px"?"0":"1px";
+        void article.offsetHeight;
+    }
+},227);
+setTimeout(()=>clearInterval(work), 10500);
+button.addEventListener("click", e=>{
+    if(!e.isTrusted) return;
+    clearInterval(work);
+    if (modal.open) modal.close();
+    location.hash="stock";
+    window.webkit.messageHandlers.report.postMessage("navigated");
+});
+// A modal implemented in ordinary HTML may leave the whole table
+// accessible underneath. Exercise it separately from a native dialog.
+function mountOverlay(){
+    modal.close();
+    const mask=document.createElement("div");
+    mask.setAttribute("role","dialog");
+    mask.setAttribute("aria-modal","true");
+    mask.setAttribute("aria-labelledby","heading");
+    mask.style.cssText="position:fixed;inset:0;z-index:5;background:#172b4680;display:grid;place-items:center";
+    const panel=document.createElement("section");
+    panel.style.cssText="width:min(1100px,82vw);padding:30px 36px;background:white;border-radius:16px;";
+    while(modal.firstChild) panel.append(modal.firstChild);
+    mask.append(panel);
+    button.addEventListener("click",()=>mask.remove());
+    document.body.append(mask);
+}
+</script></html>

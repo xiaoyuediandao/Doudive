@@ -1,0 +1,9 @@
+1797581149889 ready 0 素材库
+---
+PATH_START 1797581160030 prompt=请先点击素材库，再点击演示文稿，再点击项目进度，再点击财务月报，再点击切换视图。
+PATH picks=0 display_ms=None finish_ms=2259 ready_down_ms=[] err=None
+PATH ignored orphan
+CHECK PASS
+SPLIT simulated prefix=false
+SPLIT rejected
+STREAM pcm=609 video=23 expired=0 queue_us=11698 gap_us=38060

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>领用物资</title>
+<style>
+  body { margin: 0; font: 17px system-ui; background:#f7f8fb; color:#171b25 }
+  main { width: 74%; margin: 27vh auto }
+  h1 { font-size:24px; margin:0 0 24px }
+  #grid { display:grid;grid-template-columns:repeat(3,1fr);gap:17px }
+  .card { display:flex;align-items:flex-start;gap:8px;background:white;padding:15px;border:1px solid #c9d0de;border-radius:12px }
+  .on {border-color:#3443af;background:#edf0ff}
+  input {margin:5px 2px 0;pointer-events:none}
+  .name {font-weight:600}
+  small {font-size:13px;color:#5a6170;display:block;margin-top:3px}
+  #cover {position:fixed;background:rgba(248,248,248,.97);display:grid;place-content:center;border:1px solid #dfc4aa;border-radius:12px;z-index:4}
+</style>
+<main>
+  <h1>领用物资</h1>
+  <div id="grid"></div>
+  <p>请核实所需物品，库存不足的物品暂不开放。</p>
+</main>
+<div id="cover">盘点中</div>
+<script>
+const items = ['电源线', '无线耳麦', '显示器', '键盘', '转接头', '充电宝'];
+const active = new Set([2]);
+const emit = m=>window.webkit.messageHandlers.report.postMessage(m);
+function render(){
+  const grid=document.querySelector('#grid');grid.replaceChildren();
+  items.forEach((name,i)=>{
+    const c=document.createElement('div');
+    c.className='card'+(active.has(i)?' on':'');
+    c.innerHTML='<input type="checkbox" '+(active.has(i)?'checked':'')+'/><div><div class="name">'+name+'</div><small>仓位 '+(100+i)+'</small></div>';
+    c.onclick=()=>{
+      if(active.has(i)) active.delete(i);else active.add(i);
+      emit('picked '+name+' '+(active.has(i)?'on':'off'));render();
+    }
+    grid.appendChild(c);
+  });
+  const r=grid.children[5].getBoundingClientRect(), cover=document.querySelector('#cover');
+  Object.assign(cover.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});
+  cover.onclick=()=>emit('covered');
+}
+render();
+</script>
+</html>

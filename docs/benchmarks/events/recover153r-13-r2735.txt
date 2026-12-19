@@ -1,0 +1,15 @@
+1797591391165 ready 0 草稿箱
+1797591413062 down 0 true 草稿箱
+1797591413232 pick 0 true 草稿箱
+1797591413379 ready 1 演示文稿
+1797591413644 down 1 true 演示文稿
+1797591413728 pick 1 true 演示文稿
+1797591414029 ready 2 收藏夹
+---
+BACKUP no input from the interrupted utterance
+PATH_START 1797591411623 prompt=请先点击草稿箱，再点击演示文稿，再点击收藏夹，再点击品牌宣传，再点击查看来源。
+PATH picks=2 display_ms=None finish_ms=3961 ready_down_ms=[1439, 265] err=Some("下一步控件名称与原声不一致，已保留当前进度")
+CHECK FAILED did not reach final page
+BACKUP heard=34 local_ms=10040 review_ms=884
+SEQUENCE dispatch=0 scene=5 age_ms=0
+SEQUENCE dispatch=1 scene=9 age_ms=1

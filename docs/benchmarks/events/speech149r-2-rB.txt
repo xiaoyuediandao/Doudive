@@ -1,0 +1,34 @@
+1797590191600 sample B 218
+1797590207754 input notes 20
+1797590207755 result 001
+1797590207938 input notes 40
+1797590207938 result 001
+1797590208040 input notes 60
+1797590208040 result 001
+1797590208140 input notes 80
+1797590208140 result 001
+1797590208240 input notes 100
+1797590208240 result 001
+1797590208345 input notes 120
+1797590208345 result 001
+1797590208440 input notes 140
+1797590208440 result 001
+1797590208620 input notes 160
+1797590208620 result 001
+1797590208716 input notes 180
+1797590208716 result 001
+1797590208911 input notes 200
+1797590208911 result 001
+1797590209015 input notes 218
+1797590209015 result 011
+1797590209290 input code 11
+1797590209290 result 111
+1797590210609 result 111
+1797590210609 checked 1
+---
+COPY first=Some(4997) complete=Some(6533) checked=Some(7852) stop=8381ms writes=11 error=None
+CHECK PASS
+ENDPOINT preserving voice tail
+RECOVERY compared left=46 right=43 match=true
+RECOVERY checked=true ms=982
+RECEIPT verified step=4

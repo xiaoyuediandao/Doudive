@@ -1,0 +1,16 @@
+<!doctype html><html lang="zh">
+<meta charset="utf-8">
+<style>
+body{font:18px system-ui;background:#f7f8fa;margin:0}
+main{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;position:absolute;left:10%;width:80%;top:38%}
+button{font:600 23px system-ui;border:1px solid #d2d8ef;border-radius:14px;background:#fff;color:#3443aa;height:116px}
+button:active{background:#cfd7ff}
+</style>
+<main><button>一</button><button>二</button><button>三</button></main>
+<script>
+for (const type of ["pointerdown","pointerup","click"]) {
+  document.addEventListener(type, e=>{
+    if(e.isTrusted)window.webkit.messageHandlers.report.postMessage("action "+type+" "+e.target.textContent.trim().slice(0,1)+" "+Math.round(e.timeStamp));
+  },true)
+}
+</script></html>

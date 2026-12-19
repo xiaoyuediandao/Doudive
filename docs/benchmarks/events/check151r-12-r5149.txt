@@ -1,0 +1,28 @@
+1797590807495 ready 0 最近使用
+1797590830381 down 0 true 最近使用
+1797590830552 pick 0 true 最近使用
+1797590830799 ready 1 演示文稿
+1797590830972 down 1 true 演示文稿
+1797590831141 pick 1 true 演示文稿
+1797590831440 ready 2 全部标签
+1797590831606 down 2 true 全部标签
+1797590831776 pick 2 true 全部标签
+1797590831974 ready 3 品牌宣传
+1797590832224 down 3 true 品牌宣传
+1797590832397 pick 3 true 品牌宣传
+1797590832491 ready 4 查看来源
+1797590832741 down 4 true 查看来源
+1797590832826 pick 4 true 查看来源
+1797590833155 complete 5
+---
+BACKUP no input from the interrupted utterance
+PATH_START 1797590828804 prompt=请先点击最近使用，再点击演示文稿，再点击全部标签，再点击品牌宣传，再点击查看来源。
+PATH picks=5 display_ms=Some(4351) finish_ms=4467 ready_down_ms=[1577, 173, 166, 250, 250] err=None
+CHECK PASS
+BACKUP heard=36 local_ms=10460
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=5 age_ms=2
+SEQUENCE dispatch=2 scene=11 age_ms=0
+SEQUENCE dispatch=3 scene=15 age_ms=26
+SEQUENCE dispatch=4 scene=18 age_ms=0
+SEQUENCE verified=5 ms=2941

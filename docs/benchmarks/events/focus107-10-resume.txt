@@ -1,0 +1,5 @@
+1797572694664 sample R 1776631898
+1797572694665 ready 1 A-17 A-17 B-71 C-17 A-71 B-17 C-71
+---
+CHECK FAILED no overlapping job
+focus occupied=false route=forward

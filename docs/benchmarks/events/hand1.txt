@@ -1,0 +1,24 @@
+1797550613014 operation pointerdown INPUT
+1797550613208 operation click INPUT
+1797550613318 operation input INPUT
+1797550613319 searched
+1797550614486 operation pointerdown BUTTON
+1797550614579 operation click BUTTON
+1797550614580 opened HX-732
+1797550616796 operation pointerdown INPUT
+1797550616914 operation click INPUT
+1797550617009 operation input INPUT
+1797550617163 operation pointerdown INPUT
+1797550617360 operation click INPUT
+1797550617481 operation input INPUT
+1797550617697 operation pointerdown TEXTAREA
+1797550617788 operation click TEXTAREA
+1797550617906 operation input TEXTAREA
+1797550617999 operation input TEXTAREA
+1797550618092 operation input TEXTAREA
+1797550619472 operation pointerdown DIV
+1797550619664 operation dragstart DIV
+1797550619831 operation drop DIV
+1797550619832 attached HX-732 施工图.pdf
+1797550622172 operation click BUTTON
+1797550622172 preview 1111111

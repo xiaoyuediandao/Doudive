@@ -1,0 +1,108 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>编辑校对台</title>
+<style>
+body{font:19px/1.5 system-ui;background:white;color:#244559;margin:48px}
+main{max-width:920px;margin:40px auto;display:grid;gap:24px}
+label,input,textarea,button{display:block;font:inherit}
+textarea,input,button{padding:9px 12px;width:90%;outline-color:#1650bc}
+textarea{height:80px}button{background:#e9edf8;border:0;border-radius:9px}
+div[role=option]{display:flex;align-items:center;justify-content:center;height:52px}
+div[role=option]:hover{background:#e3f6ed}
+[role=listbox]{border:1px solid #b2bcce;width:90%}
+table{border-spacing:21px 4px;font-size:17px}
+input[type=radio]{width:17px;height:17px;margin:auto;padding:0}
+</style>
+<main>
+ <label>原记录<textarea id="lag" aria-label="原记录">沿用上月的旧记录</textarea></label>
+ <label>备用说明<textarea id="jump" aria-label="备用说明"></textarea></label>
+ <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:22px">
+  <label>保留值<input id="untouched" aria-label="保留值" value="不可改动"></label>
+  <label>原位换框<input id="swapped" aria-label="原位换框"></label>
+  <label>延时跳焦<input id="delayed" aria-label="延时跳焦"></label>
+  <label>备料批号<input id="batch" aria-label="备料批号"></label>
+ </div>
+ <section><button id="open">派工组别 ▼</button><div role="listbox" id="choices" hidden></div></section>
+ <table aria-label="工位交接"><tbody>
+   <tr><td><input type="radio" id="station" name="station"></td><td>B-72</td><td>佟青</td><td id="dept">包装工位</td></tr>
+   <tr><td><input type="radio" id="peer" name="station"></td><td>B-73</td><td>佟青</td><td>印刷工位</td></tr>
+ </tbody></table>
+ <button id="swap" style="position:absolute;left:22px;top:38px;width:175px">校准显示</button>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const send=s=>window.webkit.messageHandlers.report.postMessage(s);
+document.addEventListener("pointerdown",e=>{
+ if (e.isTrusted && e.target.matches("input,textarea")) send("mouse "+e.target.id);
+},true);
+// Same label, bounds and value, but a new owner. A point-only guard
+// would type the full string into the wrong editor.
+el("swapped").addEventListener("focus",e=>{
+ const old=e.target, fresh=old.cloneNode(true);
+ fresh.id="substitute";old.replaceWith(fresh);fresh.focus();
+ const check=()=>send("replacement "+(document.activeElement===fresh?"active":"blurred")+" "+fresh.value.length);
+ check();setTimeout(check,60);
+},{once:true});
+el("delayed").addEventListener("focus",()=>{
+ setTimeout(()=>{el("untouched").focus();send("late-redirect");},12);
+},{once:true});
+// Force an actual stalled accessibility read and a separate focus change.
+let delayed=false;
+document.addEventListener("input",e=>{
+ if(!e.isTrusted) return;
+ const target=e.target;
+ send("input "+target.id+" "+target.value.length);
+ if(target===el("batch")) {
+  // A failed system-wide AX read cannot tell us whether the editor
+  // was mutated. Independently sample the originating page without
+  // emitting the value, changing focus or synthesizing another event.
+  const committed=target.value, peer=el("untouched"), saved=peer.value;
+  const inspect=()=>send("action proof active="+(target===document.activeElement)
+    +" owner="+(target===el("batch"))+" original="+(target.value===committed)
+    +" peer="+(peer===el("untouched")&&peer.value===saved));
+  setTimeout(inspect,95);setTimeout(inspect,148);
+ }
+ if(target===el("lag")&&!delayed){
+  delayed=true;
+  const until=performance.now()+475;
+  while(performance.now()<until) { void target.offsetHeight; }
+ } else if(target===el("jump")) {
+  el("untouched").focus();
+ }
+},true);
+// Recycle a row while retaining the same indicator, identifier, and name.
+el("station").addEventListener("mouseenter",()=>{
+ if(!armed)return;
+ armed=false;
+ el("dept").firstChild.data="分拣工位";
+ send("row-reused");
+});
+let armed=false;
+for(const id of ["station","peer"]) el(id).onchange=()=>send("station-picked "+id);
+el("swap").addEventListener("mouseenter",()=>{
+ el("swap").textContent="切换图层";send("button-reused");
+},{once:true});
+el("swap").onclick=()=>send("triggered");
+const list=el("choices");
+let round=0;
+el("open").onclick=()=>{
+ if(!list.hidden){list.hidden=true;return;}
+ ++round;
+ list.hidden=false;
+ const values=round===1?["P10","P11"]:["P10","P1","P11"];
+ const items=values.map(label=>{
+  const item=document.createElement("div");
+  item.setAttribute("role","option");
+  item.textContent=label;
+  item.addEventListener("click",e=>{
+   if(e.isTrusted){send("picked "+label);list.hidden=true;armed=true;}
+  });
+  return item;
+ });
+ list.replaceChildren(...items);
+ if(round===2)items[1].addEventListener("mouseenter",()=>{
+  list.replaceChildren(items[1],items[0],items[2]);
+  send("moved");
+ },{once:true});
+ send("opened "+round);
+};
+</script></html>

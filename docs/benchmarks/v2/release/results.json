@@ -1,0 +1,1172 @@
+{
+ "executable": "011db72d3f49b39134781fd033f2bf91e207edb82b01c1e286d0518d520d171d",
+ "reference_version": "26.1216.1002597",
+ "draw": "2fcf90a3406da7e9078676afeab66e4b0f2f0ee06330d5073f4f12a1630137df",
+ "pairs": [
+  {
+   "id": "power",
+   "d": {
+    "client": "d",
+    "submitted_utc": "2026-12-18T20:36:28.763+00:00",
+    "enter_window_ms": 198,
+    "first_ms": 1707,
+    "verified_ms": 5208,
+    "passed": true,
+    "score": 5,
+    "maximum": 5,
+    "errors": 0,
+    "events": [
+     [
+      1707,
+      "pointerdown",
+      "go3"
+     ],
+     [
+      1741,
+      "click",
+      "go3"
+     ],
+     [
+      1741,
+      "grade",
+      2,
+      5,
+      0
+     ],
+     [
+      3016,
+      "pointerdown",
+      "go1"
+     ],
+     [
+      3057,
+      "click",
+      "go1"
+     ],
+     [
+      3058,
+      "grade",
+      3,
+      5,
+      0
+     ],
+     [
+      4057,
+      "pointerdown",
+      "go0"
+     ],
+     [
+      4107,
+      "click",
+      "go0"
+     ],
+     [
+      4107,
+      "grade",
+      4,
+      5,
+      0
+     ],
+     [
+      5173,
+      "pointerdown",
+      "go2"
+     ],
+     [
+      5208,
+      "click",
+      "go2"
+     ],
+     [
+      5208,
+      "grade",
+      5,
+      5,
+      0
+     ]
+    ],
+    "interface": {
+     "last_busy_ms": 6046,
+     "first_idle_ms": 6428,
+     "samples": 19
+    }
+   },
+   "s": {
+    "client": "s",
+    "submitted_utc": "2026-12-18T20:36:16.110+00:00",
+    "enter_window_ms": 267,
+    "first_ms": 2761,
+    "verified_ms": 4959,
+    "passed": true,
+    "score": 5,
+    "maximum": 5,
+    "errors": 0,
+    "events": [
+     [
+      2761,
+      "pointerdown",
+      "go3"
+     ],
+     [
+      2775,
+      "click",
+      "go3"
+     ],
+     [
+      2776,
+      "grade",
+      2,
+      5,
+      0
+     ],
+     [
+      3158,
+      "pointerdown",
+      "go3"
+     ],
+     [
+      3826,
+      "pointerdown",
+      "go1"
+     ],
+     [
+      3858,
+      "click",
+      "go1"
+     ],
+     [
+      3859,
+      "grade",
+      3,
+      5,
+      0
+     ],
+     [
+      4333,
+      "pointerdown",
+      "go0"
+     ],
+     [
+      4366,
+      "click",
+      "go0"
+     ],
+     [
+      4366,
+      "grade",
+      4,
+      5,
+      0
+     ],
+     [
+      4925,
+      "pointerdown",
+      "go2"
+     ],
+     [
+      4958,
+      "click",
+      "go2"
+     ],
+     [
+      4959,
+      "grade",
+      5,
+      5,
+      0
+     ]
+    ],
+    "interface": {
+     "last_busy_ms": 5657,
+     "first_idle_ms": 6095,
+     "samples": 17
+    }
+   }
+  },
+  {
+   "id": "label",
+   "d": {
+    "client": "d",
+    "submitted_utc": "2026-12-18T20:36:40.129+00:00",
+    "enter_window_ms": 224,
+    "first_ms": 1546,
+    "verified_ms": 1552,
+    "passed": true,
+    "score": 4,
+    "maximum": 4,
+    "errors": 0,
+    "events": [
+     [
+      1546,
+      "input",
+      "tag"
+     ],
+     [
+      1546,
+      "grade",
+      0,
+      4,
+      0
+     ],
+     [
+      1552,
+      "input",
+      "tag"
+     ],
+     [
+      1552,
+      "grade",
+      4,
+      4,
+      0
+     ],
+     [
+      1552,
+      "input",
+      "tag"
+     ],
+     [
+      1552,
+      "grade",
+      4,
+      4,
+      0
+     ],
+     [
+      1552,
+      "input",
+      "tag"
+     ],
+     [
+      1552,
+      "grade",
+      4,
+      4,
+      0
+     ],
+     [
+      1552,
+      "input",
+      "tag"
+     ],
+     [
+      1552,
+      "grade",
+      4,
+      4,
+      0
+     ],
+     [
+      1552,
+      "input",
+      "tag"
+     ],
+     [
+      1552,
+      "grade",
+      4,
+      4,
+      0
+     ],
+     [
+      3508,
+      "change",
+      "tag"
+     ]
+    ],
+    "interface": {
+     "last_busy_ms": 2445,
+     "first_idle_ms": 2823,
+     "samples": 9
+    }
+   },
+   "s": {
+    "client": "s",
+    "submitted_utc": "2026-12-18T20:36:47.590+00:00",
+    "enter_window_ms": 388,
+    "first_ms": 2274,
+    "verified_ms": 3580,
+    "passed": true,
+    "score": 4,
+    "maximum": 4,
+    "errors": 0,
+    "events": [
+     [
+      2274,
+      "pointerdown",
+      "tag"
+     ],
+     [
+      2296,
+      "click",
+      "tag"
+     ],
+     [
+      3417,
+      "keydown",
+      "tag"
+     ],
+     [
+      3419,
+      "input",
+      "tag"
+     ],
+     [
+      3420,
+      "grade",
+      0,
+      4,
+      0
+     ],
+     [
+      3437,
+      "keydown",
+      "tag"
+     ],
+     [
+      3437,
+      "input",
+      "tag"
+     ],
+     [
+      3437,
+      "grade",
+      0,
+      4,
+      0
+     ],
+     [
+      3440,
+      "keydown",
+      "tag"
+     ],
+     [
+      3440,
+      "input",
+      "tag"
+     ],
+     [
+      3440,
+      "grade",
+      1,
+      4,
+      0
+     ],
+     [
+      3489,
+      "keydown",
+      "tag"
+     ],
+     [
+      3489,
+      "input",
+      "tag"
+     ],
+     [
+      3489,
+      "grade",
+      1,
+      4,
+      0
+     ],
+     [
+      3500,
+      "keydown",
+      "tag"
+     ],
+     [
+      3500,
+      "input",
+      "tag"
+     ],
+     [
+      3500,
+      "grade",
+      1,
+      4,
+      0
+     ],
+     [
+      3501,
+      "keydown",
+      "tag"
+     ],
+     [
+      3501,
+      "input",
+      "tag"
+     ],
+     [
+      3501,
+      "grade",
+      1,
+      4,
+      0
+     ],
+     [
+      3509,
+      "keydown",
+      "tag"
+     ],
+     [
+      3509,
+      "input",
+      "tag"
+     ],
+     [
+      3509,
+      "grade",
+      1,
+      4,
+      0
+     ],
+     [
+      3510,
+      "keydown",
+      "tag"
+     ],
+     [
+      3510,
+      "input",
+      "tag"
+     ],
+     [
+      3510,
+      "grade",
+      1,
+      4,
+      0
+     ],
+     [
+      3511,
+      "keydown",
+      "tag"
+     ],
+     [
+      3511,
+      "input",
+      "tag"
+     ],
+     [
+      3511,
+      "grade",
+      1,
+      4,
+      0
+     ],
+     [
+      3512,
+      "keydown",
+      "tag"
+     ],
+     [
+      3512,
+      "input",
+      "tag"
+     ],
+     [
+      3512,
+      "grade",
+      2,
+      4,
+      0
+     ],
+     [
+      3546,
+      "keydown",
+      "tag"
+     ],
+     [
+      3546,
+      "input",
+      "tag"
+     ],
+     [
+      3546,
+      "grade",
+      2,
+      4,
+      0
+     ],
+     [
+      3573,
+      "keydown",
+      "tag"
+     ],
+     [
+      3574,
+      "input",
+      "tag"
+     ],
+     [
+      3574,
+      "grade",
+      3,
+      4,
+      0
+     ],
+     [
+      3574,
+      "keydown",
+      "tag"
+     ],
+     [
+      3574,
+      "input",
+      "tag"
+     ],
+     [
+      3574,
+      "grade",
+      3,
+      4,
+      0
+     ],
+     [
+      3575,
+      "keydown",
+      "tag"
+     ],
+     [
+      3575,
+      "input",
+      "tag"
+     ],
+     [
+      3575,
+      "grade",
+      3,
+      4,
+      0
+     ],
+     [
+      3578,
+      "keydown",
+      "tag"
+     ],
+     [
+      3578,
+      "input",
+      "tag"
+     ],
+     [
+      3578,
+      "grade",
+      3,
+      4,
+      0
+     ],
+     [
+      3579,
+      "keydown",
+      "tag"
+     ],
+     [
+      3579,
+      "input",
+      "tag"
+     ],
+     [
+      3579,
+      "grade",
+      3,
+      4,
+      0
+     ],
+     [
+      3579,
+      "keydown",
+      "tag"
+     ],
+     [
+      3579,
+      "input",
+      "tag"
+     ],
+     [
+      3579,
+      "grade",
+      3,
+      4,
+      0
+     ],
+     [
+      3580,
+      "keydown",
+      "tag"
+     ],
+     [
+      3580,
+      "input",
+      "tag"
+     ],
+     [
+      3580,
+      "grade",
+      4,
+      4,
+      0
+     ],
+     [
+      3580,
+      "keydown",
+      "tag"
+     ],
+     [
+      3581,
+      "keydown",
+      "tag"
+     ],
+     [
+      5382,
+      "change",
+      "tag"
+     ]
+    ],
+    "interface": {
+     "last_busy_ms": 4209,
+     "first_idle_ms": 4659,
+     "samples": 13
+    }
+   }
+  },
+  {
+   "id": "cross",
+   "d": {
+    "client": "d",
+    "submitted_utc": "2026-12-18T20:37:15.648+00:00",
+    "enter_window_ms": 237,
+    "first_ms": 1684,
+    "verified_ms": 2138,
+    "passed": true,
+    "score": 6,
+    "maximum": 6,
+    "errors": 0,
+    "events": [
+     [
+      1684,
+      "keydown",
+      "cell00"
+     ],
+     [
+      1684,
+      "input",
+      "cell00"
+     ],
+     [
+      1685,
+      "grade",
+      1,
+      6,
+      0
+     ],
+     [
+      1734,
+      "change",
+      "cell00"
+     ],
+     [
+      1771,
+      "keydown",
+      "cell01"
+     ],
+     [
+      1772,
+      "input",
+      "cell01"
+     ],
+     [
+      1772,
+      "grade",
+      2,
+      6,
+      0
+     ],
+     [
+      1818,
+      "change",
+      "cell01"
+     ],
+     [
+      1876,
+      "keydown",
+      "cell02"
+     ],
+     [
+      1877,
+      "input",
+      "cell02"
+     ],
+     [
+      1877,
+      "grade",
+      3,
+      6,
+      0
+     ],
+     [
+      1918,
+      "change",
+      "cell02"
+     ],
+     [
+      1959,
+      "keydown",
+      "cell10"
+     ],
+     [
+      1959,
+      "input",
+      "cell10"
+     ],
+     [
+      1959,
+      "grade",
+      4,
+      6,
+      0
+     ],
+     [
+      2008,
+      "change",
+      "cell10"
+     ],
+     [
+      2043,
+      "keydown",
+      "cell11"
+     ],
+     [
+      2044,
+      "input",
+      "cell11"
+     ],
+     [
+      2044,
+      "grade",
+      5,
+      6,
+      0
+     ],
+     [
+      2102,
+      "change",
+      "cell11"
+     ],
+     [
+      2138,
+      "keydown",
+      "cell12"
+     ],
+     [
+      2138,
+      "input",
+      "cell12"
+     ],
+     [
+      2138,
+      "grade",
+      6,
+      6,
+      0
+     ],
+     [
+      3861,
+      "change",
+      "cell12"
+     ]
+    ],
+    "interface": {
+     "last_busy_ms": 2793,
+     "first_idle_ms": 3184,
+     "samples": 10
+    }
+   },
+   "s": {
+    "client": "s",
+    "submitted_utc": "2026-12-18T20:37:00.769+00:00",
+    "enter_window_ms": 268,
+    "first_ms": 1561,
+    "verified_ms": 6713,
+    "passed": true,
+    "score": 6,
+    "maximum": 6,
+    "errors": 0,
+    "events": [
+     [
+      1561,
+      "pointerdown",
+      "cell00"
+     ],
+     [
+      1575,
+      "click",
+      "cell00"
+     ],
+     [
+      2063,
+      "keydown",
+      "cell00"
+     ],
+     [
+      2064,
+      "input",
+      "cell00"
+     ],
+     [
+      2064,
+      "grade",
+      0,
+      6,
+      0
+     ],
+     [
+      2071,
+      "keydown",
+      "cell00"
+     ],
+     [
+      2072,
+      "input",
+      "cell00"
+     ],
+     [
+      2072,
+      "grade",
+      1,
+      6,
+      0
+     ],
+     [
+      2577,
+      "pointerdown",
+      "cell01"
+     ],
+     [
+      2577,
+      "change",
+      "cell00"
+     ],
+     [
+      2610,
+      "click",
+      "cell01"
+     ],
+     [
+      2921,
+      "keydown",
+      "cell01"
+     ],
+     [
+      2923,
+      "input",
+      "cell01"
+     ],
+     [
+      2923,
+      "grade",
+      1,
+      6,
+      0
+     ],
+     [
+      2946,
+      "keydown",
+      "cell01"
+     ],
+     [
+      2947,
+      "input",
+      "cell01"
+     ],
+     [
+      2947,
+      "grade",
+      2,
+      6,
+      0
+     ],
+     [
+      3453,
+      "pointerdown",
+      "cell02"
+     ],
+     [
+      3453,
+      "change",
+      "cell01"
+     ],
+     [
+      3484,
+      "click",
+      "cell02"
+     ],
+     [
+      3831,
+      "keydown",
+      "cell02"
+     ],
+     [
+      3833,
+      "input",
+      "cell02"
+     ],
+     [
+      3833,
+      "grade",
+      2,
+      6,
+      0
+     ],
+     [
+      3838,
+      "keydown",
+      "cell02"
+     ],
+     [
+      3838,
+      "input",
+      "cell02"
+     ],
+     [
+      3839,
+      "grade",
+      3,
+      6,
+      0
+     ],
+     [
+      4368,
+      "pointerdown",
+      "cell10"
+     ],
+     [
+      4368,
+      "change",
+      "cell02"
+     ],
+     [
+      4402,
+      "click",
+      "cell10"
+     ],
+     [
+      4909,
+      "keydown",
+      "cell10"
+     ],
+     [
+      4910,
+      "input",
+      "cell10"
+     ],
+     [
+      4910,
+      "grade",
+      3,
+      6,
+      0
+     ],
+     [
+      4921,
+      "keydown",
+      "cell10"
+     ],
+     [
+      4921,
+      "input",
+      "cell10"
+     ],
+     [
+      4922,
+      "grade",
+      4,
+      6,
+      0
+     ],
+     [
+      5415,
+      "pointerdown",
+      "cell11"
+     ],
+     [
+      5416,
+      "change",
+      "cell10"
+     ],
+     [
+      5449,
+      "click",
+      "cell11"
+     ],
+     [
+      5826,
+      "keydown",
+      "cell11"
+     ],
+     [
+      5827,
+      "input",
+      "cell11"
+     ],
+     [
+      5827,
+      "grade",
+      4,
+      6,
+      0
+     ],
+     [
+      5838,
+      "keydown",
+      "cell11"
+     ],
+     [
+      5838,
+      "input",
+      "cell11"
+     ],
+     [
+      5838,
+      "grade",
+      5,
+      6,
+      0
+     ],
+     [
+      6279,
+      "pointerdown",
+      "cell12"
+     ],
+     [
+      6279,
+      "change",
+      "cell11"
+     ],
+     [
+      6310,
+      "click",
+      "cell12"
+     ],
+     [
+      6701,
+      "keydown",
+      "cell12"
+     ],
+     [
+      6702,
+      "input",
+      "cell12"
+     ],
+     [
+      6702,
+      "grade",
+      5,
+      6,
+      0
+     ],
+     [
+      6713,
+      "keydown",
+      "cell12"
+     ],
+     [
+      6713,
+      "input",
+      "cell12"
+     ],
+     [
+      6713,
+      "grade",
+      6,
+      6,
+      0
+     ],
+     [
+      9094,
+      "change",
+      "cell12"
+     ]
+    ],
+    "interface": {
+     "last_busy_ms": 7917,
+     "first_idle_ms": 8384,
+     "samples": 23
+    }
+   }
+  },
+  {
+   "id": "beacon",
+   "d": {
+    "client": "d",
+    "submitted_utc": "2026-12-18T20:37:24.030+00:00",
+    "enter_window_ms": 210,
+    "first_ms": 4928,
+    "verified_ms": 4963,
+    "passed": true,
+    "score": 1,
+    "maximum": 1,
+    "errors": 0,
+    "events": [
+     [
+      4928,
+      "pointerdown",
+      "pin3"
+     ],
+     [
+      4962,
+      "click",
+      "pin3"
+     ],
+     [
+      4963,
+      "grade",
+      1,
+      1,
+      0
+     ]
+    ],
+    "interface": {
+     "last_busy_ms": 5781,
+     "first_idle_ms": 6166,
+     "samples": 18
+    }
+   },
+   "s": {
+    "client": "s",
+    "submitted_utc": "2026-12-18T20:37:34.654+00:00",
+    "enter_window_ms": 274,
+    "first_ms": 2723,
+    "verified_ms": 2740,
+    "passed": true,
+    "score": 1,
+    "maximum": 1,
+    "errors": 0,
+    "events": [
+     [
+      2723,
+      "pointerdown",
+      "pin3"
+     ],
+     [
+      2740,
+      "click",
+      "pin3"
+     ],
+     [
+      2740,
+      "grade",
+      1,
+      1,
+      0
+     ]
+    ],
+    "interface": {
+     "last_busy_ms": 4120,
+     "first_idle_ms": 4599,
+     "samples": 13
+    }
+   }
+  }
+ ]
+}

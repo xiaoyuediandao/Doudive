@@ -1,0 +1,18 @@
+1797591871611 sample A 205
+1797591873946 input code 0
+1797591873947 result 001
+1797591873948 input code 11
+1797591873949 result 101
+1797591874078 input notes 0
+1797591874078 result 101
+1797591874085 input notes 205
+1797591874085 result 111
+1797591874401 result 111
+1797591874401 checked 1
+---
+COPY_START 1797591872031
+COPY first=Some(1915) complete=Some(2054) checked=Some(2370) stop=2898ms writes=2 error=None
+CHECK PASS
+FOLLOW proposed step=1
+FOLLOW verified step=2
+RECEIPT verified step=3

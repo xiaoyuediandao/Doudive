@@ -1,0 +1,15 @@
+1797603356773 operation down
+1797603356773 down Q-155-R9
+1797603356858 notes Q-155-R9
+1797603357180 preview Q-155-R9 Q-155-R9 VZ-0C9OJL8LKA9Y66HRK
+---
+FORECAST started early=true
+endpoint tail_ms=Some(459) queue_ms=0 fast=false open=false caption_chars=71
+COVERAGE simulated half
+CONTROL admitted at_us=1797603353397760
+COVERAGE samples_ms=16880 chars=35 agreement=false same=false restricted=true
+FORECAST discarded
+RANK resolved step=1
+CONTINUATION exact_fields=2 step=2
+RECEIPT verified step=4
+STREAM pcm=1092 video=41 expired=0 queue_us=7451 gap_us=82941

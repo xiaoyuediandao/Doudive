@@ -1,0 +1,67 @@
+1797580443513 grade 0/39 idle
+1797580446012 action input
+1797580446114 grade 1/39 running
+1797580446154 action change
+1797580446269 action input
+1797580446377 grade 2/39 running
+1797580446379 action pointerdown
+1797580446380 action change
+1797580446830 action input
+1797580446830 action change
+1797580446921 grade 3/39 running
+1797580447197 action input
+1797580447312 grade 4/39 running
+1797580447324 action change
+1797580447438 action input
+1797580447546 action change
+1797580447581 action input
+1797580447680 grade 6/39 running
+1797580447806 action change
+1797580447846 action input
+1797580447950 action input
+1797580447951 grade 7/39 running
+1797580448210 action change
+1797580448322 action pointerup
+1797580448322 action click
+1797580448323 grade 8/39 running
+1797580449794 action pointerdown
+1797580449911 action pointerup
+1797580449911 action click
+1797580451707 action pointerdown
+1797580451735 action pointerup
+1797580451735 action click
+1797580451834 grade 9/39 running
+1797580453154 action pointerdown
+1797580453263 action pointerup
+1797580453263 action click
+1797580454960 action pointerdown
+1797580454977 action pointerup
+1797580454977 action click
+1797580454991 grade 10/39 running
+1797580456664 action pointerdown
+1797580456669 action pointerup
+1797580456670 action click
+1797580458108 action wheel
+1797580458203 action wheel
+1797580458206 action wheel
+1797580459781 action pointerdown
+1797580459896 action pointerup
+1797580459896 action click
+1797580461233 action pointerdown
+1797580461769 action input
+1797580461770 action change
+1797580461867 grade 11/39 running
+1797580462558 action input
+1797580462559 action change
+1797580462660 grade 12/39 running
+1797580462897 action input
+1797580463014 grade 13/39 running
+1797580464349 action wheel
+1797580464445 action wheel
+1797580464447 action wheel
+1797580466020 action change
+1797580466139 action pointerup
+1797580466139 action click
+1797580467587 action pointerdown
+1797580467697 action pointerup
+1797580467697 action click

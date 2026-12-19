@@ -1,0 +1,89 @@
+<!doctype html><html lang="zh-Hans"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>周末影展 · 放映安排</title>
+<style>
+*{box-sizing:border-box}
+body{font:17px/1.46 -apple-system,BlinkMacSystemFont,sans-serif;margin:0;color:#172e36;background:#f4f6f5;font-variant-numeric:tabular-nums}
+header{height:66px;display:flex;justify-content:space-between;align-items:center;padding:0 6%;background:#183d3e;color:#fff}
+header b{font-size:22px;letter-spacing:1px}
+main{max-width:1176px;padding:20px;margin:0 auto}
+h1,h2,p{margin:0}
+h1{font-size:29px;margin-bottom:14px}
+h2{font-size:21px;margin-bottom:16px}
+section{display:grid;grid-template-columns:1fr 312px;gap:25px}
+article,aside,footer{background:#fff;border:1px solid #d9e2df;border-radius:14px;overflow:hidden}
+aside{padding:23px;align-self:start}
+table{width:100%;border-collapse:collapse}
+th,td{height:52px;border-bottom:1px solid #e1e6e3;text-align:left;padding:9px 17px}
+th{background:#e7edeb;font-size:16px}
+tr:last-child td{border:0}
+input{width:20px;height:20px;vertical-align:middle;accent-color:#176b62;cursor:pointer;margin:0 15px 0 0}
+label{font-weight:540;display:block}
+tr:has(:checked){background:#e6f6ef}
+p{line-height:1.7}
+aside p{margin:6px 0}
+output{display:block;background:#f4f7f6;border-radius:11px;padding:13px;margin:18px 0}
+button{font:inherit;border:0;color:white;background:#135e56;border-radius:9px;padding:11px 26px;cursor:pointer}
+aside button{width:100%}
+button.secondary{color:#193633;border:1px solid #c5d3d1;background:white}
+#notice{padding:11px 15px;border-radius:10px;margin-bottom:15px;background:#fff0dd;color:#873802}
+footer{max-width:844px;margin:0 auto;padding:28px}
+footer p{margin:20px 0}
+nav{display:flex;gap:14px;justify-content:flex-end;margin-top:19px}
+small{font:inherit;color:#487068}
+</style>
+<header><b>山岚放映社</b>周末小影展　/　放映安排</header>
+<main><h1>选择放映片单</h1>
+<div role="status" id="notice" hidden></div>
+<section><article><table>
+<thead><tr><th>影片</th><th>场次</th><th>点数</th><th>预计到场</th><th>映后交流</th></tr></thead>
+<tbody></tbody></table></article>
+<aside><h2>当前排片规则</h2>
+<p>恰好安排 3 部影片</p><p>场次不能重复</p><p>至少 1 部有映后交流</p><p id="limit"></p>
+<output></output><button id="view">查看排片预览</button>
+</aside></section>
+<footer hidden><h2>排片预览</h2><div id="plan"></div><p id="info"></p><small>预览草稿，尚未发布</small>
+<nav><button id="edit" class="secondary">返回调整</button><button id="publish">发布排片</button></nav></footer></main>
+<script>
+const data=__CASE__;
+const send=(key,value)=>window.webkit.messageHandlers.report.postMessage(key+" "+JSON.stringify(value));
+send("sample",data);
+const $=q=>document.querySelector(q);
+let budget=data.budget,updated=false;
+const rows=data.rows;
+const newRow=(r,box)=>'<tr><td>'+box+'</td><td>'+r.slot+'</td><td>'+r.cost+'</td><td>'+r.people+' 人</td><td>'+(r.talk?'有':'无')+'</td></tr>';
+$("tbody").innerHTML=rows.map((r,j)=>newRow(r,'<label><input type="checkbox" value="'+j+'" aria-label="'+r.name+'">'+r.name+'</label>')).join('');
+const selected=()=>Array.from(document.querySelectorAll("input:checked"),e=>rows[e.value]);
+const state=()=>{
+ const items=selected(),cost=items.reduce((n,r)=>n+r.cost,0),people=items.reduce((n,r)=>n+r.people,0);
+ return {budget,cost,people,names:items.map(r=>r.name)};
+};
+function refresh(){
+ const current=state();
+ $("#limit").textContent="总点数不超过 "+budget+" 点";
+ $("output").textContent="已选 "+current.names.length+" 部 · 共 "+current.cost+" 点，预计 "+current.people+" 人";
+}
+function alertUser(message) {$("#notice").hidden=false;$("#notice").textContent=message;}
+document.addEventListener("change",e=>{refresh();send("choice",state());});
+$("#view").onclick=()=>{
+ const items=selected(),s=state();
+ if(items.length!==3||s.cost>budget||!items.some(r=>r.talk)||new Set(items.map(r=>r.slot)).size!==3){
+  alertUser("当前方案未通过校验，请按排片规则调整。");send("invalid",s);return;
+ }
+ if(data.updated && !updated){
+  send("update",s);
+  budget=data.updated;updated=true;
+  refresh();
+  alertUser("临时调整 · 总额度已调至 "+budget+" 点，请按新额度重新选片，再查看预览。");
+  return;
+ }
+ $("#notice").hidden=true;
+ $("section").style.display="none"; $("h1").hidden=true;
+ $("#plan").innerHTML='<table>'+$("thead").outerHTML+'<tbody>'+items.map(r=>newRow(r,r.name)).join('')+'</tbody></table>';
+ $("#info").textContent="已选 3 部 · 使用 "+s.cost+" / "+s.budget+" 点 · 预计总到场 "+s.people+" 人";
+ $("footer").hidden=false; send("preview",s);
+};
+$("#edit").onclick=()=>{$("footer").hidden=true;$("section").style.display="grid";$("h1").hidden=false;send("edit",state());};
+$("#publish").onclick=()=>send("publish",state());
+refresh();
+</script></html>

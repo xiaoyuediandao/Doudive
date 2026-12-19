@@ -1,0 +1,27 @@
+1797578859629 ready 0 草稿箱
+1797578871872 down 0 true 草稿箱
+1797578871957 pick 0 true 草稿箱
+1797578872148 ready 1 团队相册
+1797578872456 down 1 true 团队相册
+1797578872540 pick 1 true 团队相册
+1797578872815 ready 2 全部标签
+1797578873125 down 2 true 全部标签
+1797578873216 pick 2 true 全部标签
+1797578873548 ready 3 运营周报
+1797578873771 down 3 true 运营周报
+1797578873856 pick 3 true 运营周报
+1797578874132 ready 4 切换视图
+1797578874382 down 4 true 切换视图
+1797578874466 pick 4 true 切换视图
+1797578874655 complete 5
+---
+PATH_START 1797578870387 prompt=请先点击草稿箱，再点击团队相册，再点击全部标签，再点击运营周报，再点击切换视图。
+PATH picks=5 display_ms=Some(4268) finish_ms=4580 ready_down_ms=[1485, 308, 310, 223, 250] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=4 age_ms=25
+SEQUENCE dispatch=2 scene=8 age_ms=0
+SEQUENCE dispatch=3 scene=12 age_ms=0
+SEQUENCE dispatch=4 scene=15 age_ms=0
+SEQUENCE verified=5 ms=3140
+STREAM pcm=740 video=20 expired=0 queue_us=8217 gap_us=30190

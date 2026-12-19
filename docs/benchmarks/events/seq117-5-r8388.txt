@@ -1,0 +1,27 @@
+1797577273972 ready 0 My drafts
+1797577274571 down 0 true My drafts
+1797577274654 pick 0 true My drafts
+1797577274754 ready 1 Recordings
+1797577275011 down 1 true Recordings
+1797577275095 pick 1 true Recordings
+1797577275338 ready 2 Analytics
+1797577275981 down 2 true Analytics
+1797577276071 pick 2 true Analytics
+1797577276329 ready 3 Launch photos
+1797577276586 down 3 true Launch photos
+1797577276671 pick 3 true Launch photos
+1797577276930 ready 4 Related files
+1797577277194 down 4 true Related files
+1797577277279 pick 4 true Related files
+1797577277443 complete 5
+---
+PATH_START 1797577274231 prompt=Click My drafts, then click Recordings, then click Analytics, then click Launch photos, then click Related files.
+PATH resumed after two clicks
+PATH picks=5 display_ms=Some(3212) finish_ms=3321 ready_down_ms=[340, 257, 643, 257, 264] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=4 age_ms=3
+SEQUENCE dispatch=2 scene=1 age_ms=0
+SEQUENCE dispatch=3 scene=5 age_ms=0
+SEQUENCE dispatch=4 scene=9 age_ms=75
+SEQUENCE verified=5 ms=1616

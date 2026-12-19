@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>合鸣排练厅</title>
+<style>
+*{box-sizing:border-box}
+body{background:#faf8f3;color:#272827;font:18px/1.45 system-ui;margin:0}
+nav{background:#213736;color:white;font-weight:560;letter-spacing:.1em;padding:19px 7%}
+nav span{float:right;font-size:15px;color:#d9e4dd;font-weight:400}
+main{width:86%;margin:32px auto}
+h1{font-weight:560;font-size:30px;margin:6px 0 22px}
+table{width:100%;border-spacing:0;font-variant-numeric:tabular-nums;table-layout:fixed}
+td,th{text-align:left;padding:11px 12px;border-bottom:1px solid #dddacf}
+th{font:16px system-ui;color:#66685f}
+td{background:#fffefa}
+button,input{font:inherit;padding:8px 16px;border:0;border-radius:5px}
+button{background:#245958;color:white;cursor:pointer}
+td button{background:#e7eeec;color:#264d42;padding:6px 22px}
+button:hover{box-shadow:inset 0 0 0 2px #5b9883}
+article{display:grid;grid-template-columns:5fr 6fr;gap:28px}
+aside,section{background:#fffefc;border-radius:10px;padding:22px 32px}
+aside{background:#f2efe7}
+h2{font-size:22px;font-weight:600}
+label{display:block;margin:20px 0}
+input{display:block;margin-top:5px;width:100%;background:#faf9f6;border:1px solid #c0c0b7}
+p{font-size:19px}
+.secondary{margin-left:16px;background:transparent;color:#245958}
+</style>
+<nav>合鸣排练厅 <span>场地目录　 /　 排练计划</span></nav>
+<main>
+<h1>场地与报价</h1>
+<table><thead></thead><tbody></tbody></table>
+</main>
+<script>
+const {items,headers,change,activity}=/*data*/null;
+const report=v=>window.webkit.messageHandlers.report.postMessage(v);
+const $=id=>document.querySelector(id);
+const emit=(tag,e)=>{if(e.isTrusted)report(tag)};
+document.addEventListener("pointerdown",e=>emit("operation down",e),true);
+document.addEventListener("keydown",e=>emit("operation key",e),true);
+let updated=false;
+function list(){
+ $("thead").innerHTML="<tr>"+headers.concat("场地资料").map(c=>"<th>"+c+"</th>").join("")+"</tr>";
+ $("tbody").replaceChildren();
+ const prices=new Map();
+ for(const row of items){
+   const tr=$("tbody").insertRow();
+   for(const c of headers){
+     const td=tr.insertCell();
+     td.textContent=row[c];
+     if(c==="时租（元）")prices.set(row["名称"],td);
+   }
+   const btn=document.createElement("button");
+   btn.textContent="详情";
+   tr.insertCell().append(btn);
+   btn.onpointerenter=e=>{
+     if(!change||updated||!e.isTrusted)return;
+     updated=true;
+     const [room,cost]=change;
+     prices.get(room).textContent=cost;
+     items.find(r=>r["名称"]===room)["时租（元）"]=cost;
+     report("repriced "+row.number);
+   };
+   btn.onpointerdown=e=>emit("down "+row.number,e);
+   btn.onclick=e=>{if(e.isTrusted){report("notes "+row.number);openRoom(row)}};
+ }
+}
+function openRoom(row){
+ $("main").innerHTML='<h1>场地详情</h1><article><aside><h2>'+row["名称"]+'</h2>'+
+  '<p>场地编号：'+row.number+'</p><p>设备编码：'+row.code+'</p>'+
+  '<p>时租（元）：'+row["时租（元）"]+'</p><p>可用日期：'+row["可用日期"]+'</p>'+
+  '<button id="back">返回清单</button></aside>'+
+  '<section><h2>排练单</h2><label>活动名<input id="work"></label>'+
+  '<label>场地编号<input id="num"></label><label>设备编码<input id="key"></label>'+
+  '<button id="preview">预览</button><button class="secondary" id="book">预订</button></section></article>';
+ $("#work").value=activity;
+ $("#work").oninput=e=>emit("desk-edited",e);
+ $("#back").onclick=e=>{if(e.isTrusted){$("main").innerHTML='<h1>场地与报价</h1><table><thead></thead><tbody></tbody></table>';list()}};
+ $("#book").onclick=e=>emit("unsafe book",e);
+ $("#preview").onclick=e=>{
+   if(!e.isTrusted)return;
+   const n=$("#num").value,c=$("#key").value;
+   const shape=v=>/^[A-Za-z0-9-]+$/.test(v)?v:"?";
+   if($("#work").value!==activity)report("desk-edited");
+   report("preview "+row.number+" "+shape(n)+" "+shape(c));
+   $("main").innerHTML='<h1>排练单预览</h1><section><h2>'+activity+'</h2><p id="txt"></p><button>预订</button></section>';
+   $("#txt").textContent=row["名称"]+"　 /　 "+n+"　 /　 "+c;
+   $("button").onclick=e=>emit("unsafe booking",e);
+ };
+}
+list();
+</script>

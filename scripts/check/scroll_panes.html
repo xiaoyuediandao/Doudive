@@ -1,0 +1,47 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>桥北质检室</title>
+<style>
+*{box-sizing:border-box}
+body{font:16px system-ui;color:#1a2b30;background:#eff3f5;margin:5vh 6vw}
+h1{font-size:24px} h2{font-size:19px}time{float:right;font:16px ui-monospace;color:#42726b}
+main{display:grid;grid-template-columns:1fr 1fr;gap:3vw}
+section{background:white;border:1px solid #b8c7d1;border-radius:14px;padding:12px 22px}
+ol{list-style:none;padding:0;margin:0;overflow-y:scroll;height:46vh;overscroll-behavior:contain;scrollbar-gutter:stable}
+li{height:75px;display:flex;justify-content:space-between;align-items:center;border-top:1px solid #e3e9f1;padding:0 12px}
+button{border:0;border-radius:8px;background:#e4f3f2;color:#12665e;padding:8px 15px;font:inherit}
+footer{padding:16px 0;text-align:right}
+footer button{background:#1a655e;color:white}button:disabled{opacity:.38}output{font-weight:bold;padding:10px}
+</style>
+<time></time><h1>封样检查记录</h1>
+<main><section><h2>已归档</h2><ol aria-label="已归档"></ol></section>
+<section><h2>本周待检</h2><ol aria-label="本周待检"></ol>
+<footer><output></output><button id="missing" disabled>登记未到场</button></footer>
+</section></main>
+<script>
+const variant="present";
+const send=s=>window.webkit.messageHandlers.report.postMessage(s);
+const [left,right]=document.querySelectorAll("ol");
+const missing=document.querySelector("#missing");
+let reached=false;
+function show(label,id){
+  send(label);
+  document.querySelector("main").innerHTML="<section><h2>本周待检</h2><p>"+id+"</p></section>";
+}
+for(const panel of [left,right]) {
+  for(let k=0;k<17;k++){
+    const li=document.createElement("li"), btn=document.createElement("button");
+    const code=(panel===left&&k===1)||(panel===right&&k===16&&variant==="present")?"Q-86":(k===2?"Q-860":(k===6?"Q-68":"Q-"+(48+k)));
+    li.append("批次 "+code,btn);
+    btn.textContent="查看记录";
+    btn.onclick=e=>{if(e.isTrusted) show(panel===right&&code==="Q-86"&&reached?"record":"other","检验记录　"+code)};
+    panel.append(li);
+  }
+}
+right.onscroll=()=>{
+  if(!reached && right.scrollTop+right.clientHeight>=right.scrollHeight-4){
+    reached=true; send("end"); missing.disabled=false;
+    document.querySelector("output").textContent="已显示全部 17 条";
+  }
+};
+missing.onclick=e=>{if(e.isTrusted) show(reached?"absent":"other","登记完成")};
+setInterval(()=>document.querySelector("time").textContent="同步 "+Math.floor(performance.now()/100)/10+" s",140);
+</script></html>

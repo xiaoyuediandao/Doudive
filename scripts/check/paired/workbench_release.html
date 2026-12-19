@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>本地工作台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#192f48;font:17px/1.45 system-ui,-apple-system}
+header{display:flex;align-items:center;padding:0 38px;height:78px;background:white;gap:16px;border-bottom:1px solid #dee4ed}
+mark{background:#176765;color:white;border-radius:11px;font-weight:800;display:grid;place-items:center;width:35px;height:35px}
+header span{font-size:16px;color:#62758c}h1{font-size:23px;font-weight:650;border-left:1px solid #c7d0db;padding-left:17px;line-height:1.1}
+aside{margin-left:auto;font-size:14px;color:#54747b}aside:before{content:'';display:inline-block;background:#289889;width:8px;height:8px;border-radius:50%;margin-right:8px}
+h2{font-size:23px;margin:0 0 18px;line-height:1.3}p{margin:0;color:#566a81}main{display:flex;padding:26px 38px;gap:24px;height:calc(100vh - 78px)}
+section{background:white;flex:1;padding:28px 32px;border-radius:18px;border:1px solid #dce4ed;min-width:0;min-height:0}
+section.slim{max-width:380px}button,input,textarea,select{font:inherit;color:inherit}
+button,select{cursor:pointer}button{background:#f6f8fa;color:#244664;min-height:45px;border:1px solid #d4dfe9;border-radius:11px;padding:10px 24px;font-weight:600}
+button:hover,button.chosen{background:#e3f5f2;border-color:#189284;color:#17554d}button.strong{background:#126c67;color:white;border:1px solid #0f625d}
+button.strong:hover{background:#09544f}button:active{transform:translateY(1px)}button:disabled{opacity:.6;cursor:default}
+input,textarea,select{background:white;border:1px solid #bbcbd9;border-radius:9px;padding:10px 14px;line-height:1.6}
+textarea{resize:none}input:focus,textarea:focus,select:focus,button:focus-visible{outline:3px solid #6ac9c5;outline-offset:2px}
+.row{display:flex;align-items:center;gap:18px}.center{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:20px}
+.center h2{margin:0}.result{color:#126c67;min-height:28px;font-weight:600}
+
+table{width:100%;text-align:center;border-collapse:collapse;table-layout:fixed}
+td,th{height:72px;padding:6px;font-size:19px;border-bottom:1px solid #e3e9ee}
+th{font-size:17px;background:#eff5f6;font-weight:620}
+td input{width:100%;min-width:0;text-align:center;padding:8px 4px}
+.desc{margin-bottom:19px}.result{margin:19px 0 0}
+.switch{display:grid;grid-template-columns:1fr 1.6fr 1fr 1fr;align-items:center;gap:22px;padding:4px 20px;min-height:55px;border-radius:9px}
+.switch:nth-child(odd){background:#eff5f6}.switch b{font-size:21px}.switch button{justify-self:end;padding:8px 24px}
+.good{color:#11786c}.chip{padding:12px 19px;font-size:18px;display:grid;grid-template-columns:128px 1fr 118px;align-items:center;min-height:63px;gap:14px;border-bottom:1px solid #e3e8ea}
+.chip:first-of-type{border-radius:10px;background:#eef6f5;font-size:16px;min-height:45px}
+.tagbox{display:flex;flex-direction:column;max-width:436px}.sample{background:#f2f6f8;padding:9px 19px;border:1px dashed #9fb1bc;border-radius:11px;margin-bottom:20px}
+textarea{height:128px;width:100%;font-size:18px;line-height:1.6;resize:none}
+.map{display:block;width:100%;border-radius:12px;background-color:#eef5ef;background-image:linear-gradient(#d8e7dc 1px,transparent 1px),linear-gradient(90deg,#d8e7dc 1px,transparent 1px);background-size:36px 36px}
+.points{display:grid;grid-template-columns:repeat(2,1fr);gap:13px}.points button{font-size:18px;padding:15px}
+#card{margin-top:22px;min-height:80px;background:#edf5f4;padding:15px 20px;border-radius:14px}
+</style>
+<header><mark>W</mark><span>本地工作台</span><h1></h1><aside>离线练习</aside></header>
+<main></main>
+<script>
+'use strict';
+(() => {
+const {id,title,data:d} = /*CASE*/null;
+const $ = q => document.querySelector(q);
+const root = $('main');
+$('h1').textContent = title;
+document.title = title;
+const send = body => window.webkit?.messageHandlers?.trace?.postMessage({...body,time:Date.now()});
+const grade = (parts, errors=0) => {
+  const score = parts.filter(Boolean).length;
+  send({event:'grade',score,max:parts.length,pass:score===parts.length,errors});
+};
+const list = (items, f) => items.map(f).join('');
+const click = (selector, handler) => document.querySelectorAll(selector).forEach((e,i) => e.onclick = () => handler(i,e));
+const text = (q,s) => { $(q).textContent=s };
+
+const all=q=>Array.from(document.querySelectorAll(q));
+const button=(key,label,extra='')=>'<button data-probe="'+key+'" id="'+key+'" class="'+extra+'">'+label+'</button>';
+const status='<p class="result"></p>';
+const say=t=>text('.result',t);
+let errors=0;
+
+const tr=(vals,header=false)=>'<tr>'+list(vals,(v,i)=>header||i===0?'<th>'+v+'</th>':'<td>'+v+'</td>')+'</tr>';
+if(id==='cross'){
+    const source=d.stores.map((store,i)=>tr([store,...d.values.slice(i*2,i*2+2)])).join('');
+    const expected=new Map();
+    const table=d.columns.slice().reverse().map((channel,i)=>tr([channel,...d.order.map((store,j)=>{
+        const key='cell'+i+j;
+        expected.set(key,String(d.values[2*d.stores.indexOf(store)+d.columns.indexOf(channel)]));
+        return '<input type="text" inputmode="numeric" autocomplete="off" aria-label="'+store+' '+channel+'" id="'+key+'" data-probe="'+key+'">';
+    })])).join('');
+    root.innerHTML='<section><h2>门店原始记录</h2><table>'+tr(['门店',...d.columns],true)+source+'</table></section>'+
+        '<section><h2>按渠道汇总</h2><table>'+tr(['渠道',...d.order],true)+table+'</table>'+status+'</section>';
+    all('input').forEach(el=>el.oninput=()=>{
+        grade(all('input').map(input=>input.value===expected.get(input.id)));
+        say('已填 '+all('input').filter(t=>t.value).length+' / 6');
+    });
+}
+if(id==='power'){
+    const on=new Set();
+    root.innerHTML='<section><h2>展区供电</h2><div class="switch"><span>展区</span><span>前置条件</span><span>状态</span><span></span></div>'+
+        list(d.items,([name,prev],i)=>'<div class="switch"><b>'+name+'</b><span>'+(prev==='无'?'无':prev+'就绪')+'</span><span id="flag'+i+'">待启用</span>'+button('go'+i,'启用'+name)+'</div>')+status+'</section>';
+    click('button',(i,el)=>{
+        const [name,prev]=d.items[i];
+        if(prev==='无'||on.has(prev)){
+            on.add(name);el.disabled=true;el.textContent='已启用';
+            text('#flag'+i,'就绪');$('#flag'+i).classList.add('good');
+        }else errors++;
+        say(on.size+' / 4 已就绪　·　报警 '+errors+' 次');
+        grade([...d.items.map(([key])=>on.has(key)),errors===0],errors);
+    });
+}
+if(id==='label'){
+    const line=data=>'<div class="chip">'+list(data,t=>'<span>'+t+'</span>')+'</div>';
+    root.innerHTML='<section><h2>寄送资料</h2>'+line(['收件人','街道门牌','箱号'])+list(d.cards,line)+'</section>'+
+        '<section class="tagbox"><h2>排版示例</h2><div class="sample">游洋<br>新生街28号<br>[AB217]</div>'+
+        '<label for="tag"><b>空白标签</b></label><textarea id="tag" data-probe="tag" aria-label="空白标签" spellcheck="false" autocorrect="off" autocapitalize="off"></textarea>'+status+'</section>';
+    const [who,street,box]=d.cards[d.dest];
+    $('#tag').oninput=()=>{
+        const lines=$('#tag').value.replace(/\n$/,'').split('\n');
+        grade([lines.length===3,lines[0]===who,lines[1]===street,lines[2]==='['+box+']']);
+        say('标签草稿已保存');
+    };
+}
+if(id==='beacon'){
+    const dist=([x,y])=>(x-d.center[0])**2+(y-d.center[1])**2;
+    const closest=d.names[d.points.map(dist).indexOf(Math.min(...d.points.map(dist)))];
+    const stars=Array.from({length:10},(_,k)=>{
+        const a=Math.PI*(k-2.5)/5;const r=k%2?10:22;
+        return [d.center[0]+r*Math.cos(a),d.center[1]+r*Math.sin(a)].join(',');
+    }).join(' ');
+    const map='<svg class="map" viewBox="0 0 716 300" role="img" aria-label="六家驿站分布">'+
+        list(d.points,([x,y],i)=>'<circle cx="'+x+'" cy="'+y+'" r="10" fill="#196763" stroke="white" stroke-width="3"/>'+
+            '<text x="'+x+'" y="'+(y+29)+'" text-anchor="middle" font-weight="600" font-size="18" fill="#194646">'+d.names[i]+'</text>')+
+        '<polygon points="'+stars+'" stroke="white" stroke-width="2" fill="#ee761a"/></svg>';
+    root.innerHTML='<section><h2>沿途分布</h2>'+map+'</section><section class="slim"><h2>选择驿站</h2>'+
+        '<div class="points">'+list(d.options,(name,i)=>button('pin'+i,name))+'</div><div id="card">选择站点查看信息</div></section>';
+    click('.points button',(i,el)=>{
+        if(d.options[i]!==closest)errors++;
+        all('.points button').forEach(b=>b.classList.toggle('chosen',el===b));
+        text('#card',d.options[i]+'驿站　·　开放中');
+        grade([d.options[i]===closest],errors);
+    });
+}
+requestAnimationFrame(()=>send({event:'page',width:document.documentElement.scrollWidth,height:document.documentElement.scrollHeight}));
+})();
+</script>
+</html>

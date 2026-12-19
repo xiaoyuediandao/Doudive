@@ -1,0 +1,21 @@
+id,seed,stage,mode,delay_ms,observed_ms,expected,reported,readings,first,subsequent,complete
+seed-829-pixels,829,initial,pixels,0,0 1,311 406 581,311 794 562,,1,0,True
+seed-829-ocr,829,initial,ocr,0,,311 406 581,311,,1,0,False
+seed-832-ocr,832,initial,ocr,100,8701 222,849 768 654,849 768 654,768 654,1,2,True
+seed-832-pixels,832,initial,pixels,100,101 103,849 768 654,849 726 153,,1,0,True
+seed-917-pixels,917,initial,pixels,580,583 581,978 869 635,978 869 145,,1,1,True
+seed-917-ocr,917,initial,ocr,580,582 582,978 869 635,978 869 635,869 635,1,2,True
+seed-771-ocr,771,initial,ocr,1250,1250 1252,484 257 279,484 257 279,257 279,1,2,True
+seed-771-pixels,771,initial,pixels,1250,1252 1253,484 257 279,484 484 484,,1,0,True
+seed-9731-pixels,9731,repeat,pixels,400,401 401,111 951 432,111 754 951,,1,0,True
+seed-9731-ocr,9731,repeat,ocr,400,413 410,111 951 432,111 951 432,951 432,1,2,True
+seed-3841-ocr,3841,repeat,ocr,400,400 401,884 910 178,884 910 178,910 178,1,2,True
+seed-3841-pixels,3841,repeat,pixels,400,402 402,884 910 178,884 884 884,,1,0,True
+seed-2191-pixels,2191,repeat,pixels,670,671 672,270 663 468,270 514 663,,1,0,True
+seed-2191-ocr,2191,repeat,ocr,670,674 672,270 663 468,270 663 468,663 468,1,2,True
+seed-7211-ocr,7211,repeat,ocr,670,672 672,626 442 777,626 442 777,442 777,1,2,True
+seed-7211-pixels,7211,repeat,pixels,670,673 673,626 442 777,626 626 626,,1,0,True
+seed-735-pixels,735,repeat,pixels,1180,1181 1180,535 917 233,535 535 535,,1,0,True
+seed-735-ocr,735,repeat,ocr,1180,1184 1182,535 917 233,535 917 233,917 233,1,2,True
+seed-7888-ocr,7888,repeat,ocr,1180,1181 1181,647 172 498,647 172 498,172 498,1,2,True
+seed-7888-pixels,7888,repeat,pixels,1180,1183 1181,647 172 498,647 647 647,,1,0,True

@@ -1,0 +1,27 @@
+1797598199664 ready 0 草稿箱
+1797598211215 down 0 true 草稿箱
+1797598211301 pick 0 true 草稿箱
+1797598211524 ready 1 演示文稿
+1797598211783 down 1 true 演示文稿
+1797598211867 pick 1 true 演示文稿
+1797598212175 ready 2 收藏夹
+1797598212409 down 2 true 收藏夹
+1797598212493 pick 2 true 收藏夹
+1797598212625 ready 3 品牌宣传
+1797598212864 down 3 true 品牌宣传
+1797598212951 pick 3 true 品牌宣传
+1797598213125 ready 4 查看来源
+1797598213374 down 4 true 查看来源
+1797598213459 pick 4 true 查看来源
+1797598213690 complete 5
+---
+PATH_START 1797598210124 prompt=请先点击草稿箱，再点击演示文稿，再点击收藏夹，再点击品牌宣传，再点击查看来源。
+PATH picks=5 display_ms=Some(3566) finish_ms=3601 ready_down_ms=[1091, 259, 234, 239, 249] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=4 age_ms=11
+SEQUENCE dispatch=1 scene=7 age_ms=0
+SEQUENCE dispatch=2 scene=12 age_ms=0
+SEQUENCE dispatch=3 scene=16 age_ms=1
+SEQUENCE dispatch=4 scene=18 age_ms=1
+SEQUENCE verified=5 ms=2554
+STREAM pcm=687 video=26 expired=0 queue_us=6020 gap_us=56371

@@ -1,0 +1,27 @@
+1797569953839 sample R 2500607424
+1797569953840 ready 1 C-71 C-71 A-71 A-17 C-17 B-71 B-17
+1797569957174 pick 1 C-71
+1797569957565 ready 2 C-17 B-71 A-17 C-17 A-71 C-71 B-17
+1797569958123 pick 2 C-17
+1797569958514 ready 3 C-71 C-17 A-71 A-17 B-17 C-71 B-71
+1797569958916 pick 3 C-71
+1797569959339 ready 4 C-17 B-17 B-71 C-17 C-71 A-17 A-71
+1797569966504 pick 4 C-17
+1797569966895 ready 5 B-71 B-71 C-71 B-17 A-71 A-17 C-17
+1797569967445 pick 5 B-71
+1797569967566 ready 6 B-17 C-71 A-71 C-17 A-17 B-71 B-17
+1797569968078 pick 6 B-17
+1797569968199 ready 7 A-17 A-71 C-17 B-71 B-17 A-17 C-71
+1797569968749 pick 7 A-17
+1797569968939 ready 8 C-71 C-71 B-71 B-17 A-17 A-71 C-17
+1797569969441 pick 8 C-71
+1797569969441 done 8
+---
+PAUSE elapsed=1281ms
+STEER mode=hold initial=1 new=2 transition=584ms picks_before=3
+STEER end=16131ms picks=8 stats=0 err=None
+CHECK PASS
+focus occupied=false route=forward
+focus occupied=true route=pause
+focus occupied=false route=guide
+focus occupied=false route=resume

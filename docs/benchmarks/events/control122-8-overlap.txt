@@ -1,0 +1,9 @@
+OVERLAP step=1 event_ms=117 ready_ms=59 prior_open=true
+OVERLAP step=2 event_ms=94 ready_ms=40 prior_open=true
+OVERLAP overall_ms=452 receipt_to_new_request=[59, 40] inputs=2
+CHECK PASS
+tool 点击 (167, 397) 绿色按钮
+ADVANCE step=1 scene=1 elapsed_ms=177
+tool 点击 (500, 397) 红色按钮
+ADVANCE step=2 scene=2 elapsed_ms=134
+tool 任务结束

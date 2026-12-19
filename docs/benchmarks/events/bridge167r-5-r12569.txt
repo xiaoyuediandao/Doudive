@@ -1,0 +1,8 @@
+
+---
+endpoint tail_ms=Some(460) queue_ms=10 fast=false open=false caption_chars=61
+FORECAST started
+COVERAGE simulated half
+CONTROL admitted at_us=1797599485933815
+COVERAGE samples_ms=14900 chars=31 agreement=false same=false restricted=false
+STREAM pcm=902 video=34 expired=0 queue_us=4597 gap_us=63395

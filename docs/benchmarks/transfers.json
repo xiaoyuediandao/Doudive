@@ -1,0 +1,548 @@
+[
+  {
+    "id": "proof144r-7-transcribe",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "3f301c95fc739629c60abf9fd638baaa38ba2413a4d30c35fe41c8e0f1c604e9",
+    "variant": "random"
+  },
+  {
+    "id": "proof144r-8-transcribevoice",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "3f301c95fc739629c60abf9fd638baaa38ba2413a4d30c35fe41c8e0f1c604e9",
+    "variant": "random"
+  },
+  {
+    "id": "proof144r-17-transcribe",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "3f301c95fc739629c60abf9fd638baaa38ba2413a4d30c35fe41c8e0f1c604e9",
+    "variant": "random"
+  },
+  {
+    "id": "guard145r-1-transcribevoice",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "b0c25c43cc6bf0b579ec7c862ee983eeb393409c1bc0daf51fe5b242afb89dbc",
+    "variant": "random"
+  },
+  {
+    "id": "guard145r-14-transcribevoice",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "b0c25c43cc6bf0b579ec7c862ee983eeb393409c1bc0daf51fe5b242afb89dbc",
+    "variant": "random"
+  },
+  {
+    "id": "guard145r-15-transcribevoice",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "b0c25c43cc6bf0b579ec7c862ee983eeb393409c1bc0daf51fe5b242afb89dbc",
+    "variant": "random"
+  },
+  {
+    "id": "recover146r-1-transcribevoice",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "f2ff739d997160bd862502367feb134cc50ddee1903ab2b1cdbcb03dd6322e61",
+    "variant": "random"
+  },
+  {
+    "id": "recover146r-2-transcribecancel",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "f2ff739d997160bd862502367feb134cc50ddee1903ab2b1cdbcb03dd6322e61",
+    "variant": "random"
+  },
+  {
+    "id": "recover146r-13-transcribevoice",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "f2ff739d997160bd862502367feb134cc50ddee1903ab2b1cdbcb03dd6322e61",
+    "variant": "random"
+  },
+  {
+    "id": "recover146r-14-transcribecancel",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "f2ff739d997160bd862502367feb134cc50ddee1903ab2b1cdbcb03dd6322e61",
+    "variant": "random"
+  },
+  {
+    "id": "speech149r-1-rA",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "616cb64b5fda3615805291495e5627e9e8a7231e9b3ff79cf1d4c58d01d3545c",
+    "variant": "A"
+  },
+  {
+    "id": "speech149r-2-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "616cb64b5fda3615805291495e5627e9e8a7231e9b3ff79cf1d4c58d01d3545c",
+    "variant": "B"
+  },
+  {
+    "id": "speech149r-3-rC",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "616cb64b5fda3615805291495e5627e9e8a7231e9b3ff79cf1d4c58d01d3545c",
+    "variant": "C"
+  },
+  {
+    "id": "speech149r-4-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "616cb64b5fda3615805291495e5627e9e8a7231e9b3ff79cf1d4c58d01d3545c",
+    "variant": "C"
+  },
+  {
+    "id": "speech149r-5-rA",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "616cb64b5fda3615805291495e5627e9e8a7231e9b3ff79cf1d4c58d01d3545c",
+    "variant": "A"
+  },
+  {
+    "id": "speech149r-6-transcribe",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "616cb64b5fda3615805291495e5627e9e8a7231e9b3ff79cf1d4c58d01d3545c",
+    "variant": "random"
+  },
+  {
+    "id": "speech149r-7-transcribevoice",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "616cb64b5fda3615805291495e5627e9e8a7231e9b3ff79cf1d4c58d01d3545c",
+    "variant": "random"
+  },
+  {
+    "id": "check151r-1-rA",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "17f4a6d8b5140a956e761f8f04d84a9d1f5e98b0b62e49b7456feb72a3c0f556",
+    "variant": "A"
+  },
+  {
+    "id": "check151r-2-rA",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "17f4a6d8b5140a956e761f8f04d84a9d1f5e98b0b62e49b7456feb72a3c0f556",
+    "variant": "A"
+  },
+  {
+    "id": "check151r-3-rC",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "17f4a6d8b5140a956e761f8f04d84a9d1f5e98b0b62e49b7456feb72a3c0f556",
+    "variant": "C"
+  },
+  {
+    "id": "check151r-4-rA",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "17f4a6d8b5140a956e761f8f04d84a9d1f5e98b0b62e49b7456feb72a3c0f556",
+    "variant": "A"
+  },
+  {
+    "id": "check151r-8-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "17f4a6d8b5140a956e761f8f04d84a9d1f5e98b0b62e49b7456feb72a3c0f556",
+    "variant": "B"
+  },
+  {
+    "id": "check151r-9-rB",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "17f4a6d8b5140a956e761f8f04d84a9d1f5e98b0b62e49b7456feb72a3c0f556",
+    "variant": "B"
+  },
+  {
+    "id": "check151r-10-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "17f4a6d8b5140a956e761f8f04d84a9d1f5e98b0b62e49b7456feb72a3c0f556",
+    "variant": "C"
+  },
+  {
+    "id": "check151r-11-transcribevoice",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "17f4a6d8b5140a956e761f8f04d84a9d1f5e98b0b62e49b7456feb72a3c0f556",
+    "variant": "random"
+  },
+  {
+    "id": "whole152r-1-rA",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "90f42fa3c54afda8626bdfc9794e27d325389775f4b652028082b0008973bd67",
+    "variant": "A"
+  },
+  {
+    "id": "whole152r-2-rA",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "90f42fa3c54afda8626bdfc9794e27d325389775f4b652028082b0008973bd67",
+    "variant": "A"
+  },
+  {
+    "id": "whole152r-3-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "90f42fa3c54afda8626bdfc9794e27d325389775f4b652028082b0008973bd67",
+    "variant": "B"
+  },
+  {
+    "id": "whole152r-4-rC",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "90f42fa3c54afda8626bdfc9794e27d325389775f4b652028082b0008973bd67",
+    "variant": "C"
+  },
+  {
+    "id": "whole152r-5-rB",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "90f42fa3c54afda8626bdfc9794e27d325389775f4b652028082b0008973bd67",
+    "variant": "B"
+  },
+  {
+    "id": "whole152r-6-rC",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "90f42fa3c54afda8626bdfc9794e27d325389775f4b652028082b0008973bd67",
+    "variant": "C"
+  },
+  {
+    "id": "whole152r-7-rA",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "90f42fa3c54afda8626bdfc9794e27d325389775f4b652028082b0008973bd67",
+    "variant": "A"
+  },
+  {
+    "id": "whole152r-8-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "90f42fa3c54afda8626bdfc9794e27d325389775f4b652028082b0008973bd67",
+    "variant": "C"
+  },
+  {
+    "id": "recover153r-4-rA",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "f4258616b9d915892e56c5d6882719be2a3b81f81abd9cf0ee600c5a51d8b698",
+    "variant": "A"
+  },
+  {
+    "id": "recover153r-5-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "f4258616b9d915892e56c5d6882719be2a3b81f81abd9cf0ee600c5a51d8b698",
+    "variant": "C"
+  },
+  {
+    "id": "recover153r-6-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "f4258616b9d915892e56c5d6882719be2a3b81f81abd9cf0ee600c5a51d8b698",
+    "variant": "B"
+  },
+  {
+    "id": "recover153r-7-rB",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "f4258616b9d915892e56c5d6882719be2a3b81f81abd9cf0ee600c5a51d8b698",
+    "variant": "B"
+  },
+  {
+    "id": "screen154r-16-rA",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "d9f3cbf5d68c363ad9b0aabb06b5903b8e3042af8d99001341f9097f9738fece",
+    "variant": "A"
+  },
+  {
+    "id": "screen154r-17-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "d9f3cbf5d68c363ad9b0aabb06b5903b8e3042af8d99001341f9097f9738fece",
+    "variant": "B"
+  },
+  {
+    "id": "screen154r-18-rC",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "d9f3cbf5d68c363ad9b0aabb06b5903b8e3042af8d99001341f9097f9738fece",
+    "variant": "C"
+  },
+  {
+    "id": "screen154r-19-rB",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "d9f3cbf5d68c363ad9b0aabb06b5903b8e3042af8d99001341f9097f9738fece",
+    "variant": "B"
+  },
+  {
+    "id": "screen154r-20-rA",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "d9f3cbf5d68c363ad9b0aabb06b5903b8e3042af8d99001341f9097f9738fece",
+    "variant": "A"
+  },
+  {
+    "id": "screen154r-21-rC",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "d9f3cbf5d68c363ad9b0aabb06b5903b8e3042af8d99001341f9097f9738fece",
+    "variant": "C"
+  },
+  {
+    "id": "device155r-19-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "f6029c648e3e1b62de3eae8a7c7602ecaecbfc0f8d91d3ad9b548642b7b8aeab",
+    "variant": "C"
+  },
+  {
+    "id": "device155r-20-rA",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "f6029c648e3e1b62de3eae8a7c7602ecaecbfc0f8d91d3ad9b548642b7b8aeab",
+    "variant": "A"
+  },
+  {
+    "id": "speech156r-7-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "b31e6473b98a904e8165e30bfd895524133914fb3fd6819b5d60ae0655b056de",
+    "variant": "C"
+  },
+  {
+    "id": "speech156r-8-rA",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "b31e6473b98a904e8165e30bfd895524133914fb3fd6819b5d60ae0655b056de",
+    "variant": "A"
+  },
+  {
+    "id": "speech156r-9-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "b31e6473b98a904e8165e30bfd895524133914fb3fd6819b5d60ae0655b056de",
+    "variant": "B"
+  },
+  {
+    "id": "speech156r-10-rC",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "b31e6473b98a904e8165e30bfd895524133914fb3fd6819b5d60ae0655b056de",
+    "variant": "C"
+  },
+  {
+    "id": "speech156r-11-rA",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "b31e6473b98a904e8165e30bfd895524133914fb3fd6819b5d60ae0655b056de",
+    "variant": "A"
+  },
+  {
+    "id": "new157r-16-rA",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "dba19342716fb7771898ea7968cc906a46904b867e53520bec96f515f6330de0",
+    "variant": "A"
+  },
+  {
+    "id": "new157r-17-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "dba19342716fb7771898ea7968cc906a46904b867e53520bec96f515f6330de0",
+    "variant": "B"
+  },
+  {
+    "id": "new157r-18-rC",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "dba19342716fb7771898ea7968cc906a46904b867e53520bec96f515f6330de0",
+    "variant": "C"
+  },
+  {
+    "id": "new157r-19-rA",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "dba19342716fb7771898ea7968cc906a46904b867e53520bec96f515f6330de0",
+    "variant": "A"
+  },
+  {
+    "id": "new157r-20-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "dba19342716fb7771898ea7968cc906a46904b867e53520bec96f515f6330de0",
+    "variant": "C"
+  },
+  {
+    "id": "new157r-21-rA",
+    "mode": "transcribe",
+    "client": "Doudive",
+    "build": "dba19342716fb7771898ea7968cc906a46904b867e53520bec96f515f6330de0",
+    "variant": "A"
+  },
+  {
+    "id": "plan158r-16-rA",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "3f7319bd32b7d8be810b11b246a404a5c3c0ed5ccdf4d353eddf6a1acc62fbb5",
+    "variant": "A"
+  },
+  {
+    "id": "plan158r-17-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "3f7319bd32b7d8be810b11b246a404a5c3c0ed5ccdf4d353eddf6a1acc62fbb5",
+    "variant": "B"
+  },
+  {
+    "id": "plan158r-18-rC",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "3f7319bd32b7d8be810b11b246a404a5c3c0ed5ccdf4d353eddf6a1acc62fbb5",
+    "variant": "C"
+  },
+  {
+    "id": "plan158r-19-rA",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "3f7319bd32b7d8be810b11b246a404a5c3c0ed5ccdf4d353eddf6a1acc62fbb5",
+    "variant": "A"
+  },
+  {
+    "id": "plan158r-20-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "3f7319bd32b7d8be810b11b246a404a5c3c0ed5ccdf4d353eddf6a1acc62fbb5",
+    "variant": "C"
+  },
+  {
+    "id": "short159r-19-rA",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "c4720a2c07e088535418b0c55a86fb13fe49462559a6c422a15e3a19e36a4085",
+    "variant": "A"
+  },
+  {
+    "id": "short159r-20-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "c4720a2c07e088535418b0c55a86fb13fe49462559a6c422a15e3a19e36a4085",
+    "variant": "B"
+  },
+  {
+    "id": "short159r-21-rC",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "c4720a2c07e088535418b0c55a86fb13fe49462559a6c422a15e3a19e36a4085",
+    "variant": "C"
+  },
+  {
+    "id": "short159r-22-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "c4720a2c07e088535418b0c55a86fb13fe49462559a6c422a15e3a19e36a4085",
+    "variant": "C"
+  },
+  {
+    "id": "retry160r-19-rA",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "59417100f5fe75a1ee420d3e78edd04d520067f393cee1b1f0d5d7a3567d1a33",
+    "variant": "A"
+  },
+  {
+    "id": "retry160r-20-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "59417100f5fe75a1ee420d3e78edd04d520067f393cee1b1f0d5d7a3567d1a33",
+    "variant": "B"
+  },
+  {
+    "id": "retry160r-21-rC",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "59417100f5fe75a1ee420d3e78edd04d520067f393cee1b1f0d5d7a3567d1a33",
+    "variant": "C"
+  },
+  {
+    "id": "retry160r-22-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "59417100f5fe75a1ee420d3e78edd04d520067f393cee1b1f0d5d7a3567d1a33",
+    "variant": "C"
+  },
+  {
+    "id": "retry160r-28-rB",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "59417100f5fe75a1ee420d3e78edd04d520067f393cee1b1f0d5d7a3567d1a33",
+    "variant": "B"
+  },
+  {
+    "id": "pause161r-25-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "83ec8e7f44bf070a0b913b1aad5a70937798c5c539b8458e3bc95d49da361aa9",
+    "variant": "B"
+  },
+  {
+    "id": "pause161r-26-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "83ec8e7f44bf070a0b913b1aad5a70937798c5c539b8458e3bc95d49da361aa9",
+    "variant": "C"
+  },
+  {
+    "id": "repair162r-1-rB",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "1bdd171e7a1d2061eb5cb9147cfc47cf8e5bbddee784474ef54a49101befc463",
+    "variant": "B"
+  },
+  {
+    "id": "repair162r-2-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "1bdd171e7a1d2061eb5cb9147cfc47cf8e5bbddee784474ef54a49101befc463",
+    "variant": "B"
+  },
+  {
+    "id": "repair162r-3-rC",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "1bdd171e7a1d2061eb5cb9147cfc47cf8e5bbddee784474ef54a49101befc463",
+    "variant": "C"
+  },
+  {
+    "id": "detail163r-7-rB",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "e5e28a567842d519474d50e1f8eecfb6644c59ee2f1418a77b19f894dc5e01f3",
+    "variant": "B"
+  },
+  {
+    "id": "detail163r-8-rB",
+    "mode": "transcribevoice",
+    "client": "Doudive",
+    "build": "e5e28a567842d519474d50e1f8eecfb6644c59ee2f1418a77b19f894dc5e01f3",
+    "variant": "B"
+  },
+  {
+    "id": "detail163r-9-rA",
+    "mode": "transcribecancel",
+    "client": "Doudive",
+    "build": "e5e28a567842d519474d50e1f8eecfb6644c59ee2f1418a77b19f894dc5e01f3",
+    "variant": "A"
+  }
+]

@@ -1,0 +1,31 @@
+1797593977568 ready 0 草稿箱
+1797593989068 down 0 true 草稿箱
+1797593989153 pick 0 true 草稿箱
+1797593989385 ready 1 演示文稿
+1797593989669 down 1 true 演示文稿
+1797593989754 pick 1 true 演示文稿
+1797593990052 ready 2 收藏夹
+1797593991761 down 2 true 收藏夹
+1797593991932 pick 2 true 收藏夹
+1797593992052 ready 3 品牌宣传
+1797593992301 down 3 true 品牌宣传
+1797593992387 pick 3 true 品牌宣传
+1797593992569 ready 4 查看来源
+1797593992734 down 4 true 查看来源
+1797593992903 pick 4 true 查看来源
+1797593993020 complete 5
+---
+PATH_START 1797593988026 prompt=请先点击草稿箱，再点击演示文稿，再点击收藏夹，再点击品牌宣传，再点击查看来源。
+PATH picks=5 display_ms=Some(4994) finish_ms=5200 ready_down_ms=[1042, 284, 1709, 249, 165] err=None
+CHECK PASS
+HOMOPHONE simulated
+SEQUENCE dispatch=0 scene=2 age_ms=135
+SEQUENCE dispatch=1 scene=5 age_ms=0
+HOMOPHONE review screen=true labels=4
+HOMOPHONE length=5 changed=[2]
+HOMOPHONE exact=true
+SEQUENCE dispatch=2 scene=13 age_ms=0
+SEQUENCE dispatch=3 scene=15 age_ms=1
+SEQUENCE dispatch=4 scene=18 age_ms=0
+SEQUENCE verified=5 ms=4263
+STREAM pcm=769 video=29 expired=0 queue_us=11914 gap_us=38899

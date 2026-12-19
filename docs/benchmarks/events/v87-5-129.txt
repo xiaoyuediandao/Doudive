@@ -1,0 +1,8 @@
+1797565562897 sample {"rows":[{"name":"画框外","slot":"晚间","talk":false,"cost":6,"people":78},{"name":"清晨来信","slot":"晚间","talk":true,"cost":3,"people":57},{"name":"信使","slot":"傍晚","talk":false,"cost":8,"people":74},{"name":"雾港","slot":"上午","talk":true,"cost":12,"people":147},{"name":"南方草木","slot":"上午","talk":false,"cost":11,"people":121},{"name":"十二号线","slot":"午后","talk":false,"cost":10,"people":79},{"name":"长岛","slot":"午后","talk":true,"cost":6,"people":128},{"name":"云图志","slot":"傍晚","talk":true,"cost":4,"people":93}],"budget":24,"updated":19}
+1797565566691 choice {"budget":24,"cost":12,"people":147,"names":["雾港"]}
+1797565567007 choice {"budget":24,"cost":18,"people":275,"names":["雾港","长岛"]}
+1797565567340 choice {"budget":24,"cost":22,"people":368,"names":["雾港","长岛","云图志"]}
+1797565567932 update {"budget":24,"cost":22,"people":368,"names":["雾港","长岛","云图志"]}
+1797565570557 choice {"budget":19,"cost":10,"people":221,"names":["长岛","云图志"]}
+1797565570872 choice {"budget":19,"cost":16,"people":299,"names":["画框外","长岛","云图志"]}
+1797565571448 preview {"budget":19,"cost":16,"people":299,"names":["画框外","长岛","云图志"]}

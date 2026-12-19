@@ -1,0 +1,17 @@
+1797599903127 operation down
+1797599903127 down Q-556-R7
+1797599903217 notes Q-556-R7
+1797599903532 operation down
+1797599903700 preview Q-556-R7 Q-556-R7 VZ-I8ENWE6B4WAJ6W4W5
+---
+endpoint tail_ms=Some(459) queue_ms=10 fast=false open=false caption_chars=63
+FORECAST started
+COVERAGE simulated half
+CONTROL admitted at_us=1797599898620882
+COVERAGE samples_ms=14880 chars=31 agreement=true same=false restricted=true
+FORECAST check goal=false grid=true age=2066
+FORECAST discarded
+RANK resolved step=2
+CONTINUATION exact_fields=2 step=3
+RECEIPT verified step=5
+STREAM pcm=1068 video=41 expired=0 queue_us=14100 gap_us=30120

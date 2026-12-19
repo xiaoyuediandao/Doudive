@@ -1,0 +1,10 @@
+1797579990455 grade 8/28 idle
+1797579992437 action input
+1797579992568 action change
+1797579992667 grade 9/28 running
+1797579992690 action input
+1797579992935 grade 10/28 running
+1797579994394 action pointerdown
+1797579994395 action change
+1797579994500 action pointerup
+1797579994501 action click

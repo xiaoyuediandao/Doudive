@@ -1,0 +1,33 @@
+[package]
+name = "doudive-agent"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+doudive-kernel = { path = "../doudive-kernel" }
+anyhow.workspace = true
+doudive-ark = { path = "../doudive-ark" }
+doudive-audio = { path = "../doudive-audio" }
+doudive-bridge = { path = "../doudive-bridge" }
+doudive-documents = { path = "../doudive-documents" }
+doudive-config = { path = "../doudive-config" }
+doudive-macos-sys = { path = "../doudive-macos-sys" }
+doudive-vision = { path = "../doudive-vision" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+
+[features]
+desktop-check = ["doudive-bridge/desktop-check", "doudive-macos-sys/desktop-check"]
+
+[[example]]
+name = "desktop_check"
+required-features = ["desktop-check"]

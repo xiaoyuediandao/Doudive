@@ -1,0 +1,112 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    void (*on_frame_bgra)(
+        const uint8_t *bgra,
+        uint32_t width,
+        uint32_t height,
+        uint32_t bytes_per_row,
+        uint32_t display_id,
+        double origin_x,
+        double origin_y,
+        double logical_w,
+        double logical_h,
+        double scale_factor
+    );
+    void (*on_audio_pcm)(const float *samples, uint32_t count);
+    void (*on_clip_ready)(const uint8_t *mp4_bytes, uint32_t len);
+    void (*on_text_submit)(const char *text);
+    void (*on_editor_focus)(bool editing);
+    void (*on_stop_clicked)(void);
+    void (*on_toggle_voice)(bool voice_active);
+    void (*on_cycle_mode)(void);
+    void (*on_clear_memory)(void);
+    void (*on_clear_annotations)(void);
+    void (*on_test_connection)(void);
+    void (*on_confirm_decision)(bool approved);
+    void (*on_settings_json)(const char *json_utf8);
+    void (*on_save_api_key)(const char *api_key_utf8);
+    void (*on_save_realtime_key)(const char *api_key_utf8);
+    void (*on_open_permission)(int32_t kind); // 0=Screen, 1=Accessibility, 2=Mic
+    void (*on_refresh_permissions)(void);
+    void (*on_capture_stopped)(void);
+} DoudiveCallbacks;
+
+// Global bridge registration & Cocoa runloop
+void doudive_bridge_init(DoudiveCallbacks callbacks);
+void doudive_app_run(void);
+void doudive_app_quit(void);
+void doudive_request_stop(void);
+
+// ScreenCaptureKit + VideoToolbox H.264+AAC micro-clip
+bool doudive_capture_start(uint32_t display_id);
+void doudive_capture_stop(void);
+void doudive_capture_interaction(bool entering);
+bool doudive_clip_start(void);
+void doudive_clip_stop(void);
+
+// Raw AVAudioEngine 16kHz PCM capture (ZERO local ASR)
+int32_t doudive_other_mic_inputs(uint32_t *active, uint32_t capacity);
+bool doudive_audio_start(void);
+void doudive_audio_stop(void);
+// In-memory, completed mono 16 kHz recording. Zero indicates no usable clip.
+uint32_t doudive_encode_aac(const int16_t *samples, uint32_t count,
+                            uint8_t *output, uint32_t capacity);
+int32_t doudive_mic_permission_status(void); // 0=notDetermined, 1=denied, 2=authorized
+void doudive_mic_request_permission(void);
+
+// Internal hook for audio -> MP4 muxer (called from doudive_audio.m)
+void doudive_capture_append_audio_pcm16(const int16_t *samples, uint32_t count);
+
+// Frontmost app bundle ID & PID/Name via NSWorkspace
+bool doudive_frontmost_bundle_id(char *buf, size_t buf_len);
+bool doudive_frontmost_app_info(int32_t *out_pid, char *name_buf, size_t name_len);
+
+// Pill Bar UI updates (thread-safe; dispatches to main queue)
+void doudive_ui_toggle_pill(void);
+void doudive_pill_pass_through(bool enabled);
+void doudive_ui_set_held(bool paused);
+void doudive_ui_set_task_caption(const char *caption);
+void doudive_ui_set_status(int32_t state_code, const char *status_text);
+uint64_t doudive_registered_shortcuts(void);
+void doudive_ui_set_voice_mode(bool voice_mode);
+void doudive_ui_set_mode_label(const char *mode_short_label);
+void doudive_ui_set_model_label(const char *model_id);
+void doudive_ui_set_waveform(const float *bars16);
+void doudive_ui_set_telemetry(const char *telemetry_line);
+void doudive_ui_append_log(const char *line);
+void doudive_ui_sync_settings_json(const char *settings_json);
+void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok);
+void doudive_ui_show_confirm(const char *title, const char *detail, double risk_pct, int32_t countdown_secs);
+void doudive_ui_hide_confirm(void);
+
+// 120fps Transparent Click-Through Overlay Engine
+void doudive_overlay_init(void);
+void doudive_overlay_move_cursor(double logical_x, double logical_y, bool visible);
+void doudive_overlay_click_ripple(double logical_x, double logical_y);
+void doudive_overlay_add_circle(double lx, double ly, double radius, const char *label);
+void doudive_overlay_add_box(double lx1, double ly1, double lx2, double ly2, const char *label, bool dashed_dry_run);
+void doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, const char *label);
+void doudive_overlay_add_spotlight(double lx1, double ly1, double lx2, double ly2, const char *label);
+uint64_t doudive_visible_marker(void);
+void doudive_overlay_point(uint64_t epoch,double left,double top,double right,double bottom,int32_t style,const char *text,const double *rects,int32_t count);
+void doudive_guide_clear(void);
+void doudive_overlay_tip(const char *text);
+void doudive_overlay_add_note(double lx, double ly, const char *text);
+void doudive_overlay_set_theme(const char *bg_hex, const char *text_hex, const char *accent_hex);
+void doudive_overlay_flash_border(void);
+void doudive_overlay_clear(void);
+
+// Internal shared access to callbacks
+DoudiveCallbacks doudive_get_callbacks(void);
+
+#ifdef __cplusplus
+}
+#endif

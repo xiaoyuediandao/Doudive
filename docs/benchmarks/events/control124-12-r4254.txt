@@ -1,0 +1,13 @@
+1797579296870 ready 0 My drafts
+1797579297490 down 0 true My drafts
+1797579297574 pick 0 true My drafts
+1797579297700 ready 1 Presentations
+1797579297940 down 1 true Presentations
+1797579298024 pick 1 true Presentations
+1797579298232 ready 2 Labels
+---
+PATH_START 1797579297180 prompt=Click My drafts, then click Presentations, then click Labels, then click Fresh designs, then click Related files.
+PATH picks=2 display_ms=None finish_ms=1165 ready_down_ms=[310, 240] err=Some("有重名控件，请指明位置")
+CHECK PASS
+SEQUENCE dispatch=0 scene=2 age_ms=0
+SEQUENCE dispatch=1 scene=4 age_ms=0

@@ -1,0 +1,8 @@
+1797575131440 event pointerdown BUTTON
+1797575131473 绿色按钮
+---
+GUIDE single_click=859ms
+CHECK PASS
+focus occupied=false route=locate
+focus occupied=false route=marked control
+focus occupied=false route=marked control

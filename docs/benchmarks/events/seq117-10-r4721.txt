@@ -1,0 +1,26 @@
+1797577341981 ready 0 草稿箱
+1797577342445 down 0 true 草稿箱
+1797577342609 pick 0 true 草稿箱
+1797577342730 ready 1 团队相册
+1797577342982 down 1 true 团队相册
+1797577343071 pick 1 true 团队相册
+1797577343246 ready 2 使用记录
+1797577343388 down 2 true 使用记录
+1797577343554 pick 2 true 使用记录
+1797577343713 ready 3 品牌宣传
+1797577343953 down 3 true 品牌宣传
+1797577344039 pick 3 true 品牌宣传
+1797577344296 ready 4 查看详情
+1797577344511 down 4 true 查看详情
+1797577344595 pick 4 true 查看详情
+1797577344705 complete 5
+---
+PATH_START 1797577342273 prompt=请依次点击「草稿箱」、「团队相册」、「使用记录」、「品牌宣传」、「查看详情」。
+PATH picks=5 display_ms=Some(2432) finish_ms=2601 ready_down_ms=[172, 252, 142, 240, 215] err=None
+CHECK PASS
+SEQUENCE dispatch=0 scene=1 age_ms=0
+SEQUENCE dispatch=1 scene=4 age_ms=8
+SEQUENCE dispatch=2 scene=6 age_ms=3
+SEQUENCE dispatch=3 scene=11 age_ms=0
+SEQUENCE dispatch=4 scene=15 age_ms=0
+SEQUENCE verified=5 ms=2491

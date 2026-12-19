@@ -1,0 +1,15 @@
+1797601452006 operation down
+1797601452006 down X7446-U80
+1797601452089 notes X7446-U80
+1797601453503 operation down
+1797601453585 preview X7446-U80 X7446-U80 TG-MG8WWLURW0184
+---
+endpoint tail_ms=Some(459) queue_ms=0 fast=false open=false caption_chars=60
+FORECAST started early=false
+CONTROL admitted at_us=1797601450162509
+FORECAST check goal=true grid=true age=494 early=false
+FORECAST received ms=1015 empty=false parsed=true
+FORECAST fallback
+RANK resolved step=1
+RECEIPT verified step=4
+STREAM pcm=984 video=37 expired=0 queue_us=13957 gap_us=38013
