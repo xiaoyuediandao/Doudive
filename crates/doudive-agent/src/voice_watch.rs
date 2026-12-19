@@ -330,6 +330,62 @@ mod tests {
     }
 
     #[test]
+    fn a_new_observation_changes_the_next_choice_while_the_first_input_is_in_flight() {
+        let probe = voice_report::Probe::default();
+        let mut receipts = Receipts::default();
+        let mut seen = HashSet::new();
+        let (outgoing, _) = mpsc::channel(1);
+        receipts.observe(&Event::Response("part-2".into()), &seen);
+        receipts.observe(&Event::Calls(vec![call(0, 0)]), &seen);
+        let (mut peer, report) = receipts.review(Some("part-2"), 12, &outgoing).unwrap();
+        peer.mark_claimed(&mut seen);
+        let feed = perception::Feed::default();
+        assert!(report
+            .attach
+            .send((feed.clone(), Arc::new(AtomicBool::new(false))))
+            .is_ok());
+        let input = feed.input();
+        feed.test_view();
+        feed.progress(0, 3);
+        feed.offer(vec![(1, "照片".into()), (2, "地图".into())]);
+        peer.deliver(&probe, |items| {
+            assert_eq!(items[0].0, "call-0");
+            assert!(items[0].1.contains("\"in_flight\":true"));
+            assert!(items[0].1.contains("\"matching_controls\":[]"));
+            Ok(())
+        })
+        .unwrap();
+        let obsolete = peer.last;
+        let scene = serde_json::from_value(serde_json::json!({
+            "app_name":"Lab","app_pid":42,"elapsed_ms":0.2,
+            "elements":[{"id":"a","title":"地图","role":"AXButton","enabled":true,
+                "value":"untrusted content","focused":false,"cx":100,"cy":100,
+                "x1":90,"x2":110,"y1":90,"y2":110}]
+        }))
+        .unwrap();
+        feed.test_scene(&scene, "分别打开日历、照片、地图");
+        peer.receive(&call(1, obsolete * 10 + 1), &probe);
+        assert!(feed.take_rank().is_none());
+        peer.last_at = None;
+        peer.deliver(&probe, |items| {
+            assert_eq!(items[0].0, "call-1");
+            assert!(items[0].1.contains("\"matching_controls\":[\"地图\"]"));
+            assert!(!items[0].1.contains("untrusted"));
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(peer.last, obsolete);
+        peer.receive(&call(2, peer.last * 10 + 2), &probe);
+        // Receiving advice never issues another UI input.
+        assert_eq!(feed.started(), 1);
+        drop(input);
+        assert_eq!(feed.take_rank(), Some(2));
+        assert!(feed.take_rank().is_none());
+        let actual = peer.finish(vec![("call-0".into(), "结束".into())]);
+        assert_eq!(actual, vec![("call-2".to_owned(), "结束".to_owned())]);
+    }
+
+    #[test]
     fn persistent_peer_can_follow_a_long_task_without_reusing_old_call_ids() {
         let p = voice_report::Probe::default();
         let (mut peer, connect) = Follow::begin(&[call(0, 0)]);

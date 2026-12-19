@@ -368,6 +368,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handoff_preserves_transport_counts_but_never_replays_media_or_tool_calls() {
+        let (mut original, mut first) = pair(8192).await;
+        let totals = original.stats();
+        original.audio([1; PACKET_SAMPLES * 2]).unwrap();
+        assert_eq!(
+            read_json(&mut first).await["type"],
+            "input_audio_buffer.append"
+        );
+        assert!(original
+            .video()
+            .publish(Arc::new(vec![2; 128]))
+            .await
+            .unwrap());
+        assert_eq!(read_json(&mut first).await["frame_id"], "frame_1");
+        first
+            .send(Message::Text(
+                r#"{"type":"response.created","question_id":"old"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let (out, input) = tokio::io::duplex(8192);
+        let ws = WebSocketStream::from_raw_socket(out, Role::Client, None).await;
+        let mut second = WebSocketStream::from_raw_socket(input, Role::Server, None).await;
+        original = Duplex::with_stats(ws, totals.clone());
+        assert_eq!(read_json(&mut first).await["type"], "session.close");
+        original.audio([3; PACKET_SAMPLES * 2]).unwrap();
+        let received = read_json(&mut second).await;
+        assert_eq!(
+            STANDARD
+                .decode(received["audio"].as_str().unwrap())
+                .unwrap(),
+            vec![3; 640]
+        );
+        assert!(original
+            .video()
+            .publish(Arc::new(vec![4; 128]))
+            .await
+            .unwrap());
+        assert_eq!(read_json(&mut second).await["frame_id"], "frame_1");
+        second
+            .send(Message::Text(
+                r#"{"type":"response.created","question_id":"next"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(original.recv().await.unwrap(),Event::Response(id) if id=="next"));
+        assert_eq!(totals.sent(), (2, 2));
+    }
+
+    #[tokio::test]
     async fn cancel_can_arrive_while_video_is_blocked() {
         // Peer never reads the 64KB picture. Its 96-byte pipe fills.
         let (mut live, mut peer) = pair(96).await;
