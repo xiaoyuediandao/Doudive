@@ -216,6 +216,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "core-foundation"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
+name = "core-foundation-sys"
+version = "0.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -281,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-agent"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -302,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-app"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -322,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-ark"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -341,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-audio"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "parking_lot",
  "serde",
@@ -349,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-bridge"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "cc",
@@ -364,19 +380,22 @@ dependencies = [
 
 [[package]]
 name = "doudive-config"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
+ "security-framework",
  "serde",
  "serde_json",
  "thiserror",
  "toml",
  "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "doudive-documents"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
@@ -389,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-kernel"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -398,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-macos-sys"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "doudive-config",
@@ -413,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-vision"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "image",
@@ -1368,6 +1387,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "security-framework"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
+dependencies = [
+ "bitflags",
+ "core-foundation",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
+]
+
+[[package]]
+name = "security-framework-sys"
+version = "2.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1893,6 +1935,17 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "uuid"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+dependencies = [
+ "getrandom 0.4.4",
+ "js-sys",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "valuable"

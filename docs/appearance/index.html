@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Doudive 外观对照</title>
+<link rel="icon" href="bay-light/mark.webp">
+<style>
+:root{font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  color:#182235;background:#f7f9fd;-webkit-font-smoothing:antialiased;--muted:#58667e;--border:#dde3ed}
+*{box-sizing:border-box}
+body,h1,h2,p{margin:0}
+body{max-width:1520px;margin:auto;padding:clamp(20px,3.8vw,58px) clamp(20px,4vw,64px) 24px}
+header,.brand,.controls,.title,.mode,.dialogbar,footer,.tabs{display:flex;align-items:center}
+header,footer,.dialogbar,.controls,.title{justify-content:space-between;gap:14px}
+header,.controls,footer{flex-wrap:wrap}
+.brand{gap:14px}
+h1{display:flex;align-items:center;font-size:clamp(24px,2.2vw,34px);letter-spacing:-.035em;line-height:1.3}
+h1 span{font-size:.74em;letter-spacing:0;margin-left:14px;font-weight:550}
+header p,footer,.title small{color:var(--muted);font-size:14px}
+button,select{cursor:pointer;color:inherit;font:inherit;line-height:1.2;border:0;padding:0;background:none}
+button:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid #1456f0;outline-offset:3px}
+.controls{margin:32px 0 23px;border-bottom:1px solid var(--border);padding-bottom:18px}
+.tabs{flex-wrap:wrap;gap:6px}
+.tabs button{font-weight:500;border-radius:10px;padding:11px 17px;min-height:40px}
+.tabs button:hover{background:#e9eef7}
+.tabs button[aria-pressed=true]{background:#182235;color:#fff}
+select{background:#fff;padding:9px 13px;border:1px solid var(--border);border-radius:10px;max-width:100%}
+[hidden]{display:none!important}
+#grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}
+article{min-width:0;--light:#3ec3f7;--deep:#1456f0;--night:#3262da}
+.jade{--light:#33d6c0;--deep:#007b73;--night:#087e76}
+.dusk{--light:#b58afb;--deep:#6742d8;--night:#7651db}
+h2{font-weight:600;font-size:19px}
+.title{justify-content:flex-start;margin-bottom:17px;gap:10px}
+.title img{width:30px}
+.title small{margin-left:auto;font-variant-numeric:tabular-nums;font-size:12px}
+.sample{position:relative;text-align:left;width:100%;display:flex;align-items:center;justify-content:center;
+  background:var(--base);border-radius:18px;overflow:hidden;isolation:isolate;
+  border:1px solid #1822350c;transition:box-shadow .2s;--base:#fff;--tone:var(--deep);--mix:16%}
+.sample:hover{box-shadow:0 6px 24px #1f395121}
+.sample+.sample{margin-top:18px}
+.dark{--base:#101728;--tone:var(--night);--mix:34%;color:#f2f5fa}
+.sample:before,.sample:after{position:absolute;content:"";inset:0;z-index:-1;pointer-events:none}
+.sample:before{background:linear-gradient(118deg,color-mix(in srgb,var(--light) var(--mix),var(--base)),color-mix(in srgb,var(--deep) var(--mix),var(--base)))}
+.sample:after{background:radial-gradient(120% 78% at 78% 134%,var(--tone) 0 72%,transparent 72.5%),radial-gradient(100% 85% at 5% 135%,var(--light) 0 80%,transparent 80.5%);opacity:.13}
+.mode{position:absolute;left:18px;top:15px;font-size:13px;gap:7px;font-weight:600;line-height:18px}
+.mode svg{width:17px;height:17px;stroke:currentColor;stroke-width:1.65;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.zoom{position:absolute;right:16px;top:16px;width:16px;opacity:.55}
+.stage{width:100%;min-height:clamp(210px,16.4vw,248px);padding:52px 20px 36px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
+.stage img{display:block;height:auto;max-width:100%;filter:drop-shadow(0 4px 9px #061d4021)}
+.task-label,.waveform{margin-top:-2px}
+.stage .guide{border-radius:13px}
+.full .stage{min-height:0;padding:46px 14px 14px}
+.full .stage img{width:100%;border-radius:11px;box-shadow:0 0 0 1px #0001}
+.full .stage .guide{margin:11px 0 16px}
+footer{margin-top:26px;border-top:1px solid var(--border);padding-top:18px;font-size:13px}
+a{color:#144fce;text-decoration:none}
+a:hover{text-decoration:underline}
+dialog{border:none;padding:0;background:transparent;border-radius:20px;overflow:auto;max-width:96vw;max-height:96dvh}
+dialog::backdrop{background:#0a1427ad;backdrop-filter:blur(9px)}
+.dialogbar{background:white;padding:10px 16px}
+.dialogbar strong{font-size:16px}
+.dialogbar button{padding:8px 12px;border-radius:7px;background:#eff2f7}
+#large .sample{border-radius:0;border:0;min-width:min(90vw,840px);cursor:zoom-out}
+#large .stage{min-height:min(65vh,460px);padding:42px min(4vw,30px)}
+#large .stage img{max-height:71dvh;width:auto;max-width:min(86vw,1250px);border-radius:12px}
+#large .stage .task-label,#large .stage .waveform{border-radius:0}
+#large .mode,#large .zoom{display:none}
+@media(max-width:1050px) and (min-width:901px){.title small{display:none}.tabs button{padding:10px}.stage{padding-inline:8px}}
+@media(max-width:900px){
+  #grid{grid-template-columns:1fr;gap:28px}
+  article{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .title{grid-column:1/-1;margin-bottom:0}
+  .sample+.sample{margin-top:0}
+  .tabs{flex-wrap:nowrap;overflow:auto;padding:4px 3px;scrollbar-width:thin}
+  .tabs button{white-space:nowrap}
+  .controls{margin:20px 0 18px;gap:10px}
+}
+@media(max-width:620px){article{grid-template-columns:1fr}.stage{min-height:190px}.title img{width:26px}header p{font-size:13px}.brand img{width:36px}}
+@media(prefers-reduced-motion:reduce){.sample{transition:none}}
+</style>
+<header>
+  <div class="brand"><img src="bay-light/mark.webp" alt="" width="44"><h1>Doudive<span>外观对照</span></h1></div>
+  <p>在「设置 → 外观」切换主题色，明暗可跟随系统。</p>
+</header>
+<div class="controls">
+  <nav class="tabs" aria-label="查看界面"></nav>
+  <select id="state" aria-label="悬浮条状态">
+    <option value="listening">正在聆听</option><option value="command">等待输入</option><option value="waveform">语音指示</option>
+    <option value="editing">文字输入</option><option value="working">正在执行</option>
+    <option value="paused">已暂停</option><option value="multiline">多行指令</option>
+  </select>
+  <select id="risk" hidden aria-label="确认类型"><option value="approval">普通确认</option><option value="confirm">移除确认</option></select>
+</div>
+<main id="grid" aria-live="polite"></main>
+<footer>
+  <p>点击查看大图。界面由 Doudive 原生控件渲染，任务、密钥和权限状态均为示例。</p>
+  <a href="https://github.com/xiaoyuediandao/Doudive">在 GitHub 查看 Doudive ↗</a>
+</footer>
+<dialog id="viewer" aria-labelledby="zoomTitle">
+  <div class="dialogbar"><strong id="zoomTitle"></strong><button type="button" id="close">关闭</button></div>
+  <div id="large"></div>
+</dialog>
+<script>
+const palettes = [['bay','海湾蓝','#1456F0','#3262DA'],['jade','松石青','#007B73','#087E76'],['dusk','暮光紫','#6742D8','#7651DB']];
+const pages = {bar:'悬浮条',appearance:'外观',general:'通用',models:'模型与连接',voice:'语音与画面',privacy:'隐私与权限',logs:'运行记录',guide:'屏幕指引',approval:'确认弹窗'};
+const icons = [
+  '<circle cx="12" cy="12" r="4.6"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
+  '<path d="M20.8 14.4A9.5 9.5 0 0 1 9.5 3.2 9 9 0 1 0 20.8 14.4Z"/>'
+];
+const $ = id => document.getElementById(id);
+const grid=$('grid'), state=$('state'), risk=$('risk'), viewer=$('viewer'), large=$('large');
+let page='bar', current=0;
+const tabbar = document.querySelector('nav');
+for(const [id,title] of Object.entries(pages)){
+  const tab=document.createElement('button');
+  tab.textContent=title;
+  tab.dataset.page=id;
+  tab.onclick=()=>{location.hash=id};
+  tabbar.append(tab);
+}
+function render(){
+  const id=location.hash.slice(1);
+  page=Object.hasOwn(pages,id)?id:'bar';
+  state.hidden=page!=='bar';risk.hidden=page!=='approval';
+  for(const tab of tabbar.children)tab.setAttribute('aria-pressed',String(tab.dataset.page===page));
+  const full=page!=='bar'&&page!=='approval';
+  const key=page==='bar'?state.value:page==='approval'?risk.value:page;
+  grid.classList.toggle('full',full);
+  grid.replaceChildren();
+  palettes.forEach(([code,name,day,night])=>{
+    const article=document.createElement('article');
+    article.className=code;
+    article.innerHTML='<div class="title"><img alt="" src="'+code+'-light/mark.webp"><h2>'+name+'</h2><small>'+day+'　/　'+night+'</small></div>';
+    ['light','dark'].forEach((mode,i)=>{
+      const which=i?'深色':'浅色';
+      const sample=document.createElement('button');
+      const files=[key];
+      if(page==='bar' && ['working','listening'].includes(key))files.push('task-label');
+      if(key==='waveform')files.unshift('listening');
+      const descriptions={waveform:'语音指示',listening:'正在聆听',working:'执行中',command:'等待输入',paused:'暂停',editing:'输入指令',multiline:'多行指令',approval:'操作确认',confirm:'移除确认','task-label':'任务标签'};
+      const caption=name+' · '+which+' · '+(descriptions[key]||pages[page]);
+      sample.setAttribute('aria-label',caption+'，点击放大');
+      sample.dataset.caption=caption;
+      sample.className='sample '+mode;
+      sample.innerHTML='<span class="mode"><svg viewBox="0 0 24 24" aria-hidden="true">'+icons[i]+'</svg>'+which+'</span>'+
+        '<svg class="zoom" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 9V4h5m2 0h5v5m0 2v5h-5m-2 0H4v-5"/></svg><span class="stage"></span>';
+      for (const file of files){
+        const img=new Image();
+        img.src=code+'-'+mode+'/'+file+'.webp';
+        img.className=file;
+        img.alt=name+' '+which+' '+(descriptions[file]||pages[page]);
+        img.onload=()=>{if(!full)img.width=img.naturalWidth/2};
+        sample.querySelector('.stage').append(img);
+      }
+      sample.onclick=()=>show([...grid.querySelectorAll('.sample')].indexOf(sample));
+      article.append(sample);
+    });
+    grid.append(article);
+  });
+}
+function show(index){
+  const items=grid.querySelectorAll('.sample');
+  current=(index+items.length)%items.length;
+  const item=items[current];
+  const clone=item.cloneNode(true);
+  clone.onclick=()=>viewer.close();
+  clone.setAttribute('aria-label','收起大图');
+  large.className=item.parentNode.className;
+  large.replaceChildren(clone);
+  $('zoomTitle').textContent=item.dataset.caption;
+  if(!viewer.open)viewer.showModal();
+}
+$('close').onclick=()=>viewer.close();
+viewer.addEventListener('click',e=>{if(e.target===viewer)viewer.close()});
+viewer.addEventListener('keydown',e=>{
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();show(current+(e.key==='ArrowLeft'?-1:1))}
+});
+window.addEventListener('hashchange',render);
+state.onchange=risk.onchange=render;
+render();
+</script>
+</html>

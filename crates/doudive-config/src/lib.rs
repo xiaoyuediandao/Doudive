@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
+use security_framework::passwords::{generic_password, set_generic_password, PasswordOptions};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_ARK_BASE_URL: &str = "https://ark.cn-beijing.volces.com/api/v3";
 pub const DEFAULT_SYSTEM_ONE_URL: &str = "https://ark.cn-beijing.volces.com/api/v1/systemone";
@@ -24,11 +25,16 @@ const KEYCHAIN_ACCOUNT: &str = "ark_api_key";
 
 /// Secret wrapper that never prints the underlying API key in Debug or Display.
 #[derive(Clone, Default)]
-pub struct SecretKey(String);
+pub struct SecretKey(Zeroizing<String>);
 
 impl SecretKey {
     pub fn new(raw: impl Into<String>) -> Self {
-        Self(raw.into().trim().to_string())
+        let raw = Zeroizing::new(raw.into());
+        if raw.trim().len() == raw.len() {
+            Self(raw)
+        } else {
+            Self(Zeroizing::new(raw.trim().to_owned()))
+        }
     }
 
     pub fn expose(&self) -> &str {
@@ -478,7 +484,7 @@ fn resolve_key(
 ) -> (SecretKey, KeySource) {
     if let Some(k) = read_keychain_secret(service, account) {
         if !k.is_empty() {
-            return (SecretKey::new(k), KeySource::Keychain);
+            return (k, KeySource::Keychain);
         }
     }
 
@@ -538,43 +544,21 @@ fn save_keychain_secret(service: &str, account: &str, api_key: &str) -> Result<(
     if trimmed.is_empty() {
         anyhow::bail!("API key cannot be empty");
     }
-    let status = Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            service,
-            "-a",
-            account,
-            "-w",
-            trimmed,
-        ])
-        .status()
-        .context("invoke /usr/bin/security to save keychain secret")?;
-    if !status.success() {
-        anyhow::bail!("security add-generic-password exited with {}", status);
-    }
-    Ok(())
+    // Keep credentials in process. Use the same service/account pair as previous
+    // versions so existing login keychain items can be updated in place.
+    set_generic_password(service, account, trimmed.as_bytes())
+        .context("macOS Keychain write failed")
 }
 
-fn read_keychain_secret(service: &str, account: &str) -> Option<String> {
-    let output = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+fn read_keychain_secret(service: &str, account: &str) -> Option<SecretKey> {
+    let query = PasswordOptions::new_generic_password(service, account);
+    let bytes = Zeroizing::new(generic_password(query).ok()?);
+    let key = std::str::from_utf8(&bytes).ok()?.trim();
+    (!key.is_empty()).then(|| SecretKey::new(key))
 }
 
 pub fn read_dotenv_key(path: &Path, key_name: &str) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = Zeroizing::new(fs::read_to_string(path).ok()?);
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -616,6 +600,34 @@ accent_hex = "#3B82F6FF""##,
             restored.overlay_theme.colors(),
             ("#FFFFFFF6", "#111827FF", "#225566")
         );
+    }
+
+    #[test]
+    fn rejects_blank_secrets_before_touching_the_keychain() {
+        assert!(save_keychain_secret("unused", "unused", " \r\n").is_err());
+    }
+
+    #[test]
+    #[ignore = "uses a disposable item in the current macOS login keychain"]
+    fn isolated_keychain_round_trip() {
+        use security_framework::passwords::delete_generic_password;
+        let service = format!("com.doudive.test.{}", uuid::Uuid::new_v4());
+        const ACCOUNT: &str = "temporary";
+        struct Item<'a>(&'a str);
+        impl Drop for Item<'_> {
+            fn drop(&mut self) {
+                let _ = delete_generic_password(self.0, ACCOUNT);
+            }
+        }
+        let item = Item(&service);
+        for value in ["first test value", "updated test value"] {
+            save_keychain_secret(&service, ACCOUNT, &format!(" {value}\n")).unwrap();
+            let key = read_keychain_secret(&service, ACCOUNT).unwrap();
+            assert!(key.expose() == value);
+            assert!(read_keychain_secret(&service, "different").is_none());
+        }
+        drop(item);
+        assert!(read_keychain_secret(&service, ACCOUNT).is_none());
     }
 
     #[test]

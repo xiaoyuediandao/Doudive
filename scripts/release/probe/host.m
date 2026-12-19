@@ -9,6 +9,7 @@ static void record(NSString *event) {
 
 @interface Probe : NSObject <NSApplicationDelegate, SPUUpdaterDelegate>
 @property(nonatomic, strong) SPUStandardUpdaterController *controller;
+@property(nonatomic, strong) SPUUpdater *targetUpdater;
 @end
 
 @implementation Probe
@@ -19,10 +20,23 @@ static void record(NSString *event) {
         [NSApp terminate:nil];
         return;
     }
-    self.controller = [[SPUStandardUpdaterController alloc] initWithStartingUpdater:NO
-                                                                    updaterDelegate:self
-                                                                 userDriverDelegate:nil];
-    SPUUpdater *updater = self.controller.updater;
+    SPUUpdater *updater;
+    if (getenv("DD_PROBE_PUBLIC")) {
+        // Only target the fixture copied next to this helper, never a running
+        // application in /Applications or in the development checkout.
+        NSString *base = NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent;
+        NSString *path = [base stringByAppendingPathComponent:@"Target/Doudive.app"];
+        NSBundle *target = [NSBundle bundleWithPath:path];
+        if (!target || ![path.stringByResolvingSymlinksInPath isEqualToString:path]) exit(6);
+        SPUStandardUserDriver *driver = [[SPUStandardUserDriver alloc] initWithHostBundle:target delegate:nil];
+        self.targetUpdater = [[SPUUpdater alloc] initWithHostBundle:target
+            applicationBundle:NSBundle.mainBundle userDriver:driver delegate:self];
+        updater = self.targetUpdater;
+    } else {
+        self.controller = [[SPUStandardUpdaterController alloc] initWithStartingUpdater:NO
+            updaterDelegate:self userDriverDelegate:nil];
+        updater = self.controller.updater;
+    }
     NSError *problem = nil;
     if (![updater startUpdater:&problem]) {
         record(problem.description);
@@ -30,7 +44,7 @@ static void record(NSString *event) {
     }
     if (getenv("DD_PROBE_ONLY")) [updater checkForUpdateInformation];
     else [updater checkForUpdatesInBackground];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         record(@"timeout");
         exit(3);
     });
@@ -56,6 +70,10 @@ static void record(NSString *event) {
     exit(4);
 }
 - (void)updaterDidNotFindUpdate:(SPUUpdater *)updater error:(NSError *)error {
+    if (getenv("DD_PROBE_CURRENT")) {
+        record(@"already current");
+        exit(0);
+    }
     record(error.description);
     exit(5);
 }

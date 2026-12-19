@@ -2,18 +2,26 @@
 - (void)showDoudiveAbout:(id)sender {
     NSBundle *app = NSBundle.mainBundle;
     NSString *source = [app objectForInfoDictionaryKey:@"DoudiveSourceURL"];
-    NSMutableAttributedString *credits = [[NSMutableAttributedString alloc] initWithString:@"MIT  ·  "];
-    if (source.length) {
-        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:source
-            attributes:@{NSLinkAttributeName: [NSURL URLWithString:source]}]];
+    NSMutableAttributedString *credits = [NSMutableAttributedString new];
+    NSURL *repository = source.length ? [NSURL URLWithString:source] : nil;
+    if (repository) {
+        NSString *label = [repository.host stringByAppendingString:repository.path];
+        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:label
+            attributes:@{NSLinkAttributeName:repository}]];
+        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
     }
+    NSURL *license = [app URLForResource:@"LICENSE" withExtension:nil];
+    [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"MIT 许可"
+        attributes:license ? @{NSLinkAttributeName:license} : @{}]];
     NSURL *notices = [app URLForResource:@"THIRD_PARTY_NOTICES" withExtension:@"txt"];
     if (notices) {
-        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n第三方许可"
+        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"   ·   "]];
+        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"第三方许可"
             attributes:@{NSLinkAttributeName:notices}]];
     }
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
     style.alignment = NSTextAlignmentCenter;
+    style.lineSpacing = 3;
     [credits addAttributes:@{NSParagraphStyleAttributeName:style, NSFontAttributeName:[NSFont systemFontOfSize:11]}
                      range:NSMakeRange(0, credits.length)];
     [NSApp activateIgnoringOtherApps:YES];

@@ -24,11 +24,19 @@ else
 fi
 dmg="Doudive-$version-universal.dmg"
 notes="target/distribution/notes.md"
+changes=""
+if [[ -f "docs/releases/$version.md" ]]; then
+    changes=$(cat "docs/releases/$version.md")
+fi
 digest=$(shasum -a 256 "dist/$dmg" | awk '{print $1}')
 cat >"$notes" <<EOF
 [Doudive $version · 下载通用安装包](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$dmg)
 
 适用于 macOS 14 及以上版本，支持 Apple 芯片和 Intel。
+
+$changes
+
+### 安装
 
 1. 退出旧版，打开 DMG，把 Doudive 拖到右侧「应用程序」。
 2. 启动应用，配置自己的火山方舟与 Seed-Realtime 密钥，按需授予系统权限。

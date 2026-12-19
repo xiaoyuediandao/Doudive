@@ -17,6 +17,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT_DIR/target/release/doudive" "$APP/Contents/MacOS/doudive"
 cp "$ROOT_DIR/assets/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT_DIR/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT_DIR/LICENSE" "$APP/Contents/Resources/LICENSE"
 SIGN_ID="${DOUDIVE_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
     SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/{print $2; exit}')"

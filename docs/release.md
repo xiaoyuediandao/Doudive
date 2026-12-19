@@ -19,6 +19,8 @@ grep 'universal.dmg$' SHA256SUMS | shasum -a 256 -c -
 
 macOS 14 及以上版本的 Apple 芯片与 Intel 使用同一份安装包。每台 Mac 的钥匙串、偏好设置和隐私授权相互独立。开发版和 2.0.8 及更早版本需要手动安装一次带更新功能的版本。不要在只读磁盘映像内运行更新。
 
+<img src="screenshots/about.png" width="284" alt="关于 Doudive 显示署名、原始仓库和许可">
+
 ## 信任与更新
 
 - [Sparkle](https://sparkle-project.org/documentation/) 每 6 小时检查一次[公开更新清单](https://github.com/xiaoyuediandao/Doudive/releases/latest/download/appcast.xml)。正常情况下会在后台下载，应用退出时安装。系统授权、网络错误或更新策略可能要求手动操作。
@@ -40,9 +42,17 @@ target/distribution/venv/bin/python scripts/release/probe_update.py
 
 最后一条命令在已登录的桌面上启动一个临时应用，用随机测试密钥和仅监听本机的服务完成一次真实的后台更新，退出并重启检查版本。测试不会替换 Doudive，也不需要模型权限。
 
+若已核对旧版来源，运行下面的命令可以在临时目录中测试真实的 GitHub 升级路径。请使用最新标签的构建环境。测试从指定的旧版复制一份应用，通过其内置的更新地址和公钥下载正式发布的 DMG，退出测试进程后核对新版本、签名和文件内容。它不会启动旧版的桌面助手。
+
+```bash
+target/distribution/venv/bin/python scripts/release/probe_update.py --public-copy /Volumes/Doudive/Doudive.app
+```
+
+默认单元测试不改动登录钥匙串。开发机可额外运行 `cargo test --locked -p doudive-config isolated_keychain_round_trip -- --ignored`，用随机服务名写入、读取、更新和清理一条临时测试凭证。
+
 ## 维护者发布流程
 
-1. 在 `Cargo.toml` 和 `assets/Info.plist` 同步新的三段式版本号，递增 `CFBundleVersion`，同步自有包的 `Cargo.lock` 版本。提交到 `main`，检查 [CI](../.github/workflows/ci.yml) 结果。
+1. 在 `Cargo.toml` 和 `assets/Info.plist` 同步新的三段式版本号，递增 `CFBundleVersion`，同步自有包的 `Cargo.lock` 版本。需要发布说明时，将内容写入 `docs/releases/X.Y.Z.md`。提交到 `main`，检查 [CI](../.github/workflows/ci.yml) 结果。
 2. 为该提交创建与版本完全一致的 `vX.Y.Z` 标签并推送。发布仅接受主分支历史上的提交和递增的构建号。不要重用已发布的标签。
 3. [发布工作流](../.github/workflows/release.yml) 会重新跑测试，构建双架构应用，生成磁盘映像，验证挂载和复制结果，签署更新清单与安装包并运行篡改测试。资产上传到草稿后才会公开并设为最新版本。更新地址保持不变。
 4. 从公开页面重新下载 DMG、`appcast.xml` 与 `SHA256SUMS` 到同一目录，在对应标签的源码下运行 `python3 scripts/release/ota.py verify --dir 下载目录`。该命令只需要公钥。首次公开发布后，还应在下一次更新时检查旧版安装和重启流程。

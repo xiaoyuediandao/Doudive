@@ -1,4 +1,5 @@
 mod text;
+use doudive_config::SecretKey;
 use doudive_vision::DisplayGeometry;
 use libc::c_char;
 use std::ffi::{CStr, CString};
@@ -130,8 +131,8 @@ pub enum BridgeEvent {
     TestConnection,
     ConfirmDecision(bool),
     SettingsPatchJson(String),
-    SaveApiKey(String),
-    SaveRealtimeKey(String),
+    SaveApiKey(SecretKey),
+    SaveRealtimeKey(SecretKey),
     OpenPermission(i32),
     RefreshPermissions,
     CaptureStopped,
@@ -247,10 +248,12 @@ extern "C" fn cb_settings(s: *const c_char) {
     emit(BridgeEvent::SettingsPatchJson(cstr_to_string(s)));
 }
 extern "C" fn cb_save_key(s: *const c_char) {
-    emit(BridgeEvent::SaveApiKey(cstr_to_string(s)));
+    emit(BridgeEvent::SaveApiKey(SecretKey::new(cstr_to_string(s))));
 }
 extern "C" fn cb_realtime_key(s: *const c_char) {
-    emit(BridgeEvent::SaveRealtimeKey(cstr_to_string(s)));
+    emit(BridgeEvent::SaveRealtimeKey(SecretKey::new(
+        cstr_to_string(s),
+    )));
 }
 extern "C" fn cb_open_perm(kind: i32) {
     emit(BridgeEvent::OpenPermission(kind));
@@ -715,5 +718,24 @@ mod review_tests {
         }
         assert!((pcm.len().div_ceil(1024)..=pcm.len() / 1024 + 7).contains(&frames));
         assert!(bytes.len() < pcm.len());
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn bridge_debug_never_includes_credential_material() {
+        let value = "synthetic-value-for-the-bridge";
+        let key = SecretKey::new(value);
+        for event in [
+            BridgeEvent::SaveApiKey(key.clone()),
+            BridgeEvent::SaveRealtimeKey(key),
+        ] {
+            let rendered = format!("{event:?}");
+            assert!(rendered.contains("[REDACTED]"));
+            assert!(!rendered.contains(value));
+        }
     }
 }

@@ -413,9 +413,8 @@ impl DoudiveRuntime {
                 self.clear_session();
                 self.apply_settings_patch(&raw);
             }
-            BridgeEvent::SaveApiKey(raw_key) => match save_keychain_api_key(&raw_key) {
+            BridgeEvent::SaveApiKey(sk) => match save_keychain_api_key(sk.expose()) {
                 Ok(()) => {
-                    let sk = SecretKey::new(raw_key);
                     self.clear_session();
                     *self.api_key.write() = (sk.clone(), KeySource::Keychain);
                     let s = self.settings.read().clone();
@@ -431,9 +430,9 @@ impl DoudiveRuntime {
                 }
             },
             BridgeEvent::SaveRealtimeKey(raw) => {
-                if save_realtime_key(raw.trim()).is_ok() {
+                if save_realtime_key(raw.expose()).is_ok() {
                     self.clear_session();
-                    *self.realtime_key.write() = (SecretKey::new(raw.trim()), KeySource::Keychain);
+                    *self.realtime_key.write() = (raw, KeySource::Keychain);
                     self.sync_settings();
                     bridge::append_log("语音密钥已保存至钥匙串");
                 } else {

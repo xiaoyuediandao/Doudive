@@ -4,7 +4,7 @@
 
 **小月点刀（@xiaoyuediandao）** · [原始仓库](https://github.com/xiaoyuediandao/Doudive) · [MIT 许可](LICENSE)
 
-[下载最新版 DMG](https://github.com/xiaoyuediandao/Doudive/releases/latest) · [安装与更新](#安装与更新) · [构建和诊断](#构建和诊断)
+[下载最新版 DMG](https://github.com/xiaoyuediandao/Doudive/releases/latest) · [安装与更新](#安装与更新) · [明暗配色对照](docs/appearance/README.md) · [构建和诊断](#构建和诊断)
 
 macOS 14 及以上的桌面操作工具。用语音或文字下达指令，直接在目标应用中查看结果。默认静默，正常完成不弹回复，不播放合成语音。明确提问、无法继续或需要确认时才显示简短提示。
 
@@ -47,11 +47,17 @@ Safari 默认用 ⌘D 添加书签，输入法可能占用 ⌃空格。在「通
 
 ### 悬浮条
 
-![输入指令](docs/screenshots/command.png)
+![输入指令](docs/appearance/bay-light/command.webp)
 
 单击输入文字，按 Shift + 回车换行，按回车执行。执行中可以点回输入框接手，补充指令或输入「继续」。麦克风状态和停止按钮都在悬浮条里。菜单栏只显示图标。
 
-[编辑多行指令](docs/screenshots/multiline.png) · [执行中](docs/screenshots/working.png) · [当前任务](docs/screenshots/task-label.png) · [深色外观](docs/screenshots/task-label-dark.png) · [接手](docs/screenshots/editing.png) · [标注](docs/screenshots/guide-both.png) · [设置](docs/screenshots/settings.png)
+[编辑多行指令](docs/appearance/bay-light/multiline.webp) · [执行中](docs/appearance/bay-light/working.webp) · [当前任务](docs/appearance/bay-light/task-label.webp) · [深色外观](docs/appearance/bay-dark/task-label.webp) · [接手](docs/appearance/bay-light/editing.webp) · [标注](docs/appearance/bay-light/guide.webp) · [设置](docs/appearance/bay-light/general.webp)
+
+### 切换外观
+
+从菜单栏打开「设置 → 外观」。默认使用海湾蓝，明暗跟随 macOS，也可以固定为浅色或深色。选中松石青或暮光紫后，设置、悬浮条和屏幕指引会一起换色。页面下方的悬浮条预览不会打开麦克风。
+
+[![三种主题色的明暗对照](docs/appearance/overview.png)](docs/appearance/README.md)
 
 ### 边做边听
 
@@ -71,9 +77,9 @@ Safari 默认用 ⌘D 添加书签，输入法可能占用 ⌃空格。在「通
 
 可以要求从可见表格中选出满足预算、数量、去重或分类条件的最优组合。表头和 2～18 个带明确名称、勾选状态的复选框需同时可见。执行模型读取规则，程序对能核实的条件做定点数穷举，并在执行后重新读回勾选结果。条件变化会重算。比如“在预算内选择总容量最高的组合，点击预览，停在预览页”。约束翻译仍可能有误。复杂公式、缺少列名或无法唯一核实的任务无法保证最优。
 
-![Doudive 通用设置](docs/screenshots/settings.png)
+![Doudive 通用设置](docs/appearance/bay-light/general.webp)
 
-[模型与连接](docs/screenshots/models-dark.png) · [语音与画面](docs/screenshots/voice.png) · [隐私与权限](docs/screenshots/privacy.png) · [悬浮条](docs/screenshots/command.png) · [菜单栏图标](docs/screenshots/menu.png)
+[模型与连接](docs/appearance/bay-dark/models.webp) · [语音与画面](docs/appearance/bay-light/voice.webp) · [隐私与权限](docs/appearance/bay-light/privacy.webp) · [悬浮条](docs/appearance/bay-light/command.webp) · [菜单栏图标](docs/screenshots/menu.png)
 
 ### 连续阅读和精确调节
 
@@ -109,14 +115,14 @@ Safari 默认用 ⌘D 添加书签，输入法可能占用 ⌃空格。在「通
 
 ## 凭证与安装
 
-语音和方舟使用两份独立凭证。可在设置中分别存入 macOS 钥匙串，也可以在项目根目录创建权限为 `600` 的 `.env`，格式见 [.env.example](.env.example)。已有的 `.env` 不要覆盖。
+语音和方舟使用两份独立凭证。2.0.10 起直接使用 macOS 钥匙串接口保存和读取密钥。首次读取旧版凭证或更新应用后，系统可能要求重新确认。可在设置中分别存入 macOS 钥匙串，也可以在项目根目录创建权限为 `600` 的 `.env`，格式见 [.env.example](.env.example)。已有的 `.env` 不要覆盖。
 
 | 变量 | 用途 |
 | --- | --- |
 | `DOUDIVE_REALTIME_API_KEY` | 豆包语音 Seed-Realtime |
 | `ARK_API_KEY` | 火山方舟 Responses 与 System One |
 
-每份密钥依次查找钥匙串、同名环境变量、当前目录或应用包旁边的 `.env`、用户配置目录的 `.env`。全局快捷键选择保存在本机应用偏好设置中，其余本地设置保存在 `~/Library/Application Support/Doudive/config.toml`。移动应用包后若不再能找到项目旁的文件，可用钥匙串。密钥不会打包进应用。
+每份密钥依次查找钥匙串、同名环境变量、当前目录或应用包旁边的 `.env`、用户配置目录的 `.env`。外观和全局快捷键选择保存在本机应用偏好设置中，其余本地设置保存在 `~/Library/Application Support/Doudive/config.toml`。移动应用包后若不再能找到项目旁的文件，可用钥匙串。密钥不会打包进应用。
 
 ## 构建和诊断
 
