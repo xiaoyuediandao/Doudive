@@ -3,6 +3,7 @@
 //! provide retained object identities and observations made after input.
 #![forbid(unsafe_code)]
 
+pub mod agenda;
 mod edit;
 pub use edit::{Edit, EditError, Replacement};
 mod observations;

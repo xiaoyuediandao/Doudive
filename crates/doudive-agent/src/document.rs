@@ -972,6 +972,7 @@ impl Execution {
         let token = self.token.clone();
         let task = intent.to_owned();
         bridge::set_status(PillStatusCode::Executing, "核对修订稿");
+        self.before_effect().await?;
         let (file, count) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, usize)> {
             confirm_open(pid, &docs, &task)?;
             let out = revision.publish(&docs, || token.load(Ordering::Acquire))?;

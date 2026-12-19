@@ -202,7 +202,7 @@ const BROWSERS: &[(&str, &[&str])] = &[
     ("Arc", &["arc 浏览器", "arc browser"]),
 ];
 
-fn requested_browser(goal: &str, proposed: &str) -> Option<Option<String>> {
+pub(super) fn requested_browser(goal: &str, proposed: &str) -> Option<Option<String>> {
     let goal = browser::normalize_name(goal);
     let mut explicit = BROWSERS
         .iter()
@@ -226,7 +226,11 @@ fn public_navigation(url: &str, browser: &Option<String>) -> Option<ToolInvocati
 
 // A language argument is accepted only on the already verified document
 // read from the browser. A new model-supplied homepage still takes no query.
-fn navigation(url: &str, browser: &Option<String>, from_document: bool) -> Option<ToolInvocation> {
+pub(super) fn navigation(
+    url: &str,
+    browser: &Option<String>,
+    from_document: bool,
+) -> Option<ToolInvocation> {
     let u = validate_url(url).ok()?;
     if u.scheme() != "https"
         || !doudive_macos_sys::ax::public_route(&u)
@@ -660,7 +664,7 @@ impl Execution {
         }
     }
 
-    async fn visit_public(
+    pub(super) async fn visit_public(
         &self,
         call: &ToolInvocation,
         goal: &str,
@@ -1055,6 +1059,9 @@ impl DoudiveRuntime {
             note: String::new(),
         };
         let job = Execution {
+            feed: Default::default(),
+            private: Arc::default(),
+            audit: Arc::default(),
             controller: Mutex::default(),
             resumed: None,
             scope: Scope::Normal,

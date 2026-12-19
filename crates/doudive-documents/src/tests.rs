@@ -229,3 +229,35 @@ fn literal_body_keeps_spacers_and_paragraph_properties() {
     )];
     assert!(rev(&locked, vec![edit()]).is_err());
 }
+
+#[test]
+fn markdown_only_publishes_new_verified_files_in_downloads() {
+    let work = Work::new();
+    let dir = work.0.join("Downloads");
+    fs::create_dir(&dir).unwrap();
+    let save = |body: &str| publish_in_downloads(&work.0, body, "2026-12-19", || false);
+    let a = save("# 第一份\n").unwrap();
+    let b = save("# 第二份\n").unwrap();
+    assert_ne!(a, b);
+    assert_eq!(a.parent(), Some(dir.as_path()));
+    assert_eq!(fs::read_to_string(&a).unwrap(), "# 第一份\n");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "# 第二份\n");
+    assert_eq!(fs::metadata(&a).unwrap().mode() & 0o777, 0o600);
+    let count = std::cell::Cell::new(0);
+    assert!(publish_in_downloads(&work.0, "# 第三份", "2026-12-19", || {
+        count.set(count.get() + 1);
+        count.get() > 1
+    })
+    .is_err());
+    assert!(publish_in_downloads(&work.0, "# x", "../../tmp/", || false).is_err());
+    assert_eq!(dir.read_dir().unwrap().count(), 2);
+}
+
+#[test]
+fn downloads_symlink_does_not_redirect_a_local_report() {
+    let work = Work::new();
+    let other = Work::new();
+    std::os::unix::fs::symlink(&other.0, work.0.join("Downloads")).unwrap();
+    assert!(publish_in_downloads(&work.0, "# x", "2026-12-19", || false).is_err());
+    assert!(other.0.read_dir().unwrap().next().is_none());
+}

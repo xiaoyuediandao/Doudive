@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "activity.rs"]
 mod activity;
+#[path = "brain.rs"]
+mod brain;
 #[path = "decision.rs"]
 mod decision;
 #[path = "desktop.rs"]
@@ -19,6 +21,8 @@ mod document;
 mod feedback;
 #[path = "focus.rs"]
 mod focus;
+#[path = "perception.rs"]
+mod perception;
 use focus::Origin;
 #[path = "forms.rs"]
 mod forms;
@@ -136,6 +140,9 @@ impl Scope {
 }
 
 struct Execution {
+    feed: perception::Feed,
+    audit: Arc<Mutex<brain::Audit>>,
+    private: Arc<AtomicBool>,
     /// Evidence from the previous attempt when the user explicitly steers.
     resumed: Option<String>,
     scope: Scope,
@@ -183,6 +190,7 @@ pub struct DoudiveRuntime {
     editing_command: AtomicBool,
     conversation: Mutex<Option<Conversation>>,
     recent_document: Mutex<Option<research::RecentDocument>>,
+    skills: Mutex<brain::Skills>,
     /// Compact NACK/steering ledger preserved across Human-Wins interventions (cleared on hard Stop/ClearMemory).
     nack_context: Mutex<Option<String>>,
     active_task: Mutex<focus::Work>,
@@ -199,6 +207,9 @@ pub struct DoudiveRuntime {
     voice_mode: Mutex<Option<Arc<()>>>,
     voice_change: Mutex<()>,
     voice_report: Mutex<voice_report::Probe>,
+    // The transport counters contain no media. All task paths, including
+    // recovered utterances and typed goals, sample the same connection.
+    live_stats: Mutex<doudive_ark::realtime::MediaStats>,
     #[cfg(feature = "desktop-check")]
     fixture_call: AtomicBool,
     fallback_active: AtomicBool,
@@ -251,6 +262,7 @@ impl DoudiveRuntime {
             editing_command: AtomicBool::new(false),
             conversation: Mutex::new(None),
             recent_document: Mutex::new(None),
+            skills: Mutex::default(),
             nack_context: Mutex::new(None),
             active_task: Mutex::default(),
             guide_epoch: std::sync::atomic::AtomicU64::new(1),
@@ -266,6 +278,7 @@ impl DoudiveRuntime {
             voice_mode: Mutex::new(None),
             voice_change: Mutex::new(()),
             voice_report: Mutex::default(),
+            live_stats: Mutex::default(),
             #[cfg(feature = "desktop-check")]
             fixture_call: AtomicBool::new(false),
             fallback_active: AtomicBool::new(false),
@@ -931,6 +944,7 @@ impl DoudiveRuntime {
         self.mute();
         self.cancel_work();
         self.recent_document.lock().take();
+        *self.skills.lock() = Default::default();
         self.release_capture();
         self.last_operation.lock().take();
         self.last_error.lock().take();
@@ -1021,8 +1035,17 @@ impl DoudiveRuntime {
         } else {
             None
         };
+        let saved_journey = if amendment && goal.is_some() && goal == slot.goal {
+            slot.journey.take()
+        } else {
+            None
+        };
         let allowance = slot.next_allowance(goal.as_deref(), amendment, &origin);
+        let private = amendment && slot.private.load(Ordering::Acquire);
+        let receipts =
+            (amendment && goal.is_some() && goal == slot.goal).then(|| slot.audit.clone());
         self.abort_locked(&mut slot);
+        slot.audit = receipts.unwrap_or_default();
         #[cfg(feature = "desktop-check")]
         if let Some(limit) = allowance.as_ref() {
             eprintln!("INPUT_LIMIT remaining={}", limit.remaining());
@@ -1030,6 +1053,7 @@ impl DoudiveRuntime {
         slot.allowance = allowance.clone();
         slot.last_match = saved_match;
         slot.path = saved_path;
+        slot.journey = saved_journey;
         if matches!(origin, Origin::Directed(..)) {
             // A replacement or an amendment starts from the current display,
             // never a partially executed model response.
@@ -1072,7 +1096,15 @@ impl DoudiveRuntime {
         self.ensure_capture();
         let token = self.interrupt.abort_flag();
         let me = self.clone();
+        let feed = perception::Feed::default();
+        let live_stats = self.live_stats.lock().clone();
+        let (audio_before, video_before) = live_stats.sent();
+        slot.feed = Some(feed.clone());
+        slot.private.store(private, Ordering::Release);
         let job = Execution {
+            feed: feed.clone(),
+            audit: slot.audit.clone(),
+            private: slot.private.clone(),
             resumed,
             scope: Scope::Normal,
             controller: Mutex::new(kernel::Controller::for_turn(allowance)),
@@ -1103,6 +1135,16 @@ impl DoudiveRuntime {
                 _ = stopped => Err(anyhow::anyhow!("已交还控制")),
                 result = work(job) => result,
             };
+            let (audio, video) = live_stats.sent();
+            if (audio, video) != (audio_before, video_before) {
+                measure!(
+                    report,
+                    "live_during_work",
+                    audio_packets = audio.saturating_sub(audio_before),
+                    video_frames = video.saturating_sub(video_before)
+                );
+            }
+            feed.telemetry(&report);
             measure!(
                 report,
                 "work_finished",
@@ -1113,6 +1155,7 @@ impl DoudiveRuntime {
             if !Arc::ptr_eq(&token, &me.interrupt.abort_flag()) {
                 return;
             }
+            slot.feed = None;
             if me.voice_mode.lock().is_none() {
                 me.release_capture();
             }
@@ -1144,6 +1187,7 @@ impl DoudiveRuntime {
                     slot.surface = None;
                     slot.last_match = None;
                     slot.path = None;
+                    slot.journey = None;
                     me.nack_context.lock().take();
                 }
                 *me.last_error.lock() = Some(
@@ -1174,9 +1218,11 @@ impl DoudiveRuntime {
             }
             slot.goal = None;
             slot.allowance = None;
+            slot.audit = Arc::default();
             bridge::set_task_caption(None);
             slot.last_match = None;
             slot.path = None;
+            slot.journey = None;
             slot.surface = None;
             slot.completed_at = result.is_ok().then(Instant::now);
             if let Err(err) = result {
@@ -1290,6 +1336,13 @@ impl Execution {
         ensure!(!self.token.load(Ordering::Acquire), "INTERRUPTED_BY_USER");
         Ok(())
     }
+    fn pause_for_page(&self, reason: &str) -> Result<()> {
+        self.check()?;
+        bridge::append_log(reason);
+        self.token.store(true, Ordering::Release);
+        self.takeover.notify_one();
+        anyhow::bail!("已暂停并保留任务进度")
+    }
     fn remember_match(&self, m: &forms::matching::Match) {
         let mut current = self.active_task.lock();
         if Arc::ptr_eq(&self.token, &self.interrupt.abort_flag()) {
@@ -1349,17 +1402,24 @@ impl Execution {
             UserInputTurn::Text(t) => t.clone(),
             UserInputTurn::Voice { duration_ms, .. } => format!("原声指令 {duration_ms}ms"),
         };
-        if self.scope.unrestricted() && self.resumed.is_none() && !spoken {
-            if let Some(plan) = research::briefing::Brief::independent_request(&context, &settings)
-            {
-                return self.answer_bulletins(plan, false).await;
-            }
-        }
         // An audio review can take longer than a turn. Check again
         // before a native edit or a requested application switch.
         if self.voice_origin.is_some() {
             self.require_surface().await?;
         }
+        let mut opening = opening;
+        let mut monitor =
+            if matches!(initial, UserInputTurn::Text(_)) && !document::requested(&context) {
+                let Some(monitor) = self
+                    .engage(&context, &settings, spoken, voice.as_ref(), &mut opening)
+                    .await?
+                else {
+                    return Ok(());
+                };
+                monitor
+            } else {
+                brain::Monitor::default()
+            };
         if self.scope.unrestricted()
             && self.resumed.is_none()
             && self.edit_document(&context, &settings).await?
@@ -1536,19 +1596,20 @@ impl Execution {
         // reader, but retain the pending column-only hypothesis. Admission
         // below still compares the document, window, goal and every cell
         // of the *new* complete grid before looking at the reply.
-        let mut opening = opening;
         let mut prepared_rule = opening.as_mut().and_then(|d| d.forecast.take());
         let mut desktop = landing
             .or_else(|| opening.filter(|_| research.is_none() && !reading))
             .unwrap_or_else(|| {
                 desktop::Desktop::start(self, &settings, if reading { 260 } else { 168 })
             });
+        let _watch = self.feed.observe(&desktop, &context, self.token.clone());
         const MAX_CHANGES: usize = 4;
         // A long task may encounter an independent layout shift on
         // each page. Limit consecutive failed attempts without progress
         // separately from total progress or the next page never gets a turn.
         let mut invalidated = 0usize;
         let mut since_input = 0usize;
+        let mut recheck = None::<desktop::settle::Binding>;
         let retries = settings.max_steps_per_turn.clamp(MAX_CHANGES, 28);
         'control: for tick in 1..=settings.max_steps_per_turn.saturating_add(retries) {
             let step = tick - invalidated;
@@ -1603,6 +1664,12 @@ impl Execution {
             let frame = observed.frame.clone();
             let geom = frame.geometry;
             self.check()?;
+            if recheck
+                .take()
+                .is_some_and(|guard| !guard.matches(&observed))
+            {
+                return self.pause_for_page("重新观察时页面再次切换，未向新页面发送输入");
+            }
             ensure!(self.ax.adopt(&observed.handles), "界面引用已过期");
             // A read-only warmup may already see a different document.
             // A verified public navigation intentionally changes windows.
@@ -1617,7 +1684,16 @@ impl Execution {
                     );
                 }
             }
+            monitor.admit_scene(self, &observed)?;
             self.bind_surface(observed.surface.clone())?;
+            if settings.operating_mode == OperatingMode::Live
+                && observed.controls.as_ref().is_some_and(brain::handoff)
+            {
+                self.private.store(true, Ordering::Release);
+                return self.pause_for_page("请先自行完成验证，处理好后可以继续");
+            }
+            monitor.inspect(self, &context, &observed)?;
+
             if let Some(site) = research.as_ref().filter(|_| settings.enable_ax_tree) {
                 ensure!(
                     observed
@@ -1932,7 +2008,8 @@ impl Execution {
                 !final_preview || outcome == State::Verified,
                 "预览内容又有变化，已停止以便核对"
             );
-            if outcome == State::Verified {
+            if outcome == State::Verified && !monitor.outstanding() {
+                monitor.finish(self, &context)?;
                 self.require_surface().await?;
                 #[cfg(feature = "desktop-check")]
                 eprintln!("RECEIPT verified step={step}");
@@ -2220,7 +2297,58 @@ impl Execution {
                     item.verify(snapshot.as_ref()?, &self.ax)
                         .map(|action| (action, item))
                 });
+            let local = if !spoken
+                && !review.unresolved()
+                && !at_stop
+                && self.scope.unrestricted()
+                && copies.is_empty()
+                && settings.enable_ax_tree
+                && research.is_none()
+            {
+                snapshot
+                    .as_ref()
+                    .map(|s| monitor.form(self, &context, s))
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
             self.adopt_observation(snapshot);
+            if let Some(inv) = local {
+                let (result, _, changed, _) = self
+                    .execute_proposal(
+                        &inv,
+                        &mut review,
+                        None,
+                        forms::Observation {
+                            desktop: Some(&mut desktop),
+                            geom,
+                            jpeg: &jpeg_bytes,
+                            audio: None,
+                            copies: &[],
+                            context: &context,
+                            settings: &settings,
+                            research: None,
+                        },
+                    )
+                    .await?;
+                self.check()?;
+                acted |= changed;
+                ledger.push(result);
+                turn = None;
+                desktop.applied();
+                since_input = 0;
+                continue 'control;
+            }
+            if monitor.local_complete() && !review.unresolved() {
+                self.require_surface().await?;
+                monitor.finish(self, &context)?;
+                if settings.completion_tip {
+                    self.tip("已回读核实所有字段");
+                }
+                return Ok(());
+            }
+
             #[cfg(feature = "desktop-check")]
             if let Some(dir) = self.fixture_navigation.lock().clone() {
                 let _ = std::fs::write(dir.join(format!("step-{step}.jpg")), jpeg_bytes.as_ref());
@@ -2874,6 +3002,7 @@ impl Execution {
                 ax_text.push('\n');
                 ax_text.push_str(note);
             }
+            monitor.append(self, &mut ax_text)?;
             let latest_image = || MultimodalPart::ImageJpeg {
                 bytes: jpeg_bytes.as_ref().clone(),
                 detail: step_speed.image_detail().into(),
@@ -3193,6 +3322,23 @@ impl Execution {
             loop {
                 let event = tokio::select! {
                     biased;
+                    _=self.feed.events().ready(), if monitor.outstanding() && interruptible && outputs.is_empty() && !dispatched => {
+                        // A subscribed outcome arrived while the model was
+                        // thinking. Re-evaluate the agenda before admitting
+                        // any input, even if the screen has reverted by now.
+                        streams.abort_all();
+                        self.require_surface().await?;
+                        if invalidated >= retries {
+                            return self.pause_for_page("多次观察到短暂结果，请核对当前任务进度");
+                        }
+                        (turn,chain,chain_steps)=checkpoint.context("目标无法恢复")?;
+                        recheck=desktop::settle::Binding::unchanged(&observed);
+                        invalidated+=1;
+                        since_input=0;
+                        measure!(probe,"observation_won",step=step,elapsed_ms=start.elapsed().as_millis());
+                        desktop.applied();
+                        continue 'control;
+                    }
                     change=revisions.changed(), if interruptible && outputs.is_empty() && !dispatched => {
                         let change=change?;
                         measure!(probe, "planner_stale", step=step, elapsed_ms=start.elapsed().as_millis(),
@@ -3201,14 +3347,51 @@ impl Execution {
                         // checking focus or preparing another request.
                         streams.abort_all();
                         self.require_surface().await?;
-                        ensure!(change==desktop::revision::Change::Revised, "页面已切换，未向新页面执行旧指令");
-                        ensure!(since_input<MAX_CHANGES && invalidated<retries,"页面持续变化，未操作过时目标");
+                        if since_input>=MAX_CHANGES || invalidated>=retries {
+                            return self.pause_for_page("页面持续变化，已保留进度，等页面稳定后可继续");
+                        }
+                        let since=Instant::now();
+                        let recovery=desktop.settle_revision(self,&observed,change,prev_action.as_ref()).await?;
+                        measure!(probe,"page_recovery",step=step,elapsed_ms=since.elapsed().as_millis(),
+                            paused=matches!(&recovery,desktop::settle::Recovery::Pause),
+                            landed=matches!(&recovery,desktop::settle::Recovery::Settled(b) if b.replaced));
+                        let replaced=match recovery {
+                            desktop::settle::Recovery::Pause=>{
+                                return self.pause_for_page("未能核实新页面，保留进度并暂停，未执行旧操作");
+                            }
+                            desktop::settle::Recovery::Refresh=>false,
+                            desktop::settle::Recovery::Settled(binding)=>{
+                                let changed=binding.replaced;
+                                recheck=Some(binding);
+                                changed
+                            }
+                        };
                         since_input+=1;
                         invalidated+=1;
                         #[cfg(feature="desktop-check")]
                         eprintln!("REPLAN view={} step={step} after_ms={} issued=0",observed.number,start.elapsed().as_millis());
                         (turn,chain,chain_steps)=checkpoint.context("目标无法恢复")?;
-                        links=recall;
+                        if replaced {
+                            // Keep receipts, never the old page's criteria,
+                            // live field, pending controls or remote context.
+                            chain=None;
+                            chain_steps=0;
+                            self.field.lock().take();
+                            *self.verified_choices.lock()=Default::default();
+                            self.observation.lock().take();
+                            self.decision_frame.lock().take();
+                            baseline=Default::default();
+                            memory=Default::default();
+                            matched=None;
+                            follow=None;
+                            list_scan=Default::default();
+                            opened_row=None;
+                            links="已核实网页切换，上一轮预测已撤销，依据新页面和已完成记录继续。".into();
+                            bridge::append_log("已核实目标页面，保留进度并重新定位");
+                        } else {
+                            links=recall;
+                        }
+                        desktop.applied();
                         continue 'control;
                     }
                     effect=effects.observed(&observed), if effects.armed() && !finished && !advanced=>{
@@ -3264,6 +3447,31 @@ impl Execution {
                             inv.name,
                             copies.iter().filter(|v| v.current()).count()
                         );
+                    }
+                    let inspect_finish = match &inv.action {
+                        AgentAction::Done { summary }
+                            if (monitor.outstanding() || monitor.needs_review())
+                                && !finished
+                                && !pause_batch =>
+                        {
+                            dispatched
+                                || monitor.outstanding()
+                                || !monitor
+                                    .review(self, &context, summary, &settings, spoken)
+                                    .await?
+                        }
+                        _ => false,
+                    };
+                    if inspect_finish {
+                        let msg = if dispatched {
+                            "已发出操作，等待新观察".to_string()
+                        } else {
+                            monitor.premature(self, &context)?
+                        };
+                        outputs.push((inv.call_id, msg));
+                        mutating = true;
+                        pause_batch = true;
+                        continue;
                     }
                     if matches!(inv.action, AgentAction::Done { .. })
                         && !acted
@@ -3956,7 +4164,8 @@ impl Execution {
                     if conditional.is_some() {
                         eprintln!("FOLLOW proposed step={step}");
                     }
-                    match self
+                    let press = monitor.prepare_press(self, &inv.action, &observed)?;
+                    let outcome = self
                         .execute_proposal(
                             &inv,
                             &mut review,
@@ -3972,10 +4181,14 @@ impl Execution {
                                 research: research.as_ref(),
                             },
                         )
-                        .await
-                    {
+                        .await;
+                    if let Some(press) = press {
+                        press.settle(self, &outcome)?;
+                    }
+                    match outcome {
                         Ok((mut result, done, changed, _)) => {
                             if changed {
+                                monitor.applied(self, &context, &inv.action);
                                 if let Some(mark) = visit {
                                     visits.applied(mark);
                                     refused_visit = false;
@@ -4101,7 +4314,8 @@ impl Execution {
                             {
                                 final_values = kernel::FinalValues::capture(&observed, &inv);
                             }
-                            let final_flag = inv.name != "gui_edit"
+                            let final_flag = !monitor.planning()
+                                && inv.name != "gui_edit"
                                 && inv.finishes_turn()
                                 && !awaiting_entry
                                 && !matches!(
@@ -4361,7 +4575,15 @@ impl Execution {
                 .filter(|c| c.tool_calls.is_empty() && outputs.is_empty())
             {
                 ensure!(!comp.full_text.trim().is_empty(), "模型没有给出动作或回答");
-                if grounding::wants_reply(&context)
+                if monitor.outstanding()
+                    || (grounding::wants_reply(&context)
+                        && !monitor
+                            .review(self, &context, comp.full_text.trim(), &settings, spoken)
+                            .await?)
+                {
+                    links = monitor.premature(self, &context)?;
+                    mutating = true;
+                } else if grounding::wants_reply(&context)
                     || settings.operating_mode == OperatingMode::Guide
                 {
                     self.tip(comp.full_text.trim());
@@ -4393,6 +4615,7 @@ impl Execution {
                     outputs,
                 });
             if finished || !mutating {
+                monitor.finish(self, &context)?;
                 *self.conversation.lock() = chain;
                 self.nack_context.lock().take();
                 return Ok(());
@@ -4540,7 +4763,7 @@ impl Execution {
             AgentAction::Form { .. } | AgentAction::CopyFields { .. }
         )
         .then(|| self.ax.prioritize_input());
-        self.check()?;
+        self.before_effect().await?;
         let ticket = self
             .controller
             .lock()
@@ -4568,6 +4791,48 @@ impl Execution {
             self.record_action(&inv.action, user_context);
         }
         Ok(outcome)
+    }
+
+    async fn confirm_input(
+        &self,
+        question: &str,
+        detail: &str,
+        risk_pct: f64,
+        seconds: u64,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let _owner = self.active_task.lock();
+            self.check()?;
+            ensure!(
+                Arc::ptr_eq(&self.token, &self.interrupt.abort_flag()),
+                "任务已切换"
+            );
+            let mut slot = self.pending_confirm.lock();
+            ensure!(slot.is_none(), "已有待确认操作");
+            *slot = Some(tx);
+            self.interrupt.set_agent_executing(false);
+            bridge::set_status(PillStatusCode::Confirming, "等待确认");
+            bridge::show_confirm_banner(question, detail, risk_pct, seconds as i32);
+        }
+        let approved = tokio::time::timeout(Duration::from_secs(seconds.saturating_add(1)), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        let _owner = self.active_task.lock();
+        self.check()?;
+        ensure!(
+            Arc::ptr_eq(&self.token, &self.interrupt.abort_flag()),
+            "任务已切换"
+        );
+        self.pending_confirm.lock().take();
+        bridge::hide_confirm_banner();
+        #[cfg(feature = "desktop-check")]
+        eprintln!("CONFIRM approved={approved}");
+        ensure!(approved, "未获确认，这一步没有执行");
+        self.interrupt.set_agent_executing(true);
+        Ok(())
     }
 
     async fn perform_invocation(
@@ -5418,9 +5683,17 @@ impl Execution {
             let consent = row_field.as_ref().and_then(|r| r.consent.as_deref());
             let always_ask = crate::safety::ask_each(&settings.custom_instructions)
                 || crate::safety::ask_each(user_context);
-            let mut needs_confirm = local.hard_block_confirm || consent.is_some() || always_ask;
+            let protected = brain::disclosure(
+                action,
+                self.private.load(Ordering::Acquire) || brain::sensitive(user_context),
+            )?;
+            let mut needs_confirm =
+                local.hard_block_confirm || consent.is_some() || always_ask || protected;
             let mut risk_pct: f64 = if local.hard_block_confirm { 95.0 } else { 0.0 };
             let mut risk_reason = local.reason.clone();
+            if protected {
+                risk_reason = "当前任务涉及敏感信息，请核对数据和接收方".into();
+            }
             if always_ask && risk_reason.is_empty() {
                 risk_reason = "按你的要求逐步确认".into();
             }
@@ -5498,10 +5771,6 @@ impl Execution {
                     consent.is_some(),
                     local.suspicious
                 );
-                self.interrupt.set_agent_executing(false);
-                bridge::set_status(PillStatusCode::Confirming, "等待确认");
-                let (tx, rx) = oneshot::channel();
-                *self.pending_confirm.lock() = Some(tx);
                 let (question, detail) = if let Some(name) = consent {
                     (
                         "要移除这一行吗？",
@@ -5510,26 +5779,8 @@ impl Execution {
                 } else {
                     ("允许这次操作吗？", format!("{desc} · {risk_reason}"))
                 };
-                bridge::show_confirm_banner(
-                    question,
-                    &detail,
-                    risk_pct,
-                    settings.confirm_countdown_secs as i32,
-                );
-                let approved = tokio::time::timeout(
-                    Duration::from_secs(settings.confirm_countdown_secs + 1),
-                    rx,
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(false);
-                bridge::hide_confirm_banner();
-                self.check()?;
-                #[cfg(feature = "desktop-check")]
-                eprintln!("CONFIRM approved={approved}");
-                ensure!(approved, "未获确认，这一步没有执行");
-                self.interrupt.set_agent_executing(true);
+                self.confirm_input(question, &detail, risk_pct, settings.confirm_countdown_secs)
+                    .await?;
             }
             // Both human and network decisions are tied to the original
             // document and hit. An unchanged app alone is insufficient.
@@ -6453,13 +6704,15 @@ impl Execution {
         F: FnOnce(&InputController, ActionSpeed) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.check()?;
+        self.before_effect().await?;
         let abort_flag = self.token.clone();
         let sync_cb = Arc::new(|lx: f64, ly: f64| {
             bridge::overlay_move_cursor(lx, ly, true);
         });
         let io = self.ax.clone();
+        let input = self.feed.input();
         let res = tokio::task::spawn_blocking(move || {
+            let _in_flight = input;
             let _pass = bridge::PillPassThrough::acquire();
             let _priority = io.prioritize_input();
             let ctl = InputController::new(

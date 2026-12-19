@@ -1,4 +1,4 @@
-//! Revision copies for local, already-open Word documents.
+//! Local Word revision copies and new Markdown reports.
 //!
 //! Neither file paths nor XML are provided by the model. The input package is
 //! read-only. Each change is checked against the same immutable snapshot.
@@ -6,7 +6,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Cursor, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -244,49 +244,165 @@ impl Revision {
             .find(|d| d.id == self.target)
             .context("目标文档已关闭")?;
         let parent = doc.path.parent().context("文档位置无效")?;
-        let nonce = getrandom::u64().map_err(|_| anyhow::anyhow!("无法创建唯一的临时文件名"))?;
-        let scratch = parent.join(format!(".doudive-{nonce:016x}.tmp"));
-        let mut pending = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&scratch)
-            .context("无法在原文件夹中创建修订副本")?;
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
-        let _guard = Scratch(scratch.clone());
-        pending.write_all(&self.data)?;
-        pending.sync_all()?;
-        drop(pending);
-        let mut persisted = Vec::new();
-        File::open(&scratch)?
-            .take(MAX_PACKAGE + 1)
-            .read_to_end(&mut persisted)?;
-        ensure!(self.data == persisted, "修订稿回读失败，未发布");
-        for item in open {
-            item.unchanged()?;
-        }
         let stem: String = doc.name.chars().take(68).collect();
-        for n in 1..=250 {
-            ensure!(!cancelled(), "任务已停止");
-            let tag = if n == 1 {
-                "修订稿".into()
-            } else {
-                format!("修订稿 {n}")
-            };
-            let path = parent.join(format!("{stem}（{tag}）.docx"));
-            match fs::hard_link(&scratch, &path) {
-                Ok(()) => return Ok(path),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e).context("当前磁盘无法安全创建修订副本"),
-            }
-        }
-        bail!("修订稿文件名已占用")
+        publish_new(
+            parent,
+            &self.data,
+            cancelled,
+            |n| {
+                let tag = if n == 1 {
+                    "修订稿".into()
+                } else {
+                    format!("修订稿 {n}")
+                };
+                format!("{stem}（{tag}）.docx")
+            },
+            || {
+                for item in open {
+                    item.unchanged()?;
+                }
+                Ok(())
+            },
+        )
     }
+}
+
+/// No path, extension or filename comes from a model or webpage.
+pub fn publish_markdown(
+    markdown: &str,
+    date: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .context("无法定位下载目录")?;
+    publish_in_downloads(&home, markdown, date, cancelled)
+}
+
+/// Check an issued publication on resume without creating a new file.
+pub fn matches_markdown(path: &Path, body: &str) -> bool {
+    fn check(path: &Path, body: &str) -> std::io::Result<bool> {
+        let Some(dir) = path.parent() else {
+            return Ok(false);
+        };
+        let before = fs::symlink_metadata(path)?;
+        if !fs::symlink_metadata(dir)?.is_dir()
+            || !before.is_file()
+            || before.len() != body.len() as u64
+        {
+            return Ok(false);
+        }
+        let f = fs::File::open(path)?;
+        let seen = f.metadata()?;
+        if seen.ino() != before.ino() || seen.dev() != before.dev() {
+            return Ok(false);
+        }
+        let mut bytes = Vec::new();
+        f.take(body.len() as u64 + 1).read_to_end(&mut bytes)?;
+        Ok(bytes == body.as_bytes())
+    }
+    check(path, body).unwrap_or(false)
+}
+
+fn publish_in_downloads(
+    home: &Path,
+    markdown: &str,
+    date: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<PathBuf> {
+    ensure!(
+        date.len() == 10
+            && date.bytes().enumerate().all(|(i, b)| {
+                if i == 4 || i == 7 {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit()
+                }
+            }),
+        "无法确定报告日期"
+    );
+    ensure!(
+        markdown.starts_with("# ") && markdown.len() <= 64 * 1024 && !markdown.contains('\0'),
+        "报告内容无效"
+    );
+    let parent = home.join("Downloads");
+    let folder = fs::symlink_metadata(&parent).context("无法读取下载目录")?;
+    ensure!(folder.is_dir(), "下载目录不可用或是符号链接");
+    let verify = || -> Result<()> {
+        let now = fs::symlink_metadata(&parent)?;
+        ensure!(
+            now.is_dir() && now.dev() == folder.dev() && now.ino() == folder.ino(),
+            "下载目录已变化"
+        );
+        Ok(())
+    };
+    publish_new(
+        &parent,
+        markdown.as_bytes(),
+        cancelled,
+        |n| {
+            let suffix = if n == 1 {
+                String::new()
+            } else {
+                format!("（{n}）")
+            };
+            format!("资料整理-{date}{suffix}.md")
+        },
+        verify,
+    )
+}
+
+fn publish_new(
+    parent: &Path,
+    data: &[u8],
+    cancelled: impl Fn() -> bool,
+    filename: impl Fn(usize) -> String,
+    verify: impl Fn() -> Result<()>,
+) -> Result<PathBuf> {
+    ensure!(!cancelled(), "任务已停止");
+    let nonce = getrandom::u64().map_err(|_| anyhow::anyhow!("无法创建唯一的临时文件名"))?;
+    let scratch = parent.join(format!(".doudive-{nonce:016x}.tmp"));
+    let mut pending = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&scratch)
+        .context("无法在目标目录创建新文件，请检查文件夹权限")?;
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _guard = Scratch(scratch.clone());
+    pending.write_all(data)?;
+    pending.sync_all()?;
+    use std::io::Seek;
+    pending.rewind()?;
+    let mut persisted = Vec::new();
+    (&mut pending)
+        .take(data.len() as u64 + 1)
+        .read_to_end(&mut persisted)?;
+    ensure!(persisted == data, "新文件回读失败，未发布");
+    verify()?;
+    let fd = pending.metadata()?;
+    let actual = fs::symlink_metadata(&scratch)?;
+    ensure!(
+        actual.is_file() && fd.ino() == actual.ino() && fd.dev() == actual.dev(),
+        "临时文件已变化"
+    );
+    for n in 1..=250 {
+        ensure!(!cancelled(), "任务已停止");
+        let path = parent.join(filename(n));
+        match fs::hard_link(&scratch, &path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("当前磁盘无法安全创建新文件"),
+        }
+    }
+    bail!("文件名已占用")
 }
 
 #[cfg(test)]

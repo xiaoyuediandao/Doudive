@@ -9,12 +9,13 @@ const MAX_PAGE: usize = 3 * 1024 * 1024;
 const EXCERPT: usize = 1800;
 
 #[derive(Debug, Clone)]
-pub(super) struct Evidence {
+pub(in crate::orchestrator) struct Evidence {
     pub source: Source,
     pub text: String,
+    pub period: String,
 }
 
-pub(super) fn public_client() -> Result<reqwest::Client> {
+pub(in crate::orchestrator) fn public_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -25,7 +26,10 @@ pub(super) fn public_client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-pub(super) async fn fetch(client: &reqwest::Client, source: Source) -> Result<Evidence> {
+pub(in crate::orchestrator) async fn fetch(
+    client: &reqwest::Client,
+    source: Source,
+) -> Result<Evidence> {
     let target = reqwest::Url::parse(source.address)?;
     ensure!(
         target.host_str().is_some_and(|h| h
@@ -140,21 +144,59 @@ fn dated(text: &str) -> Option<usize> {
     None
 }
 
-pub(super) fn evidence(source: Source, raw: &str) -> Option<Evidence> {
+/// Extract one leading dated interval. Some tables place the date
+/// after the description. Never attach a later row to the first date.
+fn leading(text: &str, trailing: bool) -> Option<(&str, String)> {
+    let start = dated(text)?;
+    let rest = &text[start..];
+    let mut period = rest.get(..4)?.to_owned();
+    let month = rest[4..].trim_start_matches(['年', ' ', '-', '/', '.']);
+    period.push('-');
+    period.push_str(month.get(..2)?);
+    let tail = &month[2..];
+    let day = tail.trim_start_matches(['月', ' ', '-', '/', '.']);
+    let mut end = text.len() - tail.len();
+    if day.len() < tail.len()
+        && day
+            .get(..2)
+            .and_then(|s| s.parse::<u8>().ok())
+            .is_some_and(|d| (1..=31).contains(&d))
+        && !day.as_bytes().get(2).is_some_and(u8::is_ascii_digit)
+        && (tail.starts_with(['-', '/', '.']) || day[2..].starts_with('日'))
+    {
+        period.push('-');
+        period.push_str(&day[..2]);
+        end = text.len() - day.len() + 2;
+    }
+    let body = if trailing && start > 0 {
+        &text[..end]
+    } else {
+        let stop = dated(&text[end..]).map_or(text.len(), |next| end + next);
+        &text[start..stop]
+    };
+    Some((body.trim(), period))
+}
+
+pub(in crate::orchestrator) fn evidence(source: Source, raw: &str) -> Option<Evidence> {
     let clean: String = raw.chars()
         .filter(|c| !matches!(*c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
         .collect();
     let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The last update of the documentation shell is not a release date.
+    let clean = clean
+        .split_once("复制 MD 格式")
+        .map_or(clean.as_str(), |(_, rest)| rest);
     let body = if source.vendor == Vendor::Tencent {
-        clean
-            .split_once("动态名称")
-            .map_or(clean.as_str(), |(_, tail)| tail)
+        clean.split_once("动态名称").map_or(clean, |(_, tail)| tail)
     } else {
-        &clean[dated(&clean)?..]
+        &clean[dated(clean)?..]
     };
-    let text: String = body.chars().take(EXCERPT).collect();
-    dated(&text)?;
-    if text.chars().count() < 55
+    if body.chars().take(55).count() < 55 {
+        return None;
+    }
+    let (entry, period) = leading(body, source.vendor == Vendor::Tencent)?;
+    let text: String = entry.chars().take(EXCERPT).collect();
+    if text.chars().count() < 19
         || ![
             "发布", "升级", "上架", "新增", "支持", "更新", "模型", "API", "功能",
         ]
@@ -163,13 +205,35 @@ pub(super) fn evidence(source: Source, raw: &str) -> Option<Evidence> {
     {
         return None;
     }
-    Some(Evidence { source, text })
+    Some(Evidence {
+        source,
+        text,
+        period,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::plan::Topic;
     use super::*;
+
+    #[test]
+    fn keeps_exact_period_without_mixing_neighbors() {
+        for (input, end, date) in [
+            ("202612 新增 A1 202611 新增 B2", false, "2026-12"),
+            (
+                "2026 年 12 月 新增 A1 2026 年 10 月 新增 B2",
+                false,
+                "2026-12",
+            ),
+            ("2026-12-14 新增 A1 2026-12-13 新增 B2", false, "2026-12-14"),
+            ("新增 A1 2026-12-14 新增 B2 2026-12-13", true, "2026-12-14"),
+        ] {
+            let (line, p) = leading(input, end).unwrap();
+            assert_eq!(p, date);
+            assert!(line.contains("A1") && !line.contains("B2"));
+        }
+    }
 
     #[test]
     fn source_is_text_only_and_requires_actual_dated_content() {

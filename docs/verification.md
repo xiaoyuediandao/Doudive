@@ -1,5 +1,7 @@
 # Doudive 本机验证记录
 
+最新的[连续控制回放](continuous-control.md)列出真实模型、合成音视频、隔离浏览器和模拟输入各自覆盖的范围。真人收音和真实桌面操作需要另测。
+
 新版数据见 [Doudive 2.0 同机对照](benchmarks/v2/index.html)与[验收范围](benchmarks/v2/README.md)。下文保留早期版本的测试记录。
 
 测试日期为 2026-12-18，时区 Asia/Singapore。机器为 Apple M1 Max，系统为 macOS 27.2.1。数据只代表这台机器、当时的网络和指定样本。新版的 [Skydive 同机对照、完整用时与失败记录](comparison.md) 单独列出。

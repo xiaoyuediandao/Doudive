@@ -215,7 +215,9 @@ impl Listener {
         let client = runtime.ark.read().clone();
         let samples = pcm.clone();
         self.overlap = false;
+        let speech = runtime.interrupting_speech(stamp);
         self.pending.spawn(async move {
+            let _speech = speech;
             if !active.load(Ordering::Acquire) {
                 return;
             }

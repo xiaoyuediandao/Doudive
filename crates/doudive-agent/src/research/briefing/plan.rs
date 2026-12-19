@@ -5,21 +5,21 @@ use super::super::requested_browser;
 use crate::orchestrator::focus;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
-pub(super) enum Vendor {
+pub(in crate::orchestrator) enum Vendor {
     Volcengine,
     Aliyun,
     Tencent,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
-pub(super) enum Topic {
+pub(in crate::orchestrator) enum Topic {
     Models,
     Services,
     Both,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
-pub(super) struct Source {
+pub(in crate::orchestrator) struct Source {
     pub vendor: Vendor,
     pub topic: Topic,
     pub address: &'static str,
@@ -82,19 +82,15 @@ impl Topic {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(in crate::orchestrator) struct Brief {
-    pub(super) vendors: Vec<Vendor>,
-    pub(super) topic: Topic,
-    pub(super) visit: bool,
-    pub(super) browser: Option<String>,
-    pub(super) save: bool,
+    pub(in crate::orchestrator) vendors: Vec<Vendor>,
+    pub(in crate::orchestrator) topic: Topic,
+    pub(in crate::orchestrator) visit: bool,
+    pub(in crate::orchestrator) browser: Option<String>,
+    pub(in crate::orchestrator) save: bool,
 }
 
 impl Brief {
-    pub fn independent(&self) -> bool {
-        !self.visit && !self.save
-    }
-
-    pub(super) fn sources(&self) -> Vec<Source> {
+    pub(in crate::orchestrator) fn sources(&self) -> Vec<Source> {
         self.vendors
             .iter()
             .flat_map(|&vendor| {
@@ -211,7 +207,7 @@ impl Brief {
                 continue;
             }
             rest = WORDS
-                .iter()
+                .split_ascii_whitespace()
                 .filter_map(|word| rest.strip_prefix(word))
                 .min_by_key(|s| s.len())?;
         }
@@ -233,169 +229,19 @@ impl Brief {
     }
 }
 
-const WORDS: &[&str] = &[
-    "请",
-    "麻烦",
-    "你",
-    "我",
-    "帮",
-    "给",
-    "能",
-    "可以",
-    "想",
-    "知道",
-    "了解",
-    "告诉",
-    "介绍",
-    "说说",
-    "去",
-    "到",
-    "在",
-    "先",
-    "再",
-    "然后",
-    "之后",
-    "接着",
-    "最后",
-    "分别",
-    "各自",
-    "每家",
-    "三家",
-    "两家",
-    "他们",
-    "它们",
-    "这几家",
-    "大家",
-    "自己",
-    "的",
-    "和",
-    "与",
-    "及",
-    "以及",
-    "还有",
-    "跟",
-    "并",
-    "一下",
-    "一遍",
-    "现在",
-    "最近",
-    "近期",
-    "这次",
-    "此次",
-    "这回",
-    "最",
-    "刚",
-    "刚刚",
-    "新",
-    "了",
-    "什么",
-    "哪些",
-    "有",
-    "都",
-    "内容",
-    "动态",
-    "发布",
-    "推出",
-    "上架",
-    "上线",
-    "上新",
-    "更新",
-    "版本",
-    "公告",
-    "模型",
-    "大模型",
-    "服务",
-    "平台",
-    "功能",
-    "产品",
-    "ai",
-    "人工智能",
-    "信息",
-    "情况",
-    "吗",
-    "吧",
-    "呢",
-    "啊",
-    "下",
-    "呃",
-    "额",
-    "嗯",
-    "打开",
-    "启动",
-    "使用",
-    "用",
-    "浏览器",
-    "浏览",
-    "查",
-    "查询",
-    "查找",
-    "搜",
-    "搜索",
-    "看",
-    "访问",
-    "进",
-    "官网",
-    "官方网站",
-    "官方",
-    "网站",
-    "网页",
-    "上",
-    "从",
-    "默认",
-    "safari",
-    "谷歌浏览器",
-    "googlechrome",
-    "chrome",
-    "微软浏览器",
-    "edge",
-    "microsoftedge",
-    "火狐",
-    "firefox",
-    "brave",
-    "bravebrowser",
-    "做",
-    "一个",
-    "个",
-    "一份",
-    "份",
-    "一",
-    "横向",
-    "对比",
-    "比较",
-    "分析",
-    "总结",
-    "整理",
-    "梳理",
-    "汇总",
-    "写",
-    "成",
-    "创建",
-    "生成",
-    "保存",
-    "存到",
-    "存入",
-    "输出",
-    "导出",
-    "放到",
-    "并且",
-    "把",
-    "结果",
-    "文件",
-    "文档",
-    "报告",
-    "为",
-    "以",
-    "格式",
-    "下载目录",
-    "下载文件夹",
-    "downloads",
-    "里",
-    "里面",
-    "中",
-    "markdown",
-    "md",
-    ".md",
-];
+// Strict vocabulary for the optional, screen-independent catalog lookup.
+const WORDS: &str = "请 麻烦 你 我 帮 给 能 可以 想 知道 了解 告诉 介绍 说说
+去 到 在 先 再 然后 之后 接着 最后 分别 各自 每家 三家 两家
+他们 它们 这几家 大家 自己 的 和 与 及 以及 还有 跟 并 一下
+一遍 现在 最近 近期 这次 此次 这回 最 刚 刚刚 新 了 什么 哪些
+有 都 内容 动态 发布 推出 上架 上线 上新 更新 版本 公告 模型 大模型
+服务 平台 功能 产品 ai 人工智能 信息 情况 吗 吧 呢 啊 下 呃
+额 嗯 打开 启动 使用 用 浏览器 浏览 查 查询 查找 搜 搜索 看
+访问 进 官网 官方网站 官方 网站 网页 上 从 默认 safari 谷歌浏览器 googlechrome chrome
+微软浏览器 edge microsoftedge 火狐 firefox brave bravebrowser 做 一个 个 一份 份 一 横向
+对比 比较 分析 总结 整理 梳理 汇总 写 成 创建 生成 保存 存到 存入
+输出 导出 放到 并且 把 结果 文件 文档 报告 为 以 格式 下载目录 下载文件夹
+downloads 里 里面 中 markdown md .md";
 
 #[cfg(test)]
 mod tests {
@@ -404,11 +250,11 @@ mod tests {
     #[test]
     fn a_spoken_question_needs_no_screen_or_file() {
         let b = Brief::read("我想知道这次火山引擎发布了什么的额内容。").unwrap();
-        assert!(b.independent());
+        assert!(!b.visit && !b.save);
         assert_eq!(b.sources().len(), 2);
         let spoken =
             Brief::read("打开 Safari，然后打开火山引擎，官方看看发布了什么新模型").unwrap();
-        assert!(!spoken.independent());
+        assert!(spoken.visit);
         assert_eq!(spoken.browser.as_deref(), Some("Safari"));
         assert_eq!(spoken.sources().len(), 1);
     }

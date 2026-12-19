@@ -44,6 +44,7 @@ fn create_session(mode: OperatingMode, custom: &str) -> Value {
             function("gui_open_app","app_name","打开应用，给出 macOS 应用名称。"),
             function("gui_open_url","url","直接打开网页，传完整 https:// 网址。用户指定浏览器时在前面加 Safari| 等前缀。"),
             function("gui_scroll","direction","在当前鼠标处滚动页面，传 up、down、left 或 right。"),
+            function("gui_watch","choice","仅在执行中收到 choices 时，根据新画面和任务选择下一项需核对的控件或优先目标。choice 原样复制最新 choices 中的完整数字编号。无匹配就复制 refresh 数字。不能新增目标或发起操作。"),
         ]);
     }
     tools.push(function(

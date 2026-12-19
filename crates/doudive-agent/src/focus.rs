@@ -20,6 +20,10 @@ pub(super) struct Work {
     pub(super) allowance: Option<doudive_kernel::Allowance>,
     pub(super) last_match: Option<forms::matching::Match>,
     pub(super) path: Option<sequence::Cursor>,
+    pub(super) journey: Option<brain::Journey>,
+    pub(super) feed: Option<perception::Feed>,
+    pub(super) private: Arc<AtomicBool>,
+    pub(super) audit: Arc<Mutex<brain::Audit>>,
     pub(super) surface: Option<Surface>,
     paused_at: Option<Instant>,
     pub(super) completed_at: Option<Instant>,
@@ -84,6 +88,8 @@ impl Work {
             self.allowance = None;
             self.last_match = None;
             self.path = None;
+            self.journey = None;
+            self.audit = Arc::default();
             self.paused_at = None;
             self.surface = None;
             return true;
@@ -91,12 +97,16 @@ impl Work {
         false
     }
     pub(super) fn invalidate(&mut self) {
+        self.feed = None;
+        self.private = Arc::default();
+        self.audit = Arc::default();
         self.paused_at = None;
         self.surface = None;
         self.completed_at = None;
         self.generation = self.generation.wrapping_add(1);
         self.last_match = None;
         self.path = None;
+        self.journey = None;
         self.allowance = None;
         self.goal = None;
     }

@@ -65,6 +65,17 @@ impl Document {
         self.location.origin() == url.origin()
             && self.location.path().trim_end_matches('/') == url.path().trim_end_matches('/')
     }
+    /// Used only to justify a new observation after an explicitly issued
+    /// public navigation. This does not validate a control or a click.
+    pub fn matches_public_navigation(&self, expected: &url::Url) -> bool {
+        public_landing(expected, &self.location)
+    }
+
+    pub fn same_public_location(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.location == other.location
+            && public_landing(&self.location, &other.location)
+    }
 
     pub fn same_page(&self, other: &Self) -> bool {
         self.pid == other.pid
@@ -149,6 +160,18 @@ impl Document {
 
     pub fn public_excerpt(&self, domain: &str, cited: &[(url::Url, String)]) -> String {
         if !self.matches_source(domain, cited) || !self.is_current() {
+            return String::new();
+        }
+        self.static_article_text(false)
+    }
+
+    /// A caller-supplied public URL, including an explicitly named homepage.
+    /// Only static article text is available, never values of form fields.
+    pub fn public_page_text(&self, expected: &url::Url, domain: &str) -> String {
+        if !self.public_view(domain)
+            || !self.matches_public_navigation(expected)
+            || !self.is_current()
+        {
             return String::new();
         }
         self.static_article_text(false)
@@ -424,6 +447,29 @@ pub fn public_route(u: &url::Url) -> bool {
         .is_some_and(|domain| !domain.split('.').any(restricted))
         && !u.path().split('/').any(restricted)
 }
+
+fn public_landing(expected: &url::Url, actual: &url::Url) -> bool {
+    fn host(url: &url::Url) -> Option<&str> {
+        let h = url.domain()?;
+        let h = h.strip_prefix("www.").unwrap_or(h);
+        (h.contains('.')
+            && within_site(url, h)
+            && public_route(url)
+            && url.fragment().is_none()
+            && url
+                .query()
+                .is_none_or(|v| matches!(v, "lang=zh" | "lang=zh-CN" | "lang=en")))
+        .then_some(h)
+    }
+    host(expected)
+        .zip(host(actual))
+        .is_some_and(|(a, b)| a == b)
+        && expected.path().trim_end_matches('/') == actual.path().trim_end_matches('/')
+        && expected
+            .query()
+            .zip(actual.query())
+            .is_none_or(|(a, b)| a == b)
+}
 pub(super) fn within_site(u: &url::Url, domain: &str) -> bool {
     u.scheme() == "https"
         && u.port().is_none()
@@ -449,6 +495,32 @@ fn same_heading(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_reload_can_only_replan_the_expected_public_destination() {
+        let source = url::Url::parse("https://www.example.org/announcements").unwrap();
+        for ok in [
+            "https://example.org/announcements/",
+            "https://www.example.org/announcements?lang=zh",
+        ] {
+            assert!(public_landing(&source, &url::Url::parse(ok).unwrap()));
+        }
+        for other in [
+            "https://example.org/account",
+            "https://example.org/other",
+            "https://console.example.org/announcements",
+            "https://example.org/announcements?key=1",
+            "https://example.org/announcements#different",
+            "https://example.org.evil.test/announcements",
+            "http://example.org/announcements",
+            "https://example.org:8080/announcements",
+            "https://name@example.org/announcements",
+        ] {
+            assert!(
+                !public_landing(&source, &url::Url::parse(other).unwrap()),
+                "{other}"
+            );
+        }
+    }
     #[test]
     fn public_reading_rejects_private_redirects() {
         for dest in [

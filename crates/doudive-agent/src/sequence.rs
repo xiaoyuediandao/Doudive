@@ -25,7 +25,7 @@ fn prefix<'a>(s: &'a str, choices: &[&str]) -> Option<&'a str> {
         .map(str::trim)
 }
 
-fn safe(name: &str) -> bool {
+pub(super) fn safe(name: &str) -> bool {
     if !(2..=42).contains(&name.chars().count())
         || name
             .chars()
@@ -358,7 +358,7 @@ fn glossary(s: &AxSnapshot) -> Vec<String> {
     }
 }
 
-fn unique<'a>(view: &'a AxSnapshot, label: &str) -> Result<Option<&'a ReadableElement>> {
+pub(super) fn unique<'a>(view: &'a AxSnapshot, label: &str) -> Result<Option<&'a ReadableElement>> {
     let mut matching = controls(view).filter(|el| el.title.trim().to_lowercase() == label);
     let one = matching.next();
     ensure!(matching.next().is_none(), "有重名控件，请指明位置");

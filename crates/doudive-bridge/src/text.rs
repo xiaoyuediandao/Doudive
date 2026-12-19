@@ -142,9 +142,11 @@ fn crop(frame: &RawFrame, bounds: [i32; 4]) -> Option<([u32; 4], Vec<u8>)> {
 
 /// Bounds and output both use the model's full-display 0..1000 coordinate
 /// space. Restrict pixels *before* recognition. Call off the UI thread.
+/// This is the candidate stream. Confidence is preserved for the reader.
+/// Weak lines may only rank already authorized, exact user labels.
 pub fn screen_text(frame: &RawFrame, bounds: [i32; 4]) -> Option<Vec<ScreenLine>> {
     let ([x, y, w, h], pixels) = crop(frame, bounds)?;
-    recognize(frame, [x, y, w, h], &pixels, 0.55)
+    recognize(frame, [x, y, w, h], &pixels, 0.30)
 }
 
 // An inline triangle can merge with the last character and make Vision

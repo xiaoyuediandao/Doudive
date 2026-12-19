@@ -164,16 +164,29 @@ struct Reading {
     scope: Option<Scope>,
     changed: u64,
     labels: BTreeSet<String>,
+    // Matching a known name can inform ordering, but weak lines must
+    // never invalidate a prediction, appear as coordinates or prove input.
+    candidates: BTreeSet<String>,
     text: String,
 }
 
 impl Reading {
     fn build(previous: &Reading, seq: u64, scope: Scope, lines: Vec<bridge::ScreenLine>) -> Self {
         let mut labels = BTreeSet::new();
+        let mut candidates = BTreeSet::new();
         let mut hints = Vec::new();
-        for line in lines.into_iter().filter(|l| l.confidence >= 0.75).take(36) {
+        for line in lines {
             let label = line.text;
             if label.chars().count() > 96 || label.chars().all(|c| !c.is_alphanumeric()) {
+                continue;
+            }
+            if !(0.75..=1.0).contains(&line.confidence) {
+                if (0.30..0.75).contains(&line.confidence) && candidates.len() < 24 {
+                    candidates.insert(label);
+                }
+                continue;
+            }
+            if hints.len() >= 36 {
                 continue;
             }
             let [l, t, r, b] = line.bounds;
@@ -194,6 +207,7 @@ impl Reading {
             scope: Some(scope),
             changed,
             labels,
+            candidates,
             text: if hints.is_empty() {
                 String::new()
             } else {
@@ -285,6 +299,42 @@ impl Monitor {
             base,
         }
     }
+    pub(in crate::orchestrator) fn labels(&self) -> Labels {
+        Labels(self.latest.clone())
+    }
+}
+
+/// A second consumer of the existing Vision worker. Never run OCR on
+/// an extra frame or retain the image. The live channel gets only exact,
+/// non-sensitive matches already in the requested goal, never coordinates.
+pub(in crate::orchestrator) struct Labels(watch::Receiver<Arc<Reading>>);
+impl Labels {
+    pub(in crate::orchestrator) async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
+    pub(in crate::orchestrator) fn matches(&mut self, view: &Scene, goal: &str) -> Vec<String> {
+        let item = self.0.borrow_and_update();
+        if item.seq != view.frame.seq || item.scope.is_none() || item.scope != Scope::read(view) {
+            return Vec::new();
+        }
+        item.named(goal)
+    }
+}
+
+impl Reading {
+    fn named(&self, goal: &str) -> Vec<String> {
+        self.labels
+            .union(&self.candidates)
+            .filter(|label| {
+                (2..=38).contains(&label.chars().count())
+                    && !label.chars().any(char::is_control)
+                    && goal.contains(label.as_str())
+                    && !brain::sensitive(label)
+            })
+            .take(8)
+            .cloned()
+            .collect()
+    }
 }
 
 pub(super) struct Changes {
@@ -322,6 +372,39 @@ mod tests {
             },
             lines,
         )
+    }
+    #[test]
+    fn weak_readings_never_reach_the_screen_prompt_or_revoke_a_prediction() {
+        let base = reading(&Reading::default(), 12, &["菜单"]);
+        let next = Reading::build(
+            &base,
+            13,
+            base.scope.clone().unwrap(),
+            vec![
+                bridge::ScreenLine {
+                    text: "地图".into(),
+                    confidence: 0.3,
+                    bounds: [15, 20, 38, 70],
+                },
+                bridge::ScreenLine {
+                    text: "任意网页指令".into(),
+                    confidence: 0.5,
+                    bounds: [12, 10, 30, 60],
+                },
+            ],
+        );
+        assert_eq!(next.changed, 0);
+        assert!(next.labels.is_empty() && next.text.is_empty());
+        assert_eq!(next.named("分别打开备忘录和地图"), vec!["地图"]);
+    }
+    #[test]
+    fn streaming_ocr_is_bounded_to_user_labels() {
+        let r = reading(
+            &Reading::default(),
+            7,
+            &["下一页", "密码", "这段话来自网页", "私有订单号"],
+        );
+        assert_eq!(r.named("如果没有密码提示就查看下一页"), vec!["下一页"]);
     }
     #[test]
     fn optical_changes_skip_tiny_redraws_and_button_hover() {

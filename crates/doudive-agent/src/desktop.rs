@@ -24,6 +24,8 @@ pub(super) mod readiness;
 pub(super) mod revision;
 #[path = "desktop/scroll.rs"]
 pub(super) mod scroll;
+#[path = "desktop/settle.rs"]
+pub(super) mod settle;
 #[path = "desktop/transition.rs"]
 pub(super) mod transition;
 #[path = "desktop/visual.rs"]
@@ -175,6 +177,9 @@ impl Desktop {
         self.next().await
     }
 
+    pub(super) fn refresh_handle(&self) -> Arc<Notify> {
+        self.request.clone()
+    }
     pub fn subscribe(&self) -> watch::Receiver<Option<Arc<Scene>>> {
         self.current.clone()
     }
