@@ -474,6 +474,12 @@ pub(super) fn plain_request(raw: &str) -> bool {
         && matches!(route(raw, false, false, false), Route::Forward(_))
 }
 
+/// Local session control has no need for a cloud tool call. Never infer a
+/// resume from a prefix, a question or an instruction to another speaker.
+pub(super) fn resume_request(raw: &str, strict: bool) -> bool {
+    !raw.contains(['?', '？']) && matches!(route(raw, true, strict, false), Route::Resume)
+}
+
 fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
     let request = trim(raw);
     let address = wake(request);
@@ -797,6 +803,16 @@ impl Execution {
         let same = sent.is_some_and(|s| expected.same_source(s));
         let window = expected.clone();
         let current = same && tokio::task::spawn_blocking(move || window.current()).await?;
+        measure!(
+            self.diagnostic(),
+            "voice_window",
+            sent = sent.is_some(),
+            same_app = sent.is_some_and(|s| expected.pid == s.pid),
+            opening_ax = expected.has_window(),
+            sent_ax = sent.is_some_and(Surface::has_window),
+            same = same,
+            current = current
+        );
         #[cfg(feature = "desktop-check")]
         eprintln!(
             "VOICE_WINDOW sent_matches={same} accepted={current} at_ms={}",
@@ -982,7 +998,7 @@ impl DoudiveRuntime {
                     if let Some(goal) = goal {
                         self.redirect(goal, session, stamp, true);
                     }
-                } else if !stamp.occupied && typed {
+                } else if !stamp.occupied {
                     self.tip("当前没有暂停的任务");
                 }
             }

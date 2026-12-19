@@ -3,6 +3,8 @@ use super::*;
 mod coverage;
 #[path = "voice_recovery.rs"]
 mod recovery;
+#[path = "voice_short.rs"]
+mod short;
 #[path = "voice_tail.rs"]
 mod tail;
 use doudive_ark::realtime::{
@@ -597,6 +599,8 @@ impl DoudiveRuntime {
         let mut gate = TurnGate::default();
         let mut repairs = focus::prefix::Listener::default();
         let mut recovery = recovery::Recovery::default();
+        let mut short_review = short::ShortReview::default();
+        let mut clear_short_signal = false;
         let mut recording = None;
         let mut prime = None;
         let mut ahead = decision::rank::Ahead::default();
@@ -692,6 +696,7 @@ impl DoudiveRuntime {
                         speech_rate.take();
                     }
                     if vad.last_block_voiced() {
+                        short_review.cancel();
                         // A breath within a sentence invalidates the speculative
                         // opening immediately, without changing the speech gate.
                         if waiting_since.is_none() {
@@ -769,6 +774,8 @@ impl DoudiveRuntime {
                     }
                     match event {
                         Some(VadEvent::SpeechStarted) => {
+                            short_review.cancel();
+                            clear_short_signal = false;
                             #[cfg(feature = "desktop-check")]
                             eprintln!("at={} speech-onset", start.elapsed().as_millis());
                             prime = None;
@@ -811,6 +818,8 @@ impl DoudiveRuntime {
                             peak_rms,
                         }) if gate.armed && !response => {
                             gate.final_wait = None;
+                            // Don't send faint or isolated room noise for review.
+                            clear_short_signal = peak_rms >= 0.025 && duration_ms <= 4300;
                             recovery.arm(opening.get());
                             recording = Some((pcm16, duration_ms));
                             prime = desktop::Prime::confirm(
@@ -894,6 +903,44 @@ impl DoudiveRuntime {
                         if !at_onset.occupied && !at_onset.paused && !require_address {
                             self.idle_if_free();
                             self.tip("识别后仍有连续声音，未执行。请稍停一下再说");
+                        }
+                    }
+                    if !vad.is_in_speech() && !response && !busy {
+                        short_review.poll(self, active);
+                        // A final "continue" is a local session command. A
+                        // premature tool, missing reply or delayed transcript
+                        // must not leave it waiting for a second cloud turn.
+                        if waiting_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(180))
+                            && !gate.split
+                            && focus::resume_request(&caption, require_address)
+                            && gate.claim_completed()
+                        {
+                            measure!(probe, "voice_resume", held = at_onset.paused);
+                            waiting_since = None;
+                            recording = None;
+                            prime = None;
+                            recovery.reset();
+                            self.idle_if_free();
+                            let _ = self.admit(&caption, at_onset, Some(active));
+                            continue;
+                        }
+                        if clear_short_signal
+                            && !require_address
+                            && gate.armed
+                            && gate.pending.is_none()
+                            && gate.early.is_none()
+                            && caption.trim().is_empty()
+                            && waiting_since
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1300))
+                            && !recovery.running()
+                            && short_review.begin(self, at_onset, &mut recording, active)
+                        {
+                            measure!(probe, "missing_asr", held = at_onset.paused);
+                            gate.discard();
+                            waiting_since = None;
+                            prime = None;
+                            recovery.reset();
+                            continue;
                         }
                     }
                     // A model can finish a turn before the local speaker.
@@ -1339,6 +1386,16 @@ impl DoudiveRuntime {
                             }
                             // Tool results or a late server endpoint may create another
                             // response for the same voice turn. Do not arm input twice.
+                            if !gate.split
+                                && gate.armed
+                                && gate.pending.as_ref() == Some(&id)
+                                && waiting_since.is_some()
+                                && focus::resume_request(&caption, require_address)
+                            {
+                                // "继续" may still become "继续输入…" in the final.
+                                response = false;
+                                continue;
+                            }
                             if !gate.claim(&id) {
                                 measure!(
                                     probe,
