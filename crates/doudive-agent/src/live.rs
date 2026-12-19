@@ -711,6 +711,7 @@ impl DoudiveRuntime {
                         let (sent, frames) = stats.sent();
                         let stamp = self.stamp();
                         let (floor, threshold) = vad.detection_levels();
+                        let (speech_pct, confirmed) = vad.speech_level();
                         measure!(
                             probe,
                             "wire",
@@ -722,6 +723,9 @@ impl DoudiveRuntime {
                             reconnect_silence_ms = self.voice_boundary.lock().remaining / 16,
                             noise_db = voice_report::db(floor),
                             onset_db = voice_report::db(threshold),
+                            speech_pct = speech_pct,
+                            confirmed = confirmed,
+                            quiet_ms = vad.pending_pause().map_or(0, |(_, ms)| ms),
                             buffered_ms = buffer.len() / 16,
                             age_ms = arrived.elapsed().as_millis(),
                             speaking = vad.is_in_speech(),
@@ -806,6 +810,7 @@ impl DoudiveRuntime {
                             duration_ms,
                             peak_rms,
                         }) if gate.armed && !response => {
+                            gate.final_wait = None;
                             recovery.arm(opening.get());
                             recording = Some((pcm16, duration_ms));
                             prime = desktop::Prime::confirm(
@@ -878,6 +883,19 @@ impl DoudiveRuntime {
                         }
                         _ => {}
                     }
+                    // This deadline never ends a recording or executes a fragment.
+                    // Keep the microphone live but retire a stale server turn.
+                    if vad.is_in_speech() && !busy && !response && gate.overdue() {
+                        measure!(probe, "no_endpoint", chars = recognized_chars(&caption));
+                        gate.discard();
+                        recovery.reset();
+                        caption.clear();
+                        prime = None;
+                        if !at_onset.occupied && !at_onset.paused && !require_address {
+                            self.idle_if_free();
+                            self.tip("识别后仍有连续声音，未执行。请稍停一下再说");
+                        }
+                    }
                     // A model can finish a turn before the local speaker.
                     // Give a valid response precedence. An orphaned *id*
                     // may start one blind, cancellable review of the whole
@@ -903,6 +921,7 @@ impl DoudiveRuntime {
                                 gate.review_cause(Cause::Early),
                             ) {
                                 ensure!(gate.claim(&id), "语音已变化，复核已取消");
+                                bridge::append_log("实时回复早于说完，正在核对完整语音");
                                 prime = None;
                                 waiting_since = None;
                                 #[cfg(feature = "desktop-check")]
@@ -1294,6 +1313,13 @@ impl DoudiveRuntime {
                                         ));
                             if vad.is_in_speech() || new_onset {
                                 gate.premature(&id);
+                                measure!(
+                                    probe,
+                                    "early_response",
+                                    matching = gate.pending.as_ref() == Some(&id),
+                                    speaking = vad.is_in_speech(),
+                                    recent = new_onset
+                                );
                                 #[cfg(feature = "desktop-check")]
                                 eprintln!(
                                     "GATE early={} matching={}",
@@ -1758,6 +1784,9 @@ struct TurnGate {
     armed: bool,
     pending: Option<String>,
     complete: Option<String>,
+    // Independent of the grant. A high-energy block may revoke a final
+    // caption for execution, but must not leave the user staring at it.
+    final_wait: Option<Instant>,
     split: bool,
     // Only a named browser from the same uninterrupted local recording.
     launch: Option<String>,
@@ -1807,6 +1836,7 @@ impl TurnGate {
         }
         self.armed = false;
         self.complete = None;
+        self.final_wait = None;
     }
     fn new_speech(&mut self) {
         self.discard();
@@ -1824,6 +1854,7 @@ impl TurnGate {
             self.early = None;
         }
         self.complete = None;
+        self.final_wait = None;
         if let Some(old) = self.pending.replace(id.to_owned()) {
             self.retire(old);
         }
@@ -1836,6 +1867,22 @@ impl TurnGate {
     }
     fn update_final(&mut self, id: &str, complete: bool) {
         self.complete = (complete && !id.is_empty() && self.accepts(id)).then(|| id.to_owned());
+        if self.complete.is_some() {
+            self.final_wait.get_or_insert_with(Instant::now);
+        } else {
+            self.final_wait = None;
+        }
+    }
+    fn overdue(&mut self) -> bool {
+        if self.armed
+            && self
+                .final_wait
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+        {
+            self.final_wait = None;
+            return true;
+        }
+        false
     }
     fn claim(&mut self, id: &str) -> bool {
         if !self.accepts(id) || id.is_empty() {
@@ -1845,6 +1892,7 @@ impl TurnGate {
         self.early = None;
         self.pending = None;
         self.complete = None;
+        self.final_wait = None;
         self.retire(id.to_owned());
         true
     }
@@ -2408,6 +2456,44 @@ mod tests {
             assert!(!brief_pointer_caption(text), "{text}");
         }
     }
+    #[test]
+    fn a_missing_local_endpoint_is_bounded_and_never_grants_a_tool() {
+        let mut gate = TurnGate::default();
+        gate.new_speech();
+        assert!(gate.observe("user"));
+        gate.premature("user");
+        gate.update_final("user", true);
+        assert!(!gate.overdue());
+        gate.complete = None; // the next 20 ms block is still loud
+        gate.final_wait = Some(Instant::now() - Duration::from_secs(5));
+        assert!(gate.overdue());
+        gate.discard();
+        assert!(!gate.claim("user"));
+        assert!(!gate.claim_completed());
+        assert!(gate.lost().is_none());
+        gate.new_speech();
+        assert!(gate.observe("new"));
+        assert!(!gate.overdue());
+        gate.update_final("new", true);
+        assert!(gate.claim_completed());
+        assert!(!gate.claim("new"));
+    }
+
+    #[test]
+    fn replacing_a_transcript_revokes_its_endpoint_deadline() {
+        let mut gate = TurnGate::default();
+        gate.new_speech();
+        assert!(gate.observe("a"));
+        gate.update_final("a", true);
+        assert!(gate.final_wait.is_some());
+        gate.update_final("a", false);
+        assert!(gate.final_wait.is_none());
+        gate.update_final("a", true);
+        assert!(gate.observe("b"));
+        assert!(gate.final_wait.is_none());
+        assert!(!gate.claim_completed());
+    }
+
     #[test]
     fn premature_turn_has_no_replay_authority_and_expires_on_new_speech() {
         let mut gate = TurnGate::default();

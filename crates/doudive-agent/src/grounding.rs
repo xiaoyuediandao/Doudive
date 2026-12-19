@@ -14,6 +14,9 @@ pub(super) fn asks_for_information(goal: &str) -> bool {
         &[
             "查一下",
             "查一查",
+            "想知道",
+            "发布了什么",
+            "发布了哪些",
             "查查",
             "看看",
             "了解",
@@ -171,6 +174,9 @@ pub(super) fn wants_reply(goal: &str) -> bool {
     mentions(
         &request,
         &[
+            "想知道",
+            "发布了什么",
+            "发布了哪些",
             "为什么",
             "为啥",
             "怎么回事",
@@ -1323,6 +1329,8 @@ mod tests {
             "为什么停了",
             "卡住了吗",
             "发布了哪些？",
+            "我想知道这次火山引擎发布了什么的额内容。",
+            "这次发布了什么新模型",
             "What happened?",
         ] {
             assert!(wants_reply(q), "{q}");
@@ -1331,6 +1339,9 @@ mod tests {
     #[test]
     fn commands_with_unseen_results_need_another_observation() {
         assert!(needs_observation("打开预订网站看看周末有几班车"));
+        assert!(needs_observation(
+            "我想知道这次火山引擎发布了什么的额内容。"
+        ));
         assert!(needs_observation(
             "Open the browser and then compare prices"
         ));

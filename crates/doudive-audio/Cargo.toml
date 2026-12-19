@@ -7,5 +7,6 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
+earshot = "2.0.0"
 parking_lot.workspace = true
 serde.workspace = true

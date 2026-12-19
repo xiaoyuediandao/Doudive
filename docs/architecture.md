@@ -94,6 +94,14 @@ flowchart LR
 
 **网络影响**　[Seed-Realtime 服务协议](https://docs.volcengine.com/docs/6561/2722879)限定每秒两帧，网关丢弃超额帧。客户端以 510 ms 为最小发送间隔。均匀随机到达的画面变化仅等待下一个发送时机平均就约需 255 ms，短暂状态甚至可能完全错过。[OpenAI WebRTC 接口](https://developers.openai.com/api/docs/guides/voice-webrtc)要求服务端协商 SDP。当前 Seed 接口没有给出可直接替换的同模型入口，故保留直连并把时效要求最高的复核放在本机。没有同模型同机的 WebRTC 对照，无法给出更换传输后的节省百分比。
 
+### 嘈杂环境中的语音结束判定
+
+[本机人声检测](../crates/doudive-audio/src/speech.rs)按连续的 16 毫秒帧运行 [Earshot](https://github.com/pykeio/earshot)，跨 20 毫秒音频包保留余量。人声置信度和音量共同决定何时等待停顿。确认过人声后，波动的背景声可以参与底噪校准。轻声或噪声淹没辅音时延长等待，保留复核所需的句首。模型输入和复核录音保持原始波形，检测器没有执行权限。
+
+诊断中先看 `asr.finalized`、`vad_ended`、`response` 和 `tools` 的相对顺序。回复先于本地停顿时记录 `early_response`，不会直接执行抢先返回的操作。最终字幕后仍持续检测到声音超过 4 秒，记录 `no_endpoint`，撤回旧轮次并提示再说。任务接收后，`work_begin`、`planner_start`、`planner_first`、`planner_finish` 和 `work_finished` 可用来区分任务派发、规划调用、服务回执和操作结果。直接执行的短指令可以跳过规划。日志中的字数、音量和置信度都不能单独证明执行成功。
+
+在 macOS 安装普通话系统语音后，运行 `bash scripts/check/hearing.sh --edges --room`，可以离线复现不同音量、波动背景声下的两句连续指令。测试只合成音频，不调用麦克风、桌面或模型服务。
+
 ### 语音任务的并行准备和停手条件
 
 1. [语音收尾](../crates/doudive-agent/src/live.rs)使用本机音量边界和云端返回的字幕。短点击继续走直接执行路径。一次工具调用可能只覆盖复合口令的第一步。涉及多个条件、逐字转录或指定终点时，控制器保留完整目标。新发声、接听电话、手动接管会使旧的准备结果失效。

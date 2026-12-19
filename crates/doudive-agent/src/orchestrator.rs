@@ -3157,6 +3157,9 @@ impl Execution {
             if prepared && forecast.is_none() {
                 eprintln!("FORECAST discarded");
             }
+            let probe = self.diagnostic();
+            measure!(probe, "planner_start", step = step, voice = spoken);
+            let mut first_event = true;
             streams.spawn(async move {
                 let standard = |events| async move {
                     tokio::time::timeout(stream_cap, client.stream_turn(req, Some(events)))
@@ -3186,6 +3189,8 @@ impl Execution {
                     biased;
                     change=revisions.changed(), if interruptible && outputs.is_empty() && !dispatched => {
                         let change=change?;
+                        measure!(probe, "planner_stale", step=step, elapsed_ms=start.elapsed().as_millis(),
+                            replaced=change==desktop::revision::Change::Replaced);
                         // Suppress all events of the old response before
                         // checking focus or preparing another request.
                         streams.abort_all();
@@ -3224,6 +3229,15 @@ impl Execution {
                     break;
                 };
                 self.check()?;
+                if first_event {
+                    first_event = false;
+                    measure!(
+                        probe,
+                        "planner_first",
+                        step = step,
+                        elapsed_ms = start.elapsed().as_millis()
+                    );
+                }
                 if let StreamEvent::InvalidCall(id) = ev {
                     self.controller.lock().impasse();
                     outputs.push((id,"INVALID_ARGUMENTS: This call was not executed. Read the screen again and provide valid JSON matching the declared tool schema. Do not repeat earlier successful actions.".into()));
@@ -4290,6 +4304,14 @@ impl Execution {
                 None
             } else {
                 let response = streams.join_next().await.context("方舟请求被取消")??;
+                measure!(
+                    probe,
+                    "planner_finish",
+                    step = step,
+                    elapsed_ms = start.elapsed().as_millis(),
+                    ok = response.is_ok(),
+                    receipt = response.as_ref().is_ok_and(|r| r.response_id.is_some())
+                );
                 if alternate
                     && !dispatched
                     && outputs.is_empty()

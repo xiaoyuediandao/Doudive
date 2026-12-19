@@ -73,6 +73,11 @@ def notices():
         label = f'{package["name"]} {package["version"]} ({package["license"]})'
         files = [f for f in sorted(root.iterdir()) if f.is_file()
                  and f.name.upper().startswith(("LICEN", "COPYR", "COPYING", "NOTICE"))]
+        # Earshot packages only src/. Include the upstream MIT notice for
+        # the exact crates.io version and re-review it on the next upgrade.
+        # https://github.com/pykeio/earshot/blob/6d3a4a0025cf94a20401bf55028755ad20b7b9a5/LICENSE-MIT
+        if not files and package["name"] == "earshot" and package["version"] == "2.0.0":
+            files = [ROOT / "scripts/release/licenses/earshot-2.0.0-MIT.txt"]
         require(files, f"Review missing notices for {label}")
         for f in files:
             sections.setdefault(f.read_text().strip(), []).append(label)

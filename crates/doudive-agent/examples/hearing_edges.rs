@@ -51,11 +51,95 @@ fn incoming(raw: &[u8], phase: usize, address: bool, clause: bool) -> Result<Vec
     }
     Ok(result)
 }
+/// Replay two generated phrases over a fluctuating floor. This is
+/// deliberately local: no UI, microphone, credentials or network.
+fn noisy_room(dir: &std::path::Path) -> Result<()> {
+    let mut clips = Vec::new();
+    for (i, text) in [
+        "我想知道这次火山引擎发布了什么内容。",
+        "打开 Safari，然后打开火山引擎官网看看发布了什么新模型。",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let wav = sample(dir, i, "Tingting", text, "195")?;
+        let start = wav
+            .windows(4)
+            .position(|s| s == b"data")
+            .context("missing PCM")?
+            + 8;
+        clips.push(
+            wav[start..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|x| f32::from(i16::from_le_bytes([x[0], x[1]])) / 32768.)
+                .collect::<Vec<_>>(),
+        );
+    }
+    for (floor, gain) in [
+        (0., 0.7),
+        (0.001, 0.04),
+        (0.003, 0.55),
+        (0.007, 0.70),
+        (0.009, 0.65),
+        (0.015, 0.8),
+    ] {
+        let vad = AudioPipeline::realtime();
+        let mut state = 45u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / 16_777_216.
+        };
+        let mut ends = Vec::new();
+        let mut now = 0u64;
+        let mut feed = |clip: &[f32], ends: &mut Vec<_>| {
+            for packet in clip.chunks(320) {
+                let level = floor * (0.53 + 0.94 * random());
+                let mut input = [0f32; 320];
+                for (k, x) in input.iter_mut().enumerate() {
+                    *x = packet.get(k).copied().unwrap_or(0.) * gain
+                        + level * (random() - 0.5) * 3.4641;
+                }
+                now += 20;
+                if let Some(VadEvent::SpeechEnded { duration_ms, .. }) =
+                    vad.push_boundary(&input, false, false, false)
+                {
+                    ends.push((now, duration_ms));
+                }
+            }
+            now
+        };
+        let room = vec![0.; 16000 * 2];
+        let mut start = feed(&room, &mut ends);
+        ensure!(ends.is_empty(), "room tone became an utterance");
+        for (i, clip) in clips.iter().enumerate() {
+            let last = feed(clip, &mut ends);
+            feed(&room, &mut ends);
+            ensure!(
+                ends.len() == i + 1 && !vad.is_in_speech(),
+                "wrong endpoints at {floor} gain={gain} {ends:?}"
+            );
+            let (at, ms) = ends[i];
+            ensure!(
+                at + 150 >= last && at <= last + 1500 && at.saturating_sub(ms) <= start + 100,
+                "split, missing lead-in or late endpoint: {start} {last} {at} {ms}"
+            );
+            start = last + 2000;
+        }
+        println!("noise_rms={floor} gain={gain} endpoints={}", ends.len());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let dir = PathBuf::from(args.next().context("fixture directory")?);
     let flags = args.collect::<Vec<_>>();
+    if flags == ["--room"] {
+        return noisy_room(&dir);
+    }
     ensure!(
         flags.iter().all(|s| matches!(
             s.as_str(),

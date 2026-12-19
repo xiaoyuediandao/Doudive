@@ -1,3 +1,5 @@
+mod speech;
+
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -69,11 +71,13 @@ impl NoiseWindow {
 
 struct AudioState {
     steady: NoiseWindow,
+    speech: Option<speech::Speech>,
     last_voiced: bool,
     listening: bool,
     barge_in_strict: bool,
     in_speech: bool,
     noise_floor: f32,
+    opening_noise: f32,
     onset_voiced_samples: usize,
     voiced_samples: usize,
     silence_samples: usize,
@@ -115,10 +119,12 @@ impl AudioPipeline {
             inner: Arc::new(Mutex::new(AudioState {
                 listening: false,
                 steady: NoiseWindow::default(),
+                speech: None,
                 last_voiced: false,
                 barge_in_strict: false,
                 in_speech: false,
                 noise_floor: 0.004,
+                opening_noise: 0.,
                 onset_voiced_samples: 0,
                 voiced_samples: 0,
                 silence_samples: 0,
@@ -144,6 +150,10 @@ impl AudioPipeline {
         {
             let mut state = pipe.inner.lock();
             state.streaming = true;
+            // Recognition can trail the first syllable in a noisy room.
+            // Keep a longer review lead-in only if a high floor warrants it.
+            state.pre_roll_cap = SAMPLE_RATE as usize * 12 / 10;
+            state.speech = Some(speech::Speech::default());
             // A speaker can start before there is any room tone to learn.
             // Stationary low-level input is rejected separately below.
             state.noise_floor = 0.001;
@@ -161,6 +171,7 @@ impl AudioPipeline {
         if !active {
             s.noise_floor = if s.streaming { 0.001 } else { 0.004 };
             s.steady = NoiseWindow::default();
+            s.speech = s.streaming.then(speech::Speech::default);
             s.last_voiced = false;
             s.in_speech = false;
             s.overflow = false;
@@ -218,6 +229,15 @@ impl AudioPipeline {
     pub fn detection_levels(&self) -> (f32, f32) {
         let s = self.inner.lock();
         (s.noise_floor, s.onset_threshold())
+    }
+
+    /// Last local voice likelihood for an opt-in, numerical diagnostic.
+    pub fn speech_level(&self) -> (u8, bool) {
+        self.inner
+            .lock()
+            .speech
+            .as_ref()
+            .map_or((0, false), speech::Speech::level)
     }
 
     pub fn last_block_voiced(&self) -> bool {
@@ -339,13 +359,29 @@ impl AudioPipeline {
 
         let low_gain = s.streaming && !s.barge_in_strict;
         let floor = if low_gain { 0.001 } else { 0.0015 };
-        if let Some(ambient) = s.steady.observe(rms, samples.len(), low_gain) {
+        if let Some(voice) = &mut s.speech {
+            voice.observe(samples);
+        }
+        let background = low_gain && s.speech.as_ref().is_some_and(|v| v.background(rms));
+        // A fluctuating fan can imitate an onset even before the speaker
+        // starts. Learn it without creating a turn or filling the 45 s cap.
+        let ambient_only = low_gain
+            && s.in_speech
+            && s.peak_rms <= 0.04
+            && rms <= 0.04
+            && s.voiced_samples >= SAMPLE_RATE as usize * 128 / 100
+            && s.speech.as_ref().is_some_and(|v| v.unvoiced());
+        let steady = s.steady.observe(rms, samples.len(), low_gain);
+        if let Some(ambient) = steady.or_else(|| ambient_only.then_some(s.rms)) {
             s.noise_floor = ambient.clamp(floor, 0.03);
             if !s.in_speech {
                 s.onset_voiced_samples = 0;
                 s.peak_rms = 0.;
             }
-            if s.in_speech && s.peak_rms <= ambient * 1.35 {
+            if s.in_speech && (ambient_only || s.peak_rms <= ambient * 1.35) {
+                if let Some(voice) = &mut s.speech {
+                    voice.next_turn();
+                }
                 // A stationary level was mistaken for a new onset. Do not
                 // commit a synthetic turn or block actual speech indefinitely.
                 s.in_speech = false;
@@ -360,14 +396,27 @@ impl AudioPipeline {
         }
         // Adaptive threshold with strict Barge-In hysteresis while agent is busy.
         let minimum = if low_gain { QUIET_ONSET } else { NORMAL_ONSET };
-        let onset_threshold = s.onset_threshold();
-        let sustain_threshold = (onset_threshold * 0.48).clamp(minimum / 2., 0.040);
-        s.last_voiced = rms
-            >= if s.in_speech {
-                sustain_threshold
-            } else {
-                onset_threshold
-            };
+        // A soft voice over a learned noise floor needs both acoustic
+        // evidence and sustained energy. Keep the absolute minimum, onset
+        // duration, pre-roll and strict barge-in path unchanged.
+        let supported = low_gain && s.speech.as_ref().is_some_and(speech::Speech::present);
+        let onset_threshold = if supported {
+            (s.noise_floor * 0.8).max(minimum)
+        } else {
+            s.onset_threshold()
+        };
+        let sustain_threshold = if supported && s.peak_rms < s.opening_noise * 6. {
+            minimum / 2.
+        } else {
+            (s.onset_threshold() * 0.48).clamp(minimum / 2., 0.040)
+        };
+        s.last_voiced = !background
+            && rms
+                >= if s.in_speech {
+                    sustain_threshold
+                } else {
+                    onset_threshold
+                };
         let required_onset_samples = if s.barge_in_strict {
             (SAMPLE_RATE as usize * 22) / 100
         } else {
@@ -375,7 +424,7 @@ impl AudioPipeline {
         };
 
         if !s.in_speech {
-            let is_onset_voice = rms >= onset_threshold;
+            let is_onset_voice = s.last_voiced;
             if !is_onset_voice {
                 // Settle quickly when a quiet input starts. Do not learn
                 // the peaks of a new word as a rising background level.
@@ -402,8 +451,16 @@ impl AudioPipeline {
                 }
             }
 
+            let keep = if low_gain && s.noise_floor > 0.003 {
+                s.pre_roll_cap
+            } else {
+                SAMPLE_RATE as usize * 38 / 100
+            };
+            while s.pre_roll.len() > keep {
+                s.pre_roll.pop_front();
+            }
             for sample in pcm_chunk {
-                if s.pre_roll.len() >= s.pre_roll_cap {
+                if s.pre_roll.len() >= keep {
                     s.pre_roll.pop_front();
                 }
                 s.pre_roll.push_back(sample);
@@ -417,6 +474,7 @@ impl AudioPipeline {
             {
                 let state = &mut *s;
                 state.in_speech = true;
+                state.opening_noise = state.noise_floor;
                 state.overflow = false;
                 state.voiced_samples = if low_gain {
                     state.onset_voiced_samples.min(required_onset_samples)
@@ -440,15 +498,17 @@ impl AudioPipeline {
                 s.utterance.clear();
             }
         }
-        if rms >= sustain_threshold {
+        if s.last_voiced {
             s.silence_samples = 0;
             s.voiced_samples += samples.len();
             if rms > s.peak_rms {
                 s.peak_rms = rms;
             }
         } else {
-            // Gently relax noise floor during trailing silence so elevated ambient noise never locks VAD forever!
-            s.noise_floor = (s.noise_floor * 0.97 + rms * 0.03).clamp(floor, 0.03);
+            // Calibrate the next onset on the measured room, even where
+            // the old energy gate would never have observed any quiet.
+            let weight = if background { 0.12 } else { 0.03 };
+            s.noise_floor = (s.noise_floor * (1. - weight) + rms * weight).clamp(floor, 0.03);
             s.silence_samples += samples.len();
         }
 
@@ -456,7 +516,13 @@ impl AudioPipeline {
         // retain the low-latency path. Count pre-roll but not the trailing
         // quiet itself, so a growing pause cannot change its own limit.
         let phrase = s.utterance.len().saturating_sub(s.silence_samples);
+        // A soft or masked consonant may vanish under the room tone for
+        // longer than a normal breath. Never cut a new instruction out
+        // of that sentence; brief pointing retains the fast path.
+        let soft =
+            low_gain && !brief && (s.peak_rms < NORMAL_ONSET || s.peak_rms < s.opening_noise * 6.);
         let hangover = if s.overflow
+            || soft
             || awaiting_clause
             || awaiting_address && phrase < SAMPLE_RATE as usize * 3 / 2
         {
@@ -480,6 +546,9 @@ impl AudioPipeline {
             }
         };
         if s.silence_samples >= hangover {
+            if let Some(voice) = &mut s.speech {
+                voice.next_turn();
+            }
             let pcm16 = std::mem::take(&mut s.utterance);
             let voiced = s.voiced_samples;
             let peak_rms = s.peak_rms;
