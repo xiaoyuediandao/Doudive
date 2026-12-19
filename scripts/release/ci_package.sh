@@ -43,9 +43,11 @@ security list-keychains -d user -s "$keychain" "${old[@]}"
 identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application:/{print $2}')
 [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo "Expected one Developer ID Application identity"; exit 1; }
 DEVELOPER_ID="$identity" scripts/release/package.sh
-dmg="dist/Doudive-${GITHUB_REF_NAME#v}-universal.dmg"
-xcrun notarytool submit "$dmg" --key "$p8" --key-id "$APPLE_KEY_ID" --issuer "$APPLE_ISSUER_ID" --wait --timeout 25m
-xcrun stapler staple "$dmg"
-xcrun stapler validate "$dmg"
-spctl --assess --type open --context context:primary-signature "$dmg"
+for arch in arm64 x86_64; do
+    dmg="dist/Doudive-${GITHUB_REF_NAME#v}-$arch.dmg"
+    xcrun notarytool submit "$dmg" --key "$p8" --key-id "$APPLE_KEY_ID" --issuer "$APPLE_ISSUER_ID" --wait --timeout 25m
+    xcrun stapler staple "$dmg"
+    xcrun stapler validate "$dmg"
+    spctl --assess --type open --context context:primary-signature "$dmg"
+done
 echo "notarized=true" >> "$GITHUB_OUTPUT"

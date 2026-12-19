@@ -25,7 +25,16 @@
     [credits addAttributes:@{NSParagraphStyleAttributeName:style, NSFontAttributeName:[NSFont systemFontOfSize:11]}
                      range:NSMakeRange(0, credits.length)];
     [NSApp activateIgnoringOtherApps:YES];
-    [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionCredits:credits}];
+#if defined(__arm64__)
+    NSString *cpu = @"Apple 芯片 · arm64";
+#else
+    NSString *cpu = @"Intel · x86_64";
+#endif
+    NSString *version = [app objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+    [NSApp orderFrontStandardAboutPanelWithOptions:@{
+        NSAboutPanelOptionCredits:credits,
+        NSAboutPanelOptionApplicationVersion:[NSString stringWithFormat:@"%@ · %@", version, cpu]
+    }];
 }
 
 - (void)startUpdates {

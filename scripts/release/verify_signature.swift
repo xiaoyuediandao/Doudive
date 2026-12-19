@@ -7,9 +7,9 @@ func fail(_ message: String) -> Never {
     exit(1)
 }
 let args = CommandLine.arguments
-guard args.count == 8, let raw = Data(base64Encoded: args[1]) else { fail("Missing public key") }
+guard args.count == 11, let raw = Data(base64Encoded: args[1]) else { fail("Missing public key") }
 let key = try Curve25519.Signing.PublicKey(rawRepresentation: raw)
-for offset in [2, 5] {
+for offset in [2, 5, 8] {
     let blob = try Data(contentsOf: URL(fileURLWithPath: args[offset]), options: .mappedIfSafe)
     guard let length = Int(args[offset + 1]), length > 0, length <= blob.count,
           let signature = Data(base64Encoded: args[offset + 2]),
@@ -17,4 +17,4 @@ for offset in [2, 5] {
         fail(offset == 2 ? "Invalid signed feed" : "Invalid signed disk image")
     }
 }
-print("Verified Ed25519 signatures for appcast and DMG")
+print("Verified Ed25519 signatures for appcast and both DMGs")

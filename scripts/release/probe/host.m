@@ -51,6 +51,7 @@ static void record(NSString *event) {
 }
 - (void)updater:(SPUUpdater *)updater didFindValidUpdate:(SUAppcastItem *)item {
     record([@"available " stringByAppendingString:item.versionString]);
+    if (item.fileURL) record([@"asset " stringByAppendingString:item.fileURL.absoluteString]);
     if (getenv("DD_PROBE_ONLY")) exit(0);
 }
 - (void)updater:(SPUUpdater *)updater didDownloadUpdate:(SUAppcastItem *)item {

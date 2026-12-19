@@ -13,7 +13,8 @@ import time
 import uuid
 
 import dmgbuild
-from bundle import APP, BUILD, CACHE, FEED, INFO, KEY, ROOT, SDK, require
+from bundle import (APPS, ARCHES, BUILD, CACHE, DOWNLOADS, FEED, INFO, KEY, ROOT, SDK,
+                    native_arch, require)
 from ota import NAMESPACE
 
 PROBE = ROOT / "scripts/release/probe"
@@ -27,7 +28,7 @@ def build_host(app, executable, identifier, build, url, key):
     contents = app / "Contents"
     (contents / "MacOS").mkdir(parents=True)
     shutil.copy(executable, contents / "MacOS/probe")
-    shutil.copytree(APP / "Contents/Frameworks", contents / "Frameworks", symlinks=True)
+    shutil.copytree(APPS[native_arch()] / "Contents/Frameworks", contents / "Frameworks", symlinks=True)
     info = dict(CFBundleIdentifier=identifier, CFBundlePackageType="APPL", CFBundleExecutable="probe",
                 CFBundleName=app.stem, CFBundleVersion=str(build), CFBundleShortVersionString=f"{build}.0",
                 LSUIElement=True, SUFeedURL=url, SUPublicEDKey=key, SUEnableAutomaticChecks=True,
@@ -62,17 +63,24 @@ def probe(temp):
         next_app = temp / "next/DoudiveProbe.app"
         for n, app in enumerate((installed, next_app), 1):
             build_host(app, executable, identifier, n, base + "/appcast.xml", public.decode())
-        dmg = web / "probe.dmg"
+        # Only the native URL is served. A mistaken selection must fail.
+        arch = native_arch()
+        dmg = web / f"probe-{arch}.dmg"
         dmgbuild.build_dmg(str(dmg), "DoudiveProbe", settings=dict(files=[str(next_app)],
                            symlinks={"Applications": "/Applications"}))
         run("codesign", "--sign", "-", dmg)
         feed = web / "appcast.xml"
+        signature = sign(dmg)
+        items = []
+        for cpu in ARCHES:
+            restriction = "<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>" if cpu == "arm64" else ""
+            items.append(f"""<item><title>Probe 2 {cpu}</title><sparkle:version>2</sparkle:version>
+                <sparkle:shortVersionString>2.0</sparkle:shortVersionString>{restriction}
+                <enclosure url="{base}/probe-{cpu}.dmg" length="{dmg.stat().st_size}"
+                sparkle:edSignature="{signature}" type="application/octet-stream" /></item>""")
         feed.write_text(f"""<rss version="2.0" xmlns:sparkle="{NAMESPACE}"><channel>
             <title>Probe</title><sparkle:bundleIdentifier>{identifier}</sparkle:bundleIdentifier>
-            <item><title>Probe 2</title><sparkle:version>2</sparkle:version>
-            <sparkle:shortVersionString>2.0</sparkle:shortVersionString>
-            <enclosure url="{base}/probe.dmg" length="{dmg.stat().st_size}"
-            sparkle:edSignature="{sign(dmg)}" type="application/octet-stream" /></item></channel></rss>""")
+            {"".join(items)}</channel></rss>""")
         sign(feed)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -80,6 +88,7 @@ def probe(temp):
             binary = installed / "Contents/MacOS/probe"
             result = run(binary, timeout=105, stdout=subprocess.PIPE)
             print(result.stdout.decode())
+            require(f"asset {base}/{dmg.name}".encode() in result.stdout, "Wrong native download")
             require(b"ready on quit" in result.stdout, "No automatic install")
             for _ in range(150):
                 info = installed / "Contents/Info.plist"
@@ -123,6 +132,8 @@ def public_probe(temp, previous):
     if old == int(BUILD):
         require(b"already current" in result.stdout, "Unexpected newer feed")
         return
+    require(f"asset {DOWNLOADS[native_arch()]}".encode() in result.stdout,
+            "Update selected a non-native disk image")
     require(b"ready on quit" in result.stdout and f"available {BUILD}".encode() in result.stdout,
             "Expected upgrade not offered")
     for _ in range(200):
@@ -130,7 +141,7 @@ def public_probe(temp, previous):
             break
         time.sleep(0.2)
     from verify_image import check_app
-    check_app(target)
+    check_app(target, native_arch())
     print(f"Verified public Sparkle upgrade on disposable copy from {old} to {BUILD}")
 
 

@@ -1,7 +1,7 @@
 // Finder uses points. dmgbuild combines these representations into a Retina TIFF.
 import AppKit
 
-let directory = URL(fileURLWithPath: CommandLine.arguments[1])
+let cache = URL(fileURLWithPath: CommandLine.arguments[1])
 let version = CommandLine.arguments[2]
 let width = 660, height = 428
 let bounds = CGRect(x: 0, y: 0, width: width, height: height)
@@ -18,7 +18,8 @@ func label(_ title: String, at top: CGFloat, size: CGFloat, weight: NSFont.Weigh
     string.draw(at: NSPoint(x: round((bounds.width - rect.width) / 2),
                              y: bounds.height - top - rect.height))
 }
-for scale in [1, 2] {
+func render(_ arch: String, _ labelText: String, _ scale: Int) throws {
+    let directory = cache.appendingPathComponent(arch)
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width * scale, pixelsHigh: height * scale,
         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
@@ -55,9 +56,14 @@ for scale in [1, 2] {
     NSGraphicsContext.restoreGraphicsState()
     label("Doudive", at: 31, size: 31, weight: .bold, ink: 0x102e59)
     label("将 Doudive 拖到右侧的「应用程序」文件夹", at: 79, size: 15, weight: .medium, ink: 0x405d80)
-    label("小月点刀（@xiaoyuediandao）   ·   v\(version)", at: 312, size: 12, weight: .medium, ink: 0x44617f)
+    label("小月点刀（@xiaoyuediandao）   ·   v\(version)   ·   \(labelText)", at: 312, size: 12, weight: .medium, ink: 0x44617f)
     label("github.com/xiaoyuediandao/Doudive", at: 332, size: 11, weight: .regular, ink: 0x587493)
     NSGraphicsContext.restoreGraphicsState()
     let file = directory.appendingPathComponent(scale == 1 ? "install.png" : "install@2x.png")
     try rep.representation(using: .png, properties: [:])!.write(to: file)
+}
+
+for scale in [1, 2] {
+    try render("arm64", "Apple 芯片 · M 系列", scale)
+    try render("x86_64", "Intel", scale)
 }

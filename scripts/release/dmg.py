@@ -1,7 +1,10 @@
 """Finder window settings for dmgbuild. Run from the checkout root."""
 from pathlib import Path
 
-cache = Path("target/distribution").resolve()
+arch = defines["arch"]
+if arch not in ("arm64", "x86_64"):
+    raise ValueError("Unknown architecture")
+cache = Path("target/distribution").resolve() / arch
 files = [str(cache / "Doudive.app")]
 symlinks = {"Applications": "/Applications"}
 icon = str(Path("assets/AppIcon.icns").resolve())
