@@ -16,11 +16,7 @@ impl TurnGate {
     /// Called from the media clock after the local endpoint. Leave an
     /// unmatched final intact in case the input start arrives out of order.
     pub(super) fn take_control(&mut self, ended: bool) -> bool {
-        self.supervised
-            && ended
-            && self.complete.is_some()
-            && self.complete == self.pending
-            && self.claim_completed()
+        self.supervised && ended && self.final_matched() && self.claim_completed()
     }
 }
 
@@ -188,6 +184,25 @@ mod tests {
         assert!(!gate.take_control(false));
         gate.discard();
         assert!(!gate.take_control(true));
+    }
+
+    #[test]
+    fn a_slow_final_can_supersede_a_partial_while_the_review_is_already_ready() {
+        let mut gate = TurnGate::default();
+        gate.new_speech(focus::Stamp::default());
+        gate.observe("q");
+        let started = Instant::now() - Duration::from_millis(1600);
+        gate.update_final("q", false);
+        assert!(!gate.final_matched());
+        assert!(gate.missing_final(Some(started), ""));
+        assert!(!gate.missing_final(Some(started), "请打开"));
+        let stale = Instant::now() - Duration::from_secs(3);
+        assert!(gate.missing_final(Some(stale), "请打开"));
+        gate.update_final("q", true);
+        assert!(gate.final_matched());
+        assert!(!gate.missing_final(Some(stale), "请打开"));
+        assert!(gate.observe("next"));
+        assert!(!gate.final_matched());
     }
 
     #[test]

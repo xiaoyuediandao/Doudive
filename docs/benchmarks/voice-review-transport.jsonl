@@ -1,0 +1,9 @@
+{"trial":"long","seq":1,"duration_ms":16340,"wav_bytes":522924,"aac_bytes":103025,"encode_ms":29,"formats":["wav","wav"],"elapsed_ms":[1841,1994],"chars":65,"agree":true}
+{"trial":"long","seq":2,"duration_ms":16340,"wav_bytes":522924,"aac_bytes":103025,"encode_ms":29,"formats":["aac","wav"],"elapsed_ms":[992,1908],"chars":65,"agree":true}
+{"trial":"long","seq":3,"duration_ms":16340,"wav_bytes":522924,"aac_bytes":103025,"encode_ms":29,"formats":["aac","aac"],"elapsed_ms":[920,1033],"chars":65,"agree":true}
+{"trial":"reverse","seq":1,"duration_ms":16340,"wav_bytes":522924,"aac_bytes":103025,"encode_ms":29,"formats":["aac","aac"],"elapsed_ms":[1163,1158],"chars":65,"agree":true}
+{"trial":"reverse","seq":2,"duration_ms":16340,"wav_bytes":522924,"aac_bytes":103025,"encode_ms":29,"formats":["wav","wav"],"elapsed_ms":[1561,1456],"chars":65,"agree":true}
+{"trial":"reverse","seq":3,"duration_ms":16340,"wav_bytes":522924,"aac_bytes":103025,"encode_ms":29,"formats":["aac","aac"],"elapsed_ms":[852,933],"chars":65,"agree":true}
+{"trial":"reverse","seq":4,"duration_ms":16340,"wav_bytes":522924,"aac_bytes":103025,"encode_ms":29,"formats":["wav","wav"],"elapsed_ms":[1323,1543],"chars":65,"agree":true}
+{"trial":"short","seq":1,"duration_ms":8340,"wav_bytes":266924,"aac_bytes":52863,"encode_ms":19,"formats":["aac","aac"],"elapsed_ms":[898,1069],"chars":33,"agree":true}
+{"trial":"short","seq":2,"duration_ms":8340,"wav_bytes":266924,"aac_bytes":52863,"encode_ms":19,"formats":["wav","wav"],"elapsed_ms":[911,1101],"chars":33,"agree":true}

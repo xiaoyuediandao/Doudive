@@ -7,6 +7,7 @@ use super::*;
 pub(super) enum Decision {
     Verified(String),
     Check(String),
+    Withdrawn,
     Unclear,
 }
 
@@ -32,6 +33,50 @@ pub(super) struct Clauses {
 
 const LIMIT: usize = 20 * 16_000;
 const PAUSE: Duration = Duration::from_millis(1150);
+const LONG_RECORDING: usize = 10 * 16_000;
+
+/// Both readers receive only this recording. Start them together and
+/// retire both futures on any superseding utterance. A stalled reader
+/// can never promote the other one's transcript to a command.
+async fn read_whole(
+    client: &ResponsesClient,
+    settings: &Settings,
+    wav: &[u8],
+    aac: Option<&[u8]>,
+    probe: &voice_report::Probe,
+) -> Result<(String, String)> {
+    let listen = |index: u8| async move {
+        let model = if index == 0 {
+            settings.model_for_audio_review()
+        } else {
+            settings.model_for_audio_turn()
+        };
+        let start = Instant::now();
+        let result = client
+            .verify_long_recording(settings, model, wav, aac)
+            .await;
+        measure!(
+            probe,
+            "whole_reader",
+            index = index,
+            elapsed_ms = start.elapsed().as_millis(),
+            compact = aac.is_some(),
+            chars = result.as_ref().map_or(0, |s| recognized_chars(s)),
+            ok = result.is_ok(),
+            timeout = result
+                .as_ref()
+                .is_err_and(|e| ResponsesClient::audio_failure(e) == "timeout")
+        );
+        let heard = result?;
+        if focus::private_call(&heard) {
+            bridge::request_stop();
+            anyhow::bail!("麦克风已关");
+        }
+        ensure!(recognized_chars(&heard) > 0, "未核实原声");
+        Ok(heard)
+    };
+    tokio::try_join!(listen(0), listen(1))
+}
 
 fn key(s: &str) -> String {
     tail::plain(s)
@@ -146,7 +191,7 @@ fn canonical(text: &str, public: bool) -> String {
     }
 }
 
-fn agrees(a: &str, b: &str) -> bool {
+fn agrees(a: &str, b: &str, public: bool) -> bool {
     // Collapsing case and spaces can turn two different literals into
     // the same request. Never do that for dictation or quoted content.
     if [a, b].iter().any(|s| {
@@ -157,15 +202,10 @@ fn agrees(a: &str, b: &str) -> bool {
     {
         return false;
     }
-    let public = same_public_plan(a, b);
     canonical(a, public) == canonical(b, public)
 }
 
-fn confirms(anchors: &[String], tail: &str, a: &str, b: &str) -> bool {
-    if !complete(a) || !complete(b) || recognized_chars(a) < 6 || !agrees(a, b) {
-        return false;
-    }
-    let public = same_public_plan(a, b);
+fn aligned(anchors: &[String], a: &str, public: bool) -> bool {
     let canonical = |s: &str| canonical(s, public);
     let text = canonical(a);
     let Some(head) = anchors.first().map(|s| canonical(s)) else {
@@ -204,9 +244,72 @@ fn confirms(anchors: &[String], tail: &str, a: &str, b: &str) -> bool {
         };
         position += offset + anchor.len();
     }
-    // The final cloud item may repeat part or all of the earlier caption.
-    let end = canonical(tail);
-    tail.is_empty() || (!end.is_empty() && text.contains(&end))
+    true
+}
+
+struct Agreement {
+    same: bool,
+    head: bool,
+    end: bool,
+}
+
+impl Agreement {
+    fn read(anchors: &[String], tail: &str, a: &str, b: &str, public: bool) -> Self {
+        let same = agrees(a, b, public);
+        let head = same
+            && complete(a)
+            && complete(b)
+            && recognized_chars(a) >= 6
+            && aligned(anchors, a, public);
+        // The final cloud item may repeat the whole prefix. A detached
+        // substring in the middle cannot certify a changed final clause.
+        let last = canonical(tail, public);
+        let end = head && !last.is_empty() && canonical(a, public).ends_with(&last);
+        Self { same, head, end }
+    }
+}
+
+// This can only discard a pending goal. No execution, mic or task
+// authority is granted by the inferred boundary of a clipped control.
+fn withdrawn(a: &str, b: &str, tail: &str) -> bool {
+    if tail.trim().is_empty()
+        || [a, b, tail]
+            .iter()
+            .any(|s| s.contains(['?', '？', '“', '「', '"', '\'']) || grounding::entry_requested(s))
+    {
+        return false;
+    }
+    let last = key(tail);
+    let first = a.trim_end_matches(['。', '.', '!', '！', ' ']);
+    let other = b.trim_end_matches(['。', '.', '!', '！', ' ']);
+    if last.is_empty() || !key(first).ends_with(&last) {
+        return false;
+    }
+    first.char_indices().rev().take(24).any(|(at, _)| {
+        let (lead, control) = first.split_at(at);
+        let Some(another) = other.strip_suffix(control) else {
+            return false;
+        };
+        // Don't split an English word such as "nonstop". A clipped
+        // suffix alone may only veto an action with two whole readings.
+        if control.starts_with(|c: char| c.is_ascii_alphabetic())
+            && [lead, another]
+                .iter()
+                .any(|s| s.ends_with(|c: char| c.is_ascii_alphanumeric()))
+        {
+            return false;
+        }
+        let whole = key(control);
+        (whole == last || (recognized_chars(&last) >= 3 && whole.ends_with(&last)))
+            && matches!(
+                focus::session_control(control, false),
+                Some(focus::SessionControl::Stop | focus::SessionControl::Pause)
+            )
+            && recognized_chars(lead) >= 4
+            && recognized_chars(another) >= 4
+            && brain::positive(lead)
+            && brain::positive(another)
+    })
 }
 
 fn promptable(a: &str, b: &str, anchors: &[String], tail: &str) -> bool {
@@ -240,6 +343,32 @@ fn promptable(a: &str, b: &str, anchors: &[String], tail: &str) -> bool {
 }
 
 impl Clauses {
+    // A provider may finalize the last delta under a new item ID. Keep
+    // all original evidence for late corrections. Count the provisional
+    // echo only once, and only within a fully bound public lookup.
+    fn anchors(&self, public: bool) -> Vec<String> {
+        self.fragments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                if f.text.is_empty() {
+                    return None;
+                }
+                let repeated = public
+                    && !f.finalized
+                    && !f.uncovered
+                    && f.id.is_some()
+                    && recognized_chars(&f.text) >= 4
+                    && self.fragments.get(i + 1).is_some_and(|next| {
+                        next.finalized
+                            && !next.uncovered
+                            && next.id.is_some()
+                            && next.text == f.text
+                    });
+                (!repeated).then(|| f.text.clone())
+            })
+            .collect()
+    }
     pub(super) fn needed(&self) -> bool {
         self.missing || self.overflow || !self.fragments.is_empty()
     }
@@ -430,6 +559,10 @@ impl Clauses {
         });
         let runtime = rt.clone();
         let active = active.clone();
+        let probe = rt.diagnostic();
+        // A disputed suffix stays lossless. Never substitute the encoded
+        // data for the original samples retained by the execution path.
+        let long = dispute.is_none() && pcm.len() >= LONG_RECORDING;
 
         self.reviewing.spawn(async move {
             let valid = || {
@@ -448,11 +581,17 @@ impl Clauses {
             if !valid() {
                 return None;
             }
-            let wav = tokio::task::spawn_blocking(move || encode_wav_16k_mono(&pcm))
+            let (wav, aac) = tokio::task::spawn_blocking(move || encode_review(pcm, long))
                 .await
                 .ok()?;
             if !valid() {
                 return None;
+            }
+            if long {
+                let pair = read_whole(&client, &settings, &wav, aac.as_deref(), &probe)
+                    .await
+                    .ok()?;
+                return valid().then_some(pair);
             }
             let (a, b) = coverage::opinions(
                 &client,
@@ -492,15 +631,12 @@ impl Clauses {
             );
             return Some(Decision::Unclear);
         };
-        let anchors = self
-            .fragments
-            .iter()
-            .map(|f| f.text.clone())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
         if let Some((whole, part)) = self.dispute.take() {
-            let ok = part == key(tail)
-                && confirms(&anchors, "", &whole, &whole)
+            let public = brain::Plan::catalog(&whole).is_some();
+            let anchors = self.anchors(public);
+            let ok = !self.has_gap()
+                && part == key(tail)
+                && Agreement::read(&anchors, "", &whole, &whole, public).head
                 && corroborated(&whole, &part, &a, &b);
             measure!(
                 probe,
@@ -516,9 +652,12 @@ impl Clauses {
                 Decision::Unclear
             });
         }
-        let same = agrees(&a, &b);
-        let head = confirms(&anchors, "", &a, &b);
-        let end = !key(tail).is_empty() && confirms(&anchors, tail, &a, &b);
+        if !self.previous.is_empty() && withdrawn(&a, &b, tail) {
+            return Some(Decision::Withdrawn);
+        }
+        let public = same_public_plan(&a, &b);
+        let anchors = self.anchors(public);
+        let Agreement { same, head, end } = Agreement::read(&anchors, tail, &a, &b, public);
         let finals = self.fragments.iter().filter(|f| f.finalized).count();
         let missing = self.has_gap();
         let mode = if missing { 2 } else { 1 };
@@ -582,7 +721,9 @@ impl Clauses {
         };
         let verified = self.resolve(tail, heard, probe)?;
         if let Some((audio, ms)) = recording {
-            if verified != Decision::Unclear && !self.previous.is_empty() {
+            if matches!(verified, Decision::Check(_) | Decision::Verified(_))
+                && !self.previous.is_empty()
+            {
                 self.previous.append(audio);
                 *audio = std::mem::take(&mut self.previous);
                 *ms = audio.len() as u64 / 16;
@@ -596,6 +737,89 @@ impl Clauses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn confirms(anchors: &[String], tail: &str, a: &str, b: &str) -> bool {
+        let result = Agreement::read(anchors, tail, a, b, same_public_plan(a, b));
+        result.head && (tail.is_empty() || result.end)
+    }
+
+    #[test]
+    fn an_explicit_last_control_retires_the_pending_goal_even_if_the_caption_was_clipped() {
+        let mut input = Clauses {
+            previous: vec![1; 8000],
+            ..Default::default()
+        };
+        input.boundary("先打开电脑上的日历", Some("one"), true);
+        for (control, tail) in [
+            ("取消当前任务", "当前任务"),
+            ("暂停任务", "暂停任务。"),
+            ("停下来", "停下来"),
+        ] {
+            let whole = format!("先打开电脑上的日历{control}");
+            let heard = Some((whole.clone(), whole.clone()));
+            assert_eq!(
+                input.resolve(tail, heard, &Default::default()),
+                Some(Decision::Withdrawn)
+            );
+        }
+        for t in [
+            "先打开电脑上的日历不要取消当前任务",
+            "在文本框里输入“取消当前任务”",
+            "先打开电脑上的日历取消当前任务吗",
+            "先打开电脑上的日历取消当前任务？",
+        ] {
+            assert!(!withdrawn(t, t, "当前任务"), "{t}");
+        }
+        let first = "先打开电脑上的日历取消当前任务";
+        assert!(!withdrawn(
+            first,
+            "先打开电脑上的日历继续当前任务",
+            "当前任务"
+        ));
+        assert!(!withdrawn(first, first, "任务"));
+        assert!(!withdrawn(first, first, "打开备忘录"));
+        assert!(!withdrawn("search nonstop", "search nonstop", "stop"));
+        assert!(withdrawn("start maps stop", "start maps stop", "stop"));
+    }
+
+    #[test]
+    fn a_repeated_intermediate_hypothesis_can_only_collapse_into_its_exact_final_copy() {
+        let mut input = Clauses::default();
+        let part = "查一下各自的新模型";
+        input.boundary("打开两个网站", Some("a"), true);
+        input.boundary(part, Some("b"), false);
+        input.boundary(part, Some("c"), true);
+        assert_eq!(input.anchors(true), ["打开两个网站", part]);
+        assert_eq!(input.anchors(false).len(), 3);
+        assert_eq!(input.fragments.len(), 3);
+        input.fragments[1].finalized = true;
+        assert_eq!(input.anchors(true).len(), 3);
+        input.fragments[1].finalized = false;
+        input.fragments[1].uncovered = true;
+        assert_eq!(input.anchors(true).len(), 3);
+        input.fragments[1].uncovered = false;
+        assert!(input.late_final("b", "不要查一下各自的新模型"));
+        assert!(input.anchors(true).iter().any(|s| s.starts_with("不要")));
+    }
+
+    #[test]
+    fn a_matching_middle_is_not_a_completed_ending() {
+        let words = "先打开地图然后打开日历最后到备忘录";
+        let anchors = [key("先打开地图")];
+        assert!(confirms(&anchors, "最后到备忘录", words, words));
+        assert!(!confirms(&anchors, "然后打开日历", words, words));
+        let mut input = Clauses::default();
+        input.boundary("先打开地图", Some("a"), true);
+        input.no_transcript();
+        assert_eq!(
+            input.resolve(
+                "最后到备忘录",
+                Some((words.into(), words.into())),
+                &Default::default()
+            ),
+            Some(Decision::Check(words.to_owned()))
+        );
+    }
 
     #[test]
     fn a_short_tail_cannot_replace_the_first_site_or_a_negation() {
@@ -816,8 +1040,8 @@ mod tests {
             ),
             Some(Decision::Unclear)
         );
-        assert!(!agrees("打开 1,200 元的记录", "打开 1200 元的记录"));
-        assert!(!agrees("在这里输入 Alice", "在这里输入 ALICE"));
+        assert!(!agrees("打开 1,200 元的记录", "打开 1200 元的记录", false));
+        assert!(!agrees("在这里输入 Alice", "在这里输入 ALICE", false));
     }
 
     #[test]

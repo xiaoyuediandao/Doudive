@@ -21,6 +21,18 @@ pub enum ReviewAudio<'a> {
     Aac(&'a [u8]),
 }
 
+const CLIP_LIMIT: Duration = Duration::from_millis(2700);
+const LONG_VOICE_LIMIT: Duration = Duration::from_secs(4);
+const WAV_HEADER: usize = 44;
+const PCM_BYTES_PER_SECOND: usize = 16_000 * 2;
+
+// The two independent services read the same, bounded 16 kHz recording.
+// Keep a lossless copy for an explicit refusal of the compact format.
+// An empty result, timeout or disagreement never triggers a second guess.
+fn fallback_audio(compact: bool, status: Option<u16>, remaining: Duration) -> bool {
+    compact && matches!(status, Some(400 | 415)) && remaining >= Duration::from_millis(650)
+}
+
 #[derive(Debug, Clone)]
 pub enum MultimodalPart {
     Text(String),
@@ -322,12 +334,14 @@ impl ResponsesClient {
             .filter(|v| !v.is_empty() && self.accepts_compact_review(settings))
             .map_or(ReviewAudio::Wav(wav), ReviewAudio::Aac);
         let start = Instant::now();
-        const BUDGET: Duration = Duration::from_millis(2700);
+        const BUDGET: Duration = CLIP_LIMIT;
         let mut retry = self.base_url == doudive_config::DEFAULT_ARK_BASE_URL
             && model != settings.model_for_audio_turn();
-        let first =
-            tokio::time::timeout(BUDGET, self.transcribe_once(model, audio, None, &mut retry))
-                .await?;
+        let first = tokio::time::timeout(
+            BUDGET,
+            self.transcribe_once(model, audio, None, &mut retry, BUDGET),
+        )
+        .await?;
 
         let status = first
             .as_ref()
@@ -359,7 +373,50 @@ impl ResponsesClient {
     }
 
     pub async fn verify_recording(&self, model: &str, audio: ReviewAudio<'_>) -> Result<String> {
-        self.transcribe_once(model, audio, None, &mut false).await
+        self.transcribe_once(model, audio, None, &mut false, CLIP_LIMIT)
+            .await
+    }
+
+    /// One reader for a long, locally ended utterance. No retry on slow
+    /// headers, no model changes and no inherited conversation or tools.
+    pub async fn verify_long_recording(
+        &self,
+        settings: &doudive_config::Settings,
+        model: &str,
+        wav: &[u8],
+        aac: Option<&[u8]>,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            self.accepts_compact_review(settings)
+                && [
+                    settings.model_for_audio_review(),
+                    settings.model_for_audio_turn()
+                ]
+                .contains(&model)
+                && (10 * PCM_BYTES_PER_SECOND..=20 * PCM_BYTES_PER_SECOND)
+                    .contains(&wav.len().saturating_sub(WAV_HEADER)),
+            "不支持的长语音复听配置"
+        );
+        let audio = aac
+            .filter(|data| !data.is_empty() && data.len() < wav.len())
+            .map_or(ReviewAudio::Wav(wav), ReviewAudio::Aac);
+        let start = Instant::now();
+        let first = self
+            .transcribe_once(model, audio, None, &mut false, LONG_VOICE_LIMIT)
+            .await;
+        let status = first
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<reqwest::Error>())
+            .and_then(reqwest::Error::status)
+            .map(|s| s.as_u16());
+        let left = LONG_VOICE_LIMIT.saturating_sub(start.elapsed());
+        if fallback_audio(matches!(audio, ReviewAudio::Aac(_)), status, left) {
+            return self
+                .transcribe_once(model, ReviewAudio::Wav(wav), None, &mut false, left)
+                .await;
+        }
+        first
     }
 
     /// Diagnostic labels carry no endpoint, audio, transcript or identifiers.
@@ -400,6 +457,7 @@ impl ResponsesClient {
             ReviewAudio::Wav(wav),
             Some((jpeg, labels)),
             &mut false,
+            CLIP_LIMIT,
         )
         .await
     }
@@ -410,6 +468,7 @@ impl ResponsesClient {
         audio: ReviewAudio<'_>,
         screen: Option<(&[u8], &[String])>,
         retry: &mut bool,
+        budget: Duration,
     ) -> Result<String> {
         let (format, bytes) = match audio {
             ReviewAudio::Wav(bytes) => ("wav", bytes),
@@ -438,7 +497,6 @@ impl ResponsesClient {
             }));
         }
         set_speed(&mut body, model, ModelSpeed::Fastest);
-        let budget = Duration::from_millis(2700);
         let request = self
             .http
             .post(format!("{}/responses", self.base_url))
@@ -1100,6 +1158,49 @@ fn extract_output_text(body: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_review_reuses_pcm_only_on_explicit_format_errors_with_time_left() {
+        let time = Duration::from_secs(2);
+        for code in [Some(400), Some(415)] {
+            assert!(fallback_audio(true, code, time));
+            assert!(!fallback_audio(false, code, time));
+            assert!(!fallback_audio(true, code, Duration::from_millis(649)));
+        }
+        for code in [
+            None,
+            Some(200),
+            Some(401),
+            Some(403),
+            Some(404),
+            Some(408),
+            Some(429),
+            Some(500),
+            Some(503),
+        ] {
+            assert!(!fallback_audio(true, code, time));
+        }
+    }
+    #[tokio::test]
+    async fn long_review_refuses_unconfigured_readers_and_unbounded_recordings() {
+        let s = doudive_config::Settings::default();
+        let standard = ResponsesClient::new(s.base_url.clone(), SecretKey::new("local")).unwrap();
+        let other = ResponsesClient::new("http://127.0.0.1:1", SecretKey::new("local")).unwrap();
+        let sample = vec![0; WAV_HEADER + 20 * PCM_BYTES_PER_SECOND + 2];
+        let valid = &sample[..WAV_HEADER + 10 * PCM_BYTES_PER_SECOND];
+        let model = s.model_for_audio_review();
+        for (client, selected, clip) in [
+            (&other, model, valid),
+            (&standard, "custom", valid),
+            (&standard, model, &valid[..valid.len() - 2]),
+            (&standard, model, &sample[..]),
+        ] {
+            let e = client
+                .verify_long_recording(&s, selected, clip, Some(&[1]))
+                .await
+                .unwrap_err();
+            assert_eq!(e.to_string(), "不支持的长语音复听配置");
+        }
+    }
     #[test]
     fn updating_credentials_invalidates_all_prior_suggestions() {
         let mut client =

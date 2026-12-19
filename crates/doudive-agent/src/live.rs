@@ -1103,7 +1103,17 @@ impl DoudiveRuntime {
                                     committed = true;
                                 }
                                 clauses.start(self, &recording, at_onset, active);
-                                let incomplete = clauses.missing_final() && gate.complete.is_none();
+                                // Both readers can finish before the last
+                                // ASR item. Keep pumping the socket while
+                                // the evidence settles. A timed-out delta
+                                // may veto a draft, never authorize it.
+                                if !gate.final_matched() {
+                                    if !gate.missing_final(Some(since), &caption) {
+                                        continue;
+                                    }
+                                    clauses.no_transcript();
+                                }
+                                let incomplete = clauses.missing_final() && !gate.final_matched();
                                 let Some(verified) = clauses.poll(&caption, &mut recording, probe)
                                 else {
                                     continue;
@@ -1122,6 +1132,15 @@ impl DoudiveRuntime {
                                 let words = match verified {
                                     joined::Decision::Check(text)
                                     | joined::Decision::Verified(text) => text,
+                                    joined::Decision::Withdrawn => {
+                                        measure!(probe, "speech_withdrawn");
+                                        recording = None;
+                                        self.idle_if_free();
+                                        if self.stamp() == at_onset {
+                                            self.tip("已取消这条语音指令");
+                                        }
+                                        continue;
+                                    }
                                     joined::Decision::Unclear => {
                                         measure!(probe, "split_result", ok = false, chars = 0);
                                         recording = None;
@@ -2368,11 +2387,15 @@ impl TurnGate {
             self.final_wait = None;
         }
     }
+    fn final_matched(&self) -> bool {
+        self.complete.is_some() && self.complete == self.pending
+    }
+
     // Same deadline for task controls and fresh goals. A partial
     // transcript gets more time to settle. An unmatched final never
     // confers execution authority, even after waiting.
     fn missing_final(&self, since: Option<Instant>, caption: &str) -> bool {
-        (self.complete.is_none() || self.complete != self.pending)
+        !self.final_matched()
             && since.is_some_and(|t| {
                 t.elapsed()
                     >= Duration::from_millis(if caption.trim().is_empty() {
