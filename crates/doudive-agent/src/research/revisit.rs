@@ -40,10 +40,24 @@ fn eligible(goal: &str, settings: &Settings) -> bool {
 }
 fn repeat_key(goal: &str) -> String {
     let normalized = browser::normalize_name(goal.trim().trim_end_matches('。'));
+    // Two transcripts of one explicit "open <browser>, then open <site>"
+    // can disagree about the comma. Fold only this verified clause boundary,
+    // preserving every target, connector, qualifier and search term.
+    let normalized = if let Some((launch, rest)) = normalized.split_once("然后") {
+        let app = launch.trim_end_matches(['，', ',', '。', ' ']);
+        if browser::browser_launch(app) == Some(app) && browser::after_launch(&normalized).is_some()
+        {
+            format!("{app}然后{rest}")
+        } else {
+            normalized
+        }
+    } else {
+        normalized
+    };
     // Dictation can insert a breath between a site and the verb
     // introducing its release question. Ignore punctuation at this
     // boundary only. Never remove a qualifier, model name or digit.
-    for noun in ["官网", "官方网站"] {
+    for noun in ["官网", "官方网站", "官方"] {
         if let Some((head, rest)) = normalized.split_once(noun) {
             let continuation = rest.trim_start_matches(['，', ',', '。', ' ']);
             if continuation.starts_with("看看") || continuation.starts_with("看一下") {
@@ -218,6 +232,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dictated_browser_pause_keeps_the_same_release_lookup_only() {
+        let utterance = "打开 Safari，然后打开火山引擎官方看看发布了什么新模型";
+        let key = repeat_key(utterance);
+        assert_eq!(
+            key,
+            repeat_key("打开 safari 然后打开火山引擎官方，看看发布了什么新模型。")
+        );
+        for change in [
+            "打开 Chrome，然后打开火山引擎官方看看发布了什么新模型",
+            "打开 Safari，不要打开火山引擎官方看看发布了什么新模型",
+            "打开 Safari，然后打开火山引擎官方账号看看发布了什么新模型",
+            "打开 Safari，然后打开火山引擎官方看看发布了什么新模型 2.0",
+        ] {
+            assert_ne!(key, repeat_key(change));
+        }
+    }
     #[test]
     fn same_site_is_not_same_intent() {
         let request = "用 Safari 打开厂商官网看看最近发布了什么新产品";

@@ -27,6 +27,7 @@ struct RawCallbacks {
     on_open_permission: extern "C" fn(i32),
     on_refresh_permissions: extern "C" fn(),
     on_capture_stopped: extern "C" fn(),
+    on_voice_report: extern "C" fn(bool),
 }
 
 extern "C" {
@@ -40,6 +41,16 @@ extern "C" {
     fn doudive_clip_start() -> bool;
     fn doudive_clip_stop();
     fn doudive_other_mic_inputs(active: *mut u32, capacity: u32) -> i32;
+    fn doudive_mic_stats_enable(enable: bool);
+    fn doudive_mic_stats(out: *mut MicStats);
+    fn doudive_ui_voice_report(active: bool, media: bool);
+    fn doudive_ui_voice_meter(db: i32, samples: u32, seconds_left: u32);
+    fn doudive_ui_export_voice_report(
+        bytes: *const u8,
+        length: usize,
+        log_path: *const c_char,
+        media: bool,
+    );
     fn doudive_audio_start() -> bool;
     fn doudive_audio_stop();
     fn doudive_encode_aac(samples: *const i16, count: u32, output: *mut u8, capacity: u32) -> u32;
@@ -56,6 +67,7 @@ extern "C" {
     fn doudive_pill_pass_through(enabled: bool);
     fn doudive_ui_set_task_caption(caption: *const c_char);
     fn doudive_ui_set_status(state_code: i32, status_text: *const c_char);
+    fn doudive_ui_set_voice_progress(characters: u32, ended: bool);
     fn doudive_registered_shortcuts() -> u64;
     fn doudive_ui_set_held(paused: bool);
     fn doudive_ui_set_voice_mode(voice_mode: bool);
@@ -125,6 +137,7 @@ pub enum BridgeEvent {
     EditorFocus(bool),
     StopClicked,
     ToggleVoice(bool),
+    StartVoiceReport(bool),
     CycleMode,
     ClearMemory,
     ClearAnnotations,
@@ -229,6 +242,9 @@ extern "C" fn cb_stop() {
 extern "C" fn cb_voice(active: bool) {
     emit(BridgeEvent::ToggleVoice(active));
 }
+extern "C" fn cb_voice_report(media: bool) {
+    emit(BridgeEvent::StartVoiceReport(media));
+}
 extern "C" fn cb_cycle_mode() {
     emit(BridgeEvent::CycleMode);
 }
@@ -293,6 +309,7 @@ where
         on_open_permission: cb_open_perm,
         on_refresh_permissions: cb_refresh_perm,
         on_capture_stopped: cb_capture_stopped,
+        on_voice_report: cb_voice_report,
     };
     unsafe { doudive_bridge_init(raw) };
 }
@@ -324,6 +341,57 @@ impl Drop for InteractionRate {
     fn drop(&mut self) {
         unsafe { doudive_capture_interaction(false) }
     }
+}
+
+/// Driver 1 is AVAudioEngine, 2 is AudioQueue. No device ID or name crosses
+/// the bridge. Device kind is none, built-in, Bluetooth, USB, virtual,
+/// aggregate or other (0..=6). Unsupported HAL properties return -1.
+#[repr(C)]
+#[derive(Default, serde::Serialize)]
+pub struct MicStats {
+    driver: i32,
+    sink_rate: i32,
+    sink_channels: i32,
+    sink_status: i32,
+    queue_status: i32,
+    device_kind: i32,
+    device_rate: i32,
+    device_alive: i32,
+    device_mute: i32,
+    device_gain: i32,
+    device_changed: i32,
+    callbacks: u32,
+    input_frames: u32,
+    dropped: u32,
+    conversion_errors: u32,
+    macos_major: u32,
+    macos_minor: u32,
+    macos_patch: u32,
+}
+
+pub fn mic_stats() -> MicStats {
+    let mut stats = MicStats::default();
+    unsafe { doudive_mic_stats(&mut stats) };
+    stats
+}
+
+pub fn voice_report(active: bool, media: bool) {
+    unsafe {
+        doudive_mic_stats_enable(active);
+        doudive_ui_voice_report(active, media);
+    }
+}
+
+pub fn voice_meter(db: i32, samples: u32, seconds_left: u32) {
+    unsafe { doudive_ui_voice_meter(db, samples, seconds_left) }
+}
+
+pub fn export_voice_report(bytes: &[u8], log: Option<&std::path::Path>, media: bool) {
+    let path = log
+        .and_then(|p| CString::new(p.as_os_str().as_encoded_bytes()).ok())
+        .unwrap_or_default();
+    // Cocoa copies both arguments before scheduling the panel.
+    unsafe { doudive_ui_export_voice_report(bytes.as_ptr(), bytes.len(), path.as_ptr(), media) }
 }
 
 pub fn start_screen_capture(display_id: u32) -> bool {
@@ -478,6 +546,11 @@ pub fn set_model_label(model_id: &str) {
     if let Ok(c) = CString::new(model_id) {
         unsafe { doudive_ui_set_model_label(c.as_ptr()) };
     }
+}
+
+/// Only counts cross into AppKit. A partial transcript may be private speech.
+pub fn set_voice_progress(characters: usize, ended: bool) {
+    unsafe { doudive_ui_set_voice_progress(characters.min(4096) as u32, ended) };
 }
 
 pub fn set_waveform(bars: &[f32; 16]) {

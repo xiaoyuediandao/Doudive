@@ -37,6 +37,7 @@ typedef struct {
     void (*on_open_permission)(int32_t kind); // 0=Screen, 1=Accessibility, 2=Mic
     void (*on_refresh_permissions)(void);
     void (*on_capture_stopped)(void);
+    void (*on_voice_report)(bool include_media);
 } DoudiveCallbacks;
 
 // Global bridge registration & Cocoa runloop
@@ -54,6 +55,17 @@ void doudive_clip_stop(void);
 
 // Raw AVAudioEngine 16kHz PCM capture (ZERO local ASR)
 int32_t doudive_other_mic_inputs(uint32_t *active, uint32_t capacity);
+typedef struct {
+    int32_t driver, sink_rate, sink_channels, sink_status, queue_status;
+    int32_t device_kind, device_rate, device_alive, device_mute, device_gain, device_changed;
+    uint32_t callbacks, input_frames, dropped, conversion_errors;
+    uint32_t macos_major, macos_minor, macos_patch;
+} DDMicStats;
+void doudive_mic_stats_enable(bool enable);
+void doudive_mic_stats(DDMicStats *stats);
+void doudive_ui_voice_report(bool active, bool media);
+void doudive_ui_voice_meter(int32_t db, uint32_t samples, uint32_t seconds_left);
+void doudive_ui_export_voice_report(const uint8_t *bytes, size_t length, const char *log_path, bool media);
 bool doudive_audio_start(void);
 void doudive_audio_stop(void);
 // In-memory, completed mono 16 kHz recording. Zero indicates no usable clip.
@@ -75,6 +87,7 @@ void doudive_pill_pass_through(bool enabled);
 void doudive_ui_set_held(bool paused);
 void doudive_ui_set_task_caption(const char *caption);
 void doudive_ui_set_status(int32_t state_code, const char *status_text);
+void doudive_ui_set_voice_progress(uint32_t characters, bool ended);
 uint64_t doudive_registered_shortcuts(void);
 void doudive_ui_set_voice_mode(bool voice_mode);
 void doudive_ui_set_mode_label(const char *mode_short_label);

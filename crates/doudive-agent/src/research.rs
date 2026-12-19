@@ -12,7 +12,9 @@ pub(super) struct Research {
 
 #[path = "research/browser.rs"]
 mod browser;
-pub(super) use browser::correct_app;
+pub(super) use browser::{
+    browser_launch, browser_lead, correct_app, same_spoken_browser, site_clause, spoken_site,
+};
 #[path = "research/revisit.rs"]
 mod revisit;
 #[path = "research/search.rs"]
@@ -187,17 +189,18 @@ pub(super) fn relevance(expected: &str, title: &str) -> usize {
     }
 }
 
+const BROWSERS: &[(&str, &[&str])] = &[
+    ("Safari", &["safari"]),
+    ("Google Chrome", &["chrome", "谷歌浏览器"]),
+    ("Microsoft Edge", &["edge", "微软浏览器"]),
+    ("Firefox", &["firefox", "火狐"]),
+    ("Brave Browser", &["brave"]),
+    ("Arc", &["arc 浏览器", "arc browser"]),
+];
+
 fn requested_browser(goal: &str, proposed: &str) -> Option<Option<String>> {
     let goal = browser::normalize_name(goal);
-    let names = [
-        ("Safari", &["safari"][..]),
-        ("Google Chrome", &["chrome", "谷歌浏览器"]),
-        ("Microsoft Edge", &["edge", "微软浏览器"]),
-        ("Firefox", &["firefox", "火狐"]),
-        ("Brave Browser", &["brave"]),
-        ("Arc", &["arc 浏览器", "arc browser"]),
-    ];
-    let mut explicit = names
+    let mut explicit = BROWSERS
         .iter()
         .filter(|(_, aliases)| aliases.iter().any(|s| browser::names_app(&goal, s)));
     if let Some((name, _)) = explicit.next() {
@@ -781,17 +784,34 @@ impl Execution {
 
 // A dated list is sufficient for a simple "show me what's new" task.
 // Never short-circuit follow-up operations, summaries, filters or questions.
-fn viewing_releases(goal: &str) -> bool {
-    let t = goal.to_lowercase();
+pub(super) fn viewing_releases(goal: &str) -> bool {
+    // "Open the browser, then open the site" is the initial navigation.
+    // A second "then" in the actual lookup still requires further work.
+    let t = browser::after_launch(goal).unwrap_or(goal).to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
     !grounding::wants_reply(goal)
-        && t.chars().count() <= 90
-        && has(&["最近", "最新", "近来", "近期", "latest", "recent"])
+        && goal.chars().count() <= 90
+        && has(&[
+            "最近",
+            "最新",
+            "近来",
+            "近期",
+            "latest",
+            "recent",
+            "新发布",
+            "新上线",
+            "发布了什么新",
+            "发布了哪些新",
+            "上线了什么新",
+            "上线了哪些新",
+        ])
         && has(&["发布", "上线", "推出", "更新", "released", "updates", "new"])
         && !has(&[
             "然后",
             "接着",
-            "再帮",
+            "之后",
+            "再",
+            "顺便",
             "并",
             "对比",
             "比较",
@@ -1153,7 +1173,12 @@ mod tests {
     #[test]
     fn showing_a_list_is_not_the_end_of_a_followup() {
         assert!(viewing_releases("打开官网看看近期发布的模型"));
+        assert!(viewing_releases(
+            "打开 Safari，然后打开火山引擎官方看看发布了什么新模型"
+        ));
         for goal in [
+            "打开 Safari，然后打开火山引擎官方看看发布了什么新模型，然后点击第一条",
+            "打开 Safari，然后打开官网看看最近发布的模型，再打开详情",
             "官网最近发布了多少种",
             "看看最新发布，然后复制到表格",
             "只看最近发布的付费版",

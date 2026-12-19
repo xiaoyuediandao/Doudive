@@ -50,6 +50,7 @@ impl DoudiveRuntime {
 
     pub(super) fn watch_inputs(self: &Arc<Self>, session: Arc<()>, mut inputs: Inputs) {
         let weak = Arc::downgrade(self);
+        let probe = self.diagnostic();
         self.rt_handle.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(220)).await;
@@ -71,6 +72,7 @@ impl DoudiveRuntime {
                     return;
                 };
                 if inputs.opened(state) {
+                    measure!(probe, "other_mic_stop");
                     if rt.mute_session(Some(&session)) {
                         rt.tip("其他应用开始收音，麦克风已关");
                     }

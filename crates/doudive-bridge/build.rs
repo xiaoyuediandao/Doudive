@@ -4,6 +4,8 @@ fn main() {
     println!("cargo:rerun-if-changed=objc/doudive_text.m");
     println!("cargo:rerun-if-changed=objc/doudive_capture.m");
     println!("cargo:rerun-if-changed=objc/doudive_audio.m");
+    println!("cargo:rerun-if-changed=objc/doudive_mic_stats.inc");
+    println!("cargo:rerun-if-changed=objc/doudive_report.inc");
     println!("cargo:rerun-if-changed=objc/doudive_overlay.m");
     println!("cargo:rerun-if-changed=objc/doudive_guide.m");
     println!("cargo:rerun-if-changed=objc/doudive_ui.m");

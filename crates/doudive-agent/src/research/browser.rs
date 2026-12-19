@@ -2,6 +2,116 @@
 //! not a reason to launch that application or fall back to screen guessing.
 use super::*;
 
+fn command(text: &str) -> &str {
+    let text = text.trim_start().trim_start_matches('请');
+    let text = text.strip_prefix("帮我").unwrap_or(text);
+    text.strip_prefix('先').unwrap_or(text).trim_start()
+}
+
+fn separator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '，' | ',' | '。' | '、')
+}
+
+// Match only an explicitly named browser at the start of a request.
+// Keep the exact prefix and remainder for independent audio comparison.
+fn opening(text: &str) -> Option<(&str, &str, &str)> {
+    let cmd = command(text);
+    let rest = ["打开", "启动", "使用", "用"]
+        .iter()
+        .find_map(|verb| cmd.strip_prefix(verb))?
+        .trim_start();
+    let prefix = &text[..text.len() - rest.len()];
+    for (name, aliases) in BROWSERS {
+        for candidate in std::iter::once(name).chain(aliases.iter()) {
+            let Some((app, tail)) = rest.split_at_checked(candidate.len()) else {
+                continue;
+            };
+            if app.eq_ignore_ascii_case(candidate)
+                && !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Some((prefix, app, tail));
+            }
+        }
+    }
+    None
+}
+
+/// Allow a breath after the app name, even while ASR still says just
+/// "打开". This is a timing hint and cannot authorize an app launch.
+pub(in crate::orchestrator) fn browser_lead(text: &str) -> bool {
+    let cmd = command(text).trim_end_matches(separator);
+    if matches!(cmd, "打开" | "启动" | "用" | "使用") {
+        return true;
+    }
+    opening(cmd).is_some_and(|(_, _, rest)| {
+        matches!(
+            rest.trim_start_matches("浏览器").trim_matches(separator),
+            "" | "然" | "然后" | "接着" | "再" | "然后打开" | "再打开" | "打开"
+        )
+    })
+}
+
+// Unlike the pause hint, a recoverable first clause needs the complete
+// name. A bare verb or a partial app name is never evidence of a target.
+pub(in crate::orchestrator) fn browser_launch(text: &str) -> Option<&str> {
+    // The first ID sometimes ends on the first syllable of "然后".
+    // The independent review still has to contain the app and entire
+    // site request. No other trailing words can be discarded.
+    let text = text.trim_end_matches(separator);
+    let head = text
+        .strip_suffix("然后")
+        .or_else(|| text.strip_suffix('然'))
+        .unwrap_or(text)
+        .trim_end_matches(separator);
+    let (_, _, rest) = opening(head)?;
+    matches!(rest.trim(), "" | "浏览器").then_some(head)
+}
+
+pub(super) fn after_launch(text: &str) -> Option<&str> {
+    let (_, _, rest) = opening(text)?;
+    let rest = rest
+        .trim_start_matches("浏览器")
+        .trim_start_matches(separator);
+    let rest = ["然后再", "然后", "接着", "再"]
+        .iter()
+        .find_map(|link| rest.strip_prefix(link))
+        .unwrap_or(rest)
+        .trim_start_matches(separator);
+    ["打开", "访问", "进入"]
+        .iter()
+        .any(|v| rest.starts_with(v))
+        .then_some(rest)
+}
+
+// "打开 <brand> 官方，看看…" is an abbreviated site request only in
+// a browser context. "官方账号", "官方客户端" etc. are different targets.
+pub(in crate::orchestrator) fn spoken_site(text: &str) -> bool {
+    after_launch(text).is_some_and(site_clause)
+}
+
+pub(in crate::orchestrator) fn site_clause(tail: &str) -> bool {
+    let Some((brand, action)) = tail.strip_prefix("打开").and_then(|s| s.split_once("官方"))
+    else {
+        return false;
+    };
+    let brand = brand.trim_matches(separator);
+    let action = action.trim_start_matches(separator);
+    (2..=30).contains(&brand.chars().count())
+        && brand
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == ' ' || c == '-')
+        && ["看看", "看一下", "查一下", "查查"]
+            .iter()
+            .any(|verb| action.starts_with(verb))
+}
+
+pub(in crate::orchestrator) fn same_spoken_browser(a: &str, b: &str) -> bool {
+    let Some(((head, name, rest), (other, checked, tail))) = opening(a).zip(opening(b)) else {
+        return false;
+    };
+    head == other && name.eq_ignore_ascii_case(checked) && rest == tail
+}
+
 /// Dictation often changes the spaces around Latin app names. Only fold
 /// those boundaries. Keep the rest of the request intact for repeat checks.
 pub(super) fn normalize_name(text: &str) -> String {
@@ -178,6 +288,43 @@ impl Execution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pause_after_explicit_browser_launch_can_belong_to_the_site_request() {
+        for prefix in [
+            "打开",
+            "请打开 Safari。",
+            "用 Chrome，",
+            "启动火狐浏览器然后",
+            "先打开 Edge 再打开",
+        ] {
+            assert!(browser_lead(prefix), "{prefix}");
+        }
+        for text in [
+            "打开 Safari2",
+            "不要打开 Safari",
+            "打开日历",
+            "用 Chrome 打开官网",
+        ] {
+            assert!(!browser_lead(text), "{text}");
+        }
+        assert!(grounding::public_request(
+            "打开 Safari，然后打开火山引擎官方看看发布了什么新模型"
+        ));
+        assert!(spoken_site(
+            "帮我用 Chrome 打开星辰科技官方，看一下最近更新"
+        ));
+        for text in [
+            "不要打开 Safari，然后打开火山引擎官方看看发布了什么新模型",
+            "打开火山引擎官方看看发布了什么新模型",
+            "打开 Safari，打开火山引擎官方账号看看发布了什么新模型",
+            "打开 Safari，打开火山引擎官方客户端看看发布了什么新模型",
+            "打开 Safari，打开我的公司官方看看发布了什么新模型",
+            "打开 Safari，打开火山引擎官方看看我的订单",
+        ] {
+            assert!(!grounding::public_request(text), "{text}");
+        }
+    }
+
     #[test]
     fn respect_app_identity_after_system_open() {
         assert!(correct_app(Some("Safari"), Some("com.apple.Safari")));

@@ -4,6 +4,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 #import <stdatomic.h>
+#import <unistd.h>
+#import <errno.h>
 #import "doudive_style.h"
 
 static DoudiveCallbacks gCallbacks = {0};
@@ -157,6 +159,12 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) NSTextField *permMicLabel;
 
 @property (nonatomic, assign) BOOL voiceMode;
+@property (nonatomic, assign) BOOL diagnosing,diagnosticMedia;
+@property (nonatomic, strong) NSButton *reportButton;
+@property (nonatomic, strong) NSMenuItem *reportItem;
+@property (nonatomic, strong) NSTextField *reportMeter;
+@property (nonatomic, copy) NSString *lastReportPath;
+- (void)toggleVoiceReport:(id)sender;
 
 
 - (void)onToggleVoiceClicked:(id)sender;
@@ -190,6 +198,30 @@ static OSStatus hotKeyHandler(EventHandlerCallRef nextHandler,EventRef event,voi
         });
     }else return eventNotHandledErr;
     return noErr;
+}
+
+// An explicit save gets owner-only permissions from the first byte. A
+// failed write must leave any pre-existing file at the chosen path intact.
+static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
+    NSString *tmp=[[url.path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@".doudive-XXXXXX"];
+    char *name=strdup(tmp.fileSystemRepresentation);
+    int fd=name?mkstemp(name):-1;
+    int failure=fd<0?errno:0;
+    size_t offset=0;
+    while (!failure && offset<data.length) {
+        ssize_t n=write(fd,(const uint8_t *)data.bytes+offset,data.length-offset);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) { failure=n<0?errno:EIO; break; }
+        offset+=(size_t)n;
+    }
+    if (fd>=0) {
+        if (close(fd)!=0 && !failure) failure=errno;
+        if (!failure && rename(name,url.fileSystemRepresentation)!=0) failure=errno;
+        if (failure) unlink(name);
+    }
+    free(name);
+    if (failure && error) *error=[NSError errorWithDomain:NSPOSIXErrorDomain code:failure userInfo:nil];
+    return failure==0;
 }
 
 @implementation DoudiveUIController
@@ -345,6 +377,8 @@ static OSStatus hotKeyHandler(EventHandlerCallRef nextHandler,EventRef event,voi
     add(@"模型与连接…",@"cpu",@selector(showModelPage:),@"");
     self.modelMenu=menu.itemArray.lastObject;
     add(@"运行记录",@"chart.xyaxis.line",@selector(menuOpenLiveHud:),@"l");
+    add(@"语音诊断…",@"waveform.badge.magnifyingglass",@selector(toggleVoiceReport:),@"");
+    self.reportItem=menu.itemArray.lastObject;
     add(@"清除屏幕标注",@"eraser",@selector(onClearAnnotationsClicked:),@"");
     add(@"设置…",@"gearshape",@selector(menuOpenSettings:),@",");
     [menu addItem:NSMenuItem.separatorItem];
@@ -493,6 +527,8 @@ static OSStatus hotKeyHandler(EventHandlerCallRef nextHandler,EventRef event,voi
     if(c.on_text_submit)c.on_text_submit(txt.UTF8String);
 }
 
+#include "doudive_report.inc"
+
 - (void)onToggleVoiceClicked:(id)sender {
     BOOL voice=!self.voiceMode;
     [self applyVoiceModeUI:voice];
@@ -507,7 +543,11 @@ static OSStatus hotKeyHandler(EventHandlerCallRef nextHandler,EventRef event,voi
     }
     self.voiceMode=voice;
     self.bar.voice=voice;
-    if(!voice && self.bar.code==1)self.bar.code=0;
+    if(!voice){
+        if(self.bar.code==1 || self.bar.voicePrompt)self.bar.code=0;
+        self.bar.voicePrompt=nil;
+        self.bar.diagnosticLevel=nil;
+    }
     [self.bar updateMic];[self.bar refresh];
 }
 
@@ -711,6 +751,38 @@ void doudive_ui_set_status(int32_t state_code, const char *status_text) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [gUI.bar setStatusCode:state_code];
     });
+}
+
+void doudive_ui_set_voice_progress(uint32_t characters, bool ended) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gUI.bar setVoiceProgress:characters ended:ended];
+    });
+}
+
+void doudive_ui_voice_report(bool active, bool media) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gUI setDiagnosticActive:active media:media];
+    });
+}
+void doudive_ui_voice_meter(int32_t db, uint32_t samples, uint32_t seconds_left) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gUI.diagnosing) return;
+        NSString *level=!samples?@"未收到音频":db<=-90?@"近乎无声":[NSString stringWithFormat:@"%d dBFS",db];
+        gUI.bar.diagnosticLevel=db<=-90 || !samples ? level : [NSString stringWithFormat:@"输入 %d dB",db];
+        if (gUI.bar.voice && !gUI.bar.voicePrompt) [gUI.bar refresh];
+        gUI.reportMeter.stringValue=[NSString stringWithFormat:@"%@ · %u 秒",level,seconds_left];
+        gUI.statusItem.button.toolTip=[NSString stringWithFormat:@"语音诊断中 · %@ · 剩余 %u 秒",level,seconds_left];
+        gUI.statusItem.button.title=[NSString stringWithFormat:@" %@ %u",gUI.diagnosticMedia?@"录制":@"诊断",seconds_left];
+    });
+}
+void doudive_ui_export_voice_report(const uint8_t *bytes, size_t length, const char *log_path, bool media) {
+    @autoreleasepool {
+        NSData *payload=length?[NSData dataWithBytes:bytes length:length]:nil;
+        NSString *path=log_path?[NSString stringWithUTF8String:log_path]:@"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [gUI showReport:payload log:path media:media];
+        });
+    }
 }
 
 void doudive_ui_set_held(bool paused) {
@@ -1041,6 +1113,19 @@ bool doudive_fixture_edit(int32_t phase){
                !NSContainsRect(bar.scroll.documentVisibleRect,editor.bounds))return;
             [editor insertText:@"" replacementRange:NSMakeRange(0,editor.string.length)];
             if(bar.placeholder.hidden || NSWidth(bar.glass.frame)!=240)return;
+            bar.voice=YES;
+            [bar setVoiceProgress:0 ended:NO];
+            if(![bar.placeholder.stringValue isEqual:@"收音中…"])return;
+            [bar setVoiceProgress:0 ended:YES];
+            if(![bar.placeholder.stringValue isEqual:@"正在识别…"])return;
+            [bar setVoiceProgress:27 ended:YES];
+            if(![bar.placeholder.stringValue isEqual:@"已识别 27 字"] || editor.string.length)return;
+            [bar setStatusCode:1];
+            if(![bar.placeholder.stringValue isEqual:@"正在聆听"])return;
+            bar.voice=NO;
+            [bar setStatusCode:0];
+            [bar setVoiceProgress:5 ended:YES];
+            if(![bar.placeholder.stringValue isEqual:@"操作电脑"] || bar.active)return;
             bar.immediate=NO;
             __block NSInteger sent=0;
             void (^original)(void)=editor.submit;

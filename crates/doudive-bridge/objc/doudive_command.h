@@ -157,6 +157,8 @@ static BOOL DDReducedMotion(void) {
 @property(nonatomic,strong) NSView *badge;
 @property(nonatomic,strong) NSTextField *captionView;
 @property(nonatomic,copy) NSString *taskCaption;
+@property(nonatomic,copy) NSString *voicePrompt;
+@property(nonatomic,copy) NSString *diagnosticLevel;
 @property(nonatomic,strong) NSTrackingArea *tracking;
 @property(nonatomic,strong) NSTimer *transition;
 @property(nonatomic,copy) void (^moved)(NSRect);
@@ -170,6 +172,7 @@ static BOOL DDReducedMotion(void) {
 - (void)render:(BOOL)animated;
 - (void)syncActivity;
 - (void)setStatusCode:(int32_t)code;
+- (void)setVoiceProgress:(uint32_t)characters ended:(BOOL)ended;
 - (void)position;
 @end
 
@@ -383,8 +386,18 @@ static BOOL DDReducedMotion(void) {
     [self refresh];
 }
 - (void)setStatusCode:(int32_t)code {
-    if(code==self.code && self.active==(self.held || self.voice || self.taskCaption.length>0 || code>0))return;
+    if(!self.voicePrompt && code==self.code && self.active==(self.held || self.voice || self.taskCaption.length>0 || code>0))return;
+    self.voicePrompt=nil;
     self.code=code; [self refresh];
+}
+- (void)setVoiceProgress:(uint32_t)characters ended:(BOOL)ended {
+    if(!self.voice || self.held || self.taskCaption.length)return;
+    NSString *prompt=characters?[NSString stringWithFormat:@"已识别 %u 字",characters]:(ended?@"正在识别…":@"收音中…");
+    int32_t code=ended?2:1;
+    if(self.code==code && [self.voicePrompt isEqual:prompt])return;
+    self.voicePrompt=prompt;
+    self.code=code;
+    [self refresh];
 }
 - (void)refresh {
     BOOL was=self.active;
@@ -392,10 +405,12 @@ static BOOL DDReducedMotion(void) {
     int32_t state=self.held?6:(self.taskCaption.length && self.code<2?2:(self.code?:self.voice));
     self.mark.stateCode=state;
     NSString *info=@[@"就绪",@"正在聆听",@"正在处理",@"正在操作",@"正在标注",@"等待确认",@"已暂停"][MAX(0,MIN(state,6))];
+    NSString *listening=self.voicePrompt?:self.diagnosticLevel?:@"正在聆听";
+    if(self.voice && !self.held && !self.taskCaption.length && self.voicePrompt)info=listening;
     if(self.taskCaption.length)info=[NSString stringWithFormat:@"%@，%@",info,self.taskCaption];
     [self.mark setAccessibilityLabel:info];[self.mark setNeedsDisplay:YES];
     self.placeholder.textColor=self.held?DDColor(DDWarning):(self.voice?DDAccent():DDMuted());
-    self.placeholder.stringValue=self.held?@"已暂停，输入「继续」":(self.voice?@"正在聆听":@"操作电脑");
+    self.placeholder.stringValue=self.held?@"已暂停，输入「继续」":(self.voice?listening:@"操作电脑");
     [self.editor setAccessibilityPlaceholderValue:self.placeholder.stringValue];
     if(was!=self.active) [self render:YES];
     [self syncActivity];

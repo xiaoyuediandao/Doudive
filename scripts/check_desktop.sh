@@ -201,6 +201,26 @@ if [[ "$mode" == site* || "$mode" == research* || "$mode" == browser ]]; then
     touch "$dir/browser"
     if [[ "$mode" == research* ]]; then touch "$dir/research" "$dir/public";
         if [[ "${DOUDIVE_CHECK_REVISIT:-}" == 1 ]]; then touch "$dir/again"; fi
+        # Use the same words for typing and speech. The pause directive is
+        # consumed by macOS speech synthesis, never by the agent.
+        case "${DOUDIVE_CHECK_LOOKUP:-standard}" in
+            standard) ;;
+            spoken|breath|quiet|quiet-breath|split|interrupted|timeout|partial|muted)
+                if [[ "$mode" != researchvoice && "$DOUDIVE_CHECK_LOOKUP" != spoken ]]; then
+                    echo "This variant requires researchvoice" >&2; exit 2
+                fi
+                printf '%s' '打开 Safari，然后打开火山引擎官方看看发布了什么新模型' > "$dir/lookup-prompt"
+                touch "$dir/synthetic-supervision"
+                case "$DOUDIVE_CHECK_LOOKUP" in
+                    interrupted) touch "$dir/cancel-before-tool" ;;
+                    timeout) touch "$dir/no-response" ;;
+                    partial) touch "$dir/no-response" "$dir/partial-only" ;;
+                    muted) touch "$dir/muted-input" ;;
+                    split) touch "$dir/split-lookup" ;;
+                    quiet*) touch "$dir/quiet-input" ;;
+                esac ;;
+            *) echo "Unknown lookup variant" >&2; exit 2 ;;
+        esac
     elif [[ "$mode" == site* ]]; then touch "$dir/public"; else cp scripts/check/browser.html "$dir/web.html"; fi
     printf '%s' "${DOUDIVE_CHECK_MODEL:-deepseek-v4-1-flash-261214}" > "$dir/model"
 fi
@@ -305,7 +325,11 @@ case "$mode" in
     transcribevoice|transcribecancel) touch "$dir/synthetic-supervision"; make_sample copy "$(cat "$dir/prompt")" ;;
     wordvoice) make_sample edit "把当前的 Word 文档里，收到通知以后那一段改得简洁正式一些，其他段落保持原样。" ;;
     dragvoice) make_sample drag "把左边紫色的技术标书拖到右边绿色的待审核区" ;;
-    researchvoice) make_sample research "请用 Safari 打开火山引擎官网，看看他们最近发布了什么新模型" ;;
+    researchvoice)
+        prompt="请用 Safari 打开火山引擎官网，看看他们最近发布了什么新模型"
+        if [[ -f "$dir/lookup-prompt" ]]; then prompt="$(cat "$dir/lookup-prompt")"; fi
+        if [[ "${DOUDIVE_CHECK_LOOKUP:-}" == *breath ]]; then prompt="${prompt/，/，[[slnc 560]]}"; fi
+        make_sample research "$prompt" ;;
     sitevoice|safarivoice) make_sample search "点击网页右上角的站内搜索框" ;;
     steer|steerlate|steercross|switchcut|switchkeep|switchgoal)
         if [[ "$mode" == switchcut || "$mode" == switchkeep ]];then touch "$dir/drop-prefix";fi
@@ -479,6 +503,41 @@ run_signed_check() {
         cat "$dir/err"
         echo 'CHECK FAILED missing admitted gesture allowance'
         return 1
+    fi
+    if [[ -f "$dir/partial-only" || -f "$dir/muted-input" ]]; then
+        if grep -q '已接收语音指令' "$dir/out" ||
+           grep -Eq '^CONTROL admitted |^tool |^RECOVERY checked=true' "$dir/err" ||
+           { [[ -f "$dir/partial-only" ]] && ! grep -q '未收到有效指令' "$dir/out"; } ||
+           { [[ -f "$dir/muted-input" ]] && ! grep -q '连续 4 秒几乎无声' "$dir/out"; }; then
+            sed '/^CHECK PASS$/d' "$dir/out"
+            cat "$dir/err"
+            echo 'CHECK FAILED incomplete speech was not safely diagnosed'
+            return 1
+        fi
+    elif [[ -f "$dir/lookup-prompt" && ! -f "$dir/again" ]]; then
+        # A correct URL without the requested browser, a second local
+        # turn, or an untested recovery branch must not count as a pass.
+        local valid=yes
+        grep -Fqx 'navigation browser=Some("Safari")' "$dir/err" || valid=no
+        [[ "$(grep -c '^CONTROL site_verified ' "$dir/err" || true)" == 1 ]] || valid=no
+        if [[ "$mode" == researchvoice ]]; then
+            [[ "$(grep -c ' speech-onset$' "$dir/err" || true)" == 1 ]] || valid=no
+            [[ "$(grep -c '^endpoint ' "$dir/err" || true)" == 1 ]] || valid=no
+            grep -q '已接收语音指令' "$dir/out" || valid=no
+        else
+            grep -q '已接收文字指令' "$dir/out" || valid=no
+        fi
+        case "$DOUDIVE_CHECK_LOOKUP" in
+            interrupted) grep -qx 'RECOVERY simulated interruption' "$dir/err" || valid=no ;;
+            split) grep -qx 'GATE split launch review' "$dir/err" || valid=no ;;
+            timeout) grep -qx 'GATE unanswered final review' "$dir/err" || valid=no ;;
+        esac
+        if [[ "$valid" != yes ]]; then
+            sed '/^CHECK PASS$/d' "$dir/out"
+            cat "$dir/err"
+            echo 'CHECK FAILED missing browser, single utterance or verified lookup'
+            return 1
+        fi
     fi
     if [[ ( "$mode" == voicecover* || "$mode" == kernel* ) && -n "${DOUDIVE_CHECK_AX:-}" ]];then
         cp "$dir/events" "$DOUDIVE_CHECK_AX.events"

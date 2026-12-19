@@ -44,6 +44,9 @@ mod sequence;
 mod source_pane;
 #[path = "visits.rs"]
 mod visits;
+#[path = "voice_report.rs"]
+mod voice_report;
+use voice_report::measure;
 #[path = "voice_review.rs"]
 mod voice_review;
 
@@ -195,6 +198,7 @@ pub struct DoudiveRuntime {
     speech_start_frame: Arc<Mutex<Option<Arc<RawFrame>>>>,
     voice_mode: Mutex<Option<Arc<()>>>,
     voice_change: Mutex<()>,
+    voice_report: Mutex<voice_report::Probe>,
     #[cfg(feature = "desktop-check")]
     fixture_call: AtomicBool,
     fallback_active: AtomicBool,
@@ -261,6 +265,7 @@ impl DoudiveRuntime {
             speech_start_frame: Arc::new(Mutex::new(None)),
             voice_mode: Mutex::new(None),
             voice_change: Mutex::new(()),
+            voice_report: Mutex::default(),
             #[cfg(feature = "desktop-check")]
             fixture_call: AtomicBool::new(false),
             fallback_active: AtomicBool::new(false),
@@ -330,6 +335,7 @@ impl DoudiveRuntime {
                     .push_bgra(width, height, bytes_per_row, geometry, bgra);
             }
             BridgeEvent::AudioPcm(mut samples) => {
+                self.diagnostic().audio(&samples, false);
                 self.voice_boundary.lock().silence_partial(&mut samples);
                 if let Some(live) = self.live.lock().as_ref() {
                     live.push(samples);
@@ -369,12 +375,16 @@ impl DoudiveRuntime {
                 }
             }
             BridgeEvent::TextSubmit(text) => {
+                let probe = self.diagnostic();
+                measure!(probe, "typed", chars = text.chars().count());
+                probe.text("typed", &text);
                 self.submit_turn(UserInputTurn::Text(text));
             }
             BridgeEvent::StopClicked => self.stop_active_task(),
+            BridgeEvent::StartVoiceReport(media) => self.begin_voice(Some(media)),
             BridgeEvent::ToggleVoice(active) => {
                 if active {
-                    self.begin_voice();
+                    self.begin_voice(None);
                 } else {
                     self.mute();
                 }
@@ -695,14 +705,16 @@ impl DoudiveRuntime {
         }
     }
 
-    fn begin_voice(self: &Arc<Self>) {
+    fn begin_voice(self: &Arc<Self>, diagnose: Option<bool>) {
         let change = self.voice_change.lock();
         if self.voice_mode.lock().is_some() {
             return;
         }
         let s = self.settings.read().clone();
         let p = check_permissions();
-        let error = if !p.screen_recording {
+        let error = if diagnose.is_some() && self.is_task_running() {
+            Some("请在当前任务结束后开始语音诊断")
+        } else if !p.screen_recording {
             Some("请先允许 Doudive 录屏")
         } else if s.capture_strategy == CaptureStrategy::ImageOnly {
             Some("已选仅文字，请在设置里开启语音输入")
@@ -731,6 +743,9 @@ impl DoudiveRuntime {
         let baseline = s.pause_on_other_mic.then(|| self.input_baseline());
         let session = Arc::new(());
         *self.voice_mode.lock() = Some(session.clone());
+        if let Some(media) = diagnose {
+            self.start_diagnosis(media, session.clone(), &s);
+        }
         bridge::set_voice_mode(true);
         if s.prefer_realtime && !self.realtime_key.read().0.is_empty() {
             self.start_live();
@@ -742,8 +757,15 @@ impl DoudiveRuntime {
         // The handshake is already in progress. The socket will not send
         // any pixels until at least one microphone block has arrived.
         let mic_ok = self.has_fixture() || bridge::start_mic_capture();
+        measure!(
+            self.diagnostic(),
+            "mic_open",
+            ok = mic_ok,
+            live = self.live.lock().is_some()
+        );
         drop(change);
         if !mic_ok {
+            self.diagnostic().driver_error();
             if self.mute_session(Some(&session)) {
                 self.tip("无法打开麦克风，请检查输入设备");
             }
@@ -753,6 +775,7 @@ impl DoudiveRuntime {
     }
 
     fn on_fallback_audio(self: &Arc<Self>, event: VadEvent) {
+        self.diagnostic().vad(&event, false, false);
         match event {
             VadEvent::SpeechStarted => {
                 let at = self.stamp();
@@ -763,7 +786,7 @@ impl DoudiveRuntime {
                 if at.occupied || at.paused || self.settings.read().require_wake_word {
                     return;
                 }
-                bridge::set_status(PillStatusCode::Listening, "收音中…");
+                bridge::set_voice_progress(0, false);
                 if let Some(backup) = self.backup.lock().as_mut() {
                     backup.begin(self);
                     return;
@@ -890,6 +913,8 @@ impl DoudiveRuntime {
         if listening {
             bridge::stop_mic_capture();
         }
+        let probe = std::mem::take(&mut *self.voice_report.lock());
+        probe.finish(&self.rt_handle);
         self.discard_clip();
         bridge::set_voice_mode(false);
         let work = self.active_task.lock();
@@ -967,7 +992,15 @@ impl DoudiveRuntime {
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         let mut slot = self.active_task.lock();
+        let report = self.diagnostic();
         if self.editing_command.load(Ordering::Acquire) || !slot.permits(&origin) {
+            measure!(
+                report,
+                "work_blocked",
+                editing = self.editing_command.load(Ordering::Acquire),
+                occupied = slot.stamp().occupied,
+                paused = slot.stamp().paused
+            );
             return false;
         }
         let resumed = amendment.then(|| {
@@ -1004,6 +1037,27 @@ impl DoudiveRuntime {
             self.nack_context.lock().take();
         }
         slot.goal = goal;
+        let source = match origin {
+            Origin::Typed | Origin::Directed(None, _) => "已接收文字指令",
+            Origin::Voice(..) | Origin::Pointer(..) | Origin::Directed(Some(_), _) => {
+                "已接收语音指令"
+            }
+        };
+        // The caption at the acoustic endpoint can still be provisional.
+        // Report the size of the goal actually accepted, without its text.
+        let count = slot.goal.as_deref().map_or(0, live::recognized_chars);
+        measure!(
+            report,
+            "work_begin",
+            voice = source == "已接收语音指令",
+            chars = count,
+            amendment = amendment
+        );
+        if count > 0 && !matches!(origin, Origin::Directed(..)) {
+            bridge::append_log(&format!("{source} · {count} 字"));
+        } else {
+            bridge::append_log(source);
+        }
         let mode = self.settings.read().operating_mode;
         bridge::set_task_caption(
             slot.goal
@@ -1049,6 +1103,12 @@ impl DoudiveRuntime {
                 _ = stopped => Err(anyhow::anyhow!("已交还控制")),
                 result = work(job) => result,
             };
+            measure!(
+                report,
+                "work_finished",
+                ok = result.is_ok(),
+                cancelled = token.load(Ordering::Acquire)
+            );
             let mut slot = me.active_task.lock();
             if !Arc::ptr_eq(&token, &me.interrupt.abort_flag()) {
                 return;

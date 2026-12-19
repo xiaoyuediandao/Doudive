@@ -14,7 +14,8 @@
     DDPanel(root,NSMakeRect(187,0,1,568),DDColor(DDBorder),0);
     [side addSubview:[[DDLogoView alloc] initWithFrame:NSMakeRect(19,47,38,38)]];
     DDText(side,@"Doudive",NSMakeRect(63,47,83,38),18,NSFontWeightBold,nil);
-    DDText(side,@"2.0",NSMakeRect(145,47,30,38),11,NSFontWeightMedium,DDMuted());
+    NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    DDText(side,version.length?version:@"开发版",NSMakeRect(143,47,42,38),10.5,NSFontWeightMedium,DDMuted());
     NSArray *labels=@[@"通用",@"模型与连接",@"语音与画面",@"隐私与权限",@"运行记录",@"外观"];
     NSArray *symbols=@[@"slider.horizontal.3",@"cpu",@"waveform",@"hand.raised",@"chart.xyaxis.line",@"paintpalette"];
     NSMutableArray *nav=[NSMutableArray array];
@@ -317,7 +318,7 @@
 }
 
 - (void)buildLogPage {
-    DDPane *page=[self addPage:@"运行记录" subtitle:@"查看最近的操作、耗时和完整答复。记录只保留在当前应用进程。"];
+    DDPane *page=[self addPage:@"运行记录" subtitle:@"日常记录仅保留在本次运行中。手动开始语音诊断后会生成本地文件。"];
     [self button:@"清空记录" in:page frame:NSMakeRect(500,34.5,104,31) action:@selector(clearActivity:)];
     DDPane *perf=DDCard(page,110,88);
     DDIcon(perf,@"waveform.path.ecg",NSMakeRect(16,16,20,20),14,DDAccent());
@@ -337,6 +338,9 @@
     self.emptyLogLabel.alignment=NSTextAlignmentCenter;
     [self button:@"清除屏幕标注" in:page frame:NSMakeRect(32,497,126,31) action:@selector(onClearAnnotationsClicked:)];
     [self button:@"清除会话记忆" in:page frame:NSMakeRect(168,497,126,31) action:@selector(onClearMemoryClicked:)];
+    self.reportMeter=DDText(page,@"",NSMakeRect(302,497,154,31),12,NSFontWeightMedium,DDMuted());
+    self.reportMeter.alignment=NSTextAlignmentRight;
+    self.reportButton=[self button:@"语音诊断…" in:page frame:NSMakeRect(464,497,140,31) action:@selector(toggleVoiceReport:)];
 }
 - (void)clearActivity:(id)sender {
     self.logView.string=@"";self.emptyLogLabel.hidden=NO;

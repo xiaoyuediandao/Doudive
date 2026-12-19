@@ -3,6 +3,13 @@
 //! original audio. A new speaker, screen, task or recording revokes it.
 use super::*;
 
+pub(super) enum Cause {
+    Early,
+    Interrupted,
+    Unanswered,
+    SplitLaunch(String),
+}
+
 struct Checked {
     surface: focus::Surface,
     stamp: focus::Stamp,
@@ -10,7 +17,7 @@ struct Checked {
     same_transfer: Option<forms::verbatim::Transfer>,
     failure: Option<&'static str>,
     original: String,
-    premature: bool,
+    cause: Cause,
     review_ms: u128,
     prefetch: Option<desktop::Prime>,
 }
@@ -26,6 +33,17 @@ pub(super) struct Recovery {
 pub(super) fn eligible(text: &str, settings: &Settings) -> bool {
     reviewable(text, settings, false)
 }
+
+// A missing response is weaker evidence than an admitted response that
+// was interrupted. Only a read-only request to view a public release list
+// may be rechecked in that case. All normal review checks still apply.
+pub(super) fn public_lookup(text: &str) -> bool {
+    focus::plain_request(text)
+        && grounding::public_request(text)
+        && !grounding::entry_requested(text)
+        && research::viewing_releases(text)
+}
+
 fn reviewable(text: &str, settings: &Settings, premature: bool) -> bool {
     if settings.require_wake_word
         || settings.operating_mode != OperatingMode::Live
@@ -91,15 +109,40 @@ fn review_failure(kind: &str) -> &'static str {
     }
 }
 
+fn normalized(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(['。', '！', '!', '.'])
+        .chars()
+        .filter(|c| !matches!(c, '，' | ',' | '。' | '、' | '；' | ';') && !c.is_whitespace())
+        .collect()
+}
+
 fn agrees(a: &str, b: &str) -> bool {
-    fn normalized(s: &str) -> String {
-        s.trim()
-            .trim_end_matches(['。', '！', '!', '.'])
-            .chars()
-            .filter(|c| !matches!(c, '，' | ',' | '。' | '、' | '；' | ';') && !c.is_whitespace())
-            .collect()
+    let (left, right) = (normalized(a), normalized(b));
+    !left.is_empty()
+        && (left == right
+            || grounding::public_request(a)
+                && grounding::public_request(b)
+                && research::same_spoken_browser(&left, &right))
+}
+
+// Seed can return two question IDs for a single VAD recording, omitting
+// "然后" at the boundary. Only the independent reading of the whole PCM
+// may supply a goal. Both original clauses must be present, in order.
+fn verifies_launch(launch: &str, tail: &str, heard: &str) -> bool {
+    let Some(launch) = research::browser_launch(launch) else {
+        return false;
+    };
+    if !public_lookup(heard) {
+        return false;
     }
-    !a.is_empty() && !b.is_empty() && normalized(a) == normalized(b)
+    let (head, rest, full) = (normalized(launch), normalized(tail), normalized(heard));
+    let Some((app, site)) = full.split_at_checked(head.len()) else {
+        return false;
+    };
+    app.eq_ignore_ascii_case(&head)
+        && (site == rest || site.strip_prefix("然后") == Some(rest.as_str()))
+        && public_lookup(&format!("{launch}{tail}"))
 }
 
 // An interruption has a special failure mode: the interim transcript
@@ -222,7 +265,7 @@ impl Recovery {
         stamp: focus::Stamp,
         caption: &str,
         recording: &mut Option<(Vec<i16>, u64)>,
-        premature: bool,
+        cause: Cause,
     ) -> bool {
         let Some(surface) = self.window.clone() else {
             return false;
@@ -231,7 +274,13 @@ impl Recovery {
             return false;
         }
         let settings = rt.settings.read().clone();
-        if !reviewable(caption, &settings, premature) {
+        let goal = match &cause {
+            Cause::SplitLaunch(launch) => format!("{launch}{caption}"),
+            _ => caption.to_owned(),
+        };
+        if !reviewable(&goal, &settings, matches!(cause, Cause::Early))
+            || matches!(cause, Cause::Unanswered | Cause::SplitLaunch(_)) && !public_lookup(&goal)
+        {
             return false;
         }
         let Some((samples, ms)) = recording
@@ -242,7 +291,6 @@ impl Recovery {
         };
         self.window = None;
         let client = rt.ark.read().clone();
-        let goal = caption.to_owned();
         // The opt-in synthetic fixture drops the final revision and
         // corrupts one qualifier only. Both cloud checks get the real PCM.
         #[cfg(feature = "desktop-check")]
@@ -283,7 +331,7 @@ impl Recovery {
                 })
                 .await
                 .ok()??;
-                let qualified = !premature
+                let qualified = matches!(cause, Cause::Interrupted)
                     && compact
                     && doudive_ark::verification::standard(&settings.custom_instructions)
                     && may_need_scope_check(&goal);
@@ -377,7 +425,7 @@ impl Recovery {
                 same_transfer,
                 failure,
                 original: goal,
-                premature,
+                cause,
                 review_ms: start.elapsed().as_millis(),
                 prefetch,
             }
@@ -397,7 +445,7 @@ impl Recovery {
             same_transfer,
             failure,
             original,
-            premature,
+            cause,
             review_ms,
             prefetch,
         }) = joined
@@ -426,11 +474,32 @@ impl Recovery {
         }
         let confirmed =
             same_transfer.is_some() && self.late.as_deref().is_none_or(|text| text == original);
-        // Keep the original user words, numbers and control labels.
-        let goal = self.late.take().unwrap_or(original);
-        let matched = heard
-            .as_ref()
-            .is_some_and(|text| confirmed || agrees(&goal, text));
+        let premature = matches!(cause, Cause::Early);
+        let late = self.late.take();
+        let (goal, matched) = match cause {
+            Cause::SplitLaunch(head) => {
+                let tail = original.strip_prefix(&head).unwrap_or_default();
+                let ok = heard.as_ref().is_some_and(|text| {
+                    late.as_ref()
+                        .is_none_or(|revision| agrees(tail, revision) || agrees(text, revision))
+                        && verifies_launch(&head, tail, text)
+                });
+                (heard.clone().unwrap_or_default(), ok)
+            }
+            Cause::Unanswered => {
+                let ok = late.as_ref().is_none_or(|text| agrees(&original, text))
+                    && heard.as_ref().is_some_and(|text| agrees(&original, text));
+                (original, ok)
+            }
+            _ => {
+                // Keep the original user words, numbers and control labels.
+                let goal = late.unwrap_or(original);
+                let ok = heard
+                    .as_ref()
+                    .is_some_and(|text| confirmed || agrees(&goal, text));
+                (goal, ok)
+            }
+        };
         let ok = matched && {
             let settings = rt.settings.read();
             reviewable(&goal, &settings, premature)
@@ -720,6 +789,62 @@ mod tests {
             ..s
         };
         assert!(!reviewable("点击工具栏", &s, true));
+    }
+    #[test]
+    fn a_split_browser_request_requires_both_clauses_in_the_independent_audio() {
+        let head = "打开 Safari。";
+        let tail = "打开火山引擎官方看看发布了什么新模型";
+        let full = "打开 safari，然后打开火山引擎官方看看发布了什么新模型。";
+        assert!(verifies_launch(head, tail, full));
+        assert!(verifies_launch("打开 Safari 然", tail, full));
+        assert!(verifies_launch("打开 Safari，然后", tail, full));
+        assert!(!verifies_launch("打开 Safari 不要", tail, full));
+        assert!(!verifies_launch("打开", tail, full));
+        assert!(!verifies_launch("打开 Chrome", tail, full));
+        assert!(!verifies_launch(head, tail, tail));
+        assert!(!verifies_launch(
+            head,
+            tail,
+            &full.replace("然后", "然后不要")
+        ));
+        assert!(!verifies_launch(head, tail, &full.replace("引擎", "公司")));
+        assert!(!verifies_launch(head, tail, &format!("{full}再点击第一条")));
+        assert!(!verifies_launch(
+            head,
+            "打开我的订单",
+            "打开 Safari 然后打开我的订单"
+        ));
+    }
+
+    #[test]
+    fn only_the_explicit_browser_name_can_change_case_during_a_public_lookup() {
+        let original = "打开 Safari，然后打开火山引擎官方看看发布了什么新模型。";
+        let replay = "打开 safari 然后打开火山引擎官方看看发布了什么新模型";
+        assert!(agrees(original, replay));
+        assert!(public_lookup(original) && eligible(original, &Settings::default()));
+        for different in [
+            "打开 Chrome，然后打开火山引擎官方看看发布了什么新模型",
+            "打开 safari 然后打开其他公司官方看看发布了什么新模型",
+            "打开 safari 然后不要打开火山引擎官方看看发布了什么新模型",
+            "打开 safari 然后打开火山引擎官方看看发布了什么新模型？",
+            "打开火山引擎官方看看发布了什么新模型",
+        ] {
+            assert!(!agrees(original, different), "{different}");
+        }
+        assert!(!agrees(
+            "打开 Safari，打开 ABC 官网看看最近的更新",
+            "打开 safari，打开 abc 官网看看最近的更新"
+        ));
+        assert!(!agrees("输入 Safari", "输入 safari"));
+        for text in [
+            "点击按钮",
+            "打开 Safari",
+            "删除所有文件",
+            "打开官网看看最近发布的模型并发送",
+            "打开我的订单核对价格",
+        ] {
+            assert!(!public_lookup(text), "{text}");
+        }
     }
     #[test]
     fn exact_agreement_not_a_partial_or_changed_instruction() {

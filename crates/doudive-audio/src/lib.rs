@@ -4,6 +4,10 @@ use std::sync::Arc;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const WAVEFORM_BARS: usize = 16;
+const NORMAL_ONSET: f32 = 0.012;
+/// Lowest realtime onset RMS. Reconnection must not mistake an utterance
+/// at this level for a quiet gap between two unrelated requests.
+pub const QUIET_ONSET: f32 = 0.0032;
 
 #[derive(Debug, Clone)]
 pub enum VadEvent {
@@ -39,12 +43,18 @@ impl NoiseWindow {
     fn established(&self) -> bool {
         self.samples >= SAMPLE_RATE as usize * 52 / 100
     }
-    fn observe(&mut self, rms: f32, samples: usize) -> Option<f32> {
-        if !(0.005..=0.04).contains(&rms) {
+    fn observe(&mut self, rms: f32, samples: usize, low_gain: bool) -> Option<f32> {
+        let minimum = if low_gain { QUIET_ONSET / 2. } else { 0.005 };
+        if !(minimum..=0.04).contains(&rms) {
             *self = Self::default();
             return None;
         }
-        if self.samples == 0 || self.max.max(rms) > self.min.min(rms) * 1.35 {
+        let spread = if low_gain && self.max.max(rms) < NORMAL_ONSET {
+            1.23
+        } else {
+            1.35
+        };
+        if self.samples == 0 || self.max.max(rms) > self.min.min(rms) * spread {
             self.min = rms;
             self.max = rms;
             self.samples = 0;
@@ -76,6 +86,21 @@ struct AudioState {
     overflow: bool,
     waveform: [f32; WAVEFORM_BARS],
     rms: f32,
+}
+
+impl AudioState {
+    fn onset_threshold(&self) -> f32 {
+        if self.barge_in_strict {
+            (self.noise_floor * 4.0).clamp(0.052, 0.16)
+        } else {
+            let minimum = if self.streaming {
+                QUIET_ONSET
+            } else {
+                NORMAL_ONSET
+            };
+            (self.noise_floor * 2.8).clamp(minimum, 0.085)
+        }
+    }
 }
 
 impl Default for AudioPipeline {
@@ -112,13 +137,16 @@ impl AudioPipeline {
         }
     }
 
-    /// The server receives all packets. This energy detector is only an
-    /// endpoint hint, so it may commit short commands a little earlier.
+    /// The server receives all packets. Local speech detection gates
+    /// execution and supplies an endpoint and the original review audio.
     pub fn realtime() -> Self {
         let pipe = Self::new();
         {
             let mut state = pipe.inner.lock();
             state.streaming = true;
+            // A speaker can start before there is any room tone to learn.
+            // Stationary low-level input is rejected separately below.
+            state.noise_floor = 0.001;
             // Raw audio is already on the wire. Do not split a longer
             // instruction midway and accidentally authorize its suffix.
             state.max_utterance_samples = SAMPLE_RATE as usize * 45;
@@ -131,7 +159,7 @@ impl AudioPipeline {
         let mut s = self.inner.lock();
         s.listening = active;
         if !active {
-            s.noise_floor = 0.004;
+            s.noise_floor = if s.streaming { 0.001 } else { 0.004 };
             s.steady = NoiseWindow::default();
             s.last_voiced = false;
             s.in_speech = false;
@@ -180,8 +208,16 @@ impl AudioPipeline {
         if s.steady.established() {
             (s.steady.max * 1.025).min(0.033)
         } else {
-            0.005
+            // Never trim the first packets of a soft utterance while
+            // draining a burst from the microphone or the handshake.
+            (s.noise_floor * 1.4).clamp(QUIET_ONSET / 2., 0.005)
         }
+    }
+
+    /// Read-only levels for an explicitly requested diagnostic report.
+    pub fn detection_levels(&self) -> (f32, f32) {
+        let s = self.inner.lock();
+        (s.noise_floor, s.onset_threshold())
     }
 
     pub fn last_block_voiced(&self) -> bool {
@@ -287,7 +323,9 @@ impl AudioPipeline {
                 acc += v.abs();
             }
             let mean = acc / (end - start).max(1) as f32;
-            let norm = (mean * 5.0).clamp(0.06, 1.0);
+            // Use a compressed scale for the meter only. Quiet speech used
+            // to pin every bar to the same minimum as digital silence.
+            let norm = (mean * 6.0).sqrt().clamp(0.06, 1.0);
             s.waveform[bar] = s.waveform[bar] * 0.4 + norm * 0.6;
         }
 
@@ -299,8 +337,14 @@ impl AudioPipeline {
             .iter()
             .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0) as i16);
 
-        if let Some(ambient) = s.steady.observe(rms, samples.len()) {
-            s.noise_floor = ambient.clamp(0.0015, 0.03);
+        let low_gain = s.streaming && !s.barge_in_strict;
+        let floor = if low_gain { 0.001 } else { 0.0015 };
+        if let Some(ambient) = s.steady.observe(rms, samples.len(), low_gain) {
+            s.noise_floor = ambient.clamp(floor, 0.03);
+            if !s.in_speech {
+                s.onset_voiced_samples = 0;
+                s.peak_rms = 0.;
+            }
             if s.in_speech && s.peak_rms <= ambient * 1.35 {
                 // A stationary level was mistaken for a new onset. Do not
                 // commit a synthetic turn or block actual speech indefinitely.
@@ -315,12 +359,9 @@ impl AudioPipeline {
             }
         }
         // Adaptive threshold with strict Barge-In hysteresis while agent is busy.
-        let onset_threshold = if s.barge_in_strict {
-            (s.noise_floor * 4.0).clamp(0.052, 0.16)
-        } else {
-            (s.noise_floor * 2.8).clamp(0.012, 0.085)
-        };
-        let sustain_threshold = (onset_threshold * 0.48).clamp(0.006, 0.040);
+        let minimum = if low_gain { QUIET_ONSET } else { NORMAL_ONSET };
+        let onset_threshold = s.onset_threshold();
+        let sustain_threshold = (onset_threshold * 0.48).clamp(minimum / 2., 0.040);
         s.last_voiced = rms
             >= if s.in_speech {
                 sustain_threshold
@@ -336,9 +377,24 @@ impl AudioPipeline {
         if !s.in_speech {
             let is_onset_voice = rms >= onset_threshold;
             if !is_onset_voice {
-                // Smoothly adapt ambient room noise floor
-                s.noise_floor = (s.noise_floor * 0.96 + rms * 0.04).clamp(0.0015, 0.03);
-                s.onset_voiced_samples = s.onset_voiced_samples.saturating_sub(samples.len());
+                // Settle quickly when a quiet input starts. Do not learn
+                // the peaks of a new word as a rising background level.
+                let weight = if low_gain && rms < s.noise_floor {
+                    0.12
+                } else {
+                    0.04
+                };
+                s.noise_floor = (s.noise_floor * (1. - weight) + rms * weight).clamp(floor, 0.03);
+                // A flat tone that ended without a modulated onset must
+                // not count as a head start on the next sound.
+                s.onset_voiced_samples = if s.onset_voiced_samples >= required_onset_samples {
+                    0
+                } else {
+                    s.onset_voiced_samples.saturating_sub(samples.len())
+                };
+                if s.onset_voiced_samples == 0 {
+                    s.peak_rms = 0.;
+                }
             } else {
                 s.onset_voiced_samples += samples.len();
                 if rms > s.peak_rms {
@@ -353,11 +409,20 @@ impl AudioPipeline {
                 s.pre_roll.push_back(sample);
             }
 
-            if s.onset_voiced_samples >= required_onset_samples {
+            // A low constant tone, even above the quiet-room threshold,
+            // cannot open a turn. Require modulation within the onset.
+            if is_onset_voice
+                && s.onset_voiced_samples >= required_onset_samples
+                && (s.peak_rms >= NORMAL_ONSET || s.steady.samples < s.onset_voiced_samples)
+            {
                 let state = &mut *s;
                 state.in_speech = true;
                 state.overflow = false;
-                state.voiced_samples = state.onset_voiced_samples;
+                state.voiced_samples = if low_gain {
+                    state.onset_voiced_samples.min(required_onset_samples)
+                } else {
+                    state.onset_voiced_samples
+                };
                 state.silence_samples = 0;
                 state.utterance.clear();
                 state.utterance.extend(state.pre_roll.drain(..));
@@ -383,7 +448,7 @@ impl AudioPipeline {
             }
         } else {
             // Gently relax noise floor during trailing silence so elevated ambient noise never locks VAD forever!
-            s.noise_floor = (s.noise_floor * 0.97 + rms * 0.03).clamp(0.0015, 0.03);
+            s.noise_floor = (s.noise_floor * 0.97 + rms * 0.03).clamp(floor, 0.03);
             s.silence_samples += samples.len();
         }
 
@@ -425,8 +490,9 @@ impl AudioPipeline {
             s.silence_samples = 0;
             s.peak_rms = 0.0;
 
-            let min_voiced = (SAMPLE_RATE as usize * 16) / 100;
-            if std::mem::take(&mut s.overflow) || voiced < min_voiced || peak_rms < 0.012 {
+            let min_voiced =
+                if peak_rms < NORMAL_ONSET { 24 } else { 16 } * SAMPLE_RATE as usize / 100;
+            if std::mem::take(&mut s.overflow) || voiced < min_voiced || peak_rms < minimum {
                 return Some(VadEvent::Discarded);
             }
             return Some(VadEvent::SpeechEnded {
@@ -467,6 +533,80 @@ pub fn encode_wav_16k_mono(pcm16: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_input_gain_preserves_the_opening_and_the_original_samples() {
+        for quiet_blocks in [0, 45] {
+            let pipe = AudioPipeline::realtime();
+            for _ in 0..quiet_blocks {
+                assert!(pipe.push_f32_samples(&[0.0014; 320]).is_none());
+            }
+            assert!(pipe.backlog_silence_limit() < 0.0045);
+            let mut onsets = 0;
+            let mut original = Vec::new();
+            for level in [0.005, 0.008, 0.0045, 0.007].into_iter().cycle().take(45) {
+                original.extend([((level * 32767.) as i16); 320]);
+                match pipe.push_f32_samples(&[level; 320]) {
+                    Some(VadEvent::SpeechStarted) => onsets += 1,
+                    None => {}
+                    _ => panic!("split a quiet utterance"),
+                }
+            }
+            assert_eq!(onsets, 1);
+            assert!(pipe.waveform_bars()[0] > 0.12);
+            let mut ends = 0;
+            for _ in 0..45 {
+                if let Some(VadEvent::SpeechEnded {
+                    pcm16, peak_rms, ..
+                }) = pipe.push_f32_samples(&[0.0014; 320])
+                {
+                    ends += 1;
+                    assert!((0.0079..0.0081).contains(&peak_rms));
+                    assert!(pcm16.windows(original.len()).any(|w| w == original));
+                }
+            }
+            assert_eq!(ends, 1);
+        }
+    }
+
+    #[test]
+    fn a_low_steady_level_cannot_start_a_turn_even_as_the_tone_ends() {
+        for length in [6, 12, 25, 100] {
+            let pipe = AudioPipeline::realtime();
+            for i in 0..length {
+                let level = if i % 2 == 0 { 0.0075 } else { 0.008 };
+                assert!(pipe.push_f32_samples(&[level; 320]).is_none());
+            }
+            for _ in 0..60 {
+                assert!(pipe.push_f32_samples(&[0.; 320]).is_none());
+            }
+            assert!(pipe.waveform_bars()[0] <= 0.061);
+            assert!(!pipe.is_in_speech());
+            assert!(pipe.backlog_silence_limit() > 0.);
+        }
+    }
+
+    #[test]
+    fn brief_low_sounds_are_discarded_and_offline_and_strict_thresholds_are_preserved() {
+        let pipe = AudioPipeline::realtime();
+        let fallback = AudioPipeline::new();
+        fallback.set_listening(true);
+        let strict = AudioPipeline::realtime();
+        strict.set_barge_in_strict(true);
+        for level in [0.005, 0.009].into_iter().cycle().take(50) {
+            assert!(fallback.push_f32_samples(&[level; 320]).is_none());
+            assert!(strict.push_f32_samples(&[level; 320]).is_none());
+        }
+        let mut discarded = false;
+        for level in [0.005, 0.009].into_iter().cycle().take(10).chain([0.; 35]) {
+            match pipe.push_f32_samples(&[level; 320]) {
+                Some(VadEvent::SpeechEnded { .. }) => panic!("a transient was accepted"),
+                Some(VadEvent::Discarded) => discarded = true,
+                _ => {}
+            }
+        }
+        assert!(discarded);
+    }
 
     #[test]
     fn tentative_pause_cannot_complete_or_split_a_recording() {

@@ -116,6 +116,7 @@ impl Check {
     }
     async fn input(&self, file: &str) -> Result<u64> {
         let mut pcm = samples(self.dir.join(format!("{file}.wav")))?;
+        let quiet = self.dir.join("quiet-input").is_file();
         if file == "side" && self.dir.join("aside.wav").exists() {
             let other = samples(self.dir.join("aside.wav"))?;
             let offset = 16_000 / 4;
@@ -136,6 +137,13 @@ impl Check {
             packet[..block.len()].copy_from_slice(block);
             if packet.iter().map(|v| v * v).sum::<f32>() > 0.0001 * BLOCK as f32 {
                 end = now() + BLOCK_MS;
+            }
+            if quiet {
+                // -28 dB at the microphone input. Measure the reference
+                // endpoint above on the same signal as the full-level test.
+                for v in &mut packet {
+                    *v *= 0.039810717;
+                }
             }
             self.deliver(packet);
         }
@@ -1227,6 +1235,11 @@ impl Check {
             "research" | "researchvoice" => {
                 self.require_target()?;
                 rt.bind_navigation_fixture(self.dir.clone());
+                if self.dir.join("lookup-prompt").is_file() {
+                    bridge::set_mirror_logs_to_stdout(true);
+                }
+                let muted = self.dir.join("muted-input").is_file();
+                let partial = self.dir.join("partial-only").is_file();
                 rt.settings.write().max_steps_per_turn = 15;
                 let n = if self.dir.join("again").is_file() {
                     2
@@ -1243,11 +1256,20 @@ impl Check {
                             bridge::fixture_command(None);
                         }
                         self.silence(900).await;
+                        if muted {
+                            self.silence(4_500).await;
+                            ensure!(
+                                self.events() == prior && !rt.is_task_running(),
+                                "silent input acted"
+                            );
+                            continue;
+                        }
                         self.input("research").await?
                     } else {
-                        bridge::fixture_command(Some(
+                        let prompt = fs::read_to_string(self.dir.join("lookup-prompt"));
+                        bridge::fixture_command(Some(prompt.as_deref().unwrap_or(
                             "用 Safari 打开火山引擎官网，看看他们最近发布了什么新模型。",
-                        ));
+                        )));
                         start
                     };
                     let mut seen = false;
@@ -1277,6 +1299,13 @@ impl Check {
                         "RESEARCH {}ms after request, events={events:?}, answer={answer}",
                         now() - voiced
                     );
+                    if partial {
+                        ensure!(
+                            !seen && events.is_empty() && answer.contains("未收到有效指令"),
+                            "a partial caption became a command or did not time out"
+                        );
+                        continue;
+                    }
                     ensure!(
                         !rt.is_task_running() && rt.last_error().is_none(),
                         "execution failed or timed out"

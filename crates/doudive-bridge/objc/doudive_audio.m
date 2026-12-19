@@ -6,7 +6,7 @@
 #include <stdatomic.h>
 #import <CoreAudio/CoreAudio.h>
 #include <unistd.h>
-
+#include "doudive_mic_stats.inc"
 // Optional bandwidth reduction for an already completed utterance. This
 // converter never runs in the input tap and never opens a stream or file.
 typedef struct {
@@ -136,11 +136,18 @@ typedef struct {
 } DDAudioRing;
 
 static OSStatus copyNative(DDAudioRing *ring, UInt32 count, const AudioBufferList *input) {
+    micFrames(count);
     if (!input || !input->mNumberBuffers || !input->mBuffers[0].mData || !count ||
-        input->mBuffers[0].mDataByteSize < count*sizeof(float)) return noErr;
+        input->mBuffers[0].mDataByteSize < count*sizeof(float)) {
+        micCount(&micDrops,1);
+        return noErr;
+    }
     uint64_t w=atomic_load_explicit(&ring->write,memory_order_relaxed);
     uint64_t r=atomic_load_explicit(&ring->read,memory_order_acquire);
-    if (count > DD_RING_SIZE || w-r>DD_RING_SIZE-count) return noErr;
+    if (count > DD_RING_SIZE || w-r>DD_RING_SIZE-count) {
+        micCount(&micDrops,1);
+        return noErr;
+    }
     UInt32 offset=(UInt32)(w%DD_RING_SIZE);
     UInt32 head=MIN(count,DD_RING_SIZE-offset);
     const float *in=input->mBuffers[0].mData;
@@ -173,6 +180,7 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
         if (!owner.running) return;
         const int16_t *pcm=buffer->mAudioData;
         UInt32 n=MIN(320, buffer->mAudioDataByteSize/sizeof(int16_t));
+        micFrames(n);
         if (n>0) {
             float samples[320];
             for (UInt32 i=0;i<n;i++) samples[i]=pcm[i]/32768.f;
@@ -193,17 +201,24 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
         .mBytesPerPacket=2, .mFramesPerPacket=1, .mBytesPerFrame=2, .mChannelsPerFrame=1, .mBitsPerChannel=16
     };
     AudioQueueRef queue=NULL;
-    if (AudioQueueNewInput(&format,receiveAudio,(__bridge void *)self,NULL,NULL,0,&queue)!=noErr) return NO;
+    OSStatus status=AudioQueueNewInput(&format,receiveAudio,(__bridge void *)self,NULL,NULL,0,&queue);
+    if (status!=noErr) { micQueueStatus=status; return NO; }
     for (int i=0;i<5;i++){
         AudioQueueBufferRef buffer=NULL;
-        if (AudioQueueAllocateBuffer(queue,640,&buffer)!=noErr || AudioQueueEnqueueBuffer(queue,buffer,0,NULL)!=noErr) {
+        status=AudioQueueAllocateBuffer(queue,640,&buffer);
+        if (status==noErr) status=AudioQueueEnqueueBuffer(queue,buffer,0,NULL);
+        if (status!=noErr) {
+            micQueueStatus=status;
             AudioQueueDispose(queue,true);
             return NO;
         }
     }
     self.inputQueue=queue;
     self.running=YES;
-    if (AudioQueueStart(queue,NULL)==noErr) return YES;
+    status=AudioQueueStart(queue,NULL);
+    micQueueStatus=status;
+    if (status==noErr) micDriver=2;
+    if (status==noErr) return YES;
     self.running=NO;
     self.inputQueue=NULL;
     AudioQueueDispose(queue,true);
@@ -238,6 +253,7 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
         if ([self startSink]) return YES;
     } @catch (NSException *exception) {
         (void)exception;
+        micSinkStatus=-2;
     }
     [self stopSink];
     return [self startQueue];
@@ -247,6 +263,8 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
     self.engine=[AVAudioEngine new];
     AVAudioInputNode *input=self.engine.inputNode;
     AVAudioFormat *format=[input outputFormatForBus:0];
+    micRate=(int)format.sampleRate;
+    micChannels=(int)format.channelCount;
     if (!format || format.channelCount!=1 || format.commonFormat!=AVAudioPCMFormatFloat32 ||
         format.sampleRate<8000 || format.sampleRate>192000) return NO;
     AVAudioConverter *converter=[[AVAudioConverter alloc] initFromFormat:format toFormat:self.targetFormat];
@@ -272,7 +290,10 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
     [self.engine connect:input to:self.sink format:format];
     [self.engine prepare];
     NSError *error=nil;
-    if (![self.engine startAndReturnError:&error]) return NO;
+    BOOL started=[self.engine startAndReturnError:&error];
+    micSinkStatus=(int)error.code;
+    if (!started) return NO;
+    micDriver=1;
     self.running=YES;
     self.pump=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self.conversionQueue);
     __weak DoudiveAudioManager *weakSelf=self;
@@ -302,7 +323,10 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
                     supplied=YES;
                     return chunk;
                 }];
-                if (err || !mono.frameLength || !owner.running) continue;
+                if (err || !mono.frameLength || !owner.running) {
+                    if (owner.running) micCount(&micErrors,1);
+                    continue;
+                }
                 const float *pcm=mono.floatChannelData[0];
                 UInt32 n=mono.frameLength;
                 DoudiveCallbacks callbacks=doudive_get_callbacks();
@@ -352,6 +376,8 @@ static DoudiveAudioManager *ensureAudio(void) {
 }
 
 bool doudive_audio_start(void) {
+    micDriver=micRate=micChannels=micQueueStatus=0;
+    micSinkStatus=-1;
     return [ensureAudio() startMic];
 }
 

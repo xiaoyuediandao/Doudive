@@ -953,7 +953,7 @@ pub(super) fn public_keywords(s: &str) -> bool {
 }
 pub(super) fn public_request(goal: &str) -> bool {
     if !asks_for_information(goal)
-        || !mentions(
+        || !(mentions(
             goal,
             &[
                 "官网",
@@ -963,7 +963,7 @@ pub(super) fn public_request(goal: &str) -> bool {
                 "website",
                 "官方网页",
             ],
-        )
+        ) || super::research::spoken_site(goal))
         || goal.len() > 480
         || goal
             .trim_end_matches(['?', '？'])
