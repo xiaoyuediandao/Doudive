@@ -4,6 +4,8 @@
 
 ## 在另一台 Mac 上验证
 
+<img src="screenshots/install.png" width="660" alt="安装盘中左侧为 Doudive，右侧为应用程序快捷目录">
+
 从[最新版本](https://github.com/xiaoyuediandao/Doudive/releases/latest)下载以 `-universal.dmg` 结尾的安装包和 `SHA256SUMS`，放在同一目录。用下面的命令核对磁盘映像的传输完整性。
 
 ```bash

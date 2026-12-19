@@ -52,6 +52,7 @@ def verify(dmg):
             require(os.readlink(mount / "Applications") == "/Applications", "Broken Applications link")
             require((mount / ".background.tiff").is_file(), "Missing Retina artwork")
             with DSStore.open(str(mount / ".DS_Store"), "r") as db:
+                require("660, 428" in db["."]["bwsp"]["WindowBounds"], "Unexpected Finder window size")
                 left = db["Doudive.app"]["Iloc"]
                 right = db["Applications"]["Iloc"]
                 require(left[0] < right[0] and left[1] == right[1], "Wrong Finder layout")
