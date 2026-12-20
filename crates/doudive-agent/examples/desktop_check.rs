@@ -355,7 +355,11 @@ impl Check {
             }
             "markfollow" | "markfollowvoice" | "markchanged" | "markreplaced" | "markask"
             | "markclear" => guide::follow(self, mode).await?,
-            "mark" | "markvoice" => guide::exercise(self, mode == "markvoice").await?,
+            "mark" | "markbench" | "markvoice" => guide::exercise(self, mode).await?,
+            "marknative" => guide::native(self).await?,
+            "markdrift" => guide::drift(self).await?,
+            "marktoggle" => guide::toggle(self).await?,
+            "markrace" => guide::race(self).await?,
             "pathway" | "pathvoice" | "pathbackup" | "pathheard" | "pathcut" | "pathsplit"
             | "pathorphan" | "pathblocked" | "pathpause" | "pathedit" => {
                 pathway::exercise(self, mode).await?

@@ -36,6 +36,12 @@ fn opening(text: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
+// Keep the browser name out of site extraction. In particular a space
+// inside "Google Chrome" is not a separator between two sources.
+pub(in crate::orchestrator) fn after_browser_prefix(text: &str) -> Option<&str> {
+    opening(text).map(|(_, _, tail)| tail)
+}
+
 /// Allow a breath after the app name, even while ASR still says just
 /// "打开". This is a timing hint and cannot authorize an app launch.
 pub(in crate::orchestrator) fn browser_lead(text: &str) -> bool {
@@ -165,16 +171,20 @@ pub(super) fn names_app(goal: &str, alias: &str) -> bool {
 /// browser. An unqualified request remains free to use the system default.
 pub(in crate::orchestrator) fn correct_app(requested: Option<&str>, bundle: Option<&str>) -> bool {
     let Some(name) = requested else { return true };
-    let expected = match name {
+    browser_id(name)
+        .zip(bundle)
+        .is_some_and(|(expected, id)| id.eq_ignore_ascii_case(expected))
+}
+pub(in crate::orchestrator) fn browser_id(name: &str) -> Option<&'static str> {
+    Some(match name {
         "Safari" => "com.apple.Safari",
         "Google Chrome" => "com.google.Chrome",
         "Microsoft Edge" => "com.microsoft.edgemac",
         "Firefox" => "org.mozilla.firefox",
         "Brave Browser" => "com.brave.Browser",
         "Arc" => "company.thebrowser.Browser",
-        _ => return false,
-    };
-    bundle.is_some_and(|id| id.eq_ignore_ascii_case(expected))
+        _ => return None,
+    })
 }
 
 fn slot(s: &str) -> Option<(&str, &str)> {
@@ -191,6 +201,26 @@ fn slot(s: &str) -> Option<(&str, &str)> {
         && end.chars().count() >= 6)
         .then_some((name, end))
 }
+// An omitted name (including “我的浏览器”) means the system default.
+// Never silently turn an unknown or misspelled explicit name into it.
+pub(in crate::orchestrator) fn public_browser(goal: &str) -> Option<Option<String>> {
+    let selected = requested_browser(goal, "")?;
+    if selected.is_none() && !default_browser(goal) {
+        return None;
+    }
+    Some(selected)
+}
+
+fn default_browser(goal: &str) -> bool {
+    let compact = goal.split_whitespace().collect::<String>();
+    slot(&compact).is_none_or(|(name, _)| {
+        matches!(
+            name,
+            "默认" | "系统默认" | "我的" | "我的默认" | "我的系统默认"
+        )
+    })
+}
+
 fn corroborated(original: &str, heard: &str, proposed: &str) -> Option<String> {
     let clean = |s: &str| {
         s.chars()
@@ -240,11 +270,7 @@ impl Execution {
             // A partially recognized app name must not implicitly
             // select the default browser.
             if name.is_none() {
-                let compact = goal.split_whitespace().collect::<String>();
-                ensure!(
-                    slot(&compact).is_none_or(|(v, _)| matches!(v, "默认" | "系统默认")),
-                    UNKNOWN
-                );
+                ensure!(default_browser(goal), UNKNOWN);
             }
             return Ok(name);
         }

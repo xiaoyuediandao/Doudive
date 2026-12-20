@@ -12,6 +12,26 @@ fn contains_any(s: &str, values: &[&str]) -> bool {
 }
 
 pub(crate) fn sensitive(s: &str) -> bool {
+    restricted_data(s) || contains_any(&s.to_ascii_lowercase(), &["确认", "confirm"])
+}
+
+/// Confirmation words sometimes occur inside a reference to a previously
+/// observed value. They remain restricted for every proposed action.
+pub(crate) fn restricted_data(s: &str) -> bool {
+    private_context(s)
+        || contains_any(
+            &s.to_ascii_lowercase(),
+            &[
+                "提交", "发布", "删除", "发送", "移除", "保存", "重置", "submit", "delete",
+                "reset", "send",
+            ],
+        )
+}
+
+/// Requests for a read-only assessment carry the full instruction and
+/// already admissible observations. Distinguish private contexts from
+/// verbs that still bar automatic execution on the corresponding target.
+pub(crate) fn private_context(s: &str) -> bool {
     contains_any(
         &s.to_ascii_lowercase(),
         &[
@@ -25,20 +45,12 @@ pub(crate) fn sensitive(s: &str) -> bool {
             "转账",
             "下单",
             "购买",
-            "提交",
-            "发布",
-            "删除",
             "转出",
             "充值",
-            "发送",
             "审批",
             "签署",
             "交易",
-            "确认",
             "同意",
-            "移除",
-            "保存",
-            "重置",
             "password",
             "verify",
             "verification",
@@ -46,13 +58,8 @@ pub(crate) fn sensitive(s: &str) -> bool {
             "login",
             "sign in",
             "authorize",
-            "submit",
             "purchase",
             "payment",
-            "delete",
-            "reset",
-            "send",
-            "confirm",
             "approve",
             "checkout",
             "transfer",

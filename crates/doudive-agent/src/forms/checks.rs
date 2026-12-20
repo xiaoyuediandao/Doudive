@@ -8,6 +8,27 @@ pub(super) struct Choice {
     desired: bool,
 }
 
+// The planner picks control IDs and the desired states. Neither the
+// wording of the user's request nor a page's labels identify a no-op.
+const NO_DOCUMENT: &str = "当前页面未发现可核对的文档标识。修改选项时禁止 gui_form。仅当用户明确要求修改且状态不符时，使用 gui_click 单击唯一同名选项一次，target 只填完整名称。随后核对状态。";
+
+pub(in crate::orchestrator) fn annotate(hint: &mut String, s: &AxSnapshot) {
+    if !s.incomplete
+        && s.elements.iter().any(|e| {
+            matches!(e.role.as_str(), "AXCheckBox" | "AXRadioButton" | "AXSwitch")
+                && e.enabled
+                && !e.occluded
+                && e.checked.is_some()
+        })
+    {
+        hint.push('\n');
+        if s.document.is_none() {
+            hint.push_str(NO_DOCUMENT);
+        }
+        hint.push_str("若尚未操作且用户要求的选项状态已全部满足，用 gui_form 传当前 id 和目标 on/off 只读核对，不要点击或直接 done。");
+    }
+}
+
 /// Keep verified states for this task and document only. A follow-up
 /// instruction creates a fresh Execution. Explicit state changes via
 /// gui_form are still allowed in the current task.
@@ -102,7 +123,9 @@ fn locate<'a>(s: &'a AxSnapshot, original: &ReadableElement) -> Option<&'a Reada
         && current.enabled
         && current.checked.is_some()
         && valid_point(x, y)
-        && s.web.as_ref()?.contains(x, y)
+        && s.web.as_ref().is_none_or(|page| page.contains(x, y))
+        && !current.occluded
+        && current.value != "[secure]"
         && (current.x1 - original.x1).abs() <= 8
         && (current.x2 - original.x2).abs() <= 8
         && (current.cy - original.cy).abs() <= 8)
@@ -169,10 +192,18 @@ pub(super) fn partition(
             desired,
         });
     }
-    ensure!(
-        choices.is_empty() || s.document.is_some(),
-        "当前页面未发现可核对的网页，请单独操作"
-    );
+    if !choices.is_empty() && s.document.is_none() {
+        // No document identity can authorize a mutation here. A purely
+        // observational batch is allowed only if every state already matches.
+        ensure!(
+            !s.incomplete
+                && rest.is_empty()
+                && choices
+                    .iter()
+                    .all(|c| c.original.checked == Some(c.desired)),
+            "{NO_DOCUMENT}"
+        );
+    }
     Ok((rest, choices))
 }
 
@@ -187,6 +218,32 @@ impl Execution {
         done: &mut Vec<String>,
     ) -> Result<()> {
         if choices.is_empty() {
+            return Ok(());
+        }
+        if self
+            .observation
+            .lock()
+            .as_ref()
+            .is_some_and(|s| s.document.is_none())
+        {
+            // Revalidate retained objects and actual hit positions without
+            // moving the pointer. Never fall through to the input path.
+            self.require_surface().await?;
+            let ax = self.ax.clone();
+            let controls = choices.to_vec();
+            let geom = step.geom;
+            let current = tokio::task::spawn_blocking(move || {
+                controls.iter().all(|c| {
+                    let e = &c.original;
+                    let (x, y) = geom.norm_to_logical(e.cx as f64, e.cy as f64);
+                    e.checked == Some(c.desired) && ax.toggle_at(e, x, y)
+                })
+            })
+            .await?;
+            self.check()?;
+            self.require_surface().await?;
+            ensure!(current, "目标控件已变化，未能核对选项状态，未点击");
+            done.extend(choices.iter().map(|c| c.original.id.clone()));
             return Ok(());
         }
         let (pid, doc, dialog) = self
@@ -320,6 +377,73 @@ impl Execution {
 mod tests {
     use super::super::tests::{control, view};
     use super::*;
+
+    #[test]
+    fn missing_document_permits_only_verified_state_reads() {
+        for (role, state) in [
+            ("AXCheckBox", false),
+            ("AXSwitch", true),
+            ("AXRadioButton", true),
+        ] {
+            let mut item = control(role, "Δ / 层 37", 210, 340);
+            item.checked = Some(state);
+            let mut page = view(vec![item.clone()]);
+            let edit = FieldEdit {
+                id: item.id.clone(),
+                value: if state { "on" } else { "off" }.into(),
+            };
+            for web in [page.web.clone(), None] {
+                page.web = web;
+                assert!(partition(&page, std::slice::from_ref(&edit)).is_ok());
+                page.incomplete = true;
+                assert!(partition(&page, std::slice::from_ref(&edit)).is_err());
+                page.incomplete = false;
+                page.elements[0].checked = Some(!state);
+                assert!(partition(&page, std::slice::from_ref(&edit)).is_err());
+                page.elements[0].checked = Some(state);
+                page.elements[0].occluded = true;
+                assert!(partition(&page, std::slice::from_ref(&edit)).is_err());
+                page.elements[0].occluded = false;
+                page.elements.push(item.clone());
+                assert!(partition(&page, std::slice::from_ref(&edit)).is_err());
+                page.elements.pop();
+                assert!(partition(
+                    &page,
+                    &[
+                        edit.clone(),
+                        FieldEdit {
+                            id: "another".into(),
+                            value: "notes".into()
+                        }
+                    ]
+                )
+                .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn unidentified_pages_do_not_offer_batch_toggles() {
+        let mut item = control("AXCheckBox", "同步", 110, 620);
+        item.checked = Some(false);
+        let mut page = view(vec![item]);
+        let mut hint = String::new();
+        annotate(&mut hint, &page);
+        assert!(hint.contains(NO_DOCUMENT));
+        let edit = FieldEdit {
+            id: page.elements[0].id.clone(),
+            value: "on".into(),
+        };
+        assert!(partition(&page, &[edit]).is_err());
+        hint.clear();
+        page.incomplete = true;
+        annotate(&mut hint, &page);
+        assert!(hint.is_empty());
+        page.incomplete = false;
+        page.elements[0].occluded = true;
+        annotate(&mut hint, &page);
+        assert!(hint.is_empty());
+    }
 
     #[test]
     fn incomplete_rows_allow_observation_only_when_evidence_is_missing() {

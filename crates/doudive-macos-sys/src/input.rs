@@ -4,11 +4,90 @@ use crate::{
 use anyhow::Result;
 use doudive_config::ActionSpeed;
 use doudive_vision::{DisplayGeometry, RawFrame};
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+mod barrier;
+pub use barrier::InputBarrier;
+
+/// A replacement was already satisfied. No text or submission key was sent.
+pub const ALREADY_FILLED: &str = "Field already holds exact value";
+
+/// At least one Unicode event was delivered. The caller may inspect the
+/// current state, but must never turn this into a preflight retry.
+#[derive(Debug)]
+pub struct PostedText;
+impl std::fmt::Display for PostedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("文字已发出，未能核实完整输入，未重发或回车。请核对后继续")
+    }
+}
+impl std::error::Error for PostedText {}
+
+/// macOS did not confirm a launch. A nonzero result is not evidence
+/// of arrival and also does not authorize an automatic replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnconfirmedLaunch {
+    Application,
+    Page,
+}
+impl std::fmt::Display for UnconfirmedLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Application => "系统未确认打开应用，请核对应用名称和当前窗口后继续",
+            Self::Page => "系统未确认打开网页，请核对浏览器和当前页面后继续",
+        })
+    }
+}
+impl std::error::Error for UnconfirmedLaunch {}
+
+#[derive(Debug)]
+struct PermitRevoked;
+impl std::fmt::Display for PermitRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("INTERRUPTED_BY_USER")
+    }
+}
+impl std::error::Error for PermitRevoked {}
+
+/// Shared only by input workers for one task, including a resumed worker.
+/// Register before posting, so dropping the waiting future cannot erase
+/// an uncertain delivery. No labels, field contents or keys are persisted.
+#[derive(Default, Clone)]
+pub struct TextLedger {
+    salt: RandomState,
+    pending: Arc<parking_lot::Mutex<HashSet<(i32, u64)>>>,
+}
+
+impl TextLedger {
+    /// Called after an independent, focused read of the original target.
+    pub fn confirm_observed(&self, pid: i32, content: &str) -> bool {
+        self.pending
+            .lock()
+            .remove(&(pid, self.salt.hash_one(content)))
+    }
+    pub fn unresolved(&self, pid: i32, content: &str) -> bool {
+        self.pending
+            .lock()
+            .contains(&(pid, self.salt.hash_one(content)))
+    }
+
+    fn reserve(&self, pid: i32, content: &str) -> Result<(i32, u64)> {
+        let key = (pid, self.salt.hash_one(content));
+        anyhow::ensure!(self.pending.lock().insert(key), PostedText);
+        Ok(key)
+    }
+
+    fn resolve(&self, key: (i32, u64), sent: bool, verified: bool) {
+        if !sent || verified {
+            self.pending.lock().remove(&key);
+        }
+    }
+}
 
 /// Magic value stamped into `kCGEventSourceUserData` on EVERY Doudive synthetic event
 /// so our hardware `CGEventTap` distinguishes Agent events from physical Human events in <1ms.
@@ -154,7 +233,9 @@ pub struct Editor<'a> {
 
 pub struct InputController {
     abort_flag: Arc<AtomicBool>,
+    posted: AtomicBool,
     cursor_sync: Option<CursorSyncFn>,
+    ledger: Option<TextLedger>,
 }
 
 fn drag_progress(i: usize, steps: usize, nudge: f64) -> f64 {
@@ -171,15 +252,62 @@ impl InputController {
     pub fn new(abort_flag: Arc<AtomicBool>, cursor_sync: Option<CursorSyncFn>) -> Self {
         Self {
             abort_flag,
+            posted: AtomicBool::new(false),
             cursor_sync,
+            ledger: None,
         }
+    }
+
+    pub fn with_text_ledger(mut self, ledger: TextLedger) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     fn check_aborted(&self) -> Result<()> {
         if self.abort_flag.load(Ordering::Acquire) {
-            anyhow::bail!("INTERRUPTED_BY_USER");
+            return Err(PermitRevoked.into());
         }
         Ok(())
+    }
+
+    // A focus request or hover may have changed the view. Only a fresh
+    // observation can authorize any further action. Never treat a key,
+    // selection, click, earlier ledger reservation or partial edit as stale.
+    fn editor_error(&self, error: anyhow::Error) -> anyhow::Error {
+        if error.is::<PermitRevoked>()
+            && !error.is::<PostedText>()
+            && !self.posted.load(Ordering::Acquire)
+        {
+            return StaleClick.into();
+        }
+        error
+    }
+
+    // Called only after the final key-up. A revoked input permit still
+    // permits one local comparison on the original non-secure object.
+    // Never inspect a different responder, append, submit or clear the
+    // revocation. The task owner still checks explicit cancellation.
+    fn posted_replacement(
+        &self,
+        replace: bool,
+        submit: bool,
+        original_holds: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        if replace && !submit && self.posted.load(Ordering::Acquire) && original_holds() {
+            return Ok(true);
+        }
+        self.check_aborted()?;
+        Ok(false)
+    }
+
+    // Only a cancellation before the first button/key/wheel can be
+    // handled like a stale preflight. Never mark a partial gesture as safe.
+    fn pointer_preflight(&self, result: Result<()>) -> Result<()> {
+        if self.abort_flag.load(Ordering::Acquire) && !self.posted.load(Ordering::Acquire) {
+            return Err(StaleClick.into());
+        }
+        result?;
+        self.check_aborted()
     }
 
     fn ensure_input(&self) -> Result<()> {
@@ -199,6 +327,10 @@ impl InputController {
         button: u32,
         click_state: i64,
     ) -> Result<()> {
+        if ev_type == kCGEventLeftMouseDown || ev_type == kCGEventRightMouseDown {
+            self.pointer_preflight(Ok(()))?;
+            self.posted.store(true, Ordering::Release);
+        }
         unsafe {
             let pt = CGPoint { x, y };
             let ev = CGEventCreateMouseEvent(std::ptr::null_mut(), ev_type, pt, button);
@@ -300,8 +432,7 @@ impl InputController {
     }
 
     pub fn hover(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
-        self.move_smooth(x, y, speed)?;
-        self.check_aborted()?;
+        self.pointer_preflight(self.move_smooth(x, y, speed))?;
         thread::sleep(Duration::from_millis(35));
         Ok(())
     }
@@ -342,6 +473,36 @@ impl InputController {
         )
     }
 
+    /// One frame down for a verified native push button with an
+    /// independent postcondition. Keep the full hover and identity check.
+    pub fn press_native_key(
+        &self,
+        x: f64,
+        y: f64,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.click_with_hold(x, y, ActionSpeed::Fast, 18, || {
+            thread::sleep(Duration::from_millis(14));
+            self.check_aborted().is_ok() && still_valid()
+        })
+    }
+
+    /// The AX action and the pointer path must share the same revocable
+    /// permit. Only an unsupported action can return false.
+    pub fn activate_button(
+        &self,
+        button: &crate::ax::ControlIdentity,
+        x: f64,
+        y: f64,
+    ) -> Result<bool> {
+        self.pointer_preflight(Ok(()))?;
+        let pressed = button.press_at(x, y, &self.abort_flag)?;
+        if pressed {
+            self.posted.store(true, Ordering::Release);
+        }
+        Ok(pressed)
+    }
+
     fn click_with_hold(
         &self,
         x: f64,
@@ -354,8 +515,7 @@ impl InputController {
         {
             crate::control_stamp("glide");
         }
-        self.move_smooth(x, y, speed)?;
-        self.check_aborted()?;
+        self.pointer_preflight(self.move_smooth(x, y, speed))?;
         // Give WebKit a separate frame for hover / mouse down, even at
         // high speed. Dropped downs lead to dangerous re-clicks on lists.
         thread::sleep(Duration::from_millis(7));
@@ -366,7 +526,7 @@ impl InputController {
         if !still_valid() {
             return Err(StaleClick.into());
         }
-        self.check_aborted()?;
+        self.pointer_preflight(Ok(()))?;
         #[cfg(feature = "desktop-check")]
         {
             crate::control_stamp("press");
@@ -420,8 +580,7 @@ impl InputController {
     }
 
     pub fn double_click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
-        self.move_smooth(x, y, speed)?;
-        self.check_aborted()?;
+        self.pointer_preflight(self.move_smooth(x, y, speed))?;
         self.post_mouse(kCGEventLeftMouseDown, x, y, kCGMouseButtonLeft, 1)?;
         thread::sleep(Duration::from_millis(20));
         self.post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 1)?;
@@ -434,8 +593,7 @@ impl InputController {
     }
 
     pub fn right_click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
-        self.move_smooth(x, y, speed)?;
-        self.check_aborted()?;
+        self.pointer_preflight(self.move_smooth(x, y, speed))?;
         self.post_mouse(kCGEventRightMouseDown, x, y, kCGMouseButtonRight, 1)?;
         thread::sleep(Duration::from_millis(if speed == ActionSpeed::Fast {
             10
@@ -457,11 +615,10 @@ impl InputController {
         speed: ActionSpeed,
         valid: impl FnOnce() -> bool,
     ) -> Result<()> {
-        self.move_smooth(sx, sy, speed)?;
-        self.check_aborted()?;
+        self.pointer_preflight(self.move_smooth(sx, sy, speed))?;
         thread::sleep(Duration::from_millis(20));
         anyhow::ensure!(valid(), "目标控件已变化，拖放未开始");
-        self.check_aborted()?;
+        self.pointer_preflight(Ok(()))?;
         self.post_mouse(kCGEventLeftMouseDown, sx, sy, kCGMouseButtonLeft, 1)?;
 
         // Never leave the button held when cancellation or a posting
@@ -531,12 +688,11 @@ impl InputController {
         speed: ActionSpeed,
         valid: impl FnOnce() -> bool,
     ) -> Result<()> {
-        self.move_smooth(x, y, speed)?;
-        self.check_aborted()?;
+        self.pointer_preflight(self.move_smooth(x, y, speed))?;
         if !valid() {
             return Err(StaleClick.into());
         }
-        self.check_aborted()?;
+        self.pointer_preflight(Ok(()))?;
         // Some vision models use pixels even when the request asks for
         // steps. Do not turn half a viewport into ninety-six wheel lines.
         let amount = amount.saturating_abs();
@@ -560,12 +716,16 @@ impl InputController {
             "right" => (0, -lines_per_tick),
             _ => (-lines_per_tick, 0),
         };
-        for _ in 0..ticks {
-            self.check_aborted()?;
+        for tick in 0..ticks {
+            if tick > 0 && self.abort_flag.load(Ordering::Acquire) {
+                return Err(PartialScroll.into());
+            }
+            self.pointer_preflight(Ok(()))?;
             unsafe {
                 let ev = CGEventCreateScrollWheelEvent(std::ptr::null_mut(), unit, 2, dy, dx);
                 anyhow::ensure!(!ev.is_null(), "无法创建滚动事件");
                 CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+                self.posted.store(true, Ordering::Release);
                 CGEventPost(kCGHIDEventTap, ev);
                 CFRelease(ev as CFTypeRef);
             }
@@ -626,6 +786,18 @@ impl InputController {
         binding: Editor<'_>,
         already_focused: bool,
     ) -> Result<String> {
+        self.focus_and_write(content, replace, speed, binding, already_focused)
+            .map_err(|e| self.editor_error(e))
+    }
+
+    fn focus_and_write(
+        &self,
+        content: &str,
+        replace: bool,
+        speed: ActionSpeed,
+        binding: Editor<'_>,
+        already_focused: bool,
+    ) -> Result<String> {
         let Editor {
             at,
             ax,
@@ -651,10 +823,10 @@ impl InputController {
         self.ensure_input()?;
         let mut focused = already_focused;
         if focused {
-            anyhow::ensure!(check(), "目标控件已变化，未发送文字");
+            anyhow::ensure!(check(), InputBarrier::FieldChanged);
         } else if speed == ActionSpeed::Fast {
             self.move_smooth(x, y, speed)?;
-            anyhow::ensure!(check(), "目标控件已变化，未发送文字");
+            anyhow::ensure!(check(), InputBarrier::FieldChanged);
             focused = ax.focus_editor(editor, &self.abort_flag)?;
             if focused {
                 // AX can report a new first responder before WebKit routes
@@ -683,14 +855,39 @@ impl InputController {
         }
         #[cfg(feature = "desktop-check")]
         let focus = begin.elapsed().as_micros();
-        let result = self.fill_verified(
-            content,
-            replace,
-            false,
-            Some(at),
-            Some((ax, editor)),
-            continuation,
-        );
+        let write_once = || {
+            self.fill_verified(
+                content,
+                replace,
+                false,
+                Some(at),
+                Some((ax, editor)),
+                continuation,
+            )
+        };
+        let result = write_once().or_else(|error| {
+            // A successful AXFocused request can leave the window itself
+            // as the responder. Only this pre-key failure can switch from
+            // an AX focus request to the first physical click. Never repeat
+            // a click, selection or write, even with an identical value.
+            if !focused
+                || already_focused
+                || continuation.is_some()
+                || error.downcast_ref::<InputBarrier>() != Some(&InputBarrier::Unfocused)
+                || !focused_text()
+                    .is_some_and(|f| passive_responder(at.2, f.pid, &f.role, f.secure, f.editable))
+            {
+                return Err(error);
+            }
+            self.check_aborted()?;
+            self.click_with_hold(x, y, speed, 22, || {
+                check()
+                    && focused_text().is_some_and(|f| {
+                        passive_responder(at.2, f.pid, &f.role, f.secure, f.editable)
+                    })
+            })?;
+            write_once()
+        });
         #[cfg(feature = "desktop-check")]
         eprintln!(
             "EDITOR elapsed_us={} focus_us={focus} ax={focused} ok={}",
@@ -708,6 +905,7 @@ impl InputController {
         expected: Option<(f64, f64, i32)>,
     ) -> Result<String> {
         self.fill_verified(content, replace, submit, expected, None, None)
+            .map_err(|e| self.editor_error(e))
     }
 
     /// A click and its text can be delivered by different model calls.
@@ -719,7 +917,8 @@ impl InputController {
         at: (f64, f64, i32),
         prior: &crate::FocusedText,
     ) -> Result<()> {
-        self.fill_verified(content, false, submit, Some(at), None, Some(prior))?;
+        self.fill_verified(content, false, submit, Some(at), None, Some(prior))
+            .map_err(|e| self.editor_error(e))?;
         Ok(())
     }
 
@@ -744,7 +943,8 @@ impl InputController {
             Some((point.0, point.1, field.pid)),
             None,
             Some(field),
-        )?;
+        )
+        .map_err(|e| self.editor_error(e))?;
         Ok(())
     }
 
@@ -805,7 +1005,7 @@ impl InputController {
             }
             anyhow::ensure!(
                 start.elapsed() < Duration::from_millis(480),
-                "目标输入框未获得焦点，未发送文字"
+                InputBarrier::Unfocused
             );
             thread::sleep(Duration::from_millis(8));
         };
@@ -823,6 +1023,7 @@ impl InputController {
                 .count() as isize;
             if len > 0 && before.selection != Some((len, 0)) {
                 self.check_aborted()?;
+                self.posted.store(true, Ordering::Release);
                 anyhow::ensure!(before.select_end(len), "无法定位文本末尾，未追加文字");
                 let retry = Instant::now();
                 loop {
@@ -890,12 +1091,16 @@ impl InputController {
             None
         };
         let number = before.role == "AXIncrementor";
+        if let Some(ledger) = &self.ledger {
+            anyhow::ensure!(!ledger.unresolved(before.pid, content), PostedText);
+        }
         if replace && before.value.as_deref() == Some(content) && !(number && content == "0") {
             if submit {
                 check_focus(false)?;
                 self.press_hotkey("return", None)?;
+                return Ok("Field unchanged, Return sent".into());
             }
-            return Ok("Field already holds exact value".into());
+            return Ok(ALREADY_FILLED.into());
         }
         if replace && before.value.as_deref() != Some("") {
             anyhow::ensure!(
@@ -939,99 +1144,139 @@ impl InputController {
                 );
             }
         }
-        let mut chunk = Vec::with_capacity(20);
-        for (offset, ch) in content.char_indices() {
-            if chunk.len() + ch.len_utf16() > 20 {
-                self.unicode_chunk(&chunk)?;
-                chunk.clear();
-                // CGEventPost enqueues events asynchronously. Poll for the
-                // actual prefix, then acquire focus AGAIN after that read:
-                // an input handler can move focus as it consumes the key.
-                // Never replay an event on a timeout.
-                let part = &content[..offset];
-                let sent = Instant::now();
-                loop {
-                    thread::sleep(Duration::from_millis(5));
-                    let after = check_focus(false)?;
-                    if before.confirms_prefix(&after, part, replace)
-                        && before.confirms_prefix(&check_focus(false)?, part, replace)
+        // Never use a replacement responder to authorise a key. Its only
+        // role is to confirm a completed edit after the last key-up.
+        let echo = if !replace && !submit {
+            crate::ax::EmptyEditor::capture(&before)
+        } else {
+            None
+        };
+        let reservation = self
+            .ledger
+            .as_ref()
+            .map(|l| l.reserve(before.pid, content))
+            .transpose()?;
+        let mut sent = false;
+        let result = (|| -> Result<String> {
+            let mut chunk = Vec::with_capacity(20);
+            for (offset, ch) in content.char_indices() {
+                if chunk.len() + ch.len_utf16() > 20 {
+                    self.unicode_chunk(&chunk)?;
+                    sent = true;
+                    chunk.clear();
+                    // CGEventPost enqueues events asynchronously. Poll for the
+                    // actual prefix, then acquire focus AGAIN after that read:
+                    // an input handler can move focus as it consumes the key.
+                    // Never replay an event on a timeout.
+                    let part = &content[..offset];
+                    let sent = Instant::now();
+                    loop {
+                        thread::sleep(Duration::from_millis(5));
+                        let after = check_focus(false)?;
+                        if before.confirms_prefix(&after, part, replace)
+                            && before.confirms_prefix(&check_focus(false)?, part, replace)
+                        {
+                            break;
+                        }
+                        anyhow::ensure!(
+                            sent.elapsed() < Duration::from_millis(900),
+                            "未能核实已写入的文字和插入点，已停止后续输入，不会重发"
+                        );
+                    }
+                }
+                chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+            }
+            self.unicode_chunk(&chunk)?;
+            sent = true;
+            let posted = Instant::now();
+            #[cfg(feature = "desktop-check")]
+            let issued = start.elapsed().as_micros();
+            loop {
+                thread::sleep(Duration::from_millis(6));
+                if self.posted_replacement(replace, submit, || before.original_holds(content))? {
+                    break;
+                }
+                if replace && !submit {
+                    if posted.elapsed() >= Duration::from_millis(48)
+                        && verified_field
+                            .as_ref()
+                            .is_some_and(|(at, name)| before.rerendered_holds(name, content, *at))
                     {
+                        #[cfg(debug_assertions)]
+                        tracing::debug!("Verified replacement in a refreshed control");
                         break;
                     }
-                    anyhow::ensure!(
-                        sent.elapsed() < Duration::from_millis(900),
-                        "未能核实已写入的文字和插入点，已停止后续输入，不会重发"
-                    );
-                }
-            }
-            chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
-        }
-        self.unicode_chunk(&chunk)?;
-        let posted = Instant::now();
-        #[cfg(feature = "desktop-check")]
-        let issued = start.elapsed().as_micros();
-        loop {
-            thread::sleep(Duration::from_millis(6));
-            self.check_aborted()?;
-            if replace && !submit {
-                if before.original_holds(content) {
-                    break;
-                }
-                if posted.elapsed() >= Duration::from_millis(48)
-                    && verified_field
-                        .as_ref()
-                        .is_some_and(|(at, name)| before.rerendered_holds(name, content, *at))
-                {
-                    #[cfg(debug_assertions)]
-                    tracing::debug!("Verified replacement in a refreshed control");
-                    break;
-                }
-            } else {
-                let after = check_focus(false)?;
-                if if replace {
-                    before.confirms_replace(&after, content)
                 } else {
-                    before.confirms_insert(&after, content)
-                } {
-                    break;
+                    let after = match check_focus(false) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.check_aborted()?;
+                            if echo.as_ref().is_some_and(|stamp| {
+                                crate::ax::read_focused_text(false)
+                                    .is_some_and(|f| stamp.confirms(&before, &f, content))
+                            }) {
+                                self.check_aborted()?;
+                                tracing::debug!(
+                                    "Verified complete value after editor reconstruction"
+                                );
+                                break;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if if replace {
+                        before.confirms_replace(&after, content)
+                    } else {
+                        before.confirms_insert(&after, content)
+                    } {
+                        break;
+                    }
                 }
+                #[cfg(feature = "desktop-check")]
+                if posted.elapsed() >= Duration::from_millis(720) {
+                    let actual = crate::focused_text().map(|f| {
+                        (
+                            before.same_editor(&f),
+                            f.value.map(|v| v.chars().count()),
+                            f.selection,
+                        )
+                    });
+                    eprintln!("EDITOR unverified expected_len={} digits={} separators={} currency={} actual={actual:?}",content.chars().count(),content.chars().filter(char::is_ascii_digit).count(),content.matches([',','.',' ']).count(),content.contains(['¥','￥','$','€']));
+                }
+                anyhow::ensure!(
+                    posted.elapsed() < Duration::from_millis(720),
+                    "已投递文字，但无法核实输入结果。已停止，不重复输入或回车"
+                );
             }
             #[cfg(feature = "desktop-check")]
-            if posted.elapsed() >= Duration::from_millis(720) {
-                let actual = crate::focused_text().map(|f| {
-                    (
-                        before.same_editor(&f),
-                        f.value.map(|v| v.chars().count()),
-                        f.selection,
-                    )
-                });
-                eprintln!("EDITOR unverified expected_len={} digits={} separators={} currency={} actual={actual:?}",content.chars().count(),content.chars().filter(char::is_ascii_digit).count(),content.matches([',','.',' ']).count(),content.contains(['¥','￥','$','€']));
+            if editor.is_some() {
+                eprintln!(
+                    "EDITOR acquire_us={acquired} emit_us={issued} proof_us={}",
+                    posted.elapsed().as_micros()
+                );
             }
-            anyhow::ensure!(
-                posted.elapsed() < Duration::from_millis(720),
-                "已投递文字，但无法核实输入结果。已停止，不重复输入或回车"
-            );
+            if submit {
+                let verified = check_focus(false)?;
+                anyhow::ensure!(
+                    if replace {
+                        before.confirms_replace(&verified, content)
+                    } else {
+                        before.confirms_insert(&verified, content)
+                    },
+                    "输入状态已变化，已取消回车"
+                );
+                self.press_hotkey("return", None)?;
+            }
+            Ok("Field filled and verified".into())
+        })();
+        if let (Some(ledger), Some(key)) = (&self.ledger, reservation) {
+            ledger.resolve(key, sent, result.is_ok());
         }
-        #[cfg(feature = "desktop-check")]
-        if editor.is_some() {
-            eprintln!(
-                "EDITOR acquire_us={acquired} emit_us={issued} proof_us={}",
-                posted.elapsed().as_micros()
-            );
+        if sent {
+            result.map_err(|e| e.context(PostedText))
+        } else {
+            result
         }
-        if submit {
-            let verified = check_focus(false)?;
-            anyhow::ensure!(
-                if replace {
-                    before.confirms_replace(&verified, content)
-                } else {
-                    before.confirms_insert(&verified, content)
-                },
-                "输入状态已变化，已取消回车"
-            );
-            self.press_hotkey("return", None)?;
-        }
-        Ok("Field filled and verified".into())
     }
 
     /// Universal macOS dropdown / `<select>` / searchable combobox selector:
@@ -1057,6 +1302,7 @@ impl InputController {
         anyhow::ensure!(!opt.is_empty() && !opt.contains('\0'), "选项文本为空或无效");
 
         let anchor = picker::Trigger::at(pid, x, y).ok_or(StaleClick)?;
+        InputBarrier::check_picker(anchor.role(), anchor.has_popup)?;
         if anchor.already(opt) {
             return Ok(format!("Already selected '{opt}'"));
         }
@@ -1289,6 +1535,7 @@ impl InputController {
                 }
                 CGEventSetIntegerValueField(event, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
             }
+            self.posted.store(true, Ordering::Release);
             CGEventPost(kCGHIDEventTap, down);
             // A zero-duration unicode down/up pair may be coalesced while
             // the destination is processing an edit in a previous field.
@@ -1326,7 +1573,7 @@ impl InputController {
     }
 
     pub fn open_url(&self, url: &str, browser: Option<&str>) -> Result<()> {
-        self.check_aborted()?;
+        self.pointer_preflight(Ok(()))?;
         let parsed = validate_url(url)?;
         let mut cmd = Command::new("/usr/bin/open");
         if let Some(name) = browser.filter(|n| !n.trim().is_empty()) {
@@ -1341,23 +1588,26 @@ impl InputController {
             };
             cmd.args(["-a", app]);
         }
-        self.check_aborted()?;
-        anyhow::ensure!(cmd.arg(parsed.as_str()).status()?.success(), "无法打开网页");
+        self.pointer_preflight(Ok(()))?;
+        let status = cmd
+            .arg(parsed.as_str())
+            .status()
+            .map_err(|_| UnconfirmedLaunch::Page)?;
+        anyhow::ensure!(status.success(), UnconfirmedLaunch::Page);
         Ok(())
     }
 
     pub fn open_app(&self, app_name: &str) -> Result<()> {
-        self.check_aborted()?;
+        self.pointer_preflight(Ok(()))?;
         anyhow::ensure!(
             !app_name.trim().is_empty() && !app_name.starts_with('-') && !app_name.contains('/'),
             "无效的应用名"
         );
         let status = Command::new("/usr/bin/open")
             .args(["-a", app_name])
-            .status()?;
-        if !status.success() {
-            anyhow::bail!("failed to open app '{app_name}' (exit {status})");
-        }
+            .status()
+            .map_err(|_| UnconfirmedLaunch::Application)?;
+        anyhow::ensure!(status.success(), UnconfirmedLaunch::Application);
         Ok(())
     }
 }
@@ -1373,6 +1623,28 @@ pub fn validate_url(raw: &str) -> Result<url::Url> {
         "仅支持无内嵌凭据的 HTTP(S) 网页"
     );
     Ok(url)
+}
+
+/// A localized AX title may differ from the installed bundle's file
+/// name. Compare only the nearest .app enclosing the observed process.
+/// Do not return process paths to the planner or logs.
+pub fn app_bundle_named(pid: i32, expected: &str) -> bool {
+    if pid <= 0 || expected.is_empty() {
+        return false;
+    }
+    let mut path = [0u8; 4096];
+    let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    if n <= 0 || n as usize > path.len() {
+        return false;
+    }
+    let Ok(path) = std::str::from_utf8(&path[..n as usize]) else {
+        return false;
+    };
+    std::path::Path::new(path)
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .and_then(|p| p.file_stem()?.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected))
 }
 
 pub fn is_terminal_app(bundle_id: Option<&str>) -> bool {
@@ -1503,6 +1775,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_an_unverified_delivery_survives_across_workers_in_one_job() {
+        let first = TextLedger::default();
+        let resumed = first.clone();
+        for (sent, verified) in [(false, false), (true, true)] {
+            let id = first.reserve(33, "leaf").unwrap();
+            assert!(resumed.unresolved(33, "leaf"));
+            first.resolve(id, sent, verified);
+            assert!(!resumed.unresolved(33, "leaf"));
+        }
+        let id = first.reserve(33, "leaf").unwrap();
+        first.resolve(id, true, false);
+        drop(first);
+        assert!(resumed.reserve(33, "leaf").unwrap_err().is::<PostedText>());
+        assert!(!resumed.unresolved(34, "leaf"));
+        assert!(!resumed.unresolved(33, "leafy"));
+        assert!(!TextLedger::default().unresolved(33, "leaf"));
+        assert!(!resumed.confirm_observed(34, "leaf"));
+        assert!(resumed.confirm_observed(33, "leaf"));
+        assert!(!resumed.confirm_observed(33, "leaf"));
+    }
+
+    #[test]
+    fn revocation_can_reconcile_a_posted_replacement_but_never_allows_more_input() {
+        let driver = InputController::new(Arc::new(AtomicBool::new(true)), None);
+        assert!(driver.posted_replacement(true, false, || panic!()).is_err());
+        driver.posted.store(true, Ordering::Release);
+        assert!(driver.posted_replacement(true, false, || true).unwrap());
+        assert!(driver.check_aborted().is_err());
+        assert!(driver.posted_replacement(true, false, || false).is_err());
+        for (replace, submit) in [(false, false), (true, true), (false, true)] {
+            assert!(driver
+                .posted_replacement(replace, submit, || panic!())
+                .is_err());
+        }
+    }
+
+    #[test]
     fn pointer_readback_accepts_late_arrival_and_never_invents_a_location() {
         let driver = InputController::new(Arc::new(AtomicBool::new(false)), None);
         let start = Instant::now();
@@ -1564,6 +1873,28 @@ mod tests {
     }
 }
 
+fn passive_responder(pid: i32, current: i32, role: &str, secure: bool, editable: bool) -> bool {
+    pid > 0
+        && pid == current
+        && !secure
+        && !editable
+        && matches!(
+            role,
+            "AXWindow" | "AXToolbar" | "AXScrollArea" | "AXSplitGroup" | "AXGroup"
+        )
+}
+
+/// A wheel gesture was interrupted after at least one packet. Charge it
+/// to the input budget, then reread. Never resend the missing packets.
+#[derive(Debug)]
+pub struct PartialScroll;
+impl std::fmt::Display for PartialScroll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("已让出滚动，部分滚动已发出。请根据新画面核对进度，不要补发上次滚动。")
+    }
+}
+impl std::error::Error for PartialScroll {}
+
 /// A preflight refusal before posting mouse down. Distinct from an
 /// uncertain delivery or an error after the pointer button was pressed.
 #[derive(Debug)]
@@ -1591,6 +1922,16 @@ impl std::error::Error for SelectionCovered {}
 #[cfg(test)]
 mod motion_tests {
     #[test]
+    fn only_noneditable_containers_in_the_original_app_permit_a_focus_click() {
+        use super::passive_responder;
+        assert!(passive_responder(4, 4, "AXWindow", false, false));
+        assert!(!passive_responder(4, 6, "AXWindow", false, false));
+        assert!(!passive_responder(4, 4, "AXGroup", false, true));
+        assert!(!passive_responder(4, 4, "AXGroup", true, false));
+        assert!(!passive_responder(4, 4, "AXTextField", false, false));
+        assert!(!passive_responder(4, 4, "AXButton", false, false));
+    }
+    #[test]
     fn held_motion_never_reverses_after_nudge() {
         for steps in 12..=22 {
             for first in [0.003, 0.015, 0.15] {
@@ -1602,5 +1943,38 @@ mod motion_tests {
                 assert_eq!(*path.last().unwrap(), 1.);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod interrupted_gesture {
+    use super::*;
+
+    #[test]
+    fn an_editor_can_reobserve_only_before_the_first_input_event() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(true)), None);
+        let attempt = || ctl.fill_text_at("sample", true, false, None).unwrap_err();
+        assert!(attempt().is::<StaleClick>());
+        let prior = ctl.check_aborted().unwrap_err().context(PostedText);
+        assert!(ctl.editor_error(prior).is::<PostedText>());
+        let other = anyhow::anyhow!("INTERRUPTED_BY_USER");
+        assert!(!ctl.editor_error(other).is::<StaleClick>());
+        ctl.posted.store(true, Ordering::Release);
+        assert!(attempt().is::<PermitRevoked>());
+    }
+
+    #[test]
+    fn cursor_glide_is_replannable_but_a_partial_gesture_is_not() {
+        let token = Arc::new(AtomicBool::new(true));
+        let ctl = InputController::new(token, None);
+        assert!(ctl
+            .pointer_preflight(ctl.check_aborted())
+            .unwrap_err()
+            .is::<StaleClick>());
+        ctl.posted.store(true, Ordering::Release);
+        assert!(!ctl
+            .pointer_preflight(ctl.check_aborted())
+            .unwrap_err()
+            .is::<StaleClick>());
     }
 }

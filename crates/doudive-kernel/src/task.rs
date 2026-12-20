@@ -84,6 +84,12 @@ impl Allowance {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Halt {
+    InvalidTicket,
+    MissingReceipt,
+}
+
 /// The planner and realtime paths share the same single-writer contract.
 /// No model response, text, image or application-specific data is stored.
 #[derive(Default)]
@@ -96,7 +102,7 @@ pub struct Task {
     serial: u64,
     delivered: u64,
     friction: u8,
-    halted: bool,
+    halted: Option<Halt>,
 }
 
 impl Task {
@@ -143,7 +149,7 @@ impl Task {
     /// to the original editor by the host. Explicit programs claim each
     /// leaf separately, under their stronger readback protocol.
     pub fn admits(&self, origin: Proposal, pinned_text: bool) -> bool {
-        if self.halted
+        if self.halted.is_some()
             || self.pending.is_some()
             || self.exhausted()
             || self.revision != origin.revision
@@ -169,7 +175,11 @@ impl Task {
     }
 
     pub fn claim_weighted(&mut self, revision: u64, action: Action, units: u16) -> Option<Ticket> {
-        if self.halted || self.pending.is_some() || revision != self.revision || units == 0 {
+        if self.halted.is_some()
+            || self.pending.is_some()
+            || revision != self.revision
+            || units == 0
+        {
             return None;
         }
         if self
@@ -187,11 +197,11 @@ impl Task {
     pub fn settle(&mut self, ticket: Ticket, outcome: Evidence) {
         let Some((seq, action, units)) = self.pending.take().filter(|(seq, _, _)| *seq == ticket.0)
         else {
-            self.halted = true;
+            self.halted = Some(Halt::InvalidTicket);
             return;
         };
         if seq != self.serial {
-            self.halted = true;
+            self.halted = Some(Halt::InvalidTicket);
             return;
         }
         if outcome == Evidence::Rejected {
@@ -214,11 +224,37 @@ impl Task {
             self.delivered += 1;
         }
         match outcome {
-            Evidence::Uncertain => self.halted = true,
+            Evidence::Uncertain => self.halted = Some(Halt::MissingReceipt),
             Evidence::Verified | Evidence::Changed => self.friction = 0,
             Evidence::Rejected => self.impasse(),
             Evidence::Delivered => {}
         }
+    }
+
+    /// Call only when the host observed a previously absent, named
+    /// postcondition on the original surface. Stale proofs, broken ticket
+    /// sequences and other actions must never release the writer. The
+    /// original press already consumed its allowance.
+    pub fn verify_last_press(&mut self, origin: Proposal) -> bool {
+        if self.halted != Some(Halt::MissingReceipt)
+            || self.pending.is_some()
+            || self.revision != origin.revision
+            || origin.serial.checked_add(1) != Some(self.serial)
+        {
+            return false;
+        }
+        let Some(entry) = self
+            .history
+            .back_mut()
+            .filter(|e| e.action == Action::Press && e.outcome == Evidence::Uncertain)
+        else {
+            return false;
+        };
+        entry.outcome = Evidence::Verified;
+        self.halted = None;
+        self.delivered += 1;
+        self.friction = 0;
+        true
     }
 
     /// Only a failed proposal or lack of progress after the application
@@ -227,7 +263,7 @@ impl Task {
         self.friction = self.friction.saturating_add(1);
     }
     pub fn recovery(&self) -> Recovery {
-        if self.halted {
+        if self.halted.is_some() {
             Recovery::Halt
         } else if self.friction >= 2 {
             Recovery::Reassess
@@ -250,6 +286,42 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_verified_missing_press_receipt_is_single_use_and_never_refunds_the_press() {
+        let quota = Allowance::new(Action::Press, 2);
+        let mut t = Task::bounded(quota.clone());
+        let r = t.observe(Some(47));
+        let old = t.proposal();
+        let first = t.claim(r, Action::Press).unwrap();
+        t.settle(first, Evidence::Delivered);
+        let origin = t.proposal();
+        let second = t.claim(r, Action::Press).unwrap();
+        t.settle(second, Evidence::Uncertain);
+        assert!(!t.verify_last_press(old));
+        assert_eq!(t.recovery(), Recovery::Halt);
+        assert!(t.verify_last_press(origin));
+        assert!(!t.verify_last_press(origin));
+        assert_eq!(t.delivered(), 2);
+        assert_eq!(t.recovery(), Recovery::Normal);
+        assert_eq!(quota.remaining(), 0);
+        assert!(t.claim(r, Action::Press).is_none());
+    }
+
+    #[test]
+    fn a_press_receipt_cannot_unlock_an_unverified_write_or_a_broken_ticket() {
+        for kind in [Action::Enter, Action::Press] {
+            let mut t = Task::default();
+            let origin = t.proposal();
+            let ticket = t.claim(0, kind).unwrap();
+            t.settle(ticket, Evidence::Uncertain);
+            if kind == Action::Press {
+                t.settle(Ticket(1), Evidence::Delivered);
+            }
+            assert!(!t.verify_last_press(origin));
+            assert_eq!(t.recovery(), Recovery::Halt);
+        }
+    }
+
     #[test]
     fn one_writer_survives_replans_and_does_not_accept_stale_generations() {
         let mut t = Task::default();

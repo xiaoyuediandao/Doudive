@@ -37,9 +37,15 @@
     [root addSubview:tabs];self.tabs=tabs;
     [self buildGeneralPage];[self buildModelPage];[self buildVoicePage];[self buildPermissionPage];[self buildLogPage];[self buildAppearancePage];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(themeChanged:) name:DDThemeDidChange object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(motionChanged:)
+        name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
     [self selectPage:0]; [self updateSettingsLabels];
 }
 
+- (void)motionChanged:(NSNotification *)note {
+    self.previewButton.enabled=!DDReducedMotion();
+    if(DDReducedMotion())[self.preview stop];
+}
 - (void)selectPage:(NSInteger)page {
     if (page<0 || page>=self.tabs.numberOfTabViewItems)return;
     [self.settingsWindow makeFirstResponder:nil];
@@ -71,7 +77,7 @@
 }
 - (NSPopUpButton *)picker:(NSArray *)choices label:(NSString*)label in:(NSView *)parent y:(CGFloat)y {
     NSPopUpButton *pop=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(311,y,245,30) pullsDown:NO];
-    [pop addItemsWithTitles:choices];pop.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    [pop addItemsWithTitles:choices];pop.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
     [pop setAccessibilityLabel:label];pop.target=self;pop.action=@selector(onSettingsChanged:);
     [parent addSubview:pop];return pop;
 }
@@ -127,7 +133,7 @@
     for(NSInteger j=0;j<3;j++){
         CGFloat y=j*44;
         if(j) DDDivider(keys,y);
-        DDText(keys,labels[j],NSMakeRect(18,y+11,350,23),13,NSFontWeightMedium,nil);
+        DDText(keys,labels[j],NSMakeRect(18,y,350,44),13,NSFontWeightMedium,nil);
         if(j<2){[self shortcutPicker:j==1 in:keys y:y];continue;}
         CGFloat right=552;
         for(NSString *key in @[@"Esc",@"Esc"]){
@@ -199,19 +205,21 @@
 
 - (void)buildVoicePage {
     DDPane *page=[self addPage:@"语音与画面" subtitle:@"关闭麦克风后任务继续。连按两次 Esc 可停止任务并关闭麦克风。"];
-    DDPane *input=DDCard(page,111,149);
+    DDPane *input=DDCard(page,111,199);
     self.realtimeCheck=[self toggle:@"优先使用 Seed-Realtime" detail:@"同时传入麦克风原声和屏幕画面" in:input y:2];
-    DDDivider(input,68);
-    DDText(input,@"豆包语音 API Key",NSMakeRect(18,86,230,23),13,NSFontWeightMedium,nil);
-    self.realtimeLabel=DDText(input,@"未配置",NSMakeRect(18,108,228,20),11.5,NSFontWeightRegular,DDMuted());
-    self.realtimeKeyField=(NSSecureTextField*)[self entry:@"输入新密钥" label:@"实时语音密钥" in:input frame:NSMakeRect(246,90,212,36) secret:YES];
+    DDDivider(input,66);
+    self.parallelSpeechCheck=[self toggle:@"双路实时输入" detail:@"有人声时同时发给豆包流式识别 2.0，另按语音时长计费" in:input y:67];
+    self.parallelSpeechCheck.toolTip=@"使用同一语音密钥。第二路只传原声，不传画面。关闭后仅使用实时音视频。";
+    DDDivider(input,131);
+    DDText(input,@"豆包语音 API Key",NSMakeRect(18,143,230,23),13,NSFontWeightMedium,nil);
+    self.realtimeLabel=DDText(input,@"未配置",NSMakeRect(18,165,228,20),11.5,NSFontWeightRegular,DDMuted());
+    self.realtimeKeyField=(NSSecureTextField*)[self entry:@"输入新密钥" label:@"实时语音密钥" in:input frame:NSMakeRect(246,147,212,36) secret:YES];
     self.realtimeKeyField.action=@selector(onSaveRealtime:);
-    [self button:@"保存" in:input frame:NSMakeRect(469,91.5,86,33) action:@selector(onSaveRealtime:)];
-    DDPane *fallback=DDCard(page,274,70);
-    DDRow(fallback,3,@"方舟备用输入",@"实时连接不可用时使用");
-    self.captureModeSeg=[self segments:@[@"视频与原声",@"截图与原声",@"关闭语音"] label:@"备用输入" in:fallback frame:NSMakeRect(263,20,297,30)];
-    self.speechStatus=DDWrap(page,@"",NSMakeRect(34,352,562,25),12);
-    DDText(page,@"防打扰",NSMakeRect(34,385,406,22),14,NSFontWeightSemibold,nil);
+    [self button:@"保存" in:input frame:NSMakeRect(469,148.5,86,33) action:@selector(onSaveRealtime:)];
+    DDPane *fallback=DDCard(page,320,65);
+    DDRow(fallback,0,@"方舟备用输入",@"实时连接不可用时使用");
+    self.captureModeSeg=[self segments:@[@"视频与原声",@"截图与原声",@"关闭语音"] label:@"备用输入" in:fallback frame:NSMakeRect(263,17.5,297,30)];
+    self.speechStatus=DDWrap(page,@"",NSMakeRect(34,389,562,21),11.5);
     DDPane *quiet=DDCard(page,413,135);
     self.wakeCheck=[self toggle:@"只响应「豆豆」开头的语音" detail:@"适合多人环境。仅限实时语音，停止操作无需唤醒。" in:quiet y:2];
     self.wakeCheck.toolTip=@"例如「豆豆，点一下搜索框」。仅校验称呼，不识别声纹。";
@@ -222,6 +230,7 @@
 
 - (void)buildPermissionPage {
     DDPane *page=[self addPage:@"隐私与权限" subtitle:@"可随时在系统设置中更改授权。双击 Esc 停止任务并关闭麦克风。"];
+    [self button:@"权限引导" in:page frame:NSMakeRect(385,34.5,106,31) action:@selector(showPermissionIntro:)];
     [self button:@"刷新状态" in:page frame:NSMakeRect(498,34.5,106,31) action:@selector(onRefreshPermsClicked:)];
     DDPane *card=DDCard(page,104,196);
     NSArray *labels=@[@"屏幕录制",@"辅助功能",@"麦克风"];
@@ -253,7 +262,7 @@
 }
 
 - (void)buildAppearancePage {
-    DDPane *page=[self addPage:@"外观" subtitle:@"显示模式和主题色会同步应用到设置、悬浮条和屏幕标注。"];
+    DDPane *page=[self addPage:@"外观" subtitle:@"主题色会同步应用到 Dock 图标、悬浮条和屏幕标注。"];
     DDPane *card=DDCard(page,111,66);
     DDText(card,@"显示模式",NSMakeRect(18,1,214,64),13,NSFontWeightMedium,nil);
     self.appearanceMode=[self segments:@[@"跟随系统",@"浅色",@"深色"] label:@"显示模式" in:card frame:NSMakeRect(263,18,297,30)];
@@ -262,31 +271,28 @@
 
     DDText(page,@"主题色",NSMakeRect(32,195,200,21),14,NSFontWeightSemibold,nil);
     NSMutableArray *buttons=[NSMutableArray array];
+    CGFloat gap=12, width=(572-gap*(DDPaletteCount-1))/DDPaletteCount;
     for (NSInteger i=0;i<DDPaletteCount;i++) {
-        DDPaletteButton *b=[[DDPaletteButton alloc] initWithFrame:NSMakeRect(32+i*195,226,182,114)];
+        DDPaletteButton *b=[[DDPaletteButton alloc] initWithFrame:NSMakeRect(32+i*(width+gap),226,width,114)];
         b.tag=i; b.target=self; b.action=@selector(changePalette:);
         b.title=@""; b.bordered=NO;
         [b setAccessibilityRole:NSAccessibilityRadioButtonRole];
         [b setAccessibilityLabel:DDPaletteName(i)];
-        DDText(b,DDPaletteName(i),NSMakeRect(12,72,116,42),13,NSFontWeightMedium,nil);
-        b.checkmark=DDIcon(b,@"checkmark.circle.fill",NSMakeRect(146,81,24,24),16,DDAccent());
+        DDText(b,DDPaletteName(i),NSMakeRect(10,72,width-44,42),13,NSFontWeightMedium,nil);
+        b.checkmark=DDIcon(b,@"checkmark.circle.fill",NSMakeRect(width-34,81,24,24),16,DDAccent());
         [page addSubview:b]; [buttons addObject:b];
     }
     self.paletteButtons=buttons;
     [self syncPaletteButtons];
 
     DDText(page,@"悬浮条预览",NSMakeRect(32,361,230,22),14,NSFontWeightSemibold,nil);
-    DDPreviewBackdrop *backdrop=[[DDPreviewBackdrop alloc] initWithFrame:NSMakeRect(32,394,572,154)];
-    [page addSubview:backdrop];
-    DDPane *pill=DDPanel(backdrop,NSMakeRect(166,39,240,36),DDColor(DDSurface),18);
-    DDText(pill,@"正在聆听",NSMakeRect(12,0,150,36),13.5,NSFontWeightRegular,DDAccent());
-    DDIcon(pill,@"waveform",NSMakeRect(175,2,32,32),15,DDAccent());
-    DDCommandButton *stop=[[DDCommandButton alloc] initWithFrame:NSMakeRect(207,3,30,30)];
-    stop.enabled=NO; stop.bordered=NO; [stop setAccessibilityElement:NO]; [pill addSubview:stop];
-    DDPane *task=DDPanel(backdrop,NSMakeRect(221,84,130,30),DDColor(DDSurface),15);
-    DDActivityMark *mark=[[DDActivityMark alloc] initWithFrame:NSMakeRect(5,4,22,22)];
-    mark.bounds=NSMakeRect(0,0,32,32); [task addSubview:mark];
-    DDText(task,@"筛选并核对预览",NSMakeRect(30,0,94,30),12.5,NSFontWeightMedium,nil);
+    self.preview=[[DDPreviewBackdrop alloc] initWithFrame:NSMakeRect(32,394,572,154)];
+    [page addSubview:self.preview];
+    NSButton *play=[self button:@"播放动效" in:page frame:NSMakeRect(498,356.5,106,31) action:@selector(play:)];
+    play.target=self.preview;
+    play.toolTip=@"仅演示动效，不会打开麦克风或执行任务";
+    play.enabled=!DDReducedMotion();
+    self.previewButton=play;
 }
 - (void)syncPaletteButtons {
     for (DDPaletteButton *b in self.paletteButtons) {
@@ -315,6 +321,7 @@
     DDRedraw(self.bar);
     DDRedraw(self.bar.indicator.contentView);
     DDRedraw(self.confirmPanel.contentView);
+    [self.preview play:nil];
 }
 
 - (void)buildLogPage {
@@ -388,6 +395,10 @@
     self.wakeCheck.enabled=!muted;
     self.sharedMicCheck.enabled=!muted && [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){14,2,0}];
     self.realtimeCheck.enabled=!muted;
+    self.parallelSpeechCheck.enabled=real && !muted;
+    if (real && !muted && self.parallelSpeechCheck.state==NSControlStateValueOn && self.wakeCheck.state!=NSControlStateValueOn) {
+        self.speechStatus.stringValue=@"双路已开启。流式识别不可用时继续使用 Seed-Realtime。";
+    }
     NSArray *states=@[@(self.canSee),@(self.canAct),@(self.canHear)];
     if (self.permMicLabel) {
         NSArray *labels=@[self.permScreenLabel,self.permAxLabel,self.permMicLabel];

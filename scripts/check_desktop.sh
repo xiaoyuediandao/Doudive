@@ -22,8 +22,8 @@ case "$mode" in
         mode="${mode/grid/allocate}" ;;
 esac
 case "$mode" in
-  earlyvoice|capturefreq|kerneledit|kernelblank|kernelchanged|kernelconflict|kernelgraphic|kernelshift|kernelrange|kernelsettle|kernelpeer|kernelentry|kernelprobe|kernelrace|kerneldrift|kernelqueue|kernelcap|kernelcapvoice|kernellive|allocate|compareallocate|resume|hold|holdmark|holdempty|holdcut|holdkeep|steer|steerlate|steercross|switchcut|switchkeep|switchgoal|mark|markvoice|markfollow|markfollowvoice|markclear|markchanged|markreplaced|markask|interfere|chatter|overheard|othermic|wake|dispatch|comparedispatch|reorder|comparereorder|pickerfault|pickersweep|insertsweep|editorsweep|editorstress|comparetranscribe|transcribe|transcribevoice|transcribecancel|wordview|wordcopy|wordlong|wordvoice|wordbody|wordreplace|catalog|catalogvoice|catalogslow|cataloglost|catalogwrong|venue|venuedate|venuehover|venuevoice|release|releaseomit|comparerelease|handover|handoverfile|handovercross|comparehandover|slowpage|slowaria|stock|tagform|accessform|scrollpanes|scrollempty|scrollwest|scrollwestempty|scrollwestopen|scrollwestabsent|scrollhover|asyncpick|asyncswap|asyncwrong|nested|nestedview|selection|followup|choices|clicks|drag|dragvoice|compare|compareweb|compare[1-6]|bench[1-6]|paper[1-6]|ui|safari|safarigrid|safarientry|safariview|safarivoice|safaripublic|safariresearch|research|researchvoice|site|sitevoice|siteview|sitearticle|sitealias|siteconsole|browser|direct|focus|coverclick|covertext|coverkeys|pathway|comparepathway|pathblocked|pathpause|pathedit|pathvoice|pathbackup|pathheard|pathcut|pathsplit|pathorphan|revise|revisehover|revisecanvas|reconnect|slowconnect|cutstream|overlap|overlapbase|stalesheet|flowstep|flowdrift|flowreplace|flowcover|flowhover|flowhoverdata|flowrow|flowrowlimit|flowrowchange|flowrowempty|timeout|confirm|text|dry|web|webform|webvoice|live|voicecover|voicecoverfill|moving|late|desktop|fallback|cancel|noise|recovery|fast|burst) ;;
-  *) echo "usage: $0 [earlyvoice|capturefreq|kerneledit|kernelblank|kernelchanged|kernelconflict|kernelgraphic|kernelshift|kernelrange|kernelsettle|kernelpeer|kernelentry|kernelprobe|kernelrace|kerneldrift|kernelqueue|kernelcap|kernelcapvoice|kernellive|rules|comparerules|archive|comparearchive|grid|comparegrid|allocate|compareallocate|resume|hold|holdmark|holdempty|holdcut|holdkeep|steer|steerlate|steercross|switchcut|switchkeep|switchgoal|mark|markvoice|markfollow|markfollowvoice|markclear|markchanged|markreplaced|markask|interfere|chatter|overheard|othermic|wake|dispatch|comparedispatch|reorder|comparereorder|pickerfault|pickersweep|insertsweep|editorsweep|editorstress|comparetranscribe|transcribe|transcribevoice|transcribecancel|wordview|wordcopy|wordlong|wordvoice|wordbody|wordreplace|catalog|catalogvoice|catalogslow|cataloglost|catalogwrong|venue|venuedate|venuehover|venuevoice|release|releaseomit|comparerelease|handover|handoverfile|handovercross|comparehandover|slowpage|slowaria|stock|tagform|accessform|scrollpanes|scrollempty|scrollwest|scrollwestempty|scrollwestopen|scrollwestabsent|scrollhover|asyncpick|asyncswap|asyncwrong|nested|nestedview|selection|followup|choices|clicks|drag|dragvoice|compare|compareweb|compare1…6|bench1…6|paper1…6|ui|safari|safarigrid|safarientry|safariview|safarivoice|safaripublic|safariresearch|research|researchvoice|site|sitevoice|siteview|sitearticle|sitealias|siteconsole|browser|direct|focus|coverclick|covertext|coverkeys|pathway|comparepathway|pathblocked|pathpause|pathedit|pathvoice|pathbackup|pathheard|pathcut|pathsplit|pathorphan|revise|revisehover|revisecanvas|reconnect|slowconnect|cutstream|overlap|overlapbase|stalesheet|flowstep|flowdrift|flowreplace|flowcover|flowhover|flowhoverdata|flowrow|flowrowlimit|flowrowchange|flowrowempty|timeout|confirm|text|dry|web|webform|webvoice|live|voicecover|voicecoverfill|moving|late|desktop|fallback|cancel|noise|recovery|fast|burst]" >&2; exit 2;;
+  earlyvoice|capturefreq|kerneledit|kernelblank|kernelchanged|kernelconflict|kernelgraphic|kernelshift|kernelrange|kernelsettle|kernelpeer|kernelentry|kernelprobe|kernelrace|kerneldrift|kernelqueue|kernelcap|kernelcapvoice|kernellive|allocate|compareallocate|resume|hold|holdmark|holdempty|holdcut|holdkeep|steer|steerlate|steercross|switchcut|switchkeep|switchgoal|mark|markbench|marknative|markdrift|marktoggle|markrace|markframes|markvoice|markfollow|markfollowvoice|markclear|markchanged|markreplaced|markask|interfere|chatter|overheard|othermic|wake|dispatch|comparedispatch|reorder|comparereorder|pickerfault|pickersweep|insertsweep|editorsweep|editorstress|comparetranscribe|transcribe|transcribevoice|transcribecancel|wordview|wordcopy|wordlong|wordvoice|wordbody|wordreplace|catalog|catalogvoice|catalogslow|cataloglost|catalogwrong|venue|venuedate|venuehover|venuevoice|release|releaseomit|comparerelease|handover|handoverfile|handovercross|comparehandover|slowpage|slowaria|stock|tagform|accessform|scrollpanes|scrollempty|scrollwest|scrollwestempty|scrollwestopen|scrollwestabsent|scrollhover|asyncpick|asyncswap|asyncwrong|nested|nestedview|selection|followup|choices|clicks|drag|dragvoice|compare|compareweb|compare[1-6]|bench[1-6]|paper[1-6]|ui|safari|safarigrid|safarientry|safariview|safarivoice|safaripublic|safariresearch|research|researchvoice|site|sitevoice|siteview|sitearticle|sitealias|siteconsole|browser|direct|focus|coverclick|covertext|coverkeys|pathway|comparepathway|pathblocked|pathpause|pathedit|pathvoice|pathbackup|pathheard|pathcut|pathsplit|pathorphan|revise|revisehover|revisecanvas|reconnect|slowconnect|cutstream|overlap|overlapbase|stalesheet|flowstep|flowdrift|flowreplace|flowcover|flowhover|flowhoverdata|flowrow|flowrowlimit|flowrowchange|flowrowempty|timeout|confirm|text|dry|web|webform|webvoice|live|voicecover|voicecoverfill|moving|late|desktop|fallback|cancel|noise|recovery|fast|burst) ;;
+  *) echo "usage: $0 [earlyvoice|capturefreq|kerneledit|kernelblank|kernelchanged|kernelconflict|kernelgraphic|kernelshift|kernelrange|kernelsettle|kernelpeer|kernelentry|kernelprobe|kernelrace|kerneldrift|kernelqueue|kernelcap|kernelcapvoice|kernellive|rules|comparerules|archive|comparearchive|grid|comparegrid|allocate|compareallocate|resume|hold|holdmark|holdempty|holdcut|holdkeep|steer|steerlate|steercross|switchcut|switchkeep|switchgoal|mark|markbench|marknative|markdrift|marktoggle|markrace|markframes|markvoice|markfollow|markfollowvoice|markclear|markchanged|markreplaced|markask|interfere|chatter|overheard|othermic|wake|dispatch|comparedispatch|reorder|comparereorder|pickerfault|pickersweep|insertsweep|editorsweep|editorstress|comparetranscribe|transcribe|transcribevoice|transcribecancel|wordview|wordcopy|wordlong|wordvoice|wordbody|wordreplace|catalog|catalogvoice|catalogslow|cataloglost|catalogwrong|venue|venuedate|venuehover|venuevoice|release|releaseomit|comparerelease|handover|handoverfile|handovercross|comparehandover|slowpage|slowaria|stock|tagform|accessform|scrollpanes|scrollempty|scrollwest|scrollwestempty|scrollwestopen|scrollwestabsent|scrollhover|asyncpick|asyncswap|asyncwrong|nested|nestedview|selection|followup|choices|clicks|drag|dragvoice|compare|compareweb|compare1…6|bench1…6|paper1…6|ui|safari|safarigrid|safarientry|safariview|safarivoice|safaripublic|safariresearch|research|researchvoice|site|sitevoice|siteview|sitearticle|sitealias|siteconsole|browser|direct|focus|coverclick|covertext|coverkeys|pathway|comparepathway|pathblocked|pathpause|pathedit|pathvoice|pathbackup|pathheard|pathcut|pathsplit|pathorphan|revise|revisehover|revisecanvas|reconnect|slowconnect|cutstream|overlap|overlapbase|stalesheet|flowstep|flowdrift|flowreplace|flowcover|flowhover|flowhoverdata|flowrow|flowrowlimit|flowrowchange|flowrowempty|timeout|confirm|text|dry|web|webform|webvoice|live|voicecover|voicecoverfill|moving|late|desktop|fallback|cancel|noise|recovery|fast|burst]" >&2; exit 2;;
 esac
 # One macOS foreground target at a time. The OS releases the lock even
 # after an interrupted script. Competing suites may never share focus.
@@ -62,17 +62,21 @@ trap cleanup_check EXIT
 mkdir -p "$dir/Fixture.app/Contents/MacOS" "$app/Contents/MacOS" "$app/Contents/Resources"
 touch "$dir/events" "$dir/out" "$dir/err" "$dir/paint-us"
 if [[ "${DOUDIVE_CHECK_CORNER:-}" == 1 ]];then touch "$dir/corner";fi
-if [[ "$mode" == capturefreq ]];then
-    # Only the check's own animated window is shared with ScreenCaptureKit.
+if [[ "$mode" == capturefreq || "$mode" == markframes ]];then
+    # Only the check's own window is shared with ScreenCaptureKit.
+    sources=(scripts/check/capture_rate.m -framework AVFoundation -framework VideoToolbox)
+    if [[ "$mode" == markframes ]];then
+        src=crates/doudive-bridge/objc
+        sources=(-I "$src" scripts/check/overlay_latency.m "$src/doudive_theme.m" -framework CoreText -framework QuartzCore)
+    fi
     clang -O2 -fobjc-arc -mmacosx-version-min=14.0 -Werror -Wno-deprecated-declarations \
-        scripts/check/capture_rate.m -framework AppKit -framework ScreenCaptureKit \
-        -framework CoreMedia -framework CoreVideo -framework AVFoundation -framework VideoToolbox \
+        "${sources[@]}" -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
         -o "$app/Contents/MacOS/doudive"
     cp assets/Info.plist "$app/Contents/"
     cp assets/AppIcon.icns "$app/Contents/Resources/"
     codesign --force --sign "$id" "$app" 2>/dev/null
     open -g -n -W --stdout "$dir/out" --stderr "$dir/err" "$app"
-    cat "$dir/out"
+    cat "$dir/out" "$dir/err"
     grep -q '^CHECK PASS$' "$dir/out"
     exit
 fi
@@ -369,10 +373,25 @@ STATS
             make_sample hold "暂停任务"
             make_sample aside "我指的是旁边的按钮"
         fi ;;
-    mark|markvoice|markfollow|markfollowvoice|markclear|markchanged|markreplaced|markask)
+    marknative|markdrift)
+        touch "$dir/desktop" "$dir/count-picker-down"
+        seed="${DOUDIVE_CHECK_SEED:-$RANDOM$RANDOM}"
+        printf '%s' "$seed" > "$dir/guide-native"
+        echo "NATIVE seed=$seed" ;;
+    mark|markbench|marktoggle|markrace|markvoice|markfollow|markfollowvoice|markclear|markchanged|markreplaced|markask)
         cp scripts/check/web.html "$dir/"
         touch "$dir/desktop" "$dir/guide"
         printf '%s' "${DOUDIVE_CHECK_MODEL:-deepseek-v4-1-flash-261214}" > "$dir/model"
+        if [[ "$mode" == markbench || "$mode" == marktoggle ]];then
+            cat >> "$dir/web.html" <<'MARKCHECK'
+<label style="position:absolute;left:680px;top:183px;display:flex;align-items:center;gap:8px">
+  <input type="checkbox" aria-label="自动保存" data-name="自动保存" style="width:22px;height:22px;margin:0">自动保存
+</label>
+<script>
+document.querySelector('[type=checkbox]').onchange=e=>notify("checked "+e.target.checked);
+</script>
+MARKCHECK
+        fi
         cat >> "$dir/web.html" <<'MARKTEST'
 <script>
 addEventListener("load",()=>requestAnimationFrame(()=>{

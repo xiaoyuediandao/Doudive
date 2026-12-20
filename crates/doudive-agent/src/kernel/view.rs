@@ -66,9 +66,14 @@ pub fn eligible(s: &AxSnapshot) -> bool {
 }
 
 pub(super) fn inside(s: &AxSnapshot, e: &ReadableElement) -> bool {
+    e.enabled && visible(s, e)
+}
+
+/// Native read-only labels have no AX action. They can still disprove
+/// a claimed target. Never use visibility to authorize a press.
+pub(super) fn visible(s: &AxSnapshot, e: &ReadableElement) -> bool {
     let p = (e.cx as f64, e.cy as f64);
-    e.enabled
-        && !e.occluded
+    !e.occluded
         && e.value != "[secure]"
         && e.covers(p.0, p.1)
         && valid_point(p.0, p.1)

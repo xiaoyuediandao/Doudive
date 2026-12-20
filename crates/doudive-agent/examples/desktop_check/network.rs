@@ -8,10 +8,10 @@ use tokio::{
     time::timeout,
 };
 
-async fn incoming(listener: &TcpListener) -> Result<TcpStream> {
+pub(super) async fn incoming(listener: &TcpListener) -> Result<TcpStream> {
     Ok(observed(listener).await?.0)
 }
-async fn observed(listener: &TcpListener) -> Result<(TcpStream, String, String)> {
+pub(super) async fn observed(listener: &TcpListener) -> Result<(TcpStream, String, String)> {
     observed_with_policy(listener, false).await
 }
 async fn observed_with_policy(

@@ -1,12 +1,15 @@
 #[path = "preflight.rs"]
 mod preflight;
 use crate::tools::{scoped_system_prompt, skydive_tools_schema};
-use crate::types::{parse_tool_call, StreamEvent, TokenUsage, ToolInvocation, TurnCompletion};
+use crate::types::{
+    parse_tool_call, CallIssue, StreamEvent, TokenUsage, ToolInvocation, TurnCompletion,
+};
 use anyhow::{Context, Result};
 use base64::Engine;
 use bytes::BytesMut;
 use doudive_config::{ModelSpeed, OperatingMode, SecretKey};
 use futures_util::StreamExt;
+pub use preflight::read_backoff;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -51,6 +54,8 @@ pub struct ResponsesTurnRequest {
     pub context_tools: Vec<Value>,
     /// Reached an explicit stopping point. No further input may be proposed.
     pub read_only: bool,
+    /// Only an anchored change is allowed in the existing body. No implicit selection.
+    pub revision_only: bool,
     /// Reassess visible evidence after repeated confirmed scroll cycles.
     pub review_viewport: bool,
     /// A fresh inspection budget is granted only by the desktop owner.
@@ -104,9 +109,60 @@ impl InferenceOptions {
 #[error("Ark Responses HTTP {0} ({1})")]
 struct Unavailable(u16, String);
 
+#[derive(Debug, thiserror::Error)]
+#[error("方舟响应中途断开，需要重新核对当前进度")]
+struct InterruptedStream;
+
+/// A failed network read or a transient service response can interrupt
+/// any phase. A policy/auth error or a malformed plan is never a retry.
+pub fn transport_interrupted(error: &anyhow::Error) -> bool {
+    let status = |code| matches!(code, 408 | 429 | 500..=599);
+    error.is::<InterruptedStream>()
+        || error
+            .downcast_ref::<Unavailable>()
+            .is_some_and(|e| status(e.0))
+        || error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.status().map_or_else(
+                || {
+                    e.is_connect()
+                        || e.is_timeout()
+                        || e.is_body()
+                        || (e.is_request() && !e.is_builder())
+                },
+                |s| status(s.as_u16()),
+            )
+        })
+        || error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::NetworkDown
+            )
+        })
+}
+
+/// Eligible only for a new observation when the executor has received
+/// no tools. HTTP refusals and preflight timeouts have their own budget.
+pub fn lost_stream(error: &anyhow::Error) -> bool {
+    error.is::<InterruptedStream>()
+        || error.chain().any(|e| {
+            matches!(
+                e.to_string().as_str(),
+                "方舟流式响应空闲超时" | "read SSE stream chunk"
+            )
+        })
+}
+
 /// Only unavailability before a response, never a policy or auth refusal.
 pub fn temporarily_unavailable(error: &anyhow::Error) -> bool {
-    error.is::<Unavailable>()
+    error
+        .downcast_ref::<Unavailable>()
+        .is_some_and(|e| matches!(e.0, 404 | 408 | 429 | 500..=599))
         || error
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_connect() || e.is_timeout())
@@ -804,6 +860,14 @@ impl ResponsesClient {
         {
             tools.retain(|t| !matches!(t["name"].as_str(), Some("gui_hotkey" | "gui_type")));
         }
+        if req.revision_only {
+            tools.retain(|t| {
+                matches!(
+                    t["name"].as_str(),
+                    Some("done" | "gui_zoom" | "gui_wait" | "gui_scroll" | "gui_open_app")
+                )
+            });
+        }
         if !req.allow_zoom {
             tools.retain(|t| t["name"] != "gui_zoom");
         }
@@ -877,7 +941,7 @@ impl ResponsesClient {
         }
         if !status.is_success() {
             let body = resp.json::<Value>().await.unwrap_or_default();
-            if matches!(status.as_u16(), 404 | 429 | 502..=504) {
+            if matches!(status.as_u16(), 404 | 408 | 429 | 500..=599) {
                 return Err(Unavailable(status.as_u16(), error_code(&body)).into());
             }
             anyhow::bail!(
@@ -898,7 +962,7 @@ impl ResponsesClient {
 
         'receive: while let Some(chunk_res) = tokio::time::timeout(idle_timeout, byte_stream.next())
             .await
-            .map_err(|_| anyhow::anyhow!("方舟流式响应空闲超时，本轮已停止"))?
+            .context("方舟流式响应空闲超时")?
         {
             let chunk = chunk_res.context("read SSE stream chunk")?;
             line_buf.extend_from_slice(&chunk);
@@ -972,10 +1036,9 @@ impl ResponsesClient {
                 }
             }
         }
-        anyhow::ensure!(
-            response_id.is_some(),
-            "方舟响应中途断开，已停止以避免重复执行"
-        );
+        if response_id.is_none() {
+            return Err(InterruptedStream.into());
+        }
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let completion = TurnCompletion {
             service_tier,
@@ -1070,11 +1133,14 @@ impl ToolStream {
         let args = item["arguments"].as_str().unwrap_or("{}");
         let action = match parse_tool_call(name, args) {
             Ok(action) => action,
-            Err(_) if tx.is_some() => {
+            Err(err) if tx.is_some() => {
                 // Return a failure for this call ID. No automatic retry of
                 // earlier members of the batch, which may already have run.
                 if let Some(tx) = tx {
-                    let _ = tx.send(StreamEvent::InvalidCall(call_id.to_string()));
+                    let _ = tx.send(StreamEvent::InvalidCall(
+                        call_id.to_string(),
+                        CallIssue::classify(name, &err),
+                    ));
                 }
                 return Ok(());
             }
@@ -1307,8 +1373,56 @@ mod tests {
             json!({"type":"function_call","call_id":"x","name":"gui_click","arguments":"{}"});
         stream.emit(&call, Some(&tx)).unwrap();
         stream.emit(&call, Some(&tx)).unwrap();
-        assert!(matches!(rx.try_recv().unwrap(),StreamEvent::InvalidCall(id) if id=="x"));
+        assert!(
+            matches!(rx.try_recv().unwrap(),StreamEvent::InvalidCall(id, CallIssue::Fields) if id=="x")
+        );
         assert!(rx.try_recv().is_err() && stream.calls.is_empty());
+    }
+    #[test]
+    fn rejected_calls_have_specific_fixed_diagnostics_and_cannot_be_replayed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut stream = ToolStream::default();
+        for (n, (name, args, expected)) in [
+            ("private-marker", "{}", CallIssue::UnknownTool),
+            ("gui_edit", "{}", CallIssue::Revision),
+            (
+                "gui_edit",
+                r#"{"field":"e1","changes":[{"find":"x\ny","replacement":"z"}]}"#,
+                CallIssue::Revision,
+            ),
+            (
+                "gui_plan",
+                r#"{"steps":[{"target":"e1"},{"target":"e1"}]}"#,
+                CallIssue::Plan,
+            ),
+            ("gui_click", "{", CallIssue::Incomplete),
+            ("gui_click", "private-marker", CallIssue::Syntax),
+            (
+                "gui_click",
+                r#"{"x":"private-marker","y":18}"#,
+                CallIssue::Fields,
+            ),
+            (
+                "gui_copy_fields",
+                r#"{"ids":[],"after":"private-marker"}"#,
+                CallIssue::Validation,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = n.to_string();
+            let item = json!({"type":"function_call","call_id":id, "name":name, "arguments":args});
+            stream.emit(&item, Some(&tx)).unwrap();
+            stream.emit(&item, Some(&tx)).unwrap();
+            let StreamEvent::InvalidCall(call_id, issue) = rx.try_recv().unwrap() else {
+                panic!("invalid tool invocation was allowed")
+            };
+            assert_eq!(call_id, id);
+            assert_eq!(issue, expected);
+            assert!(!format!("{issue:?} {issue} {}", issue.guidance()).contains("private-marker"));
+            assert!(rx.try_recv().is_err() && stream.calls.is_empty());
+        }
     }
     #[test]
     fn split_unicode_and_repeated_tool_events() {
@@ -1344,5 +1458,107 @@ mod tests {
         stream.emit(&item, Some(&tx)).unwrap();
         assert_eq!(stream.calls.len(), 1);
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    #[tokio::test]
+    async fn server_close_after_first_event_requires_fresh_approval_to_continue() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = ResponsesClient::new(
+            format!("http://{}", server.local_addr().unwrap()),
+            SecretKey::new("test-only"),
+        )
+        .unwrap();
+        client.http = Client::builder().no_proxy().build().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut message = Vec::new();
+            let mut chunk = [0; 8192];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                message.extend_from_slice(&chunk[..n]);
+                if let Some(start) = message.windows(4).position(|s| s == b"\r\n\r\n") {
+                    let size = String::from_utf8_lossy(&message[..start])
+                        .lines()
+                        .find_map(|s| {
+                            s.to_lowercase()
+                                .strip_prefix("content-length: ")?
+                                .parse::<usize>()
+                                .ok()
+                        })
+                        .unwrap();
+                    if message.len() >= start + 4 + size {
+                        break;
+                    }
+                }
+            }
+            let event = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\"}\n\n";
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{event}",event.len()).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let req = ResponsesTurnRequest {
+            model: "test".into(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: String::new(),
+            context_tools: vec![],
+            read_only: true,
+            review_viewport: false,
+            revision_only: false,
+            allow_zoom: false,
+            previous_response_id: None,
+            enable_session_cache: false,
+            tool_outputs: vec![],
+            parts: vec![MultimodalPart::Text("Local probe".into())],
+            max_output_tokens: None,
+        };
+        let result =
+            tokio::time::timeout(Duration::from_secs(4), client.stream_turn(req, Some(tx)))
+                .await
+                .unwrap();
+        server.await.unwrap();
+        assert!(matches!(rx.try_recv(),Ok(StreamEvent::TextDelta(s)) if s=="part"));
+        let err = result.expect_err("Missing completion cannot be accepted");
+        assert!(transport_interrupted(&err));
+        assert!(
+            !temporarily_unavailable(&err),
+            "a stream with output must not be re-issued"
+        );
+    }
+    #[tokio::test]
+    async fn a_dropped_local_connection_is_resumable_but_refusals_are_not() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (socket, _) = server.accept().unwrap();
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap_err();
+        peer.join().unwrap();
+        assert!(transport_interrupted(&err.into()));
+        for status in [401, 403, 404, 408, 429, 500, 503] {
+            let err =
+                anyhow::Error::new(Unavailable(status, String::new())).context("planning request");
+            assert_eq!(
+                transport_interrupted(&err),
+                matches!(status, 408 | 429 | 500..=599)
+            );
+        }
     }
 }

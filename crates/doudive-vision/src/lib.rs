@@ -66,6 +66,8 @@ pub struct RawFrame {
     pub bytes_per_row: u32,
     pub geometry: DisplayGeometry,
     pub captured_at_ms: u64,
+    /// Monotonic receipt time for input invalidation, independent of wall clock changes.
+    pub received: Instant,
     /// Raw BGRA8888 pixel buffer from ScreenCaptureKit / CGDisplayCreateImage.
     pub bgra: Vec<u8>,
     /// Compact 160x100 downsampled luma signature for <20us diff & settle detection.
@@ -91,6 +93,7 @@ impl RawFrame {
         geometry: DisplayGeometry,
         bgra: Vec<u8>,
     ) -> Self {
+        let received = Instant::now();
         let luma_sig = compute_luma_signature_bgra(
             &bgra,
             width as usize,
@@ -108,6 +111,7 @@ impl RawFrame {
             bytes_per_row,
             geometry,
             captured_at_ms,
+            received,
             bgra,
             luma_sig,
             encoded: Default::default(),

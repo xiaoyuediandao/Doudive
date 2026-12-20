@@ -164,14 +164,24 @@ impl Execution {
         let mut progress = self.journey(|j| j.status().0)?;
         let mut since = Instant::now();
         let mut scene = desk.next().await?;
+        let mut conflicts = 0;
+        let mut awaiting_press = None;
         loop {
             self.check()?;
+            if self.interrupt.changed_since(since) {
+                since = Instant::now();
+            }
             if since.elapsed() >= Duration::from_secs(15) {
-                return self.pause_for_page("等待界面结果超时，已保留进度。回到原窗口后可以继续");
+                return self.pause_for_page(
+                    "仍未看到预期的界面结果，请核对当前步骤。已发出的操作不会重复执行",
+                );
             }
             if let Some(s) = scene.controls.as_ref() {
                 if policy::handoff(s) || s.web.as_ref().is_some_and(|w| w.in_dialog) {
-                    return self.pause_for_page("需要你处理当前验证或弹窗，已暂停");
+                    self.await_handback(desk, &scene, false).await?;
+                    scene = desk.next().await?;
+                    since = Instant::now();
+                    continue;
                 }
                 let bound = self.journey(|j| {
                     if j.screen_origin.is_none() {
@@ -187,10 +197,36 @@ impl Execution {
                 self.bind_surface(scene.surface.clone())?;
                 let (decision, captured, (done, total)) = self.journey(|j| {
                     let captured = events.drain(j, &scene)?;
-                    let decision = j.react_to(s)?;
-                    events.arm(j, &scene);
+                    let decision = j.react_to(s);
+                    if decision.is_ok() {
+                        events.arm(j, &scene);
+                    }
                     Ok::<_, anyhow::Error>((decision, captured, j.status()))
                 })??;
+                let decision = match decision {
+                    Err(e) if e.is::<continuity::Ambiguous>() => {
+                        if conflicts >= 2 {
+                            return self.pause_for_page(&e.to_string());
+                        }
+                        conflicts += 1;
+                        tokio::time::sleep(Duration::from_millis(200 * conflicts)).await;
+                        desk.applied();
+                        scene = desk.next().await?;
+                        continue;
+                    }
+                    result => result?,
+                };
+                if let Some((index, origin)) = awaiting_press {
+                    if self.journey(|j| {
+                        j.agenda
+                            .entries()
+                            .nth(index)
+                            .is_some_and(|(_, p, _)| p == Phase::Verified)
+                    })? {
+                        self.controller.lock().confirm_press(origin)?;
+                        awaiting_press = None;
+                    }
+                }
                 if captured > 0 {
                     measure!(self.diagnostic(), "observed_outcome", count = captured);
                 }
@@ -231,7 +267,16 @@ impl Execution {
                         if !desktop::revision::Commit::prepare(self, x, y)
                             .is_some_and(|c| c.names(&title))
                         {
-                            return self.pause_for_page("无法确认唯一控件，未点击");
+                            if conflicts < 2 {
+                                conflicts += 1;
+                                tokio::time::sleep(Duration::from_millis(200 * conflicts)).await;
+                                desk.applied();
+                                scene = desk.next().await?;
+                                continue;
+                            }
+                            return self.pause_for_page(&format!(
+                                "无法唯一定位「{title}」，请选择要操作的控件"
+                            ));
                         }
                         let call = ToolInvocation {
                             call_id: String::new(),
@@ -250,7 +295,9 @@ impl Execution {
                         let attempt = self.journey(|j| j.agenda.begin(index))??;
                         self.before_issue(&attempt).await?;
                         events.anticipate(&scene, index + 1, then);
-                        let (_, _, changed, _) = self
+                        let origin = self.controller.lock().source();
+                        let before = self.feed.started();
+                        let result = self
                             .execute_invocation(
                                 &call,
                                 scene.frame.geometry,
@@ -259,10 +306,34 @@ impl Execution {
                                 goal,
                                 settings,
                             )
-                            .await?;
-                        if !changed {
-                            return self.pause_for_page("未收到点击回执，已暂停，继续时只核对结果");
+                            .await;
+                        if result
+                            .as_ref()
+                            .is_err_and(|e| e.is::<doudive_macos_sys::input::StaleClick>())
+                        {
+                            events.clear();
+                            self.journey(|j| j.agenda.rejected_before_input(attempt))??;
+                            self.wait_for_input(true).await?;
+                            desk.applied();
+                            scene = desk.next().await?;
+                            since = Instant::now();
+                            continue;
                         }
+                        if result.is_err() && self.feed.started() == before {
+                            events.clear();
+                            self.journey(|j| j.agenda.rejected_before_input(attempt))??;
+                            return result.map(|_| ());
+                        }
+                        if !matches!(result, Ok((_, _, true, _))) {
+                            self.check()?;
+                            awaiting_press = Some((index, origin));
+                            self.journey(|j| j.agenda.fail(attempt, Failure::Uncertain))??;
+                            bridge::append_log("等待点击回执，只读回结果，不重复点击");
+                            desk.applied();
+                            scene = desk.next().await?;
+                            continue;
+                        }
+                        conflicts = 0;
                         self.journey(|j| {
                             j.agenda
                                 .verify(attempt, Proof::Screen(Signal::Press(title)))

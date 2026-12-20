@@ -115,16 +115,19 @@ fn run_gui() -> Result<()> {
         .build()?;
 
     let runtime = DoudiveRuntime::new(rt.handle().clone())?;
-    let ev_runtime = Arc::clone(&runtime);
+    let handle = rt.handle().clone();
     bridge::init_bridge(move |ev| {
-        ev_runtime.handle_bridge_event(ev);
-    });
-
-    // Delay initial UI sync slightly until Cocoa finishes launching its panels
-    let init_runtime = Arc::clone(&runtime);
-    rt.spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(280)).await;
-        init_runtime.sync_initial_ui();
+        if matches!(ev, bridge::BridgeEvent::UiReady) {
+            // Do not access the keychain or recovery file on AppKit's
+            // main thread. CLI and fixture sessions do not load user work.
+            let runtime = Arc::clone(&runtime);
+            handle.spawn(async move {
+                runtime.sync_initial_ui();
+                runtime.load_unfinished();
+            });
+        } else {
+            runtime.handle_bridge_event(ev);
+        }
     });
 
     // Blocks main thread on NSApplication event loop (required by macOS AppKit)
@@ -398,6 +401,7 @@ async fn run_bench(only_model: Option<String>) -> Result<()> {
     let req = ResponsesTurnRequest {
         read_only: false,
         review_viewport: false,
+        revision_only: false,
         allow_zoom: true,
         context_tools: vec![],
         model: settings.active_model.clone(),

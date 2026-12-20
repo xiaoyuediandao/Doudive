@@ -9,6 +9,7 @@
 //! A fresh sample can also be requested (AX changes without visible pixels).
 #[path = "desktop/arrival.rs"]
 mod arrival;
+pub(super) use arrival::{launch_pid, names_app};
 #[path = "desktop/detail.rs"]
 pub(super) mod detail;
 #[path = "desktop/effect.rs"]
@@ -49,7 +50,24 @@ pub(super) struct Scene {
     pub ready: Instant,
 }
 
+impl Scene {
+    pub(super) fn pending_handoff(&self) -> bool {
+        self.surface
+            .as_ref()
+            .is_some_and(|s| s.pending_handoff(bridge::frontmost_app_info().map(|(pid, _)| pid)))
+    }
+    pub(super) fn command_panel(&self) -> bool {
+        self.surface.as_ref().is_some_and(focus::Surface::is_own)
+            || self
+                .controls
+                .as_ref()
+                .is_some_and(|s| s.app_pid == std::process::id() as i32)
+    }
+}
+
 struct Source {
+    guard: Arc<Mutex<continuity::Watch>>,
+    monitor: Arc<HumanInterruptMonitor>,
     frames: FrameHub,
     ax: AxEngine,
     read: bool,
@@ -63,6 +81,9 @@ struct Source {
 }
 
 pub(super) struct Desktop {
+    guard: Arc<Mutex<continuity::Watch>>,
+    monitor: Arc<HumanInterruptMonitor>,
+    frames: FrameHub,
     pub visual: visual::Monitor,
     pub forecast: Option<decision::rank::Forecast>,
     current: watch::Receiver<Option<Arc<Scene>>>,
@@ -83,7 +104,14 @@ impl Drop for Desktop {
 
 impl Desktop {
     pub fn start(job: &Execution, settings: &Settings, limit: usize) -> Self {
-        Self::watch(job, &job.ax, job.token.clone(), settings, limit, false)
+        Self::watch(
+            job,
+            &job.ax,
+            job.token.clone(),
+            settings,
+            limit,
+            Some(job.watch.clone()),
+        )
     }
 
     fn watch(
@@ -92,11 +120,15 @@ impl Desktop {
         stopped: Arc<AtomicBool>,
         settings: &Settings,
         limit: usize,
-        preparing: bool,
+        watch: Option<continuity::Watch>,
     ) -> Self {
+        let preparing = watch.is_none();
+        let guard = Arc::new(Mutex::new(watch.unwrap_or_default()));
         let provisional = Arc::new(AtomicBool::new(preparing));
         let retry = Arc::new(AtomicBool::new(false));
         let source = Source {
+            guard: guard.clone(),
+            monitor: job.interrupt.clone(),
             provisional: provisional.clone(),
             retry: retry.clone(),
             frames: job.frames.clone(),
@@ -113,6 +145,9 @@ impl Desktop {
         let barrier = Instant::now();
         let task = tokio::spawn(source.produce(publish, request.clone()));
         Self {
+            guard,
+            monitor: job.interrupt.clone(),
+            frames: job.frames.clone(),
             visual: visual::Monitor::start(current.clone()),
             current,
             request,
@@ -137,29 +172,65 @@ impl Desktop {
     }
 
     pub async fn next(&mut self) -> Result<Arc<Scene>> {
-        let accept = |s: &Scene| {
-            s.number > self.taken && s.began >= self.barrier && s.ready.elapsed() <= MAX_AGE
-        };
-        let scene = if let Some(scene) = self.latest().filter(|s| accept(s)) {
-            scene
-        } else {
-            // Never block the producer on a receiver. If a scan predates a
-            // local action, request another even on a visually static page.
-            if self.taken > 0 || self.latest().is_some() {
-                self.request.notify_one();
-            }
-            let wait = self
-                .current
-                .wait_for(|v| v.as_ref().is_some_and(|s| accept(s)));
-            tokio::time::timeout(Duration::from_millis(2600), wait)
-                .await
-                .context("尚未收到新的桌面画面")?
-                .context("桌面观察已中断")?
-                .clone()
-                .context("未能读取桌面")?
-        };
-        self.taken = scene.number;
-        Ok(scene)
+        let mut failures = 0;
+        loop {
+            let guard = self.guard.lock().clone();
+            let accept = |s: &Scene| {
+                s.number > self.taken
+                    && s.began >= self.barrier
+                    && s.ready.elapsed() <= MAX_AGE
+                    && guard.fresh(s.frame.received)
+                    && !self.monitor.changed_since(s.began)
+                    && self.frames.latest().is_some()
+                    && guard.matches(s.surface.as_ref(), s.controls.as_ref(), &self.monitor)
+            };
+            let scene = if let Some(scene) = self.latest().filter(|s| accept(s)) {
+                scene
+            } else {
+                if self.taken > 0 || self.latest().is_some() || failures > 0 {
+                    self.request.notify_one();
+                }
+                let wait = self
+                    .current
+                    .wait_for(|v| v.as_ref().is_some_and(|s| accept(s)));
+                match tokio::time::timeout(Duration::from_millis(2600), wait).await {
+                    Ok(result) => result
+                        .context("桌面观察已中断")?
+                        .clone()
+                        .context("未能读取桌面")?,
+                    Err(_) if guard.page_unresolved(&self.monitor) => {
+                        return Err(continuity::Attention(
+                            "同一窗口内的原页面仍无法核实，已暂停。请核对后继续".into(),
+                        )
+                        .into());
+                    }
+                    Err(_)
+                        if guard.away()
+                            || self.frames.latest().is_none()
+                            || !self.monitor.input_idle(false) =>
+                    {
+                        self.request.notify_one();
+                        continue;
+                    }
+                    Err(_) if failures < 3 => {
+                        failures += 1;
+                        self.retry.store(true, Ordering::Release);
+                        self.request.notify_one();
+                        bridge::append_log("画面更新较慢，正在重新读取");
+                        continue;
+                    }
+                    Err(_) => {
+                        return Err(continuity::Exhausted(
+                            "未能重新读取原窗口，请检查录屏权限或应用是否响应",
+                        )
+                        .into())
+                    }
+                }
+            };
+            self.taken = scene.number;
+            guard.observe(&scene, &self.monitor);
+            return Ok(scene);
+        }
     }
 
     /// Consume changes from capture first. On a quiet display only, ask
@@ -175,6 +246,35 @@ impl Desktop {
             self.retry.store(true, Ordering::Release);
         }
         self.next().await
+    }
+
+    /// Time spent yielding the desktop is not a failed page read.
+    /// Resume on a fresh sample and leave a small window for verification.
+    pub async fn until(
+        &mut self,
+        end: &mut tokio::time::Instant,
+        quiet: Duration,
+    ) -> Result<Option<Arc<Scene>>> {
+        let start = tokio::time::Instant::now();
+        let remaining = end.saturating_duration_since(start);
+        let held = self.guard.lock().away()
+            || self.frames.latest().is_none()
+            || !self.monitor.input_idle(false);
+        let view = match tokio::time::timeout_at(*end, self.on_change(quiet, true)).await {
+            Ok(view) => view?,
+            Err(_)
+                if self.guard.lock().away()
+                    || self.frames.latest().is_none()
+                    || !self.monitor.input_idle(false) =>
+            {
+                self.next().await?
+            }
+            Err(_) => return Ok(None),
+        };
+        if held || tokio::time::Instant::now() >= *end {
+            *end = tokio::time::Instant::now() + remaining.max(Duration::from_millis(1100));
+        }
+        Ok(Some(view))
     }
 
     pub(super) fn refresh_handle(&self) -> Arc<Notify> {
@@ -193,12 +293,18 @@ impl Source {
         let mut input_resume = None::<Instant>;
         let mut published: Option<Arc<RawFrame>> = None;
         let mut last_document: Option<(i32, Instant)> = None;
+        let mut waiting_for_handoff = None::<Instant>;
         while !self.stopped.load(Ordering::Acquire) && !out.is_closed() {
             let manual = tokio::select! {
                 biased;
                 _ =request.notified()=>true,
                 frame=self.frames.newer_than(seen)=> {
-                    if frame.is_none(){break;}
+                    if frame.is_none(){
+                        seen = 0;
+                        published = None;
+                        out.send_replace(None);
+                        continue;
+                    }
                     if Instant::now()<next {
                         tokio::select!{
                             _=request.notified()=>true,
@@ -207,10 +313,73 @@ impl Source {
                     }else{false}
                 }
             };
+            let guard = self.guard.lock().clone();
+            let presence = guard.presence(self.monitor.clone()).await;
+            if guard.launching() || (presence.is_err() && guard.switching()) {
+                published = None;
+                out.send_replace(None);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                request.notify_one();
+                continue;
+            }
+            if let Err(reason) = presence {
+                let first_loss = guard.mark_away(Some(reason));
+                // A later definitive mismatch must still revoke pending
+                // readback if the first probe only timed out.
+                if reason != focus::FocusLoss::Unavailable {
+                    self.monitor.invalidate_input();
+                } else if first_loss {
+                    self.monitor.window_unavailable();
+                }
+                if first_loss {
+                    let (status, message) = match reason {
+                        focus::FocusLoss::OtherApp => {
+                            ("等原窗口回来", "前台应用已切换，回到原窗口后自动核对")
+                        }
+                        focus::FocusLoss::OtherWindow => {
+                            ("等原窗口回来", "同一应用的窗口已切换，等待原窗口")
+                        }
+                        focus::FocusLoss::OtherDocument => {
+                            ("等原页面回来", "标签页或文档暂时无法核实，等待原页面")
+                        }
+                        _ => ("重新核对窗口", "暂未读到窗口身份，保留原目标，不发送输入"),
+                    };
+                    bridge::set_waiting(Some(status));
+                    bridge::append_log(message);
+                    published = None;
+                    out.send_replace(None);
+                }
+                // Do not inspect a foreign AX tree or continually encode its frames.
+                let wait = if reason == focus::FocusLoss::Unavailable {
+                    75
+                } else {
+                    260
+                };
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                request.notify_one();
+                continue;
+            }
+            if guard.mark_away(None) {
+                bridge::set_waiting(None);
+                bridge::append_log("原窗口已返回，重新读取控件和画面");
+                // Let the compositor replace any frame of the covering app.
+                seen = self.frames.latest().map_or(0, |f| f.seq);
+                published = None;
+                tokio::time::sleep(Duration::from_millis(105)).await;
+                request.notify_one();
+                continue;
+            }
             let Some(frame) = self.frames.latest() else {
-                break;
+                seen = 0;
+                published = None;
+                continue;
             };
             seen = frame.seq;
+            if !guard.fresh(frame.received) {
+                // Wait for ScreenCaptureKit, do not pair the previous
+                // application's image with the newly active AX tree.
+                continue;
+            }
             // The frontmost AX service handles hit tests, readback and
             // whole-tree scans on the same UI thread. Reserve headroom
             // for the current edit. Keep sampling during long actions,
@@ -259,7 +428,7 @@ impl Source {
                 } else {
                     AxEngine::capture_frontmost_with_hint
                 };
-                let data = read(
+                let mut data = read(
                     &ax,
                     front.as_ref().map(|p| p.0),
                     front.as_ref().map(|p| p.1.as_str()),
@@ -277,7 +446,8 @@ impl Source {
                 // Repair a partial opening observation *before* selecting
                 // the planner tools. A count of visible controls alone
                 // cannot tell us whether a renderer lost a reply.
-                if (lost_document || sample == 0)
+                if data.app_pid != std::process::id() as i32
+                    && (lost_document || sample == 0)
                     && !provisional
                     && !retry
                     && data.incomplete
@@ -285,13 +455,28 @@ impl Source {
                 {
                     #[cfg(feature = "desktop-check")]
                     eprintln!("AX identity retry");
-                    let second = ax.retry_frontmost_with_hint(
+                    data = ax.retry_frontmost_with_hint(
                         front.as_ref().map(|p| p.0),
                         front.as_ref().map(|p| p.1.as_str()),
                         geom,
                         limit,
                     );
-                    return (ax, Some(second));
+                }
+                // WebKit may briefly return only the window title, even
+                // after a successful AX walk. Do not plan a pixel click
+                // while the actual controls are still being attached.
+                if sample == 0 && !provisional && !retry && title_only(&data) {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if !stopped.load(Ordering::Acquire)
+                        && bridge::frontmost_app_info().is_some_and(|a| a.0 == data.app_pid)
+                    {
+                        data = ax.retry_frontmost_with_hint(
+                            Some(data.app_pid),
+                            Some(&data.app_name),
+                            geom,
+                            limit,
+                        );
+                    }
                 }
                 (ax, Some(data))
             });
@@ -309,6 +494,42 @@ impl Source {
             if self.stopped.load(Ordering::Acquire) || out.is_closed() {
                 break;
             }
+            // Do not pin the command bar while AppKit is returning the
+            // keyboard. No wait on the normal external-window path. If
+            // there is no other app, an explicit launch can still run
+            // without any local controls or window handles.
+            let own_view = controls
+                .as_ref()
+                .is_some_and(|s| s.app_pid == std::process::id() as i32);
+            let own_surface = surface.as_ref().is_some_and(focus::Surface::is_own);
+            if own_view || own_surface {
+                let since = waiting_for_handoff.get_or_insert_with(|| {
+                    bridge::append_log("指令栏仍在前台，跳过自身窗口，等待键盘交还");
+                    Instant::now()
+                });
+                if (self.read && own_view != own_surface)
+                    || since.elapsed() < Duration::from_millis(180)
+                {
+                    published = None;
+                    tokio::time::sleep(Duration::from_millis(24)).await;
+                    request.notify_one();
+                    continue;
+                }
+            } else {
+                waiting_for_handoff = None;
+            }
+            // A switch can arrive while AX is being enumerated. Only
+            // publish a matching observation to subscribers or planners.
+            if !guard.matches(surface.as_ref(), controls.as_ref(), &self.monitor)
+                || self.monitor.changed_since(began)
+                || self.frames.latest().is_none()
+            {
+                published = None;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                request.notify_one();
+                continue;
+            }
+            guard.pin_first(surface.as_ref(), controls.as_ref(), began);
             // Measure from completion, not from the start of the walk:
             // a slow AX server could otherwise spend almost its entire
             // budget traversing the page while we're typing into it.
@@ -365,6 +586,10 @@ impl Source {
             })));
         }
     }
+}
+
+pub(super) fn title_only(view: &AxSnapshot) -> bool {
+    view.web.is_none() && matches!(view.elements.as_slice(), [item] if item.role == "AXStaticText")
 }
 
 fn input_gap(elapsed: f64) -> Duration {

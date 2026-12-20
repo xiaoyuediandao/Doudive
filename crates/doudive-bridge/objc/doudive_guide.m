@@ -1,9 +1,15 @@
 #import "doudive_bridge.h"
 #import "doudive_theme.h"
+#import "doudive_placement.h"
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 #import <stdatomic.h>
+
+// Keep in sync with guide::Style at the bridge boundary.
+typedef NS_ENUM(NSInteger, DDGuideStyle) {
+    DDGuideFrame, DDGuideArrow, DDGuideCircle, DDGuideBoth, DDGuideCheck
+};
 
 // A transparent, mouse-ignoring window on the target display. AppKit draws
 // in flipped points, so screen scale never enters hit geometry or layout.
@@ -14,8 +20,12 @@
 @property NSPoint from;
 @property NSPoint to;
 @property (copy) NSString *tip;
-@property NSInteger style;
+@property DDGuideStyle style;
+@property NSRect textRect;
 @property BOOL rendered;
+@property (strong) CADisplayLink *light;
+@property CFTimeInterval begin;
+@property CGFloat phase;
 @property (strong) NSDictionary *attributes;
 - (void)layoutMarker;
 @end
@@ -34,6 +44,7 @@ static void clearMarker(void) {
         [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:appChange];
         appChange=nil;
     }
+    [((DDGuideView *)markerWindow.contentView).light invalidate];
     [markerWindow orderOut:nil];
     markerWindow=nil;
 }
@@ -50,6 +61,14 @@ static void DDGuideOutline(NSBezierPath *p,CGFloat thickness){
 }
 static CGFloat clampTo(CGFloat x,CGFloat lo,CGFloat hi){return MAX(lo,MIN(x,hi));}
 
+// Intersect a centre-to-centre leader with a padded rectangle.
+static NSPoint DDGuideEdge(NSRect r, NSPoint point) {
+    CGFloat dx = point.x-NSMidX(r), dy = point.y-NSMidY(r);
+    CGFloat scale = MAX(fabs(dx)/NSWidth(r), fabs(dy)/NSHeight(r));
+    if (scale <= .5) return point;
+    return NSMakePoint(NSMidX(r)+dx/(2*scale), NSMidY(r)+dy/(2*scale));
+}
+
 @implementation DDGuideView
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self=[super initWithFrame:frame])) {
@@ -63,16 +82,22 @@ static CGFloat clampTo(CGFloat x,CGFloat lo,CGFloat hi){return MAX(lo,MIN(x,hi))
 - (BOOL)isOpaque{return NO;}
 - (NSView *)hitTest:(NSPoint)p{(void)p;return nil;}
 - (void)layoutMarker{
+    NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];
+    paragraph.alignment=NSTextAlignmentCenter;
+    paragraph.lineBreakMode=NSLineBreakByCharWrapping;
     self.attributes=@{NSFontAttributeName:[NSFont systemFontOfSize:14.5 weight:NSFontWeightSemibold],
+        NSParagraphStyleAttributeName:paragraph,
         NSForegroundColorAttributeName:DDColor(DDInk)};
-    NSSize text=[self.tip sizeWithAttributes:self.attributes];
-    CGFloat width=ceil(text.width)+32,height=38;
     NSRect box=NSInsetRect(self.target,-6,-6);
     CGFloat x=NSMidX(box),y=NSMidY(box);
     CGFloat sw=NSWidth(self.bounds),sh=NSHeight(self.bounds);
-    CGFloat gap=self.style==1||self.style==3?60:27;
-    CGFloat pad=18;
-    width=MIN(width,sw-2*pad);
+    CGFloat gap=self.style==DDGuideArrow||self.style==DDGuideBoth?60:27;
+    CGFloat pad=18, icon=self.style==DDGuideCheck?22:0;
+    CGFloat width=MIN(ceil([self.tip sizeWithAttributes:self.attributes].width)+32+icon,sw-2*pad);
+    CGFloat textWidth=width-32-icon;
+    NSRect ink=[self.tip boundingRectWithSize:NSMakeSize(textWidth,CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin attributes:self.attributes];
+    CGFloat height=MAX(38,ceil(NSHeight(ink))+18);
     CGFloat sideY=clampTo(y-height/2,42,sh-height-pad);
     CGFloat sideX=clampTo(x-width/2,pad,sw-width-pad);
     // Compare equally sized labels on each side (and diagonally above
@@ -102,18 +127,77 @@ static CGFloat clampTo(CGFloat x,CGFloat lo,CGFloat hi){return MAX(lo,MIN(x,hi))
             }
         }
         if(cost<best){best=cost;_badge=badge;_from=from;_to=to;}
+        if(best==i)break; // Subsequent candidates have a higher minimum cost.
+    }
+    if(best>=30){
+        // Dense toolbars and grids may have no clear adjacent side.
+        NSMutableArray *avoid=[NSMutableArray arrayWithCapacity:self.nearby.count+1];
+        [avoid addObject:[NSValue valueWithRect:NSInsetRect(box,-gap,-gap)]];
+        for(NSValue *v in self.nearby)
+            [avoid addObject:[NSValue valueWithRect:NSInsetRect(v.rectValue,-4,-4)]];
+        NSRect usable=NSMakeRect(pad,42,sw-2*pad,sh-42-pad);
+        NSRect desired=NSMakeRect(x-width/2,y-height/2,width,height);
+        NSRect free=DDNearestFreeRect(usable,desired,avoid);
+        if(NSIsEmptyRect(free)){
+            // Preserve the target even when there is only room for a short leader.
+            avoid[0]=[NSValue valueWithRect:NSInsetRect(box,-12,-12)];
+            free=DDNearestFreeRect(usable,desired,avoid);
+        }
+        if(!NSIsEmptyRect(free)){
+            _badge=free;
+            _from=DDGuideEdge(NSInsetRect(free,-4,-4),NSMakePoint(x,y));
+            _to=DDGuideEdge(NSInsetRect(box,-4,-4),NSMakePoint(NSMidX(free),NSMidY(free)));
+            best=0;
+        }
     }
     if(best==CGFLOAT_MAX){
         _badge=NSMakeRect(sideX,42,width,height);
         _from=NSMakePoint(NSMidX(_badge),NSMaxY(_badge));
         _to=NSMakePoint(x,NSMinY(box));
     }
+    _textRect=NSMakeRect(NSMinX(_badge)+16+icon,round(NSMidY(_badge)-NSHeight(ink)/2),
+                         textWidth,ceil(NSHeight(ink)));
+}
+// Leave the target, text, and arrow in place from the first frame. A short
+// spark follows the leader to the target and dissolves on contact.
+- (void)illuminate {
+    if(DDReducedMotion())return;
+    self.begin=CACurrentMediaTime();
+    self.light=[self displayLinkWithTarget:self selector:@selector(advance:)];
+    self.light.preferredFrameRateRange=CAFrameRateRangeMake(24,60,60);
+    [self.light addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+- (NSPoint)spark {
+    CGFloat t=MIN(1,self.phase/.56);
+    CGFloat p=t*t*(3-2*t);
+    return NSMakePoint(_from.x+(_to.x-_from.x)*p,_from.y+(_to.y-_from.y)*p);
+}
+- (void)advance:(CADisplayLink *)clock {
+    NSPoint a=self.spark;
+    CGFloat t=(clock.targetTimestamp-self.begin)/.94;
+    if(t>=1 || !self.window.visible || DDReducedMotion()){
+        self.phase=0;[clock invalidate];self.light=nil;
+    }else self.phase=MAX(0,t);
+    NSPoint b=self.spark;
+    [self setNeedsDisplayInRect:NSInsetRect(NSUnionRect(NSMakeRect(a.x,a.y,1,1),NSMakeRect(b.x,b.y,1,1)),-32,-32)];
+}
+- (void)drawSpark {
+    if(self.phase<=0)return;
+    NSPoint p=self.spark;
+    CGFloat finish=MAX(0,(self.phase-.56)/.44);
+    DDGlow(p,18+11*finish,18+11*finish,DDColor(DDBrandLight),.9*(1-finish));
+    DDGlow(p,6,6,NSColor.whiteColor,1-finish);
+    if(finish>0) {
+        CGFloat r=5+21*finish;
+        NSBezierPath *ring=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(p.x-r,p.y-r,2*r,2*r)];
+        [[DDAccent()colorWithAlphaComponent:1-finish]setStroke];ring.lineWidth=1.65;[ring stroke];
+    }
 }
 - (void)drawRect:(NSRect)dirty{
     (void)dirty;
     NSRect box=NSInsetRect(self.target,-6,-6);
-    if(self.style!=1){
-        BOOL circle=(self.style==2||self.style==3) && NSWidth(box)<1.65*NSHeight(box) && NSHeight(box)<1.65*NSWidth(box);
+    if(self.style!=DDGuideArrow){
+        BOOL circle=(self.style==DDGuideCircle||self.style==DDGuideBoth) && NSWidth(box)<1.65*NSHeight(box) && NSHeight(box)<1.65*NSWidth(box);
         CGFloat corner=MIN(14,NSHeight(box)*.35);
         NSBezierPath *p=circle?[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(box,-4,-4)]:
             [NSBezierPath bezierPathWithRoundedRect:box xRadius:corner yRadius:corner];
@@ -124,7 +208,7 @@ static CGFloat clampTo(CGFloat x,CGFloat lo,CGFloat hi){return MAX(lo,MIN(x,hi))
     NSBezierPath *pointer=[NSBezierPath bezierPath];
     [pointer moveToPoint:_from];
     [pointer lineToPoint:_to];
-    if(self.style==1||self.style==3){
+    if(self.style==DDGuideArrow||self.style==DDGuideBoth){
         CGFloat angle=atan2(_from.y-_to.y,_from.x-_to.x);
         for(int s=-1;s<=1;s+=2){
             [pointer moveToPoint:_to];
@@ -132,6 +216,7 @@ static CGFloat clampTo(CGFloat x,CGFloat lo,CGFloat hi){return MAX(lo,MIN(x,hi))
         }
         DDGuideOutline(pointer,2.8);
     }else{DDGuideOutline(pointer,2);}
+    [self drawSpark];
     [NSGraphicsContext saveGraphicsState];
     NSShadow *shadow=[NSShadow new];
     shadow.shadowOffset=NSMakeSize(0,-3);
@@ -143,9 +228,16 @@ static CGFloat clampTo(CGFloat x,CGFloat lo,CGFloat hi){return MAX(lo,MIN(x,hi))
     [NSGraphicsContext restoreGraphicsState];
     [DDColor(DDBorder)setStroke];
     card.lineWidth=.75;[card stroke];
-    NSSize text=[_tip sizeWithAttributes:_attributes];
-    [_tip drawAtPoint:NSMakePoint(round(NSMidX(_badge)-text.width/2),round(NSMidY(_badge)-text.height/2))
-        withAttributes:_attributes];
+    if(self.style==DDGuideCheck){
+        // Keep the check in our label, never inside a real checkbox.
+        CGFloat x=NSMinX(_badge)+16, y=NSMidY(_badge);
+        NSBezierPath *tick=[NSBezierPath bezierPath];
+        [tick moveToPoint:NSMakePoint(x,y)];
+        [tick lineToPoint:NSMakePoint(x+5,y+5)];
+        [tick lineToPoint:NSMakePoint(x+14,y-6)];
+        DDGuideOutline(tick,2.6);
+    }
+    [_tip drawWithRect:_textRect options:NSStringDrawingUsesLineFragmentOrigin attributes:_attributes];
     _rendered=YES;
 }
 @end
@@ -184,19 +276,29 @@ void doudive_overlay_point(uint64_t epoch,double left,double top,double right,do
             }
             v.nearby=positions;
             [v layoutMarker];
-            NSWindow *win=[[NSWindow alloc] initWithContentRect:f styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO screen:screen];
-            [win setFrame:f display:NO];
+            // Keep layout in display points, but only allocate and composite
+            // the area containing the mark, its leader and the animated glow.
+            NSRect painted=NSInsetRect(NSUnionRect(v.target,v.badge),-44,-44);
+            NSRect region=NSIntegralRect(NSIntersectionRect(v.bounds,painted));
+            NSRect frame=NSMakeRect(NSMinX(f)+NSMinX(region),NSMaxY(f)-NSMaxY(region),
+                                    NSWidth(region),NSHeight(region));
+            NSWindow *win=[[NSWindow alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO screen:screen];
+            [win setFrame:frame display:NO];
+            win.animationBehavior=NSWindowAnimationBehaviorNone;
             win.releasedWhenClosed=NO;
             win.backgroundColor=NSColor.clearColor;
             win.opaque=NO;win.hasShadow=NO;win.ignoresMouseEvents=YES;
             win.level=NSScreenSaverWindowLevel;
             win.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorIgnoresCycle;
             win.contentView=v;
+            [v setBoundsOrigin:region.origin];
             markerWindow=win;
             uint64_t serial=++markerSerial;
             [win orderFrontRegardless];
             [win displayIfNeeded];
+            if(atomic_load(&requestedMarker)!=epoch){clearMarker();return;}
             atomic_store(&visibleMarker,epoch);
+            [v illuminate];
             // Only the event kind matters. Neither key codes nor text are read.
             pointerEvents=[NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown|NSEventMaskRightMouseDown|NSEventMaskScrollWheel|NSEventMaskKeyDown handler:^(NSEvent *e){
                 (void)e;
@@ -219,10 +321,16 @@ void doudive_overlay_point(uint64_t epoch,double left,double top,double right,do
 bool doudive_guide_test(double *out,const char *image,const char *path){
     __block bool ok=false;
     dispatch_sync(dispatch_get_main_queue(),^{
-        if(!markerWindow || !markerWindow.isVisible || !markerWindow.ignoresMouseEvents)return;
+        if(!markerWindow || !markerWindow.isVisible || !markerWindow.ignoresMouseEvents || markerWindow.keyWindow)return;
         DDGuideView *v=(DDGuideView *)markerWindow.contentView;
         if(!v.rendered)return;
-        NSRect box=v.target;
+        // Verify the real placement on the display, including the flipped
+        // conversion and window origin, not just our requested coordinates.
+        NSRect screen=markerWindow.screen.frame;
+        NSRect actual=[markerWindow convertRectToScreen:[v convertRect:v.target toView:nil]];
+        NSRect box=NSMakeRect(NSMinX(actual)-NSMinX(screen),NSMaxY(screen)-NSMaxY(actual),
+                              NSWidth(actual),NSHeight(actual));
+        if(!NSContainsRect(v.bounds,v.target) || !NSContainsRect(v.badge,v.textRect))return;
         out[0]=NSMinX(box);out[1]=NSMinY(box);out[2]=NSMaxX(box);out[3]=NSMaxY(box);
         out[4]=v.style; out[5]=v.tip.length;
         out[6]=NSIntersectsRect(v.badge,box)?1:0;
@@ -237,9 +345,9 @@ bool doudive_guide_test(double *out,const char *image,const char *path){
         [v cacheDisplayInRect:v.bounds toBitmapImageRep:bitmap];
         NSImage *mark=[[NSImage alloc]initWithSize:v.bounds.size];
         [mark addRepresentation:bitmap];
-        NSImage *preview=[NSImage imageWithSize:v.bounds.size flipped:YES drawingHandler:^BOOL(NSRect rect){
+        NSImage *preview=[NSImage imageWithSize:screen.size flipped:YES drawingHandler:^BOOL(NSRect rect){
             [bg drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1 respectFlipped:YES hints:nil];
-            [mark drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+            [mark drawInRect:v.bounds fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
             return YES;
         }];
         NSBitmapImageRep *picture=[NSBitmapImageRep imageRepWithData:preview.TIFFRepresentation];

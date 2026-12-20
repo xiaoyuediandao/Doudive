@@ -38,6 +38,7 @@ typedef struct {
     void (*on_refresh_permissions)(void);
     void (*on_capture_stopped)(void);
     void (*on_voice_report)(bool include_media);
+    void (*on_ui_ready)(void);
 } DoudiveCallbacks;
 
 // Global bridge registration & Cocoa runloop
@@ -78,16 +79,25 @@ void doudive_mic_request_permission(void);
 void doudive_capture_append_audio_pcm16(const int16_t *samples, uint32_t count);
 
 // Frontmost app bundle ID & PID/Name via NSWorkspace
+bool doudive_resume_browser(const char *bundle);
+bool doudive_return_to_native(int32_t pid, int32_t from);
+int32_t doudive_running_native_pid(const char *name);
+bool doudive_system_app_name(const char *name, char *buf, size_t buf_len);
+bool doudive_app_mentions(const char *goal, char *buf, size_t buf_len);
+bool doudive_native_container(int32_t pid, const char *location);
 bool doudive_frontmost_bundle_id(char *buf, size_t buf_len);
 bool doudive_frontmost_app_info(int32_t *out_pid, char *name_buf, size_t name_len);
 
 // Pill Bar UI updates (thread-safe; dispatches to main queue)
 void doudive_ui_toggle_pill(void);
+bool doudive_pill_avoid(double x, double y);
 void doudive_pill_pass_through(bool enabled);
+void doudive_ui_set_waiting(const char *message);
 void doudive_ui_set_held(bool paused);
 void doudive_ui_set_task_caption(const char *caption);
 void doudive_ui_set_status(int32_t state_code, const char *status_text);
 void doudive_ui_set_voice_progress(uint32_t characters, bool ended);
+void doudive_ui_voice_stage(uint32_t stage);
 uint64_t doudive_registered_shortcuts(void);
 void doudive_ui_set_voice_mode(bool voice_mode);
 void doudive_ui_set_mode_label(const char *mode_short_label);

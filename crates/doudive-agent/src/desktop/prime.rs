@@ -103,7 +103,7 @@ impl Prime {
             began: now,
             expires: now + EXPIRE,
             refreshed: now,
-            reader: AxEngine::new(),
+            reader: AxEngine::new().with_native_container(bridge::native_container),
             pending: None,
             examined: 0,
             selection: None,
@@ -190,7 +190,7 @@ impl Prime {
             Arc::new(AtomicBool::new(false)),
             &settings,
             168,
-            true,
+            None,
         );
         view.forecast = this.selection.take();
         this.pending = Some(view);
@@ -299,6 +299,7 @@ impl Prime {
             }
         }
         job.check()?;
+        *desktop.guard.lock() = job.watch.clone();
         desktop.provisional.store(false, Ordering::Release);
         let scene = desktop.latest();
         let live = job.frames.latest();

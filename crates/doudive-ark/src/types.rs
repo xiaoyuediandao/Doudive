@@ -72,6 +72,16 @@ pub struct ToolInvocation {
 }
 
 impl ToolInvocation {
+    /// A resolved edit carries the complete expected postcondition
+    /// internally. Its length is not the number of characters typed.
+    pub fn operation_description(&self) -> String {
+        if self.name == "gui_edit" && matches!(self.action, AgentAction::Fill { .. }) {
+            "按原文定位并修订".into()
+        } else {
+            self.action.short_description()
+        }
+    }
+
     /// A terminal step needs no extra screenshot / inference round trip.
     pub fn finishes_turn(&self) -> bool {
         self.action.is_mutating_os_action()
@@ -82,12 +92,78 @@ impl ToolInvocation {
     }
 }
 
+/// A closed set of repair signals. Raw parser errors can echo rejected
+/// names, fields or screen text and must not reach task memory or logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallIssue {
+    UnknownTool,
+    Incomplete,
+    Syntax,
+    Fields,
+    Revision,
+    Plan,
+    Validation,
+}
+
+impl CallIssue {
+    pub(crate) fn classify(name: &str, err: &anyhow::Error) -> Self {
+        use serde_json::error::Category;
+        if let Some(issue) = err.downcast_ref::<Self>() {
+            return *issue;
+        }
+        match err
+            .downcast_ref::<serde_json::Error>()
+            .map(|e| e.classify())
+        {
+            Some(Category::Eof | Category::Io) => Self::Incomplete,
+            Some(Category::Syntax) => Self::Syntax,
+            _ if name == "gui_edit" => Self::Revision,
+            _ if name == "gui_plan" => Self::Plan,
+            Some(Category::Data) => Self::Fields,
+            None => Self::Validation,
+        }
+    }
+
+    pub fn caption(self) -> &'static str {
+        match self {
+            Self::UnknownTool => "工具不在可识别的范围内",
+            Self::Incomplete => "操作参数不完整",
+            Self::Syntax => "参数格式有误",
+            Self::Fields => "字段缺失或类型不符",
+            Self::Revision => "局部修订参数不符合要求",
+            Self::Plan => "连续操作参数不符合要求",
+            Self::Validation => "参数未通过操作约束检查",
+        }
+    }
+
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::UnknownTool => "本步未执行。仅从这次提供的工具中选一个，准确使用工具名称。只处理剩余要求，勿重放。",
+            Self::Incomplete => "本步未执行。参数没有收全。只申请一个短操作并给出完整的 JSON，勿重放。",
+            Self::Syntax => "本步未执行。只申请一步，参数为一个合法的 JSON 对象，不加说明或代码围栏，勿重放。",
+            Self::Fields => "本步未执行。重新核对该工具的必填字段、字段名和类型。看当前控件，只申请一步，勿重放。",
+            Self::Revision => "本次修订未执行。使用 gui_edit 时，field 只能用列出的控件 id。changes 每项给出原文 find 和不同的 replacement，两者只含同一行文字。工具要求 selection 时按原始条件填 order 和 rank，只给原词和新词。其他修订保留用于唯一定位的上下文。不要发送空行、换行、整份正文或键盘输入。",
+            Self::Plan => "本批未执行。gui_plan 只接受 2 到 12 个互不重复的目标。若某个控件要用多次或需要逐步判断，按眼前的控件和实际进度只申请下一步，不要移除必要的重复项，也不要重放已完成的项。",
+            Self::Validation => "本步未执行。参数未通过工具约束。检查数量、范围与组合，缩小到满足原要求的一步，不可绕过限制或重放。",
+        }
+    }
+}
+
+impl std::fmt::Display for CallIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.caption())
+    }
+}
+
+impl std::error::Error for CallIssue {}
+
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     TextDelta(String),
     ReasoningDelta(String),
     ToolCallReady(ToolInvocation),
-    InvalidCall(String),
+    InvalidCall(String, CallIssue),
     Completed(TurnCompletion),
 }
 
@@ -112,6 +188,25 @@ pub struct FieldEdit {
     pub value: String,
 }
 
+/// An ordinal proposal has no authority on its own. It only applies to
+/// the one repeated-field operation offered for the current observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordOrder {
+    Ascending,
+    Descending,
+    Forward,
+    Reverse,
+    Line,
+    Named,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditSelection {
+    pub order: RecordOrder,
+    pub rank: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentAction {
@@ -126,6 +221,8 @@ pub enum AgentAction {
     /// Only a proposal. Never dispatch through a coordinate fallback.
     Edit {
         edit: doudive_kernel::Edit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<EditSelection>,
     },
     Plan {
         plan: doudive_kernel::Plan,
@@ -361,7 +458,7 @@ impl AgentAction {
             Self::Scroll {
                 direction, amount, ..
             } => format!("滚动 {} ×{}", direction, amount),
-            Self::Edit { edit } => format!("修订 {} 处文本", edit.changes.len()),
+            Self::Edit { edit, .. } => format!("修订 {} 处文本", edit.changes.len()),
             Self::Plan { plan } => format!("核实 {} 步操作", plan.steps.len()),
             Self::RankedRow => "核对表格条件".into(),
             Self::CopyFields { ids } => format!("逐字复制 {} 栏", ids.len()),
@@ -568,13 +665,24 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             struct EditArgs {
                 field: String,
                 changes: Vec<doudive_kernel::Replacement>,
+                #[serde(default)]
+                selection: Option<EditSelection>,
                 #[serde(default, rename = "final")]
                 _terminal: bool,
             }
-            let EditArgs { field, changes, .. } = serde_json::from_str(args_json)?;
+            let EditArgs {
+                field,
+                changes,
+                selection,
+                ..
+            } = serde_json::from_str(args_json)?;
+            anyhow::ensure!(
+                selection.is_none_or(|v| v.rank > 0 && v.rank <= doudive_kernel::Edit::MAX_BYTES),
+                "invalid selection"
+            );
             let edit = doudive_kernel::Edit { field, changes };
             edit.validate()?;
-            AgentAction::Edit { edit }
+            AgentAction::Edit { edit, selection }
         }
         "gui_plan" => {
             let plan: doudive_kernel::Plan = serde_json::from_str(args_json)?;
@@ -833,7 +941,7 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             let a: DoneArgs = serde_json::from_str(args_json)?;
             AgentAction::Done { summary: a.summary }
         }
-        other => anyhow::bail!("unknown tool name: {other}"),
+        _ => anyhow::bail!(CallIssue::UnknownTool),
     };
     Ok(action)
 }
@@ -842,6 +950,61 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_ordered_edit_is_an_explicit_proposal_and_does_not_parse_other_claims() {
+        let proposal =
+            serde_json::json!({"field":"e32","changes":[{"find":"old","replacement":"new"}]});
+        assert!(matches!(
+            parse_tool_call("gui_edit", &proposal.to_string()).unwrap(),
+            AgentAction::Edit {
+                selection: None,
+                ..
+            }
+        ));
+        let parse = |choice| {
+            let mut v = proposal.clone();
+            v["selection"] = choice;
+            parse_tool_call("gui_edit", &v.to_string())
+        };
+        assert!(matches!(
+            parse(serde_json::json!({"order":"ascending","rank":2})).unwrap(),
+            AgentAction::Edit {
+                selection: Some(EditSelection {
+                    order: RecordOrder::Ascending,
+                    rank: 2
+                }),
+                ..
+            }
+        ));
+        for bad in [
+            r#"{"order":"descending","rank":0}"#,
+            r#"{"order":"unknown","rank":2}"#,
+            r#"{"order":"ascending","rank":"1"}"#,
+            r#"{"order":"forward","rank":1,"line":3}"#,
+        ] {
+            assert!(parse(serde_json::from_str(bad).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn do_not_describe_the_whole_postcondition_as_typed_text() {
+        let mut inv = ToolInvocation {
+            call_id: "123".into(),
+            name: "gui_edit".into(),
+            arguments_raw: String::new(),
+            action: AgentAction::Fill {
+                x: 100.,
+                y: 200.,
+                target: String::new(),
+                content: "a\nb\nc".into(),
+                replace: true,
+            },
+        };
+        assert_eq!(inv.operation_description(), "按原文定位并修订");
+        inv.name = "gui_fill".into();
+        assert_eq!(inv.operation_description(), inv.action.short_description());
+        assert_ne!(inv.operation_description(), "按原文定位并修订");
+    }
     #[test]
     fn literal_copies_accept_only_distinct_destination_ids() {
         let decode = |s| parse_tool_call("gui_copy_fields", s);

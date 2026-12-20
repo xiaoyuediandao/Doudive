@@ -42,12 +42,12 @@ impl Journey {
             if let Some(other) = hits.next() {
                 ensure!(
                     !matches(first) && !matches(other) && !hits.any(matches),
-                    "目标控件重名，未点击"
+                    continuity::Ambiguous(name.clone())
                 );
                 continue;
             }
             if matches(first) {
-                ensure!(candidate.is_none(), "多个操作目标重叠，未点击");
+                ensure!(candidate.is_none(), continuity::Ambiguous(name.clone()));
                 candidate = Some((i, name.clone()));
             }
         }
@@ -130,10 +130,13 @@ impl Monitor {
     }
 }
 impl Press {
-    pub(in crate::orchestrator) fn settle(
+    pub(in crate::orchestrator) async fn settle(
         self,
         job: &Execution,
-        outcome: &Result<(String, bool, bool, Option<f64>)>,
+        outcome: &mut Result<(String, bool, bool, Option<f64>)>,
+        desktop: &mut desktop::Desktop,
+        original: &desktop::Scene,
+        origin: doudive_kernel::Proposal,
     ) -> Result<()> {
         let attempted = job.feed.started() != self.before;
         if matches!(outcome, Ok((_, _, true, _))) {
@@ -158,7 +161,34 @@ impl Press {
             return Ok(());
         }
         job.journey(|j| j.agenda.fail(self.a, Failure::Uncertain))??;
-        job.pause_for_page("未能确认点击结果，已保留进度，继续时只核对结果")
+        bridge::append_log("点击结果不明，正在原窗口回读，不重复点击");
+        for delay in [90, 180, 380, 760, 1200] {
+            job.check()?;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            desktop.applied();
+            let scene = desktop.next().await?;
+            if !same_view(original, &scene) {
+                continue;
+            }
+            let Some(s) = scene
+                .controls
+                .as_ref()
+                .filter(|s| !s.incomplete && !policy::handoff(s))
+            else {
+                continue;
+            };
+            if job.journey(|j| j.reconcile(s))?? {
+                job.controller.lock().confirm_press(origin)?;
+                *outcome = Ok((
+                    "已在原窗口核对点击后的预期结果，未重发".into(),
+                    false,
+                    true,
+                    None,
+                ));
+                return Ok(());
+            }
+        }
+        job.pause_for_page("尚未看到点击后的预期结果，已保留回执，不会重复点击")
     }
 }
 

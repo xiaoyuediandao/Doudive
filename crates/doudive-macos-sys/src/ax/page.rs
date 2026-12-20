@@ -7,6 +7,7 @@ pub struct Document {
     window: RetainedAx,
     pid: i32,
     location: url::Url,
+    native_resource: bool,
     viewport: (f64, f64, f64, f64),
 }
 
@@ -23,8 +24,9 @@ impl Document {
         window: AXUIElementRef,
         pid: i32,
         viewport: (f64, f64, f64, f64),
+        location: url::Url,
+        native_resource: bool,
     ) -> Option<Arc<Self>> {
-        let location = element_url(area)?;
         if !matches!(location.scheme(), "http" | "https" | "file") {
             return None;
         }
@@ -35,8 +37,15 @@ impl Document {
             window: RetainedAx(window),
             pid,
             location,
+            native_resource,
             viewport,
         }))
+    }
+
+    /// A bundled or system-owned renderer inside its verified non-browser
+    /// host. This says nothing about arbitrary user files or web pages.
+    pub fn native_resource(&self) -> bool {
+        self.native_resource
     }
 
     /// Never expose URL paths, file names, credentials or query strings.
@@ -61,6 +70,12 @@ impl Document {
     pub fn public_document_address(&self, site: &str) -> Option<String> {
         public_document_address(&self.location, site)
     }
+    /// A changed screenshot or a matching domain alone cannot prove
+    /// arrival. Keep query and fragment identity for user-provided URLs.
+    pub fn reached_url(&self, url: &url::Url) -> bool {
+        self.location == *url || self.matches_public_navigation(url) || self.matches_search(url)
+    }
+
     pub fn matches_destination(&self, url: &url::Url) -> bool {
         self.location.origin() == url.origin()
             && self.location.path().trim_end_matches('/') == url.path().trim_end_matches('/')
@@ -84,18 +99,27 @@ impl Document {
     }
 
     pub fn is_current(&self) -> bool {
+        self.current_page(false)
+    }
+
+    /// After physical input, the same URL in another tab is insufficient.
+    pub fn original_tab(&self) -> bool {
+        self.current_page(true)
+    }
+
+    fn current_page(&self, strict: bool) -> bool {
         // Only a missing reply gets a second attempt. A successful read of
         // a different window or URL invalidates all coordinates at once.
-        match self.check_current(false) {
+        match self.check_current(false, strict) {
             Some(v) => v,
             None => {
                 std::thread::sleep(Duration::from_millis(25));
-                self.check_current(true).unwrap_or(false)
+                self.check_current(true, strict).unwrap_or(false)
             }
         }
     }
 
-    fn check_current(&self, retry: bool) -> Option<bool> {
+    fn check_current(&self, retry: bool, strict: bool) -> Option<bool> {
         unsafe {
             let app = RetainedAx(AXUIElementCreateApplication(self.pid));
             if app.0.is_null() {
@@ -119,9 +143,10 @@ impl Document {
                 self.pid,
                 self.viewport,
                 Instant::now() + Duration::from_millis(55),
+                false,
             ) {
                 if !CFEqual(current.0 as _, self.area.0 as _) {
-                    return Some(element_url(current.0)? == self.location);
+                    return Some(!strict && element_url(current.0)? == self.location);
                 }
             }
             Some(true)
@@ -178,6 +203,68 @@ impl Document {
     }
 
     fn static_article_text(&self, visible_only: bool) -> String {
+        self.read_static(visible_only, false).0
+    }
+
+    /// Search adapters may read static titles/snippets and observed links.
+    /// A different query on the same domain has no authority to supply them.
+    pub fn matches_search(&self, expected: &url::Url) -> bool {
+        search_landing(expected, &self.location)
+    }
+    pub fn search_results(&self, expected: &url::Url) -> (String, Vec<(usize, url::Url)>) {
+        self.search_region(expected, false)
+    }
+    /// A long card can fill the viewport without its identifying link.
+    /// Inspect neighbouring card boundaries only on this same search.
+    pub fn search_surroundings(&self, expected: &url::Url) -> (String, Vec<(usize, url::Url)>) {
+        self.search_region(expected, true)
+    }
+    fn search_region(
+        &self,
+        expected: &url::Url,
+        neighbours: bool,
+    ) -> (String, Vec<(usize, url::Url)>) {
+        if !self.matches_search(expected) || !self.is_current() {
+            return Default::default();
+        }
+        self.read_region(false, true, neighbours)
+    }
+    // Find a wheel target in the observed web area, outside the toolbar and
+    // sidebars. A cached point alone never authorizes input.
+    pub fn search_wheel(&self, expected: &url::Url) -> Option<(f64, f64, i64)> {
+        let (l, t, r, b) = self.viewport;
+        let (w, h) = (r - l, b - t);
+        if w < 230. || h < 160. || !self.matches_search(expected) || !self.is_current() {
+            return None;
+        }
+        let point = (l + 0.46 * w, t + 0.57 * h);
+        let hit = crate::hit_test(point.0, point.1)?;
+        (hit.pid == self.pid).then_some((point.0, point.1, (0.81 * h).clamp(160., 1050.) as i64))
+    }
+
+    /// A detail view is read only at the exact canonical public location.
+    /// Retain line boundaries for the caller to isolate the original post.
+    pub fn post_text(&self, expected: &url::Url) -> (String, Vec<(usize, url::Url)>) {
+        if expected.domain() != Some("x.com")
+            || !self.public_view("x.com")
+            || !self.matches_public_navigation(expected)
+            || !self.is_current()
+        {
+            return Default::default();
+        }
+        self.read_static(false, true)
+    }
+
+    fn read_static(&self, visible_only: bool, links: bool) -> (String, Vec<(usize, url::Url)>) {
+        self.read_region(visible_only, links, false)
+    }
+
+    fn read_region(
+        &self,
+        visible_only: bool,
+        links: bool,
+        neighbours: bool,
+    ) -> (String, Vec<(usize, url::Url)>) {
         let (l, t, r, b) = self.viewport;
         let w = r - l;
         let h = b - t;
@@ -188,20 +275,36 @@ impl Document {
             right: r - w * 0.12,
             top: if visible_only {
                 t + h * 0.055
+            } else if neighbours {
+                t - 1.5 * h
             } else {
                 t - 0.15 * h
             },
-            bottom: if visible_only { b - 3. } else { t + 6.0 * h },
+            bottom: if visible_only {
+                b - 3.
+            } else if neighbours {
+                t + 3.25 * h
+            } else if links && self.location.query().is_some() {
+                // Overlap a small part of the next screen. Infinite lists
+                // can expose stale, recycled cards outside the viewport.
+                t + 1.55 * h
+            } else {
+                t + 6.0 * h
+            },
             text: String::new(),
+            detail: links
+                && self.location.domain() == Some("x.com")
+                && self.location.path().contains("/status/"),
+            links: links.then(Vec::new),
             chars: 0,
             nodes: 0,
-            deadline: Instant::now() + Duration::from_millis(480),
+            deadline: Instant::now() + Duration::from_millis(if links { 900 } else { 480 }),
         };
         unsafe {
             reader.visit(self.area.0, 0);
         }
         if !self.is_current() {
-            return String::new();
+            return Default::default();
         }
         #[cfg(feature = "desktop-check")]
         eprintln!(
@@ -211,7 +314,7 @@ impl Document {
             reader.chars,
             reader.done()
         );
-        reader.text
+        (reader.text, reader.links.unwrap_or_default())
     }
 }
 
@@ -221,6 +324,8 @@ struct Reader {
     top: f64,
     bottom: f64,
     text: String,
+    detail: bool,
+    links: Option<Vec<(usize, url::Url)>>,
     chars: usize,
     nodes: usize,
     deadline: Instant,
@@ -235,10 +340,7 @@ impl Reader {
         }
         self.nodes += 1;
         AXUIElementSetMessagingTimeout(el, 0.025);
-        let Some(attrs) = NodeAttrs::read(el) else {
-            return;
-        };
-        let Some(role) = cfstring_to_rust(attrs.get(0)) else {
+        let Some(role) = copy_string_attr(el, "AXRole") else {
             return;
         };
         if (depth > 0 && role == "AXWebArea")
@@ -258,7 +360,7 @@ impl Reader {
                     | "AXToolbar"
             )
             || matches!(
-                cfstring_to_rust(attrs.get(3)).as_deref(),
+                copy_string_attr(el, "AXSubrole").as_deref(),
                 Some(
                     "AXLandmarkNavigation"
                         | "AXLandmarkBanner"
@@ -272,7 +374,7 @@ impl Reader {
         {
             return;
         }
-        if let Some((x, y, w, h)) = attrs.frame() {
+        if let Some((x, y, w, h)) = copy_frame_attrs(el) {
             if depth > 0
                 && w > 0.
                 && h > 0.
@@ -280,13 +382,45 @@ impl Reader {
             {
                 return;
             }
+            if role == "AXLink" && w >= 2. && h >= 4. {
+                if let Some(links) = self.links.as_mut() {
+                    if let Some(url) = element_url(el).filter(|u| {
+                        u.scheme() == "https"
+                            && u.username().is_empty()
+                            && u.password().is_none()
+                            && public_route(u)
+                    }) {
+                        // X supplies the original timestamp as a link name
+                        // on Safari. Keep the date at the posting boundary.
+                        if self.detail
+                            && url.domain() == Some("x.com")
+                            && url.path().contains("/status/")
+                            && url.path().rsplit('/').next().is_some_and(|id| {
+                                id.len() >= 5 && id.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        {
+                            let title = control_name(el);
+                            if title.chars().count() <= 62
+                                && title.contains(':')
+                                && title.chars().filter(char::is_ascii_digit).count() >= 6
+                                && !title.contains(['@', '\n', '/'])
+                            {
+                                self.text.push_str(&title);
+                                self.text.push('\n');
+                                self.chars += title.chars().count() + 1;
+                            }
+                        }
+                        links.push((self.text.len(), url));
+                    }
+                }
+            }
             if role == "AXStaticText" {
-                if w < 2. || h < 4. || copy_bool_attr(el, "AXProtectedContent") == Some(true) {
+                if w < 2. || h < 4. || protected_content(el) {
                     return;
                 }
                 if let Some(s) = copy_string_attr(el, "AXValue") {
                     let line = s.replace(['\u{200b}', '\u{feff}'], "");
-                    let line = truncate(line.trim(), 190);
+                    let line = truncate(line.trim(), if self.links.is_some() { 1300 } else { 190 });
                     if !line.is_empty() {
                         self.text.push_str(&line);
                         self.text.push('\n');
@@ -302,10 +436,9 @@ impl Reader {
                     if self.done() {
                         break;
                     }
-                    self.visit(
-                        CFArrayGetValueAtIndex(children, i) as AXUIElementRef,
-                        depth + 1,
-                    );
+                    if let Some(child) = child_at(children, i) {
+                        self.visit(child, depth + 1);
+                    }
                 }
             }
             CFRelease(children)
@@ -448,6 +581,39 @@ pub fn public_route(u: &url::Url) -> bool {
         && !u.path().split('/').any(restricted)
 }
 
+fn search_landing(expected: &url::Url, actual: &url::Url) -> bool {
+    let Some(host) = expected.domain() else {
+        return false;
+    };
+    if !within_site(expected, host)
+        || !within_site(actual, host)
+        || !public_route(expected)
+        || expected.origin() != actual.origin()
+        || expected.path() != actual.path()
+        || expected.fragment().is_some()
+        || actual.fragment().is_some()
+    {
+        return false;
+    }
+    let pairs = |u: &url::Url| {
+        let mut values = u
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        values
+    };
+    let desired = pairs(expected);
+    desired
+        .iter()
+        .filter(|(key, v)| key == "q" && !v.is_empty())
+        .count()
+        == 1
+        && desired
+            .iter()
+            .all(|(key, _)| matches!(key.as_str(), "q" | "src" | "type" | "f"))
+        && desired == pairs(actual)
+}
 fn public_landing(expected: &url::Url, actual: &url::Url) -> bool {
     fn host(url: &url::Url) -> Option<&str> {
         let h = url.domain()?;
@@ -564,4 +730,24 @@ mod tests {
         ));
         assert!(!same_heading("文档", "文档"));
     }
+}
+
+#[test]
+fn search_receipts_require_the_same_query_origin_and_route() {
+    let u = |raw: &str| url::Url::parse(raw).unwrap();
+    let expected = u("https://x.com/search?q=public+update&src=typed_query&f=live");
+    assert!(search_landing(
+        &expected,
+        &u("https://x.com/search?f=live&src=typed_query&q=public%20update")
+    ));
+    for other in [
+        "https://x.com/search?f=live&src=typed_query&q=old",
+        "https://x.com/search?f=live&src=typed_query&q=public+update&token=x",
+        "https://x.com/login?q=public+update&src=typed_query&f=live",
+        "https://other.com/search?q=public+update&src=typed_query&f=live",
+        "https://x.com/search?q=public+update&src=typed_query&f=live#other",
+    ] {
+        assert!(!search_landing(&expected, &u(other)))
+    }
+    assert!(!public_landing(&expected, &expected));
 }

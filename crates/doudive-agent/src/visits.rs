@@ -11,6 +11,18 @@ pub(super) struct Visits(Vec<u64>);
 #[derive(Clone, Copy)]
 pub(super) struct Mark(u64, bool);
 
+/// The actor's explanation can change even when the physical input does
+/// not. Compare key tokens, without merging Ctrl with Cmd (terminal apps).
+pub(super) fn same_input(previous: &AgentAction, next: &AgentAction) -> bool {
+    match (previous, next) {
+        (AgentAction::Hotkey { keys: a, .. }, AgentAction::Hotkey { keys: b, .. }) => a
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .eq(b.split_whitespace().map(str::to_ascii_lowercase)),
+        _ => previous == next,
+    }
+}
+
 // A requested repetition is different from an unsolicited retry. Other
 // safety checks (confirmation, stale document, duplicate input) remain.
 pub(super) fn intentional(goal: &str) -> bool {
@@ -38,11 +50,21 @@ pub(super) fn intentional(goal: &str) -> bool {
 
 impl Visits {
     pub fn mark(action: &AgentAction, s: &AxSnapshot) -> Option<Mark> {
-        let web = s.web.as_ref()?;
-        if s.incomplete {
+        // A native view can loop just like a page. Use real controls, not
+        // the varying coordinates or labels proposed by the actor. A bare
+        // canvas, a menu layer or a partial tree cannot prove equivalence.
+        let web = s.web.as_ref();
+        if s.incomplete
+            || s.app_pid <= 0
+            || web.is_none()
+                && (s.document.is_some()
+                    || s.elements
+                        .iter()
+                        .any(|e| matches!(e.role.as_str(), "AXMenuItem" | "AXOption")))
+        {
             return None;
         }
-        let inside = |a: i32, b: i32| web.contains(a as f64, b as f64);
+        let inside = |a: i32, b: i32| web.is_none_or(|w| w.contains(a as f64, b as f64));
         let eligible = |e: &&doudive_macos_sys::ReadableElement| {
             !e.occluded && !e.title.is_empty() && inside(e.cx, e.cy)
         };
@@ -56,7 +78,9 @@ impl Visits {
                 )
         };
         let button = match action {
-            AgentAction::Click { x, y, target } if web.contains(*x, *y) => {
+            AgentAction::Click { x, y, target } | AgentAction::DoubleClick { x, y, target }
+                if web.is_none_or(|w| w.contains(*x, *y)) =>
+            {
                 let hits = || {
                     s.elements
                         .iter()
@@ -70,11 +94,16 @@ impl Visits {
                     }
                     hit
                 } else {
+                    // Native list items may be unpressable labels. Only
+                    // compare a unique hit, never identify one by a name
+                    // elsewhere on screen or by the actor's coordinates alone.
                     let mut labels = hits().filter(|e| {
                         e.role == "AXStaticText"
-                            && !target.is_empty()
                             && e.title.chars().count() <= 48
-                            && (e.title.contains(target) || target.contains(&e.title))
+                            && (web.is_some() || !e.enabled || e.checked.is_some())
+                            && (web.is_none() && e.checked.is_some()
+                                || !target.trim().is_empty()
+                                    && (e.title.contains(target) || target.contains(&e.title)))
                     });
                     let hit = labels.next()?;
                     if labels.next().is_some() {
@@ -105,7 +134,13 @@ impl Visits {
         items.sort_by_key(|v| (v.y1, v.x1, &v.role, &v.title));
         let position = items.iter().position(|v| std::ptr::eq(*v, button))?;
         let mut h = DefaultHasher::new();
-        (s.app_pid, web.in_dialog, &web.origin, &web.title, position).hash(&mut h);
+        (
+            s.app_pid,
+            web.map(|w| (w.in_dialog, &w.origin, &w.title)),
+            matches!(action, AgentAction::DoubleClick { .. }),
+            position,
+        )
+            .hash(&mut h);
         for v in items {
             (&v.role, &v.title, &v.value, v.enabled, v.checked).hash(&mut h);
         }
@@ -140,6 +175,91 @@ impl Visits {
 mod tests {
     use super::super::forms::tests::{control, view};
     use super::*;
+    #[test]
+    fn rewording_a_shortcut_does_not_create_a_new_action() {
+        let key = |k: &str, why: &str| AgentAction::Hotkey {
+            keys: k.into(),
+            description: why.into(),
+        };
+        let first = key("Cmd F", "search");
+        assert!(same_input(&first, &key(" cmd   f ", "重新定位")));
+        assert!(!same_input(&first, &key("ctrl f", "search")));
+        assert!(!same_input(&first, &key("cmd shift f", "search")));
+    }
+    #[test]
+    fn native_retries_compare_real_controls_but_allow_progress() {
+        let mut history = Visits::default();
+        let mut s = view(vec![
+            control("AXRadioButton", "概览", 210, 105),
+            control("AXStaticText", "蓝色", 310, 205),
+            control("AXTextField", "备注", 310, 315),
+        ]);
+        s.web = None;
+        s.document = None;
+        let click = |x, label: &str| AgentAction::Click {
+            x,
+            y: 105.,
+            target: label.into(),
+        };
+        let first = Visits::mark(&click(211., "概览"), &s).unwrap();
+        history.applied(first);
+        s.elements[0].id = "e865".into();
+        let again = Visits::mark(&click(208., "换个名字"), &s).unwrap();
+        assert!(history.ineffective(again, true));
+        assert!(!history.ineffective(again, false));
+        history.applied(again);
+        assert!(history.ineffective(again, false));
+        for i in 0..3 {
+            let mut changed = s.clone();
+            match i {
+                0 => changed.elements[0].checked = Some(true),
+                1 => changed.elements[1].title = "绿色".into(),
+                _ => changed.elements[2].value = "局部变化".into(),
+            }
+            assert!(
+                !history.ineffective(Visits::mark(&click(209., "概览"), &changed).unwrap(), true)
+            );
+        }
+        assert!(Visits::mark(&click(510., "背景"), &s).is_none());
+        s.incomplete = true;
+        assert!(Visits::mark(&click(209., "概览"), &s).is_none());
+    }
+    #[test]
+    fn native_row_equivalence_uses_the_live_selection_and_body() {
+        let mut s = view(vec![
+            control("AXStaticText", "Orchid", 210, 155),
+            control("AXStaticText", "Origami", 210, 185),
+            control("AXStaticText", "Pending", 510, 155),
+        ]);
+        s.web = None;
+        s.document = None;
+        s.elements[0].enabled = false;
+        let mut h = Visits::default();
+        let click = |x, word: &str| AgentAction::Click {
+            x,
+            y: 155.,
+            target: word.to_owned(),
+        };
+        assert!(Visits::mark(&click(210., "Other"), &s).is_none());
+        h.applied(Visits::mark(&click(209., "Orchid"), &s).unwrap());
+        s.elements[0].id = "e9".into();
+        let mark = |s: &AxSnapshot| Visits::mark(&click(212., "Orchid row"), s).unwrap();
+        assert!(h.ineffective(mark(&s), false));
+        let open = AgentAction::DoubleClick {
+            x: 210.,
+            y: 155.,
+            target: "Orchid".into(),
+        };
+        assert!(!h.ineffective(Visits::mark(&open, &s).unwrap(), true));
+        s.elements[0].checked = Some(true);
+        assert!(!h.ineffective(mark(&s), true));
+        h.applied(mark(&s));
+        assert!(h.ineffective(Visits::mark(&click(208., "e9"), &s).unwrap(), false));
+        s.elements[2].title = "Arrived".into();
+        assert!(!h.ineffective(mark(&s), true));
+        s.elements.push(s.elements[0].clone());
+        assert!(Visits::mark(&click(210., "Orchid"), &s).is_none());
+    }
     #[test]
     fn static_label_and_equivalent_presses_do_not_make_progress() {
         let mut history = Visits::default();

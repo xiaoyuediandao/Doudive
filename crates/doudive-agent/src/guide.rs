@@ -15,6 +15,7 @@ pub(super) enum Style {
     Arrow = 1,
     Circle = 2,
     Both = 3,
+    Check = 4,
 }
 
 fn has(text: &str, terms: &[&str]) -> bool {
@@ -103,7 +104,7 @@ fn literal_instruction(text: &str) -> bool {
     false
 }
 pub(super) fn clear_requested(text: &str) -> bool {
-    let t = text.trim().to_ascii_lowercase();
+    let t = intent(text).trim().to_ascii_lowercase();
     !literal_instruction(&t)
         && (has(
             &t,
@@ -114,6 +115,13 @@ pub(super) fn clear_requested(text: &str) -> bool {
             &t,
             &[
                 "屏幕标",
+                "屏幕上的标",
+                "屏幕上的圈",
+                "屏幕上的对勾",
+                "屏幕上的提示",
+                "刚才的圈",
+                "刚才的对勾",
+                "刚才的提示",
                 "刚才的标",
                 "这些标",
                 "这些圈",
@@ -133,11 +141,14 @@ pub(super) fn clear_requested(text: &str) -> bool {
 }
 
 pub(super) fn requested(text: &str) -> Option<Style> {
-    let s = text
+    if text.len() > 1600 {
+        return None;
+    }
+    let s = intent(text)
         .trim()
         .trim_end_matches(['?', '？', '。', '!', '！'])
         .to_ascii_lowercase();
-    if s.len() > 1600 || literal_instruction(&s) || clear_requested(&s) {
+    if literal_instruction(&s) || clear_requested(&s) {
         return None;
     }
     let circle = has(
@@ -149,6 +160,10 @@ pub(super) fn requested(text: &str) -> Option<Style> {
             "圈出",
             "圈住",
             "圈选",
+            "打个圈",
+            "打个圆圈",
+            "打圈",
+            "画一个圈",
             "画个圈",
             "画圈",
             "circle ",
@@ -180,12 +195,22 @@ pub(super) fn requested(text: &str) -> Option<Style> {
             "指出位置",
             "标给我",
             "标一下",
+            "标记一下",
+            "标记出来",
+            "标注一下",
             "标出来",
             "标出位置",
             "屏幕上标",
             "加个标注",
+            "加个提示",
+            "加一个提示",
+            "显示一个提示",
+            "旁边提示",
+            "旁边写上",
+            "旁边标上",
             "高亮一下",
             "框出来",
+            "框起来",
             "框一下",
             "框住",
             "point to ",
@@ -203,6 +228,11 @@ pub(super) fn requested(text: &str) -> Option<Style> {
             "哪个按钮",
             "应该点哪",
             "应该按哪",
+            "该点哪",
+            "该勾哪",
+            "勾选哪",
+            "在哪勾选",
+            "怎么勾选",
             "哪里点",
             "哪里可以",
             "怎么打开这个",
@@ -273,6 +303,23 @@ pub(super) fn requested(text: &str) -> Option<Style> {
     );
     if perform && !passive {
         return None;
+    }
+    // A check drawn *beside* a control is a cue. A request to change
+    // the state of a checkbox still belongs to the ordinary executor.
+    if has(
+        &s,
+        &[
+            "画个勾",
+            "画一个勾",
+            "画个对勾",
+            "画一个对勾",
+            "画对勾",
+            "draw a checkmark",
+        ],
+    ) || (has(&s, &["旁边", "屏幕上", "标记", "标注"]) || passive)
+        && has(&s, &["打个勾", "打个对勾", "打对勾", "打勾"])
+    {
+        return Some(Style::Check);
     }
     if circle && arrow {
         return Some(Style::Both);
@@ -346,6 +393,40 @@ fn allowed(view: &AxSnapshot, rect: [f64; 4]) -> bool {
     })
 }
 
+// A small icon can disappear while the global thumbnail barely changes.
+// For a visual-only answer, compare a bounded sample of the indicated
+// area. Skip tiny colour changes from antialiasing and animated carets.
+fn same_region(first: &RawFrame, now: &RawFrame, rect: [f64; 4]) -> bool {
+    if first.seq == now.seq {
+        return true;
+    }
+    if first.width != now.width || first.height != now.height {
+        return false;
+    }
+    let px = |n: f64, extent: u32| (n.clamp(0., 1000.) * extent as f64 / 1000.) as usize;
+    let [l, t, r, b] = rect;
+    let (l, r) = (px(l, first.width), px(r, first.width));
+    let (t, b) = (px(t, first.height), px(b, first.height));
+    if r <= l || b <= t {
+        return false;
+    }
+    let mut changed = 0;
+    let mut count = 0;
+    for y in (t..b).step_by((b - t).div_ceil(32)) {
+        for x in (l..r).step_by((r - l).div_ceil(32)) {
+            let offset = |f: &RawFrame| y * f.bytes_per_row as usize + 4 * x;
+            let (a, z) = (offset(first), offset(now));
+            let (Some(before), Some(after)) = (first.bgra.get(a..a + 3), now.bgra.get(z..z + 3))
+            else {
+                return false;
+            };
+            changed += usize::from((0..3).any(|c| before[c].abs_diff(after[c]) >= 50));
+            count += 1;
+        }
+    }
+    changed * 10 < count
+}
+
 fn box_for(el: &ReadableElement) -> [f64; 4] {
     [el.x1, el.y1, el.x2, el.y2].map(f64::from)
 }
@@ -365,22 +446,80 @@ fn clip_label(text: &str) -> String {
         .collect()
 }
 
-fn quoted_tip(question: &str) -> Option<String> {
-    for marker in ["写上", "标上", "旁边写", "旁边标", "旁注", "label it "] {
-        let Some((_, rest)) = question.rsplit_once(marker) else {
-            continue;
-        };
-        let text = rest.trim();
-        for (l, r) in [('「', '」'), ('“', '”'), ('"', '"'), ('‘', '’')] {
-            if let Some((v, _)) = text.strip_prefix(l).and_then(|s| s.split_once(r)) {
-                let tip = clip_label(v);
-                if !tip.is_empty() {
-                    return Some(tip);
-                }
-            }
+// Quoted control names and captions are data. A label may itself
+// contain a command, the name of another button or a marker style.
+fn quoted(text: &str) -> Option<(&str, &str, &str)> {
+    let (start, left) = text
+        .char_indices()
+        .find(|(_, c)| matches!(c, '「' | '『' | '“' | '"' | '‘' | '«'))?;
+    let right = match left {
+        '「' => '」',
+        '『' => '』',
+        '“' => '”',
+        '‘' => '’',
+        '«' => '»',
+        _ => left,
+    };
+    let (label, after) = text[start + left.len_utf8()..].split_once(right)?;
+    Some((&text[..start], label, after))
+}
+
+fn intent(text: &str) -> std::borrow::Cow<'_, str> {
+    let Some((before, _, mut rest)) = quoted(text) else {
+        return text.into();
+    };
+    // Preserve word boundaries even if an upstream voice or keyboard
+    // parser trimmed trailing punctuation after a quoted label.
+    let mut command = String::with_capacity(text.len());
+    command.push_str(before);
+    command.push('\u{fffc}');
+    while let Some((prefix, _, after)) = quoted(rest) {
+        command.push_str(prefix);
+        command.push('\u{fffc}');
+        rest = after;
+    }
+    command.push_str(rest);
+    command.into()
+}
+
+fn caption(question: &str) -> Option<(&str, &str, &str)> {
+    let mut rest = question;
+    while let Some((before, label, after)) = quoted(rest) {
+        let lead = before.trim_end_matches([' ', '：', ':']);
+        if [
+            "写上",
+            "标上",
+            "旁边写",
+            "旁边标",
+            "旁注",
+            "提示",
+            "label it",
+        ]
+        .iter()
+        .any(|marker| lead.ends_with(marker))
+        {
+            return Some((
+                &question[..question.len() - rest.len() + before.len()],
+                label,
+                after,
+            ));
         }
+        rest = after;
     }
     None
+}
+
+fn instruction(question: &str) -> std::borrow::Cow<'_, str> {
+    match caption(question) {
+        Some((before, _, after)) => format!("{before} {after}").into(),
+        None => question.into(),
+    }
+}
+
+fn quoted_tip(question: &str) -> Option<String> {
+    let (_, label, _) = caption(question)?;
+    let tip = clip_label(label);
+    (!tip.is_empty()).then_some(tip)
 }
 
 fn describe(el: &ReadableElement) -> String {
@@ -393,18 +532,32 @@ fn describe(el: &ReadableElement) -> String {
     }
     match el.role.as_str() {
         "AXTextArea" | "AXTextField" | "AXSearchField" => format!("在这里填写{label}"),
+        "AXCheckBox" if el.checked == Some(false) => format!("在这里勾选{label}"),
+        "AXCheckBox" if el.checked == Some(true) => format!("{label}已勾选"),
         "AXCheckBox" | "AXSwitch" => format!("在这里切换{label}"),
         _ => label,
     }
 }
 
 fn named(question: &str, view: &AxSnapshot) -> Option<Target> {
-    let text = question.to_lowercase();
+    let text = instruction(question).to_lowercase();
+    let explicit = match quoted(&text) {
+        Some((_, name, rest)) if quoted(rest).is_none() => Some(name.trim()),
+        Some(_) => return None,
+        None => None,
+    };
     let mut found = view.elements.iter().filter(|e| {
         let name = e.title.trim();
-        e.value != "[secure]"
-            && (2..=50).contains(&name.chars().count())
-            && text.contains(&name.to_lowercase())
+        !e.occluded
+            && e.value != "[secure]"
+            && !name.is_empty()
+            && !name.contains('…')
+            && match explicit {
+                Some(exact) => name.to_lowercase() == exact,
+                None => {
+                    (2..=50).contains(&name.chars().count()) && text.contains(&name.to_lowercase())
+                }
+            }
             && !matches!(e.role.as_str(), "AXStaticText" | "AXGroup" | "AXWindow")
             && allowed(view, box_for(e))
     });
@@ -419,6 +572,18 @@ fn named(question: &str, view: &AxSnapshot) -> Option<Target> {
     })
 }
 
+fn needs_retry(view: &AxSnapshot, question: &str) -> bool {
+    // WebKit can expose just the window title during its first AX walk.
+    // Even that static text has an id. Let the renderer wake before paying
+    // for a visual request, without blocking on every healthy observation.
+    grounding::address_only(view)
+        || view.incomplete
+        || (view.web.is_none()
+            || view.elements.iter().all(|el| el.role == "AXStaticText")
+            || view.elapsed_ms > 110.0)
+            && named(question, view).is_none()
+}
+
 fn resolve(value: Value, question: &str, view: &AxSnapshot) -> Option<Target> {
     let answer: Answer = serde_json::from_value(value).ok()?;
     let element = if answer.id.is_empty() {
@@ -426,7 +591,7 @@ fn resolve(value: Value, question: &str, view: &AxSnapshot) -> Option<Target> {
     } else {
         let mut all = view.elements.iter().filter(|e| e.id == answer.id);
         let one = all.next()?;
-        if all.next().is_some() || one.value == "[secure]" {
+        if all.next().is_some() || one.occluded || one.value == "[secure]" {
             return None;
         }
         Some(one)
@@ -451,8 +616,9 @@ fn resolve(value: Value, question: &str, view: &AxSnapshot) -> Option<Target> {
 
 impl DoudiveRuntime {
     pub(super) fn clear_marks(&self) {
+        let mut state = self.guide_anchor.lock();
         self.guide_epoch.fetch_add(1, Ordering::AcqRel);
-        self.guide_anchor.lock().take();
+        state.take();
         bridge::overlay_clear();
     }
 
@@ -494,7 +660,14 @@ impl DoudiveRuntime {
             move |job| async move {
                 job.check()?;
                 let id = job.guide_epoch.load(Ordering::Acquire);
-                job.runtime.locate(question, style, id, true).await
+                let result = job.runtime.locate(question, style, id, true).await;
+                // An obsolete network or focus error would otherwise put
+                // a failure tip over the new cue after a clear or replace.
+                if job.guide_epoch.load(Ordering::Acquire) == id {
+                    result
+                } else {
+                    Ok(())
+                }
             },
             false,
         );
@@ -518,7 +691,7 @@ impl DoudiveRuntime {
         }
         let ax_enabled = settings.enable_ax_tree;
         let window = tokio::task::spawn_blocking(move || focus::Surface::capture(ax_enabled));
-        let handles = AxEngine::new();
+        let mut handles = AxEngine::new().with_native_container(bridge::native_container);
         let ax = handles.clone();
         let question_for_ax = question.clone();
         let mut view = tokio::task::spawn_blocking(move || {
@@ -533,12 +706,10 @@ impl DoudiveRuntime {
                     elapsed_ms: 0.,
                 };
             }
-            let first = ax.capture_frontmost_with_hint(Some(pid), Some(&app), geom, 88);
-            if first.elements.iter().all(|e| e.id.is_empty())
-                || grounding::address_only(&first)
-                || named(&question_for_ax, &first).is_none() && first.elapsed_ms > 110.0
-            {
-                std::thread::sleep(Duration::from_millis(28));
+            let first = ax.observe_frontmost_with_hint(Some(pid), Some(&app), geom, 88);
+            if needs_retry(&first, &question_for_ax) {
+                // This full read already gives lazily activated renderers
+                // their wake interval. Do not add another fixed delay.
                 ax.retry_frontmost_with_hint(Some(pid), Some(&app), geom, 150)
             } else {
                 first
@@ -550,7 +721,9 @@ impl DoudiveRuntime {
         }
         let window = window.await?;
         let local = named(&question, &view);
-        let mut exact = local.is_some();
+        let local_only = local.is_some();
+        #[cfg(feature = "desktop-check")]
+        let read_ms = start.elapsed().as_millis();
         let mut target = if let Some(t) = local {
             t
         } else {
@@ -572,25 +745,71 @@ impl DoudiveRuntime {
         if self.guide_epoch.load(Ordering::Acquire) != epoch {
             return Ok(());
         }
-        // A first AX walk can race a web view loading. A box from
-        // the model is still visual-only. When the control named by
-        // the user is now available, replace the whole visual result
-        // with a new authoritative AX observation and its handles.
-        if remember && ax_enabled && target.id.is_none() {
-            let ax = handles.clone();
-            let fresh = tokio::task::spawn_blocking(move || {
-                ax.retry_frontmost_with_hint(Some(pid), None, geom, 150)
+        // A remote result describes an earlier observation. A single
+        // control can move without materially changing the whole frame.
+        // Re-find that exact object, never a recycled ID or a namesake.
+        // The synchronous local path already has a fresh observation.
+        if !local_only && ax_enabled {
+            let ax = handles.isolated_read();
+            let (fresh, ax) = tokio::task::spawn_blocking(move || {
+                let s = ax.retry_frontmost_with_hint(Some(pid), None, geom, 150);
+                (s, ax)
             })
             .await?;
-            if let Some(named) = named(&question, &fresh) {
-                target = named;
-                view = fresh;
-                exact = true;
+            if self.guide_epoch.load(Ordering::Acquire) != epoch {
+                return Ok(());
             }
+            ensure!(
+                fresh.app_pid == pid
+                    && view.document.as_ref().is_none_or(|old| fresh
+                        .document
+                        .as_ref()
+                        .is_some_and(|new| old.same_page(new)))
+                    && view
+                        .web
+                        .as_ref()
+                        .is_none_or(|old| fresh.web.as_ref().is_some_and(|new| old.origin
+                            == new.origin
+                            && old.in_dialog == new.in_dialog)),
+                "页面已切换，未标记"
+            );
+            if let Some(id) = &target.id {
+                let original = view
+                    .elements
+                    .iter()
+                    .find(|e| &e.id == id)
+                    .context("未找到原控件")?;
+                let identity = handles
+                    .control_identity(original)
+                    .context("无法核实原控件，未标记")?;
+                let current = fresh
+                    .elements
+                    .iter()
+                    .find(|e| {
+                        e.role == original.role
+                            && e.title == original.title
+                            && e.checked == original.checked
+                            && e.enabled == original.enabled
+                            && !e.occluded
+                            && e.value != "[secure]"
+                            && identity.matches(&ax, e)
+                    })
+                    .context("原控件已变化，请重新指明目标")?;
+                target.rect = box_for(current);
+                target.id = Some(current.id.clone());
+            } else if let Some(named) = named(&question, &fresh) {
+                // A renderer may have exposed a uniquely named control
+                // since the first read. Pure pixel boxes never become anchors.
+                target = named;
+            }
+            ensure!(allowed(&fresh, target.rect), "目标已不可见，未标记");
+            handles = ax;
+            view = fresh;
         }
         let latest = self.frames.latest().context("屏幕不可用")?;
         ensure!(
-            latest.geometry.display_id == geom.display_id
+            latest.geometry == geom
+                && (target.id.is_some() || same_region(&frame, &latest, target.rect))
                 && bridge::frontmost_app_info().is_some_and(|a| a.0 == pid)
                 && doudive_vision::luma_diff_ratio(&frame.luma_sig, &latest.luma_sig) < 0.12,
             "窗口已变化，请重新指明目标"
@@ -618,21 +837,21 @@ impl DoudiveRuntime {
         let obstacles = view
             .elements
             .iter()
-            .filter(|e| box_for(e) != target.rect && e.x1 < e.x2 && e.y1 < e.y2)
+            .filter(|e| {
+                !e.occluded
+                    && box_for(e) != target.rect
+                    && e.x1 < e.x2
+                    && e.y1 < e.y2
+                    && !matches!(e.role.as_str(), "AXGroup" | "AXWindow")
+            })
             .map(|e| {
                 let [x1, y1, x2, y2] = box_for(e);
                 let (l, t) = geom.norm_to_logical(x1, y1);
                 let (r, b) = geom.norm_to_logical(x2, y2);
                 [l, t, r, b]
             })
-            .filter(|[x, y, x2, y2]| {
-                x2 - x < 760.
-                    && y2 - y < 144.
-                    && *x2 > l - 450.
-                    && *x < r + 450.
-                    && *y2 > t - 190.
-                    && *y < b + 190.
-            })
+            // A dense page may only have room for the caption several
+            // rows away. Keep every visible obstacle in the AX budget.
             .take(192)
             .collect::<Vec<_>>();
         let saved = if remember && settings.operating_mode == OperatingMode::Live && ax_enabled {
@@ -647,20 +866,20 @@ impl DoudiveRuntime {
             target.id.is_some(),
             saved.is_some()
         );
-        self.remember_mark(saved, epoch);
-        if self.guide_epoch.load(Ordering::Acquire) != epoch {
+        if !self.publish_mark(saved, epoch, || {
+            bridge::overlay_point(epoch, [l, t, r, b], style as i32, &target.tip, &obstacles)
+        }) {
             return Ok(());
         }
-        bridge::overlay_point(epoch, [l, t, r, b], style as i32, &target.tip, &obstacles);
         #[cfg(feature = "desktop-check")]
         eprintln!(
-            "MARK style={style:?} local={exact} at={:?} elapsed_ms={}",
+            "MARK style={style:?} local={local_only} at={:?} elapsed_ms={} read_ms={read_ms}",
             [l, t, r, b].map(|v| v.round() as i32),
             start.elapsed().as_millis()
         );
         bridge::set_telemetry(&format!(
             "{}定位 · {} ms",
-            if exact { "控件" } else { "视觉" },
+            if local_only { "控件" } else { "视觉" },
             start.elapsed().as_millis()
         ));
         Ok(())
@@ -690,6 +909,23 @@ mod tests {
         }
     }
     #[test]
+    fn a_visual_mark_depends_on_its_region_even_on_a_mostly_unchanged_screen() {
+        let image = |id, pixels| {
+            RawFrame::from_bgra(id, 256, 256, 1024, DisplayGeometry::default(), pixels)
+        };
+        let data = vec![0; 256 * 256 * 4];
+        let first = image(1, data.clone());
+        let mut changed = data;
+        for row in 20..34 {
+            changed[1024 * row + 20 * 4..1024 * row + 34 * 4].fill(220);
+        }
+        let now = image(2, changed);
+        assert!(doudive_vision::luma_diff_ratio(&first.luma_sig, &now.luma_sig) < 0.12);
+        assert!(!same_region(&first, &now, [78., 78., 134., 134.]));
+        assert!(same_region(&first, &now, [700., 700., 820., 820.]));
+    }
+
+    #[test]
     fn location_questions_never_authorize_a_click() {
         for q in [
             "在哪个位置可以切换语言",
@@ -699,6 +935,8 @@ mod tests {
             "用箭头指一下提交键",
             "我该点哪个按钮？",
             "Where is the print menu?",
+            "Where is \"Öffnen\"",
+            "Where is 「点击它」?",
             "用箭头指向右上角的搜索框不要点击",
             "请帮我看看输入框在哪？",
             "搜索框在哪呢？",
@@ -725,6 +963,100 @@ mod tests {
         assert!(!clear_requested("输入清除标注"));
         assert!(!clear_requested("请帮我输入「清除箭头和高亮框」"));
     }
+    #[test]
+    fn a_visual_check_does_not_replace_a_state_change() {
+        for (q, style) in [
+            ("帮我在自动保存旁边打个勾", Style::Check),
+            ("只画一个对勾，不要替我操作", Style::Check),
+            ("自动保存怎么勾选？", Style::Arrow),
+            ("给用户名打个圈", Style::Circle),
+            ("标记一下项目名称", Style::Frame),
+            ("给蓝色按钮加个提示「点这里」", Style::Frame),
+            ("在账号旁边写上「点一下」", Style::Frame),
+            ("用箭头指向蓝色按钮，旁边写上「点一下」", Style::Arrow),
+        ] {
+            assert_eq!(requested(q), Some(style), "{q}");
+        }
+        for q in [
+            "帮我勾选自动保存",
+            "取消勾选自动保存",
+            "把自动保存打勾",
+            "将邮件标记为已读",
+            "在备注里写上「画个勾」",
+            "请帮我输入「在账号旁边写上点这里」",
+            "用箭头指向蓝色按钮，旁边写上「这里」，然后点一下",
+        ] {
+            assert!(requested(q).is_none(), "{q}");
+        }
+        assert!(clear_requested("清除屏幕上的对勾"));
+        let mut checkbox = el("e0", "自动保存", 400);
+        checkbox.role = "AXCheckBox".into();
+        checkbox.checked = Some(false);
+        assert_eq!(describe(&checkbox), "在这里勾选自动保存");
+        checkbox.checked = Some(true);
+        assert_eq!(describe(&checkbox), "自动保存已勾选");
+    }
+
+    #[test]
+    fn a_title_alone_gets_another_read_and_a_caption_is_never_a_target() {
+        let mut view = AxSnapshot {
+            app_name: String::new(),
+            app_pid: 2,
+            elements: vec![el("e0", "标题", 200)],
+            web: None,
+            document: None,
+            incomplete: false,
+            elapsed_ms: 80.,
+        };
+        view.elements[0].role = "AXStaticText".into();
+        let q = "圈出编号，旁边写上「清除箭头后再点姓名」";
+        assert!(needs_retry(&view, q));
+        assert!(!clear_requested(q));
+        assert_eq!(requested(q), Some(Style::Circle));
+        view.elements
+            .extend([el("e1", "编号", 420), el("e2", "姓名", 730)]);
+        assert!(!needs_retry(&view, q));
+        let target = named(q, &view).unwrap();
+        assert_eq!(target.id.as_deref(), Some("e1"));
+        assert_eq!(target.tip, "清除箭头后再点姓名");
+        view.elements[1].occluded = true;
+        assert!(named(q, &view).is_none());
+        assert!(resolve(json!({"id":"e1"}), q, &view).is_none());
+    }
+
+    #[test]
+    fn labels_and_tips_cannot_command_the_agent_or_select_a_substring() {
+        let mut s = AxSnapshot {
+            app_name: String::new(),
+            app_pid: 1,
+            web: None,
+            document: None,
+            elapsed_ms: 0.,
+            incomplete: false,
+            elements: vec![
+                el("e1", "删除", 200),
+                el("e2", "删除后点一下", 490),
+                el("e3", "+", 780),
+            ],
+        };
+        let q = "把「删除后点一下」圈起来，旁边标上「清除屏幕标记」";
+        assert_eq!(requested(q), Some(Style::Circle));
+        assert!(!clear_requested(q));
+        assert_eq!(named(q, &s).unwrap().id.as_deref(), Some("e2"));
+        assert_eq!(
+            named("用箭头指向“+”", &s).unwrap().id.as_deref(),
+            Some("e3")
+        );
+        assert!(named("圈出「删除全部」", &s).is_none());
+        assert!(named("标一下「删除」与「+」", &s).is_none());
+        assert!(requested("输入「删除后点一下」").is_none());
+        assert!(requested("搜索「要点哪」").is_none());
+        assert!(!clear_requested("圈出「清除屏幕标记」"));
+        assert!(clear_requested("清除屏幕上的提示"));
+        s.elements.push(el("e4", "删除后点一下", 870));
+        assert!(named(q, &s).is_none());
+    }
+
     #[test]
     fn no_guessing_between_duplicate_labels_or_outside_a_page() {
         let mut view = AxSnapshot {

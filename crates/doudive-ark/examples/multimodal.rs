@@ -96,6 +96,7 @@ async fn main() -> Result<()> {
             let req = ResponsesTurnRequest {
                 read_only: false,
                 review_viewport: false,
+                revision_only: false,
                 allow_zoom: true,
                 context_tools: vec![],
                 model: model.clone(),

@@ -17,7 +17,8 @@ pub(super) struct Research {
 #[path = "research/browser.rs"]
 mod browser;
 pub(super) use browser::{
-    browser_launch, browser_lead, correct_app, same_spoken_browser, site_clause, spoken_site,
+    after_browser_prefix, browser_id, browser_launch, browser_lead, correct_app, public_browser,
+    same_spoken_browser, site_clause, spoken_site,
 };
 #[path = "research/revisit.rs"]
 mod revisit;
@@ -199,11 +200,11 @@ const BROWSERS: &[(&str, &[&str])] = &[
     ("Microsoft Edge", &["edge", "微软浏览器"]),
     ("Firefox", &["firefox", "火狐"]),
     ("Brave Browser", &["brave"]),
-    ("Arc", &["arc 浏览器", "arc browser"]),
+    ("Arc", &["arc 浏览器", "arc浏览器", "arc browser"]),
 ];
 
 pub(super) fn requested_browser(goal: &str, proposed: &str) -> Option<Option<String>> {
-    let goal = browser::normalize_name(goal);
+    let goal = goal.to_ascii_lowercase();
     let mut explicit = BROWSERS
         .iter()
         .filter(|(_, aliases)| aliases.iter().any(|s| browser::names_app(&goal, s)));
@@ -621,7 +622,7 @@ impl Execution {
             web,
             doc,
             point: (x, y),
-            abort: self.token.clone(),
+            abort: self.input_token(true).await?,
         };
         let result = self
             .run_blocking_input(
@@ -671,6 +672,7 @@ impl Execution {
         settings: &Settings,
     ) -> Result<(Arc<RawFrame>, String)> {
         self.check()?;
+        self.wait_for_screen().await?;
         let frame = self.grab_frame().await?.0;
         let AgentAction::OpenUrl { url, .. } = &call.action else {
             anyhow::bail!("无效的导航目标")
@@ -753,8 +755,8 @@ impl Execution {
         // Start the normal observer as soon as the browser is asked to
         // open. The first usable view is also the planning view. Do not
         // walk a second AX tree or rescan a page that was just read.
-        let landing = if settings.enable_ax_tree {
-            let mut desktop = desktop::Desktop::start(self, settings, 168);
+        let mut desktop = desktop::Desktop::start(self, settings, 168);
+        if settings.enable_ax_tree {
             desktop
                 .arrive(
                     self,
@@ -764,12 +766,17 @@ impl Execution {
                     direct.as_ref().map(|d| d.address()),
                 )
                 .await?;
-            Some(desktop)
         } else {
-            self.wait_for_navigation(&url, &before.luma_sig, before.geometry, false)
-                .await?;
-            None
-        };
+            self.wait_for_navigation(
+                &mut desktop,
+                &url,
+                browser.as_deref(),
+                &before.luma_sig,
+                false,
+            )
+            .await?;
+        }
+        let landing = Some(desktop);
         #[cfg(feature = "desktop-check")]
         doudive_macos_sys::control_stamp("site_ready");
         bridge::append_log(&format!(
@@ -1059,6 +1066,8 @@ impl DoudiveRuntime {
             note: String::new(),
         };
         let job = Execution {
+            watch: Default::default(),
+            covered: Mutex::default(),
             feed: Default::default(),
             private: Arc::default(),
             audit: Arc::default(),
@@ -1074,6 +1083,7 @@ impl DoudiveRuntime {
             decision_frame: Mutex::new(None),
             verified_choices: Mutex::default(),
             voice_origin: None,
+            voice_plan: Mutex::default(),
             layer_history: Mutex::default(),
         };
         let settings = self.settings.read().clone();

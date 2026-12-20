@@ -9,6 +9,7 @@ pub(crate) struct Trigger {
     x: f64,
     y: f64,
     role: String,
+    pub(crate) has_popup: bool,
     label: String,
     before: Option<String>,
 }
@@ -33,22 +34,20 @@ impl Trigger {
             // protected-content check separate from the value request.
             // Only the pre-input element can spend a larger IPC budget.
             AXUIElementSetMessagingTimeout(node.0, 0.13);
-            thread_local! {
-                static KEYS: NodeAttrs=unsafe {NodeAttrs::keys([
-                    "AXTitle","AXDescription","AXPlaceholderValue","AXHelp","AXTitleUIElement","AXEnabled","AXRole","AXSubrole","AXProtectedContent"
-                ])};
-            }
-            let info = KEYS.with(|k| k.fetch(node.0))?;
-            let role = cfstring_to_rust(info.get(6))?;
-            if info.boolean(5) == Some(false)
-                || info.boolean(8) == Some(true)
-                || cfstring_to_rust(info.get(7)).as_deref() == Some("AXSecureTextField")
+            let role = copy_string_attr(node.0, "AXRole")?;
+            if copy_bool_attr(node.0, "AXEnabled") == Some(false)
+                || protected_content(node.0)
+                || copy_string_attr(node.0, "AXSubrole").as_deref() == Some("AXSecureTextField")
             {
                 #[cfg(feature = "desktop-check")]
                 eprintln!("PICKER mismatch=disabled_or_private");
                 return None;
             }
-            let label = info.control_name();
+            let has_popup = matches!(
+                role.as_str(),
+                "AXTextField" | "AXSearchField" | "AXTextArea" | "AXEditableText"
+            ) && copy_bool_attr(node.0, "AXHasPopup") == Some(true);
+            let label = control_name(node.0);
             let before = matches!(role.as_str(), "AXPopUpButton" | "AXComboBox")
                 .then(|| value(node.0))
                 .flatten();
@@ -57,6 +56,7 @@ impl Trigger {
                 x,
                 y,
                 role,
+                has_popup,
                 label,
                 before,
             })
@@ -70,6 +70,9 @@ impl Trigger {
     pub fn popup(&self) -> bool {
         self.role == "AXPopUpButton"
     }
+    pub(crate) fn role(&self) -> &str {
+        &self.role
+    }
     pub fn current(&self, pid: i32) -> bool {
         let Some(now) = Self::at(pid, self.x, self.y) else {
             #[cfg(feature = "desktop-check")]
@@ -77,8 +80,11 @@ impl Trigger {
             return false;
         };
         let same = unsafe { CFEqual(self.node.0, now.node.0) };
-        let valid =
-            same && self.role == now.role && self.label == now.label && self.before == now.before;
+        let valid = same
+            && self.role == now.role
+            && self.has_popup == now.has_popup
+            && self.label == now.label
+            && self.before == now.before;
         #[cfg(feature = "desktop-check")]
         if !valid {
             eprintln!(
@@ -134,7 +140,7 @@ impl Trigger {
                 }
             }
             if copy_string_attr(original, "AXRole").as_deref() != Some("AXPopUpButton")
-                || copy_bool_attr(original, "AXProtectedContent") == Some(true)
+                || protected_content(original)
                 || !value(original).is_some_and(|v| norm_opt(&v) == norm_opt(label))
             {
                 return None;
@@ -172,7 +178,9 @@ fn active_menus(pid: i32) -> Option<Vec<RetainedAx>> {
         let array = CFGetTypeID(kids) == CFArrayGetTypeID();
         if array {
             for i in 0..CFArrayGetCount(kids as CFArrayRef).min(32) {
-                let k = CFArrayGetValueAtIndex(kids as CFArrayRef, i) as AXUIElementRef;
+                let Some(k) = child_at(kids, i) else {
+                    continue;
+                };
                 if copy_string_attr(k, "AXRole").as_deref() == Some("AXMenu") {
                     CFRetain(k as CFTypeRef);
                     menus.push(RetainedAx(k));
@@ -355,7 +363,9 @@ pub(crate) fn native(
             let n = CFArrayGetCount(kids as CFArrayRef);
             if n <= 120 {
                 for i in 0..n {
-                    let item = CFArrayGetValueAtIndex(kids as CFArrayRef, i) as AXUIElementRef;
+                    let Some(item) = child_at(kids, i) else {
+                        continue;
+                    };
                     CFRetain(item as CFTypeRef);
                     entries.push(RetainedAx(item));
                 }

@@ -4,12 +4,27 @@
 use super::*;
 use doudive_kernel::agenda::{Agenda, Attempt, Criterion, Failure, Milestone, Phase};
 use research::briefing::{self, Source};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[path = "brain/alternatives.rs"]
+mod alternatives;
 #[path = "brain/audit.rs"]
 mod audit;
+#[path = "brain/delivery.rs"]
+mod delivery;
+#[path = "brain/dependency.rs"]
+mod dependency;
 #[path = "brain/events.rs"]
 mod events;
+#[path = "brain/flow.rs"]
+mod flow;
+#[path = "brain/initial.rs"]
+mod initial;
+#[path = "brain/observations.rs"]
+mod observations;
+#[path = "brain/panel.rs"]
+mod panel;
 #[path = "brain/planner.rs"]
 mod planner;
 #[path = "brain/policy.rs"]
@@ -20,24 +35,45 @@ mod press;
 mod reactions;
 #[path = "brain/reader.rs"]
 mod reader;
+#[path = "brain/recovery.rs"]
+mod recovery;
+#[path = "brain/report.rs"]
+mod report;
 #[path = "brain/runner.rs"]
 mod runner;
 #[path = "brain/screen.rs"]
 mod screen;
+#[path = "brain/search.rs"]
+mod search;
 #[path = "brain/skills.rs"]
 mod skills;
+#[path = "brain/sources.rs"]
+mod sources;
 #[cfg(test)]
 #[path = "brain/tests.rs"]
 mod tests;
+#[path = "brain/voice_plan.rs"]
+mod voice_plan;
+#[path = "brain/witness.rs"]
+mod witness;
 #[path = "brain/writer.rs"]
 mod writer;
+pub(super) use voice_plan::VoicePlan;
+pub(super) use witness::{QuoteTurn, Readback};
 
 pub(super) use audit::Audit;
+pub(super) use delivery::Limit as DeliveryLimit;
 pub(super) use events::Events;
+pub(super) use flow::mentions_app;
+pub(super) use observations::Rejection;
+pub(super) use panel::Turn as SceneTurn;
 pub(super) use planner::compound;
 pub(super) use policy::{disclosure, handoff, positive, sensitive};
-pub(super) use screen::Monitor;
+pub(super) use screen::{AfterResponse, Monitor};
 pub(super) use skills::Skills;
+pub(super) fn same_view(before: &desktop::Scene, after: &desktop::Scene) -> bool {
+    events::Bound::from(before).is_some_and(|origin| origin.contains(after))
+}
 
 /// Public resources can be obtained from explicit user URLs, the browser
 /// or a built-in collection. Only the last can use an anonymous HTTP client.
@@ -46,6 +82,7 @@ struct Page {
     address: String,
     label: String,
     original: Option<Source>,
+    query: Option<search::Query>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,30 +90,39 @@ enum Goal {
     Foreground(String),
     Visit(Page),
     Read(Page),
-    Describe(Vec<String>),
+    Describe {
+        sources: Vec<String>,
+        format: report::Format,
+    },
     Publish,
     Screen(screen::Signal),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Extract {
+    #[serde(default)]
+    survey: search::Survey,
+    models: Vec<briefing::Model>,
+    hits: Vec<search::Hit>,
     label: String,
     address: String,
     text: String,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Draft {
     answer: String,
     markdown: String,
     cited: Vec<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 enum Proof {
     Foreground(String),
     Visited(String),
     Read(Extract),
     Written(PathBuf),
     Draft(Draft),
+    #[serde(skip)]
     Screen(screen::Signal),
 }
 
@@ -87,11 +133,14 @@ impl Criterion for Goal {
             (Self::Foreground(app), Proof::Foreground(actual)) => app.eq_ignore_ascii_case(actual),
             (Self::Visit(page), Proof::Visited(actual)) => page.address == *actual,
             (Self::Read(page), Proof::Read(fact)) => {
-                page.address == fact.address && !fact.text.trim().is_empty()
+                page.address == fact.address
+                    && !fact.text.trim().is_empty()
+                    && (page.query.is_none()
+                        || (fact.survey.finished && search::valid_partial(page, fact)))
             }
-            (Self::Describe(required), Proof::Draft(d)) => {
-                !required.is_empty()
-                    && d.cited == *required
+            (Self::Describe { sources, .. }, Proof::Draft(d)) => {
+                !sources.is_empty()
+                    && d.cited == *sources
                     && !d.answer.trim().is_empty()
                     && d.markdown.starts_with("# ")
             }
@@ -105,14 +154,15 @@ impl Criterion for Goal {
 }
 
 impl Goal {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> String {
         match self {
-            Self::Foreground(_) => "核对前台应用",
-            Self::Visit(_) => "核对页面",
-            Self::Read(_) => "读取正文",
-            Self::Describe(_) => "整理并核对出处",
-            Self::Publish => "保存并回读文件",
-            Self::Screen(signal) => signal.label(),
+            Self::Foreground(_) => "核对前台应用".into(),
+            Self::Visit(page) if page.query.is_some() => format!("站内搜索 · {}", page.label),
+            Self::Visit(page) => format!("核对页面 · {}", page.label),
+            Self::Read(page) => format!("读取正文 · {}", page.label),
+            Self::Describe { .. } => "整理并核对出处".into(),
+            Self::Publish => "保存并回读文件".into(),
+            Self::Screen(signal) => signal.label().into(),
         }
     }
 }
@@ -121,8 +171,8 @@ impl Goal {
 pub(super) struct Plan {
     steps: Vec<Milestone<Goal>>,
     browser: Option<String>,
-    // Proposed roots are never permission. Ask about every one before
-    // opening the first page. These names do not survive as a skill.
+    // Proposed roots are never permission. Check each exact host on
+    // first use. An approval is never persisted as a skill.
     proposed_hosts: Vec<String>,
 }
 impl Plan {
@@ -143,7 +193,18 @@ impl Plan {
             self.add(Goal::Read(page), visit.into_iter().collect());
         }
     }
-    fn finish_reading(&mut self, save: bool) {
+    fn respect_source_order(&mut self, goal: &str) {
+        if planner::unordered(goal) {
+            for step in &mut self.steps {
+                if matches!(step.criterion, Goal::Visit(_)) {
+                    // Only remove an artificial serial order among independent
+                    // sources. Each Read still requires its own Visit.
+                    step.after.clear();
+                }
+            }
+        }
+    }
+    fn finish_reading(&mut self, report: report::Output) {
         let (after, addresses): (Vec<usize>, Vec<String>) = self
             .steps
             .iter()
@@ -153,8 +214,14 @@ impl Plan {
                 _ => None,
             })
             .unzip();
-        let summary = self.add(Goal::Describe(addresses), after);
-        if save {
+        let summary = self.add(
+            Goal::Describe {
+                sources: addresses,
+                format: report.format,
+            },
+            after,
+        );
+        if report.save {
             self.add(Goal::Publish, vec![summary]);
         }
     }
@@ -174,7 +241,7 @@ impl Plan {
                     Goal::Read(Page {
                         original: Some(_),
                         ..
-                    }) | Goal::Describe(_)
+                    }) | Goal::Describe { .. }
                 )
             })
     }
@@ -202,6 +269,10 @@ pub(super) struct Journey {
     extracts: Vec<Extract>,
     writer: writer::Writer,
     published: Arc<Mutex<Option<PathBuf>>>,
+    candidate: Option<PathBuf>,
+    restored: bool,
+    approved_hosts: Vec<String>,
+    expanded: bool,
     settings: policy::ScopeKey,
     credentials: Option<std::sync::Weak<()>>,
     learned: bool,
@@ -223,6 +294,10 @@ impl Journey {
             extracts: Vec::new(),
             writer: Default::default(),
             published: Arc::default(),
+            candidate: None,
+            restored: false,
+            approved_hosts: Vec::new(),
+            expanded: false,
             settings: policy::ScopeKey::new(settings),
             credentials: None,
             learned,
@@ -240,6 +315,90 @@ impl Journey {
                 .count(),
             self.plan.steps.len(),
         )
+    }
+    // Only an all-public read can rebind to an already running browser.
+    // User-defined UI input still requires the original window.
+    pub(super) fn public_read(&self) -> bool {
+        !self.plan.steps.is_empty()
+            && self.plan.steps.iter().all(|step| {
+                matches!(
+                    step.criterion,
+                    Goal::Visit(_) | Goal::Read(_) | Goal::Describe { .. } | Goal::Publish
+                )
+            })
+    }
+    pub(super) fn can_pause(&self) -> bool {
+        !self.agenda.complete()
+            && !self.plan.on_screen()
+            && self
+                .agenda
+                .entries()
+                .all(|(_, phase, _)| phase != Phase::Denied)
+    }
+    pub(super) fn held_progress(&self) -> Option<String> {
+        let (goal, _, _) = self
+            .agenda
+            .entries()
+            .find(|(_, phase, _)| *phase == Phase::Held)?;
+        let (done, total) = self.status();
+        Some(format!("已核实 {done}/{total} 项 · {}待确认", goal.label()))
+    }
+    pub(super) fn paused_progress(&self) -> Option<String> {
+        self.held_progress().or_else(|| {
+            let (g, _, _) = self.agenda.entries().find(|(_, _, p)| p.is_none())?;
+            let (done, total) = self.status();
+            Some(format!("已核实 {done}/{total} 项 · {}待确认", g.label()))
+        })
+    }
+    pub(super) fn partial(&self) -> String {
+        let (done, total) = self.status();
+        let mut lines = vec![format!("已核实 {done}/{total} 项")];
+        if let Some(draft) = self.proof() {
+            lines.push(draft.answer.clone());
+        } else if self.public_read() {
+            for (goal, _, proof) in self.agenda.entries() {
+                let Goal::Read(page) = goal else {
+                    continue;
+                };
+                let data = match proof {
+                    Some(Proof::Read(fact)) => Some(fact),
+                    _ => self
+                        .extracts
+                        .iter()
+                        .find(|e| e.address == page.address && e.survey.finished),
+                };
+                if let Some(fact) = data {
+                    let excerpt = fact.text.trim().chars().take(180).collect::<String>();
+                    if !excerpt.is_empty() {
+                        lines.push(format!("{} · {excerpt}", fact.label));
+                    }
+                }
+            }
+        }
+        let missing = self
+            .agenda
+            .entries()
+            .filter(|(_, _, p)| p.is_none())
+            .map(|(g, _, _)| {
+                let name = match g {
+                    Goal::Screen(s) => s.name(),
+                    Goal::Foreground(s) => s,
+                    _ => return g.label(),
+                };
+                if policy::sensitive(name) {
+                    return g.label();
+                }
+                format!(
+                    "{}「{}」",
+                    g.label(),
+                    name.chars().take(36).collect::<String>()
+                )
+            })
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            lines.push(format!("未完成 · {}", missing.join("、")));
+        }
+        lines.join("\n")
     }
     fn proof(&self) -> Option<&Draft> {
         self.agenda.entries().find_map(|(_, _, p)| match p {

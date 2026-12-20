@@ -159,7 +159,7 @@ impl AudioPipeline {
             state.noise_floor = 0.001;
             // Raw audio is already on the wire. Do not split a longer
             // instruction midway and accidentally authorize its suffix.
-            state.max_utterance_samples = SAMPLE_RATE as usize * 45;
+            state.max_utterance_samples = SAMPLE_RATE as usize * 90;
         }
         pipe.set_listening(true);
         pipe
@@ -244,6 +244,16 @@ impl AudioPipeline {
         self.inner.lock().last_voiced
     }
 
+    /// Only at SpeechStarted. This includes the block that completed the
+    /// onset, and no audio belonging to a previously drained utterance.
+    pub fn onset_audio(&self) -> Vec<i16> {
+        let s = self.inner.lock();
+        if !s.streaming || !s.in_speech || s.overflow || s.utterance.len() > s.pre_roll_cap {
+            return Vec::new();
+        }
+        s.utterance.clone()
+    }
+
     /// Only a timing hint for downstream local readers. This neither
     /// closes the turn nor exposes audio or inferred words.
     pub fn pending_pause(&self) -> Option<(u64, u64)> {
@@ -320,6 +330,19 @@ impl AudioPipeline {
         brief: bool,
         awaiting_address: bool,
         awaiting_clause: bool,
+    ) -> Option<VadEvent> {
+        self.push_streaming(samples, brief, awaiting_address, awaiting_clause, 0)
+    }
+
+    /// Keep a natural pause inside an unfinished request on the same
+    /// audio stream. A hint can only extend the existing silences.
+    pub fn push_streaming(
+        &self,
+        samples: &[f32],
+        brief: bool,
+        awaiting_address: bool,
+        awaiting_clause: bool,
+        minimum_quiet_ms: usize,
     ) -> Option<VadEvent> {
         if samples.is_empty() {
             return None;
@@ -545,6 +568,7 @@ impl AudioPipeline {
                 SAMPLE_RATE as usize * 28 / 100
             }
         };
+        let hangover = hangover.max(SAMPLE_RATE as usize * minimum_quiet_ms.min(1200) / 1000);
         if s.silence_samples >= hangover {
             if let Some(voice) = &mut s.speech {
                 voice.next_turn();
@@ -1002,5 +1026,72 @@ mod tests {
             }
         }
         assert!(pipe.is_in_speech());
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    #[test]
+    fn parallel_onset_and_following_audio_are_exactly_the_local_utterance() {
+        let pipe = AudioPipeline::realtime();
+        assert!(pipe.onset_audio().is_empty());
+        let mut aux = Vec::new();
+        let mut turns = 0;
+        for level in [0.11_f32, -0.2] {
+            for i in 0..170 {
+                let sample = if (60..105).contains(&i) { level } else { 0. };
+                let block = [sample; 320];
+                if pipe.is_in_speech() {
+                    aux.extend([(sample * 32767.) as i16; 320]);
+                }
+                match pipe.push_streaming(&block, false, false, false, 480) {
+                    Some(VadEvent::SpeechStarted) => {
+                        assert!(aux.is_empty());
+                        aux = pipe.onset_audio();
+                        assert!(!aux.is_empty());
+                        assert!(aux.ends_with(&[(level * 32767.) as i16; 320]));
+                    }
+                    Some(VadEvent::SpeechEnded {
+                        pcm16, duration_ms, ..
+                    }) => {
+                        assert_eq!(aux.len() as u64 / 16, duration_ms);
+                        assert_eq!(aux, pcm16);
+                        assert!(aux.iter().all(|v| *v == 0 || *v == (level * 32767.) as i16));
+                        assert!(pipe.onset_audio().is_empty());
+                        aux.clear();
+                        turns += 1;
+                    }
+                    Some(VadEvent::Discarded) => panic!("unexpected gap"),
+                    None => {}
+                }
+            }
+        }
+        assert_eq!(turns, 2);
+    }
+    #[test]
+    fn a_minute_of_voice_and_an_explicit_clause_pause_remain_one_turn() {
+        let pipe = AudioPipeline::realtime();
+        let mut starts = 0;
+        let mut ends = 0;
+        for n in 0..3140 {
+            let level = if (900..943).contains(&n) || n >= 3080 {
+                0.
+            } else if n % 2 == 0 {
+                0.12
+            } else {
+                0.045
+            };
+            match pipe.push_streaming(&[level; 320], false, false, false, 980) {
+                Some(VadEvent::SpeechStarted) => starts += 1,
+                Some(VadEvent::SpeechEnded { duration_ms, .. }) => {
+                    assert!(duration_ms > 62000);
+                    ends += 1;
+                }
+                Some(VadEvent::Discarded) => panic!("long turn was lost"),
+                None => {}
+            }
+        }
+        assert_eq!((starts, ends), (1, 1));
     }
 }

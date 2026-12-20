@@ -247,6 +247,9 @@ impl RealtimeCall {
 pub enum Event {
     Ready,
     SpeechStarted(String),
+    /// Terminal input failure, independent of response.done/canceled.
+    /// Never expose a service error message as an input transcript.
+    TranscriptionFailed(String),
     Caption {
         item_id: String,
         text: String,
@@ -280,20 +283,30 @@ fn parse_event(raw: &str) -> Result<Option<Event>> {
             let v: Value = serde_json::from_str(raw)?;
             Event::SpeechStarted(v["item_id"].as_str().unwrap_or_default().to_owned())
         }
+        "conversation.item.input_audio_transcription.failed" => {
+            let v: Value = serde_json::from_str(raw)?;
+            Event::TranscriptionFailed(v["item_id"].as_str().unwrap_or_default().to_owned())
+        }
         "conversation.item.input_audio_transcription.delta"
         | "conversation.item.input_audio_transcription.completed" => {
             let v: Value = serde_json::from_str(raw)?;
-            let Some(text) = v
-                .get("delta")
-                .or_else(|| v.get("text"))
-                .or_else(|| v.get("transcript"))
-                .and_then(Value::as_str)
-            else {
-                return Ok(None);
+            let finalized = kind.ends_with(".completed");
+            let fields = if finalized {
+                ["transcript", "text", "delta"]
+            } else {
+                ["delta", "text", "transcript"]
+            };
+            let text = fields
+                .iter()
+                .filter_map(|field| v[*field].as_str())
+                .find(|value| !value.trim().is_empty());
+            let item_id = v["item_id"].as_str().unwrap_or_default().to_owned();
+            let Some(text) = text else {
+                return Ok(finalized.then_some(Event::TranscriptionFailed(item_id)));
             };
             Event::Caption {
-                finalized: kind.ends_with(".completed"),
-                item_id: v["item_id"].as_str().unwrap_or_default().to_owned(),
+                finalized,
+                item_id,
                 text: text.to_string(),
             }
         }
@@ -337,6 +350,8 @@ fn parse_event(raw: &str) -> Result<Option<Event>> {
 
 mod duplex;
 pub use duplex::{Duplex, MediaStats, VideoSender};
+mod speech;
+pub use speech::{SpeechEvent, SpeechStream};
 
 pub struct RealtimeSocket {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -414,6 +429,31 @@ impl RealtimeSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn final_words_take_precedence_and_stalled_inputs_are_visible() {
+        let event = |suffix: &str, delta: Value, transcript: Value| {
+            parse_event(
+                &json!({
+                    "type": format!("conversation.item.input_audio_transcription.{suffix}"),
+                    "item_id":"q", "delta":delta, "transcript":transcript,
+                    "error":{"message":"never use this as speech"}
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        for delta in [Value::Null, json!(""), json!("打开网页")] {
+            assert!(
+                matches!(event("completed", delta, json!("打开网页，不要提交")),
+                Some(Event::Caption { text, finalized:true, item_id }) if text == "打开网页，不要提交" && item_id == "q")
+            );
+        }
+        for suffix in ["failed", "completed"] {
+            assert!(matches!(event(suffix, json!("  "), Value::Null),
+                Some(Event::TranscriptionFailed(id)) if id == "q"));
+        }
+        assert!(event("delta", Value::Null, Value::Null).is_none());
+    }
     fn call(name: &str, args: Value) -> RealtimeCall {
         RealtimeCall {
             name: name.into(),

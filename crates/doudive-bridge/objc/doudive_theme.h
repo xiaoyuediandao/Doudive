@@ -6,19 +6,22 @@ typedef NS_ENUM(NSInteger, DDAppearanceMode) {
     DDFollowSystem, DDLight, DDDarkMode, DDModeCount
 };
 typedef NS_ENUM(NSInteger, DDPalette) {
-    DDBay, DDJade, DDDusk, DDPaletteCount
+    DDBay, DDJade, DDDusk, DDSunset, DDPaletteCount
 };
 typedef NS_ENUM(NSInteger, DDColorRole) {
     DDCanvas, DDSidebar, DDSurface, DDInset, DDControl, DDBorder, DDSeparator,
     DDInk, DDSecondary, DDAccentInk, DDAccentFill, DDSelection, DDWash,
     DDBrandLight, DDBrandDeep, DDOnAccent, DDSuccess, DDWarning, DDWarningWash,
-    DDDanger, DDShadow, DDColorCount
+    DDDanger, DDShadow,
+    // Spectral rim, microphone signal, and ink over high-luminance surfaces.
+    DDGlint, DDSignal, DDOnSignal, DDColorCount
 };
 
 extern NSNotificationName const DDThemeDidChange;
 DDPalette DDCurrentPalette(void);
 DDAppearanceMode DDCurrentMode(void);
 NSString *DDPaletteName(DDPalette palette);
+NSString *DDPaletteID(DDPalette palette);
 void DDRestoreAppearance(NSUserDefaults *defaults);
 void DDApplyAppearance(DDPalette palette, DDAppearanceMode mode, NSUserDefaults *defaults);
 BOOL DDDark(NSAppearance *appearance);
@@ -29,3 +32,8 @@ NSColor *DDColor(DDColorRole role);
 NSColor *DDPaletteColor(DDPalette palette, DDColorRole role, BOOL dark);
 static inline NSColor *DDAccent(void) { return DDColor(DDAccentInk); }
 static inline NSColor *DDMuted(void) { return DDColor(DDSecondary); }
+
+static inline BOOL DDReducedMotion(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}
+void DDGlow(NSPoint center,CGFloat rx,CGFloat ry,NSColor *color,CGFloat strength);

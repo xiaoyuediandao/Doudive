@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Doudive · 连续执行练习</title>
+<style>
+:root{color-scheme:light;--ink:#182d32;--soft:#53686d;--line:#d9e3e1;--accent:#006955;--paper:#fff;--wash:#eff5f3;font:16px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;color:var(--ink);background:var(--wash)}
+*{box-sizing:border-box}body{margin:0}main{width:min(1010px,94%);margin:clamp(24px,6vh,78px) auto}
+header,.heading,.slot,.intro,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+h1,h2,p{margin:0}h1{font-size:clamp(25px,4vw,36px);line-height:1.3;letter-spacing:-.02em}h2{font-size:19px}
+button,input{font:inherit;color:inherit;border:1px solid var(--line);border-radius:10px}
+button{cursor:pointer;padding:9px 18px;font-weight:550;background:var(--paper)}button:hover:enabled{filter:brightness(.94)}button:focus-visible,input:focus-visible{outline:3px solid #53a797;outline-offset:3px}
+small,p,footer,li,time{color:var(--soft);font-size:14px}header p{margin-top:8px}
+.cards{display:grid;grid-template-columns:1.28fr 1fr;gap:18px;margin:25px 0 18px}section{padding:clamp(18px,3vw,30px);border:1px solid var(--line);border-radius:19px;background:var(--paper)}
+.heading{margin-bottom:12px}.heading small{font-variant-numeric:tabular-nums}.slot{padding:17px 0;border-bottom:1px solid var(--line)}
+.slot button,#extra{background:var(--accent);color:white;border-color:transparent;width:146px;letter-spacing:.03em}
+.slot button:disabled{background:#edf1f0;color:#71807d;cursor:default}.step{display:flex;align-items:center;gap:16px}
+.step span{font-size:13px;color:var(--soft);font-variant-numeric:tabular-nums}output{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}output.repeat{color:#b53b21}
+#state{display:block;background:#edf7f3;border-radius:10px;color:var(--accent);padding:12px 14px;margin-top:22px;min-height:49px;font-size:15px}
+label{display:block;font-size:15px;font-weight:550;margin:17px 0 6px}input[type=text]{display:block;width:100%;padding:11px 13px;background:#fbfcfc}
+label.option{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--soft);font-weight:400;margin:22px 0 0}input[type=checkbox]{width:17px;height:17px;accent-color:var(--accent);margin:0}
+#extra{margin-top:12px}#log{margin:8px 0 0;list-style:none;padding:0;max-height:145px;overflow:auto}
+li{padding:7px 0;border-top:1px solid var(--line);color:var(--ink)}time{display:inline-block;min-width:96px;font-variant-numeric:tabular-nums}
+footer{margin-top:15px;font-size:13px;flex-wrap:wrap}
+@media(max-width:720px){.cards{grid-template-columns:1fr}header{align-items:flex-start;flex-wrap:wrap}.step{gap:9px}.slot button{width:120px}footer{gap:4px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><h1>连续执行练习</h1><p>可中途切换窗口，回来后查看每一步的次数。</p></div><button id="reset">重新开始</button></header>
+<div class="cards">
+<section>
+<div class="heading"><h2>依次操作</h2><small>每项预期 1 次</small></div>
+<p>下一步会在 2 秒后启用，最后一步延迟显示结果。</p>
+<div id="steps">
+<div class="slot"><div class="step"><span>01</span><button>准备材料</button></div><output>0 次</output></div>
+<div class="slot"><div class="step"><span>02</span><button disabled>核对清单</button></div><output>0 次</output></div>
+<div class="slot"><div class="step"><span>03</span><button disabled>生成预览</button></div><output>0 次</output></div>
+</div>
+<div id="state" role="status">等待第一步</div>
+</section>
+<section>
+<div class="heading"><h2>表单练习</h2><small>仅用示例文字</small></div>
+<p>可在执行中手动修改其中一项，检查内容是否保留。</p>
+<label for="project">项目</label><input id="project" type="text" autocomplete="off">
+<label for="city">城市</label><input id="city" type="text" autocomplete="off">
+<label class="option"><input id="duplicate" type="checkbox" autocomplete="off">显示另一个同名按钮，测试歧义</label>
+<button hidden id="extra">准备材料</button>
+</section>
+</div>
+<section><div class="heading"><h2>本页记录</h2><small>最新在上</small></div><ol id="log"><li>尚无操作</li></ol></section>
+<footer><span>Doudive · 本地练习页</span><span>本页不联网，不保存输入内容。刷新可清空记录。</span></footer>
+</main>
+<script>
+const one = selector => document.querySelector(selector);
+const log = one('#log'), state = one('#state');
+const buttons = Array.from(document.querySelectorAll('#steps button'));
+const counts = [0,0,0];
+let first = true;
+function record(text) {
+  if (first) { log.replaceChildren(); first = false; }
+  const item = document.createElement('li');
+  const stamp = document.createElement('time');
+  stamp.textContent = new Date().toLocaleTimeString('zh-CN',{hour12:false});
+  item.append(stamp, document.createTextNode(text));
+  log.prepend(item);
+  while (log.childElementCount > 30) log.lastElementChild.remove();
+}
+buttons.forEach((button,i) => button.addEventListener('click', () => {
+  const count = ++counts[i];
+  const number = button.closest('.slot').querySelector('output');
+  number.textContent = count + ' 次';
+  number.classList.toggle('repeat', count>1);
+  record(button.textContent + ' · 第 ' + count + ' 次');
+  if (count>1) return;
+  state.textContent = ['正在准备材料…','正在核对清单…','正在生成预览…'][i];
+  setTimeout(() => {
+    if (buttons[i+1]) buttons[i+1].disabled = false;
+    else button.disabled = true;
+    state.textContent = ['材料已就绪','清单已核对','预览已生成'][i];
+    record(state.textContent);
+  },i===2 ? 2400 : 2000);
+}));
+one('#duplicate').onchange = event => {one('#extra').hidden = !event.target.checked;};
+one('#extra').onclick = () => record('点击了右侧的同名按钮');
+for (const id of ['project','city']) {
+  one('#'+id).onchange = () => record((id==='city'?'城市':'项目')+'字段发生变化');
+}
+one('#reset').onclick = () => location.reload();
+</script>
+</body></html>

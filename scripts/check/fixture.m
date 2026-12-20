@@ -14,6 +14,8 @@ static void record(NSString *action) {
     [log closeFile];
 }
 
+#import "guide_native.inc"
+
 @interface ColorButton : NSButton
 @property(nonatomic,strong) NSColor *fill;
 @end
@@ -375,6 +377,35 @@ static void record(NSString *action) {
             NSURL *url=[NSURL fileURLWithPath:[base stringByAppendingPathComponent:@"web.html"]];
             [self.web loadFileURL:url allowingReadAccessToURL:url];
         } else [self.web loadHTMLString:html baseURL:nil];
+    } else if ([NSFileManager.defaultManager fileExistsAtPath:[base stringByAppendingPathComponent:@"guide-native"]]) {
+        NSString *value=[NSString stringWithContentsOfFile:[base stringByAppendingPathComponent:@"guide-native"] encoding:NSUTF8StringEncoding error:NULL];
+        uint32_t seed=(uint32_t)value.longLongValue;
+        guideNativeLayout(self.window, self, seed, 0);
+        __block int round=0;
+        [NSTimer scheduledTimerWithTimeInterval:.025 repeats:YES block:^(NSTimer *timer) {
+            NSString *change=[base stringByAppendingPathComponent:@"native-change"];
+            NSString *op=[NSString stringWithContentsOfFile:change encoding:NSUTF8StringEncoding error:NULL];
+            if(op.length){
+                [NSFileManager.defaultManager removeItemAtPath:change error:NULL];
+                if([op isEqual:@"move"]){
+                    NSArray<NSView *> *views=self.window.contentView.subviews;
+                    NSRect initial=views[0].frame;
+                    views[0].frame=views[3].frame;
+                    views[3].frame=initial;
+                }else{
+                    // Same positions, labels and pixels. All objects are new.
+                    guideNativeLayout(self.window, self, seed, round);
+                }
+                [self snapshot];
+                [op writeToFile:[base stringByAppendingPathComponent:@"native-ack"] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+                return;
+            }
+            NSString *request=[base stringByAppendingPathComponent:@"rebuild"];
+            if(![NSFileManager.defaultManager fileExistsAtPath:request]) return;
+            [NSFileManager.defaultManager removeItemAtPath:request error:NULL];
+            guideNativeLayout(self.window, self, seed, ++round);
+            [self snapshot];
+        }];
     } else {
         [self installControls];
     }

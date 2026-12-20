@@ -169,6 +169,14 @@ impl Desktop {
         let first_seq = view.frame.seq;
         let mut attempt = 0;
         loop {
+            // There is no target to OCR or poll for readiness yet.
+            if view.command_panel() && self.opening.is_none() && expect.visit.is_none() {
+                return Ok(Observed {
+                    view,
+                    excerpt: String::new(),
+                    resampled: attempt > 0,
+                });
+            }
             let (excerpt, loading) = expect.reading(&view).await?;
             // For an explicitly requested final preview after a bound
             // copy, wait on the existing stream. Never press again just

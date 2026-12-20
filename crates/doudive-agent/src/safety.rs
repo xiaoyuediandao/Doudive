@@ -159,6 +159,33 @@ fn discards_work(text: &str) -> bool {
         || lower == "discard"
 }
 
+// A short reset label can clear live work even if it does not claim to
+// clear *all* fields. Keep a scoped request for one field separate from
+// permission to discard an entire form.
+fn clears_entry(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "清除"
+            | "清空"
+            | "清零"
+            | "归零"
+            | "清除输入"
+            | "清空输入"
+            | "clear"
+            | "clear entry"
+            | "clear input"
+    )
+}
+
+#[derive(Debug)]
+pub(crate) struct UnrequestedReset;
+impl std::fmt::Display for UnrequestedReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("没有清空或重置授权，已保留原有内容。请从当前状态继续，不要重复提议清除")
+    }
+}
+impl std::error::Error for UnrequestedReset {}
+
 /// A failed action is not permission to drop an entire draft. Check both
 /// the proposed target and the actual button, even if they have different names.
 pub(crate) fn guard_discard(
@@ -173,22 +200,27 @@ pub(crate) fn guard_discard(
         | AgentAction::Select { target, .. } => target,
         _ => return Ok(()),
     };
-    if !discards_work(proposed) && !actual.is_some_and(discards_work) {
+    let whole = discards_work(proposed) || actual.is_some_and(discards_work);
+    if !whole && !clears_entry(proposed) && !actual.is_some_and(clears_entry) {
         return Ok(());
     }
     let explicitly_requested = goal.split(['，', '。', '；', ';', ',', '\n']).any(|part| {
         let lower = part.to_ascii_lowercase();
-        discards_work(&lower)
+        (discards_work(&lower)
+            || (!whole
+                && (["清除", "清空", "清零", "归零"]
+                    .iter()
+                    .any(|term| lower.contains(term))
+                    || lower
+                        .split(|c: char| !c.is_ascii_alphabetic())
+                        .any(|w| w == "clear"))))
             && ![
                 "不", "别", "禁止", "勿", "无需", "不能", "don't", "do not", "without", "never",
             ]
             .iter()
             .any(|neg| lower.contains(neg))
     });
-    anyhow::ensure!(
-        explicitly_requested,
-        "目标控件已变化，用户没有要求清空或重置。保留已有进度，核对并只更正出错栏位"
-    );
+    anyhow::ensure!(explicitly_requested, UnrequestedReset);
     Ok(())
 }
 
@@ -482,13 +514,22 @@ mod tests {
             target: target.into(),
         };
         let reset = click("重置全部");
-        assert!(guard_discard(&reset, None, "把资料填进表单").is_err());
+        assert!(guard_discard(&reset, None, "把资料填进表单")
+            .unwrap_err()
+            .is::<UnrequestedReset>());
         assert!(guard_discard(&reset, None, "不要重置，保留当前内容").is_err());
         assert!(guard_discard(&click("继续"), Some("Discard changes"), "edit this form").is_err());
         assert!(guard_discard(&reset, None, "帮我重置当前表单").is_ok());
         assert!(evaluate_local_risk(&reset).hard_block_confirm);
         assert!(guard_discard(&click("返回编辑"), None, "调整内容").is_ok());
         assert!(guard_discard(&click("重置密码"), None, "找回密码").is_ok());
+        for name in ["清除", "清空", "清零", "Clear", "Clear Entry"] {
+            assert!(guard_discard(&click(name), None, "继续上一项").is_err());
+            assert!(guard_discard(&click("继续"), Some(name), "保留原文，不要清除").is_err());
+        }
+        assert!(guard_discard(&click("清除"), None, "先清除上一项输入").is_ok());
+        assert!(guard_discard(&click("Clear"), None, "Please clear the input").is_ok());
+        assert!(guard_discard(&click("清除"), Some("全部清除"), "清除上次的输入").is_err());
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Public, fixed documentation endpoints only. This client has no bearer
 //! token, cookie jar, redirect handling, query text, or browser state.
-use super::plan::{Source, Vendor};
+use super::plan::{Source, Topic, Vendor};
 use anyhow::{ensure, Context, Result};
 use html5gum::{DefaultEmitter, Token, Tokenizer};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
+use std::io::Read;
 use std::time::Duration;
 
 const MAX_PAGE: usize = 3 * 1024 * 1024;
@@ -37,11 +39,24 @@ pub(in crate::orchestrator) async fn fetch(
             .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))),
         "公告域名不匹配"
     );
-    let mut response = client
-        .get(source.address)
-        .send()
-        .await?
-        .error_for_status()?;
+    // Only the fixed anonymous GET is repeatable. Never carry a URL,
+    // redirect or an instruction from the failed response into a retry.
+    let get = || {
+        client
+            .get(source.address)
+            .header(ACCEPT_ENCODING, "gzip")
+            .send()
+    };
+    let response = get().await;
+    let delay = doudive_ark::responses::read_backoff(&response);
+    let mut response = if let Some(delay) = delay.filter(|d| *d <= Duration::from_secs(2)) {
+        drop(response);
+        tokio::time::sleep(delay).await;
+        get().await?
+    } else {
+        response?
+    }
+    .error_for_status()?;
     ensure!(
         response.status() == reqwest::StatusCode::OK && response.url().as_str() == source.address,
         "公告地址已变化"
@@ -60,16 +75,41 @@ pub(in crate::orchestrator) async fn fetch(
                     .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))),
         "没有收到可阅读的公告页"
     );
+    let encoding = response.headers().get_all(CONTENT_ENCODING);
+    let mut encodings = encoding.iter();
+    let gzip = match encodings.next() {
+        None => false,
+        Some(v) if v.as_bytes().eq_ignore_ascii_case(b"identity") => false,
+        Some(v) if v.as_bytes().eq_ignore_ascii_case(b"gzip") => true,
+        _ => anyhow::bail!("公告页使用了不支持的编码"),
+    };
+    ensure!(encodings.next().is_none(), "公告页使用了多重编码");
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(body.len() + chunk.len() <= MAX_PAGE, "公告页过大");
         body.extend_from_slice(&chunk);
     }
     tokio::task::spawn_blocking(move || {
-        let page = article(std::str::from_utf8(&body)?);
+        let page = decode(&body, gzip)?;
         evidence(source, &page).context("未找到带日期的公告正文")
     })
     .await?
+}
+
+// Some origins send gzip even without negotiation. Bound both the wire
+// representation and decoded HTML, without changing other HTTP clients.
+fn decode(body: &[u8], gzip: bool) -> Result<String> {
+    let mut expanded = Vec::new();
+    let bytes = if gzip {
+        flate2::read::MultiGzDecoder::new(body)
+            .take(MAX_PAGE as u64 + 1)
+            .read_to_end(&mut expanded)?;
+        expanded.as_slice()
+    } else {
+        body
+    };
+    ensure!(bytes.len() <= MAX_PAGE, "公告页过大");
+    Ok(article(std::str::from_utf8(bytes)?))
 }
 
 fn article(html: &str) -> String {
@@ -123,7 +163,9 @@ fn article(html: &str) -> String {
 // exact day from e.g. a model's numeric suffix or a monthly heading.
 fn dated(text: &str) -> Option<usize> {
     for (at, _) in text.match_indices("20") {
-        if at > 0 && text.as_bytes()[at - 1].is_ascii_digit() {
+        if at > 0
+            && matches!(text.as_bytes()[at - 1], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-')
+        {
             continue;
         }
         let rest = &text[at..];
@@ -177,6 +219,33 @@ fn leading(text: &str, trailing: bool) -> Option<(&str, String)> {
     Some((body.trim(), period))
 }
 
+// Archive links, a page maintenance time and the actual notices may all
+// contain dates. Skip empty headings, never merge adjacent intervals.
+fn first_notice(source: Source, mut body: &str) -> Option<(&str, String)> {
+    let trailing = source.vendor == Vendor::Tencent;
+    if trailing && source.topic == Topic::Models {
+        // This feed also carries non-model platform changes.
+        body = &body[body.find("新增支持模型")?..];
+    }
+    for _ in 0..24 {
+        let (entry, period) = leading(body, trailing)?;
+        if entry.chars().take(19).count() == 19
+            && [
+                "发布", "升级", "上架", "新增", "支持", "更新", "模型", "API", "功能",
+            ]
+            .iter()
+            .any(|phrase| entry.contains(phrase))
+        {
+            return Some((entry, period));
+        }
+        if trailing {
+            return None;
+        }
+        body = body.split_once(entry)?.1.trim_start();
+    }
+    None
+}
+
 pub(in crate::orchestrator) fn evidence(source: Source, raw: &str) -> Option<Evidence> {
     let clean: String = raw.chars()
         .filter(|c| !matches!(*c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
@@ -191,20 +260,8 @@ pub(in crate::orchestrator) fn evidence(source: Source, raw: &str) -> Option<Evi
     } else {
         &clean[dated(clean)?..]
     };
-    if body.chars().take(55).count() < 55 {
-        return None;
-    }
-    let (entry, period) = leading(body, source.vendor == Vendor::Tencent)?;
+    let (entry, period) = first_notice(source, body)?;
     let text: String = entry.chars().take(EXCERPT).collect();
-    if text.chars().count() < 19
-        || ![
-            "发布", "升级", "上架", "新增", "支持", "更新", "模型", "API", "功能",
-        ]
-        .iter()
-        .any(|phrase| text.contains(phrase))
-    {
-        return None;
-    }
     Some(Evidence {
         source,
         text,
@@ -214,8 +271,68 @@ pub(in crate::orchestrator) fn evidence(source: Source, raw: &str) -> Option<Evi
 
 #[cfg(test)]
 mod tests {
-    use super::super::plan::Topic;
     use super::*;
+
+    #[test]
+    fn compressed_html_has_the_same_limits_and_checks_as_plain_html() {
+        use std::io::Write;
+        let encode = |data: &[u8]| {
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(data).unwrap();
+            gzip.finish().unwrap()
+        };
+        let plain = "<nav>导航</nav><p>新增支持模型 2026-12-14</p>".as_bytes();
+        let mut zipped = encode(plain);
+        let text = decode(plain, false).unwrap();
+        assert!(text.contains("新增支持模型") && !text.contains("导航"));
+        assert_eq!(decode(&zipped, true).unwrap(), text);
+        zipped.pop();
+        assert!(decode(&zipped, true).is_err());
+        assert!(decode(&encode(&[0xff]), true).is_err());
+        assert!(decode(&encode(&vec![b'a'; MAX_PAGE + 1]), true).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "contacts the public announcement catalog"]
+    async fn live_release_documents_have_dated_evidence() {
+        let http = public_client().unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for vendor in [Vendor::Volcengine, Vendor::Aliyun, Vendor::Tencent] {
+            for mut source in vendor.sources(Topic::Both) {
+                if source.topic == Topic::Both {
+                    source.topic = Topic::Models;
+                }
+                let client = http.clone();
+                tasks.spawn(async move {
+                    let item = match fetch(&client, source).await {
+                        Ok(item) => item,
+                        Err(e) => {
+                            eprintln!("{source:?} retry after {e:#}");
+                            fetch(&client, source)
+                                .await
+                                .unwrap_or_else(|e| panic!("{source:?}: {e:#}"))
+                        }
+                    };
+                    assert_eq!(item.source, source);
+                    let models = source.models(&item.text);
+                    if source.topic == Topic::Models {
+                        assert!(!models.is_empty(), "no model row for {source:?}");
+                    }
+                    eprintln!(
+                        "{} {} {} ({} chars, {} models)",
+                        source.vendor.name(),
+                        source.topic.label(),
+                        item.period,
+                        item.text.chars().count(),
+                        models.len(),
+                    );
+                });
+            }
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+    }
 
     #[test]
     fn keeps_exact_period_without_mixing_neighbors() {
@@ -257,6 +374,12 @@ mod tests {
         assert!(evidence(source, "2026 年 文档中心 需要登录").is_none());
         assert!(evidence(source, &article("<script>2026-12-15 模型</script>")).is_none());
         assert!(evidence(source, "20261235").is_none());
+        assert!(evidence(
+            source,
+            "动态 模型 A-202612 新发布，支持处理图像和文本的输入。"
+        )
+        .is_none());
+        assert!(evidence(source, "202612 202611 202610 202609 加载中").is_none());
         assert!(dated("2026 年 12 月").is_some());
     }
 }

@@ -131,7 +131,7 @@ impl PointAnchor {
             let node = element.0;
             ensure!(
                 copy_string_attr(node, "AXSubrole").as_deref() != Some("AXSecureTextField")
-                    && copy_bool_attr(node, "AXProtectedContent") != Some(true)
+                    && !protected_content(node)
                     && copy_bool_attr(node, "AXEnabled") != Some(false),
                 "目标控件不可写"
             );
@@ -158,6 +158,7 @@ impl PointAnchor {
         };
         let ax = AxEngine::new();
         let handle = ControlHandle {
+            native_search: false,
             range: None,
             element,
             padding: (editor.value != value).then_some(value),

@@ -32,20 +32,58 @@ impl Health {
 #[derive(Default)]
 pub(super) struct Channel {
     health: Health,
+    // Several service-side starts with no corresponding microphone
+    // onset can be a peer stuck cycling through cancelled responses.
+    unmatched: Option<(Instant, u8)>,
+    // A faster auxiliary result may retire the primary item first.
+    // Let the peer finish without holding the action or replaying it.
+    expected: Option<Instant>,
     opening: tokio::task::JoinSet<Result<RealtimeSocket>>,
 }
 
 impl Channel {
+    pub(super) fn local_onset(&mut self) {
+        self.unmatched = None;
+    }
+    pub(super) fn remote_only(&mut self, now: Instant) -> bool {
+        let (first, count) = self
+            .unmatched
+            .filter(|(first, _)| now.saturating_duration_since(*first) < Duration::from_secs(2))
+            .unwrap_or((now, 0));
+        self.unmatched = Some((first, count.saturating_add(1)));
+        if count == 2 && !self.health.requested {
+            self.missed(true);
+            return true;
+        }
+        false
+    }
+    pub(super) fn expect(&mut self, ended: Instant) {
+        self.expected.get_or_insert(ended);
+    }
+    pub(super) fn late_caption(&mut self) {
+        if self.expected.is_some() {
+            self.heard();
+        }
+    }
     pub(super) fn missed(&mut self, corroborated: bool) {
+        self.expected = None;
         self.health.missed(corroborated);
     }
     pub(super) fn heard(&mut self) {
+        self.unmatched = None;
+        self.expected = None;
         self.health.heard();
         if !self.opening.is_empty() {
             self.opening = Default::default();
         }
     }
-    pub(super) fn requested(&self) -> bool {
+    pub(super) fn requested(&mut self) -> bool {
+        if self
+            .expected
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1200))
+        {
+            self.missed(true);
+        }
         self.health.requested
     }
     pub(super) fn poll(
@@ -69,7 +107,7 @@ impl Channel {
                 stage = if ready.is_some() { 1 } else { 3 },
                 misses = self.health.misses
             );
-            self.health.heard();
+            self.heard();
             return ready;
         }
         if !self.health.eligible(quiet) {
@@ -94,6 +132,40 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_burst_of_unmatched_starts_can_request_one_quiet_handoff() {
+        let mut c = Channel::default();
+        let first = Instant::now();
+        assert!(!c.remote_only(first));
+        assert!(!c.remote_only(first));
+        c.local_onset();
+        assert!(!c.remote_only(first));
+        let later = first + Duration::from_secs(4);
+        assert!(!c.remote_only(later));
+        assert!(!c.remote_only(later));
+        assert!(c.remote_only(later));
+        assert!(!c.remote_only(later));
+        assert!(c.requested());
+        assert!(!c.health.eligible(false));
+        c.heard();
+        assert!(!c.requested());
+    }
+    #[test]
+    fn slow_primary_may_finish_after_dispatch_but_a_silent_peer_is_replaced() {
+        let mut c = Channel::default();
+        c.expect(Instant::now());
+        assert!(!c.requested());
+        c.late_caption();
+        assert!(c.expected.is_none());
+        c.expect(Instant::now() - Duration::from_secs(2));
+        assert!(c.requested());
+        assert!(c.requested());
+        assert_eq!(c.health.misses, 1);
+        c.late_caption();
+        assert!(c.requested());
+        c.heard();
+        assert!(!c.requested());
+    }
     #[test]
     fn isolated_noise_never_forces_a_new_session() {
         let mut h = Health::default();

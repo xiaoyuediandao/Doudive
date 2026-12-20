@@ -1,52 +1,124 @@
 use super::*;
 use doudive_ark::responses::Role;
-use serde_json::json;
+use std::collections::HashSet;
 use tokio::task::JoinSet;
 
-/// Start independent public reads at once. The desktop observer stays
-/// subscribed while the planner, browser, synthesizer and disk work.
-fn prefetch(pages: Vec<Page>) -> JoinSet<Option<Extract>> {
-    let mut jobs = JoinSet::new();
-    if pages.is_empty() {
-        return jobs;
-    }
-    if let Ok(http) = briefing::evidence::public_client() {
+/// A failed request still has an address. It must unblock its own reader
+/// without waiting for unrelated slow sites. Drop cancels all pending jobs.
+#[derive(Default)]
+struct Reads {
+    jobs: JoinSet<(String, Option<Extract>)>,
+    pending: HashSet<String>,
+}
+
+impl Reads {
+    fn start(pages: Vec<Page>) -> Self {
+        let mut reads = Self::default();
+        if pages.is_empty() {
+            return reads;
+        }
+        let Ok(http) = briefing::evidence::public_client() else {
+            return reads;
+        };
         for page in pages {
+            let Some(source) = page.original else {
+                continue;
+            };
+            if !reads.pending.insert(page.address.clone()) {
+                continue;
+            }
             let client = http.clone();
-            jobs.spawn(async move {
-                let e = briefing::evidence::fetch(&client, page.original?)
+            reads.jobs.spawn(async move {
+                let result = briefing::evidence::fetch(&client, source)
                     .await
-                    .ok()?;
-                (e.source.address == page.address).then_some(Extract {
-                    address: page.address,
-                    label: format!("{} · {}", page.label, e.period),
-                    text: e.text,
-                })
+                    .ok()
+                    .and_then(|e| page.notice(e));
+                (page.address, result)
             });
         }
+        reads
     }
-    jobs
+
+    async fn finish(&mut self) -> Vec<Extract> {
+        let mut results = Vec::new();
+        while let Some(item) = self.jobs.join_next().await {
+            if let Ok((address, data)) = item {
+                self.pending.remove(&address);
+                results.extend(data);
+            }
+        }
+        results
+    }
+
+    async fn collect(&mut self, wait_for: Option<&str>) -> Vec<Extract> {
+        let mut results = Vec::new();
+        loop {
+            let next = if wait_for.is_some_and(|url| self.pending.contains(url)) {
+                self.jobs.join_next().await
+            } else {
+                self.jobs.try_join_next()
+            };
+            let Some(result) = next else { break };
+            if let Ok((address, data)) = result {
+                self.pending.remove(&address);
+                results.extend(data);
+            }
+        }
+        results
+    }
 }
+
 impl Journey {
+    fn needs_host(&self, name: &str) -> bool {
+        self.plan.proposed_hosts.iter().any(|s| s == name)
+            && !self.approved_hosts.iter().any(|s| s == name)
+    }
+
+    fn resume_checked(&mut self) -> Result<()> {
+        if self.restored {
+            self.approved_hosts.clear();
+        }
+        self.restored = false;
+        // The prior owner's token has already been revoked. Its callback
+        // cannot publish a scratch file after this point.
+        if self.candidate.is_none()
+            && self
+                .agenda
+                .unverified_effect()
+                .is_some_and(|i| self.plan.steps[i].criterion == Goal::Publish)
+        {
+            let mut rebuilt = Agenda::new(self.plan.steps.clone(), 0)?;
+            for (i, (_, _, receipt)) in self.agenda.entries().enumerate() {
+                if let Some(value) = receipt {
+                    let a = rebuilt.begin(i)?;
+                    rebuilt.verify(a, value.clone())?;
+                }
+            }
+            self.agenda = rebuilt;
+        }
+        self.agenda.resume();
+        Ok(())
+    }
     fn merge(&mut self, new: Extract) {
         if let Some(e) = self.extracts.iter_mut().find(|e| e.address == new.address) {
-            if new.text.len() > e.text.len() {
+            if (new.models.len(), new.text.len()) > (e.models.len(), e.text.len()) {
                 *e = new;
             }
         } else {
             self.extracts.push(new);
         }
     }
-    fn read(&self, address: &str) -> Option<Extract> {
-        self.extracts.iter().find(|e| e.address == address).cloned()
+    fn read(&self, address: &str) -> Option<&Extract> {
+        self.extracts.iter().find(|e| e.address == address)
     }
-    fn pending_reads(&self) -> Vec<Page> {
+    pub(super) fn pending_reads(&self) -> Vec<Page> {
         self.agenda
             .entries()
             .filter_map(|(g, _, p)| match g {
                 Goal::Read(page)
                     if p.is_none()
                         && page.original.is_some()
+                        && !self.needs_host(&page.label)
                         && self.read(&page.address).is_none() =>
                 {
                     Some(page.clone())
@@ -86,12 +158,22 @@ impl Journey {
             .agenda
             .ready()
             .find(|&i| matches!(&self.plan.steps[i].criterion, Goal::Read(_)));
+        let pending = self.agenda.unverified_effect();
+        let reading = reading.filter(|&i| {
+            pending.is_none()
+                || matches!(
+                    self.plan.steps[i].criterion,
+                    Goal::Read(Page { query: None, .. })
+                )
+        });
+        if pending.is_some() && inspect.is_none() && reading.is_none() {
+            return Ok(None);
+        }
         let Some(i) = inspect
             .or(reading)
             .or(eligible)
             .or_else(|| self.agenda.ready().next())
         else {
-            ensure!(self.agenda.complete(), "尚有未核实的任务，不能标记完成");
             return Ok(None);
         };
         Ok(Some((
@@ -99,7 +181,7 @@ impl Journey {
             self.plan.steps[i].criterion.clone(),
         )))
     }
-    fn facts(&self) -> Vec<Extract> {
+    pub(super) fn facts(&self) -> Vec<Extract> {
         self.agenda
             .entries()
             .filter_map(|(_, _, p)| match p {
@@ -130,8 +212,11 @@ impl Execution {
             Arc::ptr_eq(&self.token, &self.interrupt.abort_flag()) && slot.journey.is_none(),
             "任务已更换"
         );
+        j.apply_delivery(&slot.audit.lock())?;
         j.credentials = Some(self.ark.read().credential_epoch());
+        slot.planning = false;
         slot.journey = Some(j);
+        self.persist(&mut slot);
         Ok(())
     }
 
@@ -154,14 +239,53 @@ impl Execution {
         if resume {
             ensure!(eligible, "任务范围发生变化，请重新下达指令");
         }
-        if !eligible
-            || (self.resumed.is_some() && !resume)
-            || (!resume && !compound(goal) && Plan::catalog(goal).is_none())
-        {
+        if !eligible {
             return Ok(Some(Monitor::default()));
         }
-
-        let independent = Plan::catalog(goal).is_some_and(|p| p.independent());
+        if !spoken
+            && self.resumed.is_none()
+            && !policy::sensitive(goal)
+            && !self.private.load(Ordering::Acquire)
+        {
+            self.audit.lock().wait_for_entry();
+        }
+        // Resolve once, outside the audio callback. A task spanning two
+        // independently identified applications needs a checklist even
+        // when its wording is short and contains no sequencing verb.
+        let mentions = if !resume && settings.enable_ax_tree && !policy::sensitive(goal) {
+            flow::hints(goal)
+        } else {
+            Vec::new()
+        };
+        let mut fallback = Monitor::fallback(goal, &mentions);
+        if self.resumed.is_some() && !resume && !self.active_task.lock().planning {
+            // Keep the original baseline only when the first new frame
+            // proves it is the same window. inspect drops it otherwise.
+            fallback.observed_window = self.active_task.lock().resume_surface();
+            if fallback.observed_window.is_some() {
+                if let Some(note) = self.audit.lock().failure_note.clone() {
+                    fallback.watch.resume(note);
+                }
+            } else if !spoken && self.active_task.lock().surface.is_none() {
+                // No verified working window. Restore only a rejected
+                // checklist, never compile steps or reissue an effect.
+                self.repair_entry_guide(goal, settings, &mentions).await?;
+            }
+            return Ok(Some(fallback));
+        }
+        let local = (!resume).then(|| Plan::catalog(goal)).flatten();
+        if !resume && local.is_none() && !fallback.planning() && !compound(goal) {
+            return Ok(Some(if settings.enable_ax_tree {
+                fallback
+            } else {
+                Monitor::default()
+            }));
+        }
+        let independent = if resume {
+            self.journey(|j| j.plan.independent())?
+        } else {
+            local.as_ref().is_some_and(Plan::independent)
+        };
         if !independent && !settings.enable_ax_tree {
             ensure!(!resume, "需要恢复界面观察后再继续");
             ensure!(
@@ -177,13 +301,46 @@ impl Execution {
             Some(self.feed.observe(desk, goal, self.token.clone()))
         };
         if resume {
-            self.journey(|j| j.agenda.resume())?;
-        } else {
-            let Some(j) = self.propose(goal, settings, spoken).await? else {
-                if policy::explicit_save(goal) {
-                    anyhow::bail!("没能核实资料范围或保存要求，未创建文件");
+            let reselect = self.journey(|j| {
+                j.resume_checked()?;
+                let pending = j.agenda.ready().any(|i| match &j.plan.steps[i].criterion {
+                    Goal::Visit(_) => j.agenda.unverified_effect() == Some(i),
+                    Goal::Read(page) => {
+                        page.original.is_none()
+                            && (page.query.is_some() || j.read(&page.address).is_none())
+                    }
+                    _ => false,
+                });
+                Ok::<_, anyhow::Error>((j.public_read() && pending).then(|| j.plan.browser.clone()))
+            })??;
+            if let Some(browser) = reselect {
+                self.before_effect().await?;
+                let bundle = browser
+                    .as_deref()
+                    .map(|name| research::browser_id(name).context("恢复时无法确认浏览器"))
+                    .transpose()?;
+                self.check()?;
+                // Public research must acquire a fresh, URL-bound window.
+                // A stale window never authorizes a new wheel event.
+                self.bind_surface(None)?;
+                self.observation.lock().take();
+                if bridge::resume_browser(bundle) {
+                    bridge::append_log("已请求前置浏览器，正在核对原页");
+                    if let Some(desktop) = opening.as_mut() {
+                        desktop.applied();
+                    }
+                } else {
+                    bridge::append_log("请让原浏览器窗口保持可见，正在核对原页");
                 }
-                return Ok(Some(Monitor::fallback(goal)));
+            }
+        } else {
+            self.planning(goal, spoken)?;
+            let Some(j) = self
+                .propose(goal, settings, spoken, local, mentions)
+                .await?
+            else {
+                self.finish_planning()?;
+                return Ok(Some(fallback));
             };
             if spoken && j.plan.saves() {
                 let samples = &audio.context("请用文字确认要保存的文件")?.0;
@@ -197,17 +354,6 @@ impl Execution {
                         && policy::urls(&heard) == policy::urls(goal)
                         && heard.trim_end_matches('。') == goal.trim_end_matches('。'));
                 ensure!(matched, "未能独立核实保存要求，未写入文件");
-            }
-            for hosts in j.plan.proposed_hosts.chunks(2) {
-                // Two complete lines fit the confirmation panel. Nothing
-                // is prefetched, opened or written before all are approved.
-                self.confirm_input(
-                    "允许访问这些候选网站吗？",
-                    &hosts.join("\n"),
-                    0.0,
-                    settings.confirm_countdown_secs,
-                )
-                .await?;
             }
             self.install(j)?;
         }
@@ -279,7 +425,12 @@ impl Execution {
         }
     }
     pub(super) fn graduate(&self, goal: &str) -> Result<()> {
-        let (recipe, complete) = self.journey(|j| (j.recipe.take(), j.agenda.complete()))?;
+        let (recipe, complete) = self.journey(|j| {
+            (
+                j.recipe.take().filter(|_| j.plan.proposed_hosts.is_empty()),
+                j.agenda.complete(),
+            )
+        })?;
         ensure!(complete, "还有结果未核实，不能结束");
         if let Some(recipe) = recipe {
             let learned = self.skills.lock().remember(goal, &recipe);
@@ -296,10 +447,15 @@ impl Execution {
         spoken: bool,
     ) -> Result<()> {
         self.conversation.lock().take();
-        let mut reads = prefetch(self.journey(|j| j.pending_reads())?);
+        let mut reads = Reads::start(self.journey(|j| j.pending_reads())?);
         let browser = self.journey(|j| j.plan.browser.clone())?;
+        let mut problems = Vec::new();
+        let mut stale_opens = 0;
         let probe = self.diagnostic();
         loop {
+            if self.journey(|j| j.research_ready())? {
+                self.refine_search(goal, settings, spoken).await?;
+            }
             let rank = if self.journey(|j| {
                 j.agenda
                     .ready()
@@ -326,100 +482,157 @@ impl Execution {
             let repair = a.phase() == Phase::Repair;
             let (done, total) = self.journey(|j| j.status())?;
             let started = Instant::now();
+            let label = step.label();
             bridge::set_status(
                 PillStatusCode::Thinking,
-                &format!("{}/{} · {}", done + 1, total, step.label()),
+                &format!("{}/{} · {label}", done + 1, total),
             );
-            let candidate = match &step {
-                Goal::Visit(page) => {
-                    let desk = desktop.as_deref_mut().context("需要桌面观察")?;
-                    if !inspect {
-                        self.before_issue(&a).await?;
-                    }
-                    let (arrived, data) = self
-                        .inspect_page(desk, page, &browser, settings, goal, !inspect)
+            // Keep the attempt and the other read jobs alive across a
+            // recoverable local refusal. Never turn a failed step into proof.
+            let candidate: Result<Option<Proof>> = async {
+                // Ask at the first actual use of this exact host. Other
+                // authorized readers are already in flight, and a refusal
+                // cannot grant this site to a subsequent read or resume.
+                if let Goal::Visit(page) | Goal::Read(page) = &step {
+                    let needs_approval = self.journey(|j| j.needs_host(&page.label))?;
+                    if needs_approval {
+                        self.confirm_input(
+                            "允许访问这个候选网站吗？",
+                            &page.label,
+                            0.0,
+                            settings.confirm_countdown_secs,
+                        )
                         .await?;
-                    if let Some(e) = data {
-                        self.journey(|j| j.merge(e))?;
+                        self.journey(|j| j.approved_hosts.push(page.label.clone()))?;
                     }
-                    arrived.then(|| Proof::Visited(page.address.clone()))
                 }
-                Goal::Foreground(app) => {
-                    let desk = desktop.as_deref_mut().context("需要桌面观察")?;
-                    self.foreground(&a, app, goal, desk, settings).await?
-                }
-                Goal::Read(page) => {
-                    while self.journey(|j| j.read(&page.address))?.is_none() {
-                        let Some(job) = reads.join_next().await else {
-                            break;
-                        };
-                        if let Ok(Some(data)) = job {
-                            self.journey(|j| j.merge(data))?;
+                Ok(match &step {
+                    Goal::Visit(page) => {
+                        let desk = desktop.as_deref_mut().context("需要桌面观察")?;
+                        if !inspect {
+                            self.before_issue(&a).await?;
                         }
-                    }
-                    if self.journey(|j| j.read(&page.address))?.is_none() && (inspect || repair) {
-                        let method = if repair {
-                            let methods = match (page.original.is_some(), desktop.is_some()) {
-                                (true, true) => vec!["browser", "document", "hold"],
-                                (false, _) => vec!["browser", "hold"],
-                                _ => vec!["document", "hold"],
-                            };
-                            let result=self.reason(Role::Repair,settings,
-                                json!({"step":index+1,"failure":"未读到可核实的正文","allowed":methods}),spoken).await?;
-                            let method = result["method"]
-                                .as_str()
-                                .filter(|m| methods.contains(m))
-                                .unwrap_or("hold");
-                            method.to_owned()
-                        } else if page.original.is_some() {
-                            "document".to_owned()
-                        } else {
-                            "browser".to_owned()
-                        };
-                        let data = match method.as_str() {
-                            "document" => prefetch(vec![page.clone()])
-                                .join_next()
-                                .await
-                                .and_then(Result::ok)
-                                .flatten(),
-                            "browser" => {
-                                if let Some(desk) = desktop.as_deref_mut() {
-                                    self.inspect_page(desk, page, &browser, settings, goal, false)
-                                        .await?
-                                        .1
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        };
+                        let (arrived, data) = self
+                            .inspect_page(desk, page, &browser, settings, goal, !inspect)
+                            .await?;
                         if let Some(e) = data {
                             self.journey(|j| j.merge(e))?;
                         }
+                        arrived.then(|| Proof::Visited(page.address.clone()))
                     }
-                    self.journey(|j| j.read(&page.address))?.map(Proof::Read)
-                }
-                Goal::Describe(_) => {
-                    let facts = self.journey(|j| j.facts())?;
-                    let request = self.journey(|j| j.writer.request(goal, &facts))?;
-                    let result = self.reason(Role::Compose, settings, request, spoken).await;
-                    match result {
-                        Ok(value) => self
-                            .journey(|j| j.writer.merge(value, &facts))?
-                            .map(Proof::Draft),
-                        Err(e)
-                            if e.downcast_ref::<serde_json::Error>().is_some()
-                                || doudive_ark::responses::temporarily_unavailable(&e) =>
-                        {
-                            None
+                    Goal::Foreground(app) => {
+                        let desk = desktop.as_deref_mut().context("需要桌面观察")?;
+                        self.foreground(&a, app, goal, desk, settings).await?
+                    }
+                    Goal::Read(page) => {
+                        let wait = self.journey(|j| {
+                            j.read(&page.address).is_none_or(|e| {
+                                page.original
+                                    .is_some_and(|s| s.topic == briefing::Topic::Models)
+                                    && e.models.is_empty()
+                            })
+                        })?;
+                        let finished = reads.collect(wait.then_some(&page.address)).await;
+                        let mut available = self.journey(|j| {
+                            for data in finished {
+                                j.merge(data);
+                            }
+                            j.read(&page.address).cloned()
+                        })?;
+                        if available.is_none() && (inspect || repair) {
+                            // Re-read only this source. Never navigate again or ask
+                            // a model to guess whether a browser or HTTP read worked.
+                            let retry = if page.original.is_some() && (inspect || desktop.is_none())
+                            {
+                                Reads::start(vec![page.clone()])
+                                    .collect(Some(&page.address))
+                                    .await
+                                    .pop()
+                            } else if let Some(desk) = desktop.as_deref_mut() {
+                                self.inspect_page(desk, page, &browser, settings, goal, false)
+                                    .await?
+                                    .1
+                            } else {
+                                None
+                            };
+                            if let Some(data) = retry {
+                                available = self.journey(|j| {
+                                    j.merge(data);
+                                    j.read(&page.address).cloned()
+                                })?;
+                            }
                         }
-                        Err(e) => return Err(e),
+                        if let (Some(_), Some(seed)) = (&page.query, &available) {
+                            let desk = desktop.as_deref_mut().context("缺少浏览器画面")?;
+                            let walk = search::Walk {
+                                job: self,
+                                goal,
+                                browser: &browser,
+                                settings,
+                                spoken,
+                                page,
+                            };
+                            available = Some(walk.collect(desk, seed.clone()).await?);
+                        }
+                        available.map(Proof::Read)
                     }
+                    Goal::Describe { format, .. } => {
+                        self.describe(goal, *format, settings, spoken).await?
+                    }
+                    Goal::Publish => self.publish(&a).await?,
+                    Goal::Screen(_) => anyhow::bail!("界面操作需要实时观察"),
+                })
+            }
+            .await;
+            let candidate = match candidate {
+                Ok(p) => p,
+                Err(e)
+                    if e.is::<doudive_kernel::agenda::AgendaError>()
+                        && self.journey(|j| j.withdrawn(&a))? =>
+                {
+                    continue
                 }
-                Goal::Publish => self.publish(&a).await?,
-                Goal::Screen(_) => anyhow::bail!("界面操作需要实时观察"),
+                Err(e)
+                    if e.is::<doudive_macos_sys::input::StaleClick>()
+                        && !inspect
+                        && matches!(step, Goal::Visit(_) | Goal::Foreground(_))
+                        && self.journey(|j| j.agenda.unverified_effect() == Some(index))? =>
+                {
+                    // A single open was refused before dispatch. Discard
+                    // its ticket and get an independent view, never reuse
+                    // this path for unknown outcomes, search or publishing.
+                    self.journey(|j| j.agenda.rejected_before_input(a))??;
+                    self.save_progress()?;
+                    stale_opens += 1;
+                    if stale_opens > 3 {
+                        let retry = self.journey(|j| j.agenda.begin(index))??;
+                        self.journey(|j| j.agenda.fail(retry, Failure::Human))??;
+                        problems.push(format!("{label} · 等待确认原窗口，未发送打开请求"));
+                        stale_opens = 0;
+                        continue;
+                    }
+                    self.wait_for_input(false).await?;
+                    if let Some(desk) = desktop.as_deref_mut() {
+                        desk.applied();
+                        desk.next().await?;
+                    }
+                    continue;
+                }
+                Err(e)
+                    if e.is::<continuity::Attention>()
+                        || doudive_ark::responses::transport_interrupted(&e) =>
+                {
+                    self.check()?;
+                    self.journey(|j| j.agenda.fail(a, Failure::Human))??;
+                    self.save_progress()?;
+                    problems.push(format!("{label} · {e}"));
+                    bridge::append_log("本项待核对，继续处理独立步骤");
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             self.check()?;
+            stale_opens = 0;
             let ok = candidate.is_some();
             measure!(
                 probe,
@@ -435,17 +648,19 @@ impl Execution {
                     j.agenda.verify(a, proof)?;
                     Ok::<_, anyhow::Error>(j.status())
                 })??;
+                self.save_progress()?;
                 self.feed.progress(done, total);
-                bridge::append_log(&format!("{done}/{total} · {}已核实", step.label()));
+                bridge::append_log(&format!(
+                    "{done}/{total} · 已核实 · {label} · {} ms",
+                    started.elapsed().as_millis()
+                ));
             } else {
                 self.skills.lock().forget(goal);
                 let phase = self.journey(|j| j.agenda.fail(a, Failure::NoEffect))??;
                 if phase == Phase::Held {
-                    return self.pause_for_page(&format!(
-                        "第 {} 项尚未核实 · {}。已保留前面结果",
-                        index + 1,
-                        step.label()
-                    ));
+                    problems.push(format!("第 {} 项未核实 · {label}", index + 1));
+                    self.save_progress()?;
+                    continue;
                 }
                 bridge::append_log(if phase == Phase::Repair {
                     "只为当前步骤重新选取核对方法"
@@ -453,6 +668,16 @@ impl Execution {
                     "缺少回执，先补读当前结果"
                 });
             }
+        }
+        if !self.journey(|j| j.agenda.complete())? {
+            // All of these addresses came from the accepted original plan.
+            // A downloaded extract cannot prove that a required visit happened.
+            for data in reads.finish().await {
+                self.journey(|j| j.merge(data))?;
+            }
+            self.save_progress()?;
+            let reason = problems.first().map_or("尚有未核实的步骤", String::as_str);
+            return self.pause_for_page(reason);
         }
         let result = self.journey(|j| j.result())?.context("无法确认任务结果")?;
         self.graduate(goal)?;
@@ -463,14 +688,57 @@ impl Execution {
         }
         Ok(())
     }
-    pub(super) async fn before_issue(&self, a: &Attempt) -> Result<()> {
-        self.before_effect().await?;
-        if self.active_task.lock().surface.is_some() {
-            self.require_surface().await?;
+    async fn describe(
+        &self,
+        goal: &str,
+        format: report::Format,
+        settings: &Settings,
+        spoken: bool,
+    ) -> Result<Option<Proof>> {
+        let facts = self.journey(|j| j.facts())?;
+        if format == report::Format::Research {
+            return search::describe(self, goal, settings, spoken, &facts)
+                .await
+                .map(|d| d.map(Proof::Draft));
         }
-        self.check()?;
-        self.journey(|j| j.agenda.issue(a))??;
-        Ok(())
+        if format == report::Format::ModelList {
+            if let Some(list) = writer::model_list(&facts) {
+                return Ok(Some(Proof::Draft(list)));
+            }
+        }
+        let compare = format == report::Format::Comparison;
+        let request = self.journey(|j| j.writer.request(goal, &facts, compare))?;
+        let result = self.reason(Role::Compose, settings, request, spoken).await;
+        match result {
+            Ok(value) => Ok(self
+                .journey(|j| j.writer.merge(value, &facts, compare))?
+                .map(Proof::Draft)),
+            Err(e) if e.is::<serde_json::Error>() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) async fn before_issue(&self, a: &Attempt) -> Result<()> {
+        loop {
+            self.before_effect().await?;
+            let desktop = self.journey(|j| {
+                !matches!(
+                    j.plan.steps.get(a.index()).map(|s| &s.criterion),
+                    Some(Goal::Publish) | None
+                )
+            })?;
+            if desktop {
+                self.wait_for_screen().await?;
+                self.wait_for_input(false).await?;
+                if self.active_task.lock().surface.is_some() {
+                    self.require_surface().await?;
+                }
+            }
+            if self.journey(|j| self.feed.try_issue(&mut j.agenda, a))?? {
+                break;
+            }
+        }
+        self.save_progress()
     }
     async fn foreground(
         &self,
@@ -484,6 +752,7 @@ impl Execution {
             planner::app_name(app) && goal.contains(app),
             "应用名未经核实"
         );
+        let prior = desktop::launch_pid(app);
         if a.phase() != Phase::Inspect {
             self.before_issue(a).await?;
             let call = ToolInvocation {
@@ -499,24 +768,10 @@ impl Execution {
                 .await?;
             desk.applied();
         }
-        let end = tokio::time::Instant::now() + Duration::from_millis(2700);
-        while let Ok(Ok(view)) =
-            tokio::time::timeout_at(end, desk.on_change(Duration::from_millis(95), true)).await
-        {
-            self.check()?;
-            let Some((owner, s)) = view.surface.as_ref().zip(view.controls.as_ref()) else {
-                continue;
-            };
-            if owner.identifies(s.app_pid)
-                && s.app_name.eq_ignore_ascii_case(app)
-                && owner.current()
-            {
-                self.observation.lock().take();
-                self.bind_surface(Some(owner.clone()))?;
-                return Ok(Some(Proof::Foreground(s.app_name.clone())));
-            }
-        }
-        Ok(None)
+        Ok(desk
+            .arrive_app(self, app, prior)
+            .await?
+            .map(|_| Proof::Foreground(app.to_owned())))
     }
     async fn publish(&self, a: &Attempt) -> Result<Option<Proof>> {
         let (publication, body) =
@@ -528,21 +783,89 @@ impl Execution {
         }
         let date = doudive_macos_sys::local_date();
         let token = self.token.clone();
+        let runtime = self.runtime.clone();
         tokio::task::spawn_blocking(move || {
-            let mut receipt = publication.lock();
-            if let Some(path) = receipt.as_ref() {
-                return Ok(doudive_documents::matches_markdown(path, &body)
-                    .then(|| Proof::Written(path.clone())));
-            }
-            if inspect {
-                return Ok(None);
-            }
-            let path = doudive_documents::publish_markdown(&body, &date, || {
-                token.load(Ordering::Acquire)
-            })?;
-            *receipt = Some(path.clone());
-            Ok(doudive_documents::matches_markdown(&path, &body).then_some(Proof::Written(path)))
+            publish_once(&publication, &body, inspect, || {
+                doudive_documents::publish_markdown_recording(
+                    &body,
+                    &date,
+                    || token.load(Ordering::Acquire),
+                    |path| {
+                        let mut slot = runtime.active_task.lock();
+                        ensure!(
+                            !token.load(Ordering::Acquire)
+                                && Arc::ptr_eq(&token, &runtime.interrupt.abort_flag()),
+                            "任务已切换"
+                        );
+                        slot.journey.as_mut().context("计划已失效")?.candidate = Some(path.into());
+                        runtime.persist(&mut slot);
+                        Ok(())
+                    },
+                )
+            })
         })
         .await?
+    }
+}
+
+/// A publication may have completed just as the user took control. On
+/// resume, read the recorded path without ever invoking the creator twice.
+pub(super) fn publish_once(
+    publication: &Mutex<Option<PathBuf>>,
+    body: &str,
+    inspect: bool,
+    create: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Option<Proof>> {
+    let mut receipt = publication.lock();
+    if receipt.is_none() {
+        if inspect {
+            return Ok(None);
+        }
+        *receipt = Some(create()?);
+    }
+    Ok(receipt
+        .as_ref()
+        .filter(|path| doudive_documents::matches_markdown(path, body))
+        .map(|path| Proof::Written(path.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_host_approval_is_exact_and_does_not_survive_restore() {
+        let goal = "请比较腾讯云和阿里最新上架了哪些模型";
+        let mut plan = Plan::catalog(goal).unwrap();
+        let name = plan
+            .steps
+            .iter()
+            .find_map(|s| match &s.criterion {
+                Goal::Read(page) => Some(page.label.clone()),
+                _ => None,
+            })
+            .unwrap();
+        plan.proposed_hosts = vec![name.clone(), "second.example".into()];
+        let mut j = Journey::new(plan, &Settings::default(), false, false).unwrap();
+        assert!(j.needs_host(&name));
+        assert!(j.pending_reads().iter().all(|page| page.label != name));
+        j.approved_hosts.push(name.clone());
+        assert!(j.pending_reads().iter().any(|page| page.label == name));
+        assert!(j.needs_host("second.example"));
+        j.restored = true;
+        j.resume_checked().unwrap();
+        assert!(j.needs_host(&name));
+        assert!(j.pending_reads().iter().all(|page| page.label != name));
+    }
+
+    #[tokio::test]
+    async fn a_missing_source_does_not_wait_for_an_unrelated_download() {
+        let mut reads = Reads::default();
+        reads.pending.extend(["fast".into(), "slow".into()]);
+        reads.jobs.spawn(std::future::pending());
+        reads.jobs.spawn(async { ("fast".into(), None) });
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), reads.collect(Some("fast"))).await;
+        assert!(result.unwrap().is_empty());
+        assert!(reads.pending.contains("slow") && !reads.pending.contains("fast"));
     }
 }

@@ -112,16 +112,17 @@ fn clipped_edge(whole: &str, part: &str) -> bool {
     let Some(prefix) = text.strip_suffix(common) else {
         return false;
     };
-    let neutral = |c: char| {
-        ('\u{4e00}'..='\u{9fff}').contains(&c)
-            && !"一二三四五六七八九十零两亿千万百第不勿没停否撤跳拒删发转买付仅只无禁".contains(c)
-    };
     common.chars().count() >= 6
-        && neutral(first)
+        && neutral_edge(first)
         && prefix
             .chars()
             .last()
-            .is_some_and(|c| c != first && neutral(c))
+            .is_some_and(|c| c != first && neutral_edge(c))
+}
+
+fn neutral_edge(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+        && !"一二三四五六七八九十零两亿千万百第不别勿没停否撤跳拒删发转买付仅只无禁".contains(c)
 }
 
 fn corroborated(whole: &str, part: &str, a: &str, b: &str) -> bool {
@@ -227,13 +228,7 @@ fn aligned(anchors: &[String], a: &str, public: bool) -> bool {
         // Both full readers must still agree on exactly the same plan.
         if public && position > 0 && anchor.starts_with(&text[..position]) {
             if let Some((end, last)) = anchor.char_indices().next_back() {
-                if end > position
-                    && !matches!(
-                        last,
-                        '不' | '没' | '别' | '勿' | '禁' | '停' | '无' | '否' | '只'
-                    )
-                    && text.starts_with(&anchor[..end])
-                {
+                if end > position && neutral_edge(last) && text.starts_with(&anchor[..end]) {
                     position = end;
                     continue;
                 }
@@ -343,31 +338,26 @@ fn promptable(a: &str, b: &str, anchors: &[String], tail: &str) -> bool {
 }
 
 impl Clauses {
-    // A provider may finalize the last delta under a new item ID. Keep
-    // all original evidence for late corrections. Count the provisional
-    // echo only once, and only within a fully bound public lookup.
+    // Some providers move a growing hypothesis to new item IDs. Walk
+    // backwards from each final so only a contiguous, lossless chain of
+    // interim prefixes can share one anchor. Keep the original entries
+    // intact for late corrections and never bridge acoustic gaps.
     fn anchors(&self, public: bool) -> Vec<String> {
-        self.fragments
-            .iter()
-            .enumerate()
-            .filter_map(|(i, f)| {
-                if f.text.is_empty() {
-                    return None;
-                }
-                let repeated = public
-                    && !f.finalized
-                    && !f.uncovered
-                    && f.id.is_some()
-                    && recognized_chars(&f.text) >= 4
-                    && self.fragments.get(i + 1).is_some_and(|next| {
-                        next.finalized
-                            && !next.uncovered
-                            && next.id.is_some()
-                            && next.text == f.text
-                    });
-                (!repeated).then(|| f.text.clone())
-            })
-            .collect()
+        let mut anchors = Vec::with_capacity(self.fragments.len());
+        let mut next: Option<&str> = None;
+        for f in self.fragments.iter().rev() {
+            let bound = public && f.id.is_some() && !f.uncovered && !f.text.is_empty();
+            let covered = bound
+                && !f.finalized
+                && recognized_chars(&f.text) >= 4
+                && next.is_some_and(|later| later.starts_with(&f.text));
+            next = (bound && (f.finalized || covered)).then_some(f.text.as_str());
+            if !covered && !f.text.is_empty() {
+                anchors.push(f.text.clone());
+            }
+        }
+        anchors.reverse();
+        anchors
     }
     pub(super) fn needed(&self) -> bool {
         self.missing || self.overflow || !self.fragments.is_empty()
@@ -484,6 +474,7 @@ impl Clauses {
             && (self.needed()
                 || untranscribed
                 || recognized_chars(caption) >= 6
+                || streaming::can_continue(caption)
                 || unfinished_clause(caption)
                 || research::browser_lead(caption));
         if !eligible {
@@ -501,6 +492,25 @@ impl Clauses {
         self.submitted = false;
         self.dispute = None;
         true
+    }
+
+    /// Both local utterances were independently streamed. Keep the
+    /// original samples in order for any later field/coverage check.
+    pub(super) fn take_audio(
+        &mut self,
+        recording: &mut Option<(Vec<i16>, u64)>,
+    ) -> Option<(Vec<i16>, u64)> {
+        let mut older = std::mem::take(self);
+        let (pcm, ms) = recording.take()?;
+        if older.overflow {
+            return None;
+        }
+        if older.previous.is_empty() {
+            return Some((pcm, ms));
+        }
+        older.previous.extend(pcm);
+        let duration = older.previous.len() as u64 / 16;
+        Some((older.previous, duration))
     }
 
     pub(super) fn start(
@@ -550,6 +560,7 @@ impl Clauses {
             },
             duration_ms = pcm.len() / 16
         );
+        bridge::voice_stage(bridge::VoiceStage::Checking);
         bridge::append_log(if self.has_gap() {
             "收到了人声，实时字幕未到，正在核对完整语音"
         } else if dispute.is_some() {
@@ -659,6 +670,7 @@ impl Clauses {
         let anchors = self.anchors(public);
         let Agreement { same, head, end } = Agreement::read(&anchors, tail, &a, &b, public);
         let finals = self.fragments.iter().filter(|f| f.finalized).count();
+        let covered = self.fragments.iter().filter(|f| !f.text.is_empty()).count() - anchors.len();
         let missing = self.has_gap();
         let mode = if missing { 2 } else { 1 };
         measure!(
@@ -670,6 +682,7 @@ impl Clauses {
             same = same,
             head = head,
             end = end,
+            covered = covered,
             finals = finals
         );
         if !missing && head && end && !anchors.is_empty() {
@@ -783,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_intermediate_hypothesis_can_only_collapse_into_its_exact_final_copy() {
+    fn a_repeated_intermediate_hypothesis_needs_a_confirmed_copy() {
         let mut input = Clauses::default();
         let part = "查一下各自的新模型";
         input.boundary("打开两个网站", Some("a"), true);
@@ -800,6 +813,72 @@ mod tests {
         input.fragments[1].uncovered = false;
         assert!(input.late_final("b", "不要查一下各自的新模型"));
         assert!(input.anchors(true).iter().any(|s| s.starts_with("不要")));
+    }
+
+    #[test]
+    fn growing_interims_are_covered_only_by_an_unbroken_verbatim_final() {
+        let mut p = Clauses::default();
+        p.boundary("请比较", Some("first"), true);
+        p.boundary("腾讯云和", Some("part1"), false);
+        p.boundary("腾讯云和阿里", Some("part2"), false);
+        p.boundary("腾讯云和阿里最新", Some("final"), true);
+        let full = "请比较腾讯云和阿里最新上架了哪些模型";
+        let tail = "上架了哪些模型";
+        let pair = || Some((full.to_owned(), full.to_owned()));
+        assert!(same_public_plan(full, full));
+        assert_eq!(p.anchors(true), ["请比较", "腾讯云和阿里最新"]);
+        assert_eq!(p.anchors(false).len(), 4);
+        assert_eq!(
+            p.resolve(tail, pair(), &Default::default()),
+            Some(Decision::Verified(full.to_owned()))
+        );
+        assert_eq!(p.fragments.len(), 4);
+        p.fragments[3].finalized = false;
+        assert_eq!(p.anchors(true).len(), 4);
+        p.fragments[3].finalized = true;
+        p.fragments[2].id = None;
+        assert_eq!(p.anchors(true).len(), 4);
+        p.fragments[2].id = Some("part2".into());
+        p.fragments[2].uncovered = true;
+        assert_eq!(p.anchors(true).len(), 4);
+        p.fragments[2].uncovered = false;
+        assert!(p.late_final("part1", "腾讯云和阿里都不要"));
+        assert!(!matches!(
+            p.resolve(tail, pair(), &Default::default()),
+            Some(Decision::Verified(_))
+        ));
+    }
+
+    #[test]
+    fn extensions_cannot_hide_a_conflicting_clause_or_a_quantity() {
+        let whole = "请比较腾讯云和阿里最新上架了哪些模型";
+        for extra in [
+            "不",
+            "别",
+            "没",
+            "只",
+            "仅",
+            "一",
+            "两",
+            "3",
+            "不要打开",
+            "还要比较其他公司",
+        ] {
+            let mut p = Clauses::default();
+            p.boundary("请比较", Some("a"), true);
+            p.boundary("请比较腾讯云", Some("b"), false);
+            p.boundary(&format!("请比较腾讯云{extra}"), Some("c"), true);
+            let anchors = p.anchors(true);
+            assert_eq!(anchors.len(), 2);
+            assert!(anchors[1].ends_with(extra));
+            assert!(!aligned(&anchors, whole, true), "{extra}");
+        }
+        let mut p = Clauses::default();
+        p.boundary("看看最新的公告", Some("one"), false);
+        p.boundary("看看最初的公告", Some("two"), true);
+        assert_eq!(p.anchors(true).len(), 2);
+        p.boundary("看看最初的公告以及日期", Some("three"), true);
+        assert_eq!(p.anchors(true).len(), 3);
     }
 
     #[test]

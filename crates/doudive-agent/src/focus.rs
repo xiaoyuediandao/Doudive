@@ -14,6 +14,7 @@ pub(super) struct Stamp {
 
 #[derive(Default)]
 pub(super) struct Work {
+    pub(super) watch: continuity::Watch,
     pub(super) handle: Option<JoinHandle<()>>,
     pub(super) goal: Option<String>,
     // A pause may discard targets, never already consumed gesture counts.
@@ -25,7 +26,10 @@ pub(super) struct Work {
     pub(super) private: Arc<AtomicBool>,
     pub(super) audit: Arc<Mutex<brain::Audit>>,
     pub(super) surface: Option<Surface>,
+    pub(super) planning: bool,
+    pub(super) recover_until: Option<Instant>,
     paused_at: Option<Instant>,
+    pub(super) wait_for_continue: bool,
     pub(super) completed_at: Option<Instant>,
     generation: u64,
 }
@@ -51,6 +55,18 @@ impl Stamp {
 }
 
 impl Work {
+    pub(super) fn resume_surface(&self) -> Option<Surface> {
+        self.surface
+            .clone()
+            .filter(|s| self.journey.is_none() && s.has_window())
+    }
+    fn may_return(&self, stamp: Stamp) -> bool {
+        stamp.paused
+            && !stamp.occupied
+            && self.stamp() == stamp
+            && !self.private.load(Ordering::Acquire)
+            && self.resume_surface().is_some_and(|s| s.requested)
+    }
     pub(super) fn next_allowance(
         &self,
         goal: Option<&str>,
@@ -68,11 +84,18 @@ impl Work {
         }
     }
 
+    pub(super) fn remaining(&self) -> Option<Duration> {
+        let paused = self.paused_at?;
+        let deadline = self.recover_until.unwrap_or(paused + RESUME_LIMIT);
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|v| !v.is_zero())
+    }
     pub(super) fn stamp(&self) -> Stamp {
         Stamp {
             generation: self.generation,
             occupied: self.handle.as_ref().is_some_and(|h| !h.is_finished()),
-            paused: self.paused_at.is_some_and(|at| at.elapsed() < RESUME_LIMIT),
+            paused: self.wait_for_continue || self.remaining().is_some(),
         }
     }
     pub(super) fn pause(&mut self) {
@@ -80,10 +103,18 @@ impl Work {
             self.paused_at = Some(Instant::now());
         }
     }
+    pub(super) fn pause_until_continue(&mut self) {
+        self.pause();
+        self.wait_for_continue = self.paused_at.is_some();
+    }
     pub(super) fn expire(&mut self, stamp: Stamp) -> bool {
-        if self.generation == stamp.generation
-            && self.paused_at.is_some_and(|t| t.elapsed() >= RESUME_LIMIT)
+        if !self.wait_for_continue
+            && self.generation == stamp.generation
+            && self.paused_at.is_some()
+            && self.remaining().is_none()
         {
+            self.recover_until = None;
+            self.planning = false;
             self.goal = None;
             self.allowance = None;
             self.last_match = None;
@@ -97,6 +128,10 @@ impl Work {
         false
     }
     pub(super) fn invalidate(&mut self) {
+        self.watch = Default::default();
+        self.wait_for_continue = false;
+        self.planning = false;
+        self.recover_until = None;
         self.feed = None;
         self.private = Arc::default();
         self.audit = Arc::default();
@@ -218,6 +253,12 @@ fn wake(request: &str) -> Option<&str> {
     // An explicit direct address, not an occurrence inside a dictation.
     let start = strip(request, &["你好", "嗨", "hey "]).unwrap_or(request);
     strip(start, &["豆豆助手", "豆豆", "doudive", "dou dive"])
+}
+
+/// For classifying a complete, optional direct address. Admission still
+/// routes the original words, including any required wake word.
+pub(super) fn voice_request(raw: &str) -> &str {
+    wake(trim(raw)).unwrap_or(raw)
 }
 
 /// A clipped privacy signal is allowed to *suppress* capture only. It
@@ -510,6 +551,109 @@ pub(super) fn session_control(raw: &str, strict: bool) -> Option<SessionControl>
     }
 }
 
+/// Never turn a report or refusal into a desktop request by removing
+/// its opening words. The checks below can only veto an action.
+pub(super) fn reported(raw: &str) -> bool {
+    strip(
+        trim(raw),
+        &[
+            "他刚才说",
+            "她刚才说",
+            "刚才他说",
+            "刚才她说",
+            "刚才有人说",
+            "他说",
+            "她说",
+            "他们说",
+            "有人说",
+            "别人说",
+            "你刚才说",
+            "我刚才说",
+            "我刚刚说",
+            "我跟你说",
+            "他让我",
+            "她让我",
+            "听说",
+            "he said ",
+            "she said ",
+            "they said ",
+            "somebody said ",
+        ],
+    )
+    .is_some()
+}
+pub(super) fn declined(raw: &str) -> bool {
+    let words = trim(raw);
+    let words = wake(words).unwrap_or(words);
+    let cmd = strip(words, &["麻烦你", "请你", "请", "please "]).unwrap_or(words);
+    if strip(
+        cmd,
+        &[
+            "不要",
+            "先不要",
+            "先别",
+            "别",
+            "不许",
+            "不用",
+            "禁止",
+            "不准",
+            "不能",
+            "勿",
+            "don't ",
+            "do not ",
+            "never ",
+        ],
+    )
+    .is_some()
+        && !cmd.contains(['，', '。', '、', ',', ';', '；'])
+        && ![
+            "只要",
+            "改成",
+            "而是",
+            "改为",
+            "只需",
+            "只查",
+            "只看",
+            "但是",
+            " instead ",
+            " but ",
+        ]
+        .iter()
+        .any(|v| cmd.contains(v))
+    {
+        return true;
+    }
+    if cmd.contains(['“', '”', '「', '」', '"', '\'']) || grounding::entry_requested(cmd) {
+        return false;
+    }
+    let tail = cmd
+        .rsplit(['，', '。', '、', ',', ';', '；'])
+        .next()
+        .map(trim)
+        .unwrap_or("");
+    matches!(
+        tail,
+        "不对"
+            | "先别操作"
+            | "别操作"
+            | "先别动"
+            | "别动"
+            | "先不要动"
+            | "先不要操作"
+            | "不要操作"
+            | "别执行"
+            | "先别执行"
+            | "不要执行"
+            | "就当我没说"
+            | "算了"
+            | "不弄了"
+            | "取消操作"
+            | "先等等"
+            | "先停一下"
+            | "不用了"
+    )
+}
+
 fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
     let request = trim(raw);
     let address = wake(request);
@@ -565,7 +709,10 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
     {
         return Route::Mute;
     }
-    if occupied
+    if !typed && (reported(text) || (!occupied && declined(text))) {
+        return Route::Ignore;
+    }
+    if (occupied || !typed)
         && [
             "暂停任务",
             "先暂停任务",
@@ -584,8 +731,20 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
     {
         return Route::Pause;
     }
+    // A terminal conversational particle doesn't change the requested
+    // control. Never strip a substantive suffix such as "先不要保存".
+    let control = cmd
+        .strip_suffix(['啊', '吧', '呀', '啦'])
+        .map(trim)
+        .unwrap_or(cmd);
     if [
         "继续",
+        "继续执行",
+        "继续做",
+        "继续完成",
+        "继续执行任务",
+        "继续上一个任务",
+        "接着来",
         "继续任务",
         "继续原任务",
         "继续刚才的任务",
@@ -599,9 +758,9 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
         "resume the task",
     ]
     .iter()
-    .any(|s| cmd.eq_ignore_ascii_case(s))
+    .any(|s| control.eq_ignore_ascii_case(s))
     {
-        return if !typed && raw.contains(['?', '？']) {
+        return if raw.contains(['?', '？']) {
             Route::Ignore
         } else {
             Route::Resume
@@ -760,7 +919,32 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
 pub(super) struct Surface {
     pid: i32,
     window: Option<Arc<doudive_macos_sys::ax::FocusWindow>>,
+    // Set only on verified arrival at a native app named in this task.
+    requested: bool,
 }
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum FocusLoss {
+    Unbound,
+    StaleObservation,
+    OtherApp,
+    OtherWindow,
+    OtherDocument,
+    Unavailable,
+}
+impl FocusLoss {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Unbound => "没有可核对的前台窗口，未发送输入",
+            Self::StaleObservation => "控件与当前目标来自不同应用，未发送输入",
+            Self::OtherApp => "前台应用已切换，未发送输入",
+            Self::OtherWindow => "原应用的活动窗口已更换，未发送输入",
+            Self::OtherDocument => "原标签页或文档无法确认，未发送输入",
+            Self::Unavailable => "暂时读不到原窗口，未发送输入",
+        }
+    }
+}
+
 impl Surface {
     pub(super) fn capture(ax: bool) -> Option<Self> {
         let (pid, _) = bridge::frontmost_app_info()?;
@@ -769,13 +953,30 @@ impl Surface {
         } else {
             None
         };
-        Some(Self { pid, window })
+        Some(Self {
+            pid,
+            window,
+            requested: false,
+        })
+    }
+    pub(super) fn requested_app(mut self, name: &str, goal: &str) -> Self {
+        self.requested = self.has_window()
+            && self.pid != std::process::id() as i32
+            && !brain::sensitive(goal)
+            && brain::mentions_app(goal, name)
+            && bridge::native_container(self.pid, "about:blank");
+        self
     }
     pub(super) fn bounds(&self, g: DisplayGeometry) -> Option<[i32; 4]> {
         self.window.as_ref()?.normalized_bounds(g)
     }
     pub(super) fn has_window(&self) -> bool {
         self.window.is_some()
+    }
+    /// Only an explicit, verified native arrival pins pointer actions.
+    /// A missing rectangle still permits a check against the live owner.
+    pub(super) fn requested_bounds(&self, g: DisplayGeometry) -> Option<(i32, Option<[i32; 4]>)> {
+        self.requested.then(|| (self.pid, self.bounds(g)))
     }
     pub(super) fn same_window(&self, other: &Self) -> bool {
         self.pid == other.pid
@@ -791,18 +992,49 @@ impl Surface {
         self.same_window(other)
             || (self.pid == other.pid && self.window.is_none() && other.window.is_none())
     }
+    // A known window cannot be weakened to PID-only. An initial
+    // PID-only snapshot can be refined with a window of that same app.
+    pub(super) fn accepts(&self, next: &Self) -> bool {
+        self.pid == next.pid && (self.window.is_none() || self.same_window(next))
+    }
+    pub(super) fn is_own(&self) -> bool {
+        self.pid == std::process::id() as i32
+    }
+    // While the input panel is giving up the keyboard we may still observe
+    // our own PID. It can describe a handoff, never an input destination.
+    pub(super) fn external(self) -> Option<Self> {
+        (self.pid > 0 && !self.is_own()).then_some(self)
+    }
+    pub(super) fn pending_handoff(&self, foreground: Option<i32>) -> bool {
+        self.is_own() && self.window.is_none() && foreground == Some(self.pid)
+    }
     pub(super) fn identifies(&self, pid: i32) -> bool {
         self.pid == pid && self.window.is_some()
     }
     pub(super) fn current(&self) -> bool {
-        let foreground = || bridge::frontmost_app_info().is_some_and(|p| p.0 == self.pid);
-        let same_app = foreground();
-        let same_window = same_app && self.window.as_ref().is_none_or(|w| w.still_focused());
+        self.check_focus().is_ok()
+    }
+    pub(super) fn check_focus(&self) -> std::result::Result<(), FocusLoss> {
+        let foreground = || match bridge::frontmost_app_info() {
+            Some((pid, _)) if pid == self.pid => Ok(()),
+            Some(_) => Err(FocusLoss::OtherApp),
+            None => Err(FocusLoss::Unavailable),
+        };
+        foreground()?;
+        let matched = self
+            .window
+            .as_ref()
+            .map_or(Some(true), |w| w.matches_focus());
         #[cfg(feature = "desktop-check")]
-        if !same_window {
-            eprintln!("SURFACE same_app={same_app} same_window=false");
+        if matched != Some(true) {
+            eprintln!("SURFACE same_app=true same_window={matched:?}");
         }
-        same_window && foreground()
+        foreground()?;
+        match matched {
+            Some(true) => Ok(()),
+            Some(false) => Err(FocusLoss::OtherWindow),
+            None => Err(FocusLoss::Unavailable),
+        }
     }
 }
 // One independent lookup per utterance. Neither the 20 ms media clock
@@ -824,7 +1056,87 @@ impl OnsetWindow {
     }
 }
 
+/// Only used to *stop* repeated waiting. An obstruction is forgotten
+/// after the next point check and never survives a new execution owner.
+pub(super) struct Obstruction {
+    target: Surface,
+    blocker: i32,
+    point: (f64, f64),
+    since: Instant,
+}
+impl Obstruction {
+    fn repeated(&self, target: &Surface, blocker: i32, point: (f64, f64)) -> bool {
+        blocker > 0
+            && self.blocker == blocker
+            && self.target.same_source(target)
+            && (self.point.0 - point.0).abs() <= 1.
+            && (self.point.1 - point.1).abs() <= 1.
+    }
+}
+// A foreign hit may be a transient animation, another app or a persistent
+// system view. None authorizes a click. Return to the actor with a typed
+// rejection when the point stays occupied. A cleared point still requires
+// a fresh observation and a new admission.
+async fn await_clear_point<F, Fut>(budget: Duration, mut recheck: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    tokio::time::timeout(budget, async {
+        loop {
+            if recheck().await? {
+                return Err(doudive_macos_sys::input::StaleClick.into());
+            }
+            tokio::time::sleep(Duration::from_millis(210)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(doudive_macos_sys::input::InputBarrier::CoveredPoint.into()))
+}
+
 impl Execution {
+    /// Re-enter only the exact native window previously verified after
+    /// a user-requested launch. A resume never clicks, reopens a process,
+    /// restores another window or replays a pending tool response.
+    pub(super) async fn resume_window(&self, surface: &Surface) -> Result<()> {
+        self.check()?;
+        if surface.current() {
+            return Ok(());
+        }
+        let Some((from, _)) = bridge::frontmost_app_info() else {
+            return self.yield_to_user(FocusLoss::Unavailable);
+        };
+        if !surface.requested || self.private.load(Ordering::Acquire) || from == surface.pid {
+            return self.require_surface().await;
+        }
+        let original = surface.clone();
+        let same = tokio::task::spawn_blocking(move || {
+            original.window.as_ref().and_then(|w| w.matches_focus())
+        })
+        .await?;
+        self.check()?;
+        match same {
+            Some(true) => {}
+            Some(false) => return self.yield_to_user(FocusLoss::OtherWindow),
+            None => return self.yield_to_user(FocusLoss::Unavailable),
+        }
+        if !surface.current() && !bridge::return_to_native(surface.pid, from) {
+            return self.require_surface().await;
+        }
+        for _ in 0..25 {
+            self.check()?;
+            match bridge::frontmost_app_info() {
+                Some((p, _)) if p == surface.pid => {
+                    self.require_surface().await?;
+                    bridge::append_log("已找回原来的应用和窗口，将重新读取现场");
+                    return Ok(());
+                }
+                Some((p, _)) if p != from => break,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        self.require_surface().await
+    }
     // Bind the foreground from when the user *started speaking*. Do not
     // silently adopt a newer window while the remote reply is in flight.
     pub(super) async fn accept_voice_window(
@@ -833,7 +1145,9 @@ impl Execution {
         sent: Option<&Surface>,
     ) -> Result<()> {
         self.check()?;
-        let expected = opening.context("没有确认说话时的窗口，请再说一次")?;
+        let expected = opening
+            .and_then(Surface::external)
+            .context("没有确认说话时的窗口，请再说一次")?;
         let same = sent.is_some_and(|s| expected.same_source(s));
         let window = expected.clone();
         let current = same && tokio::task::spawn_blocking(move || window.current()).await?;
@@ -861,20 +1175,34 @@ impl Execution {
         Ok(())
     }
     pub(super) fn bind_surface(&self, target: Option<Surface>) -> Result<()> {
+        let panel = target.as_ref().is_some_and(Surface::is_own);
+        let mut target = target.and_then(Surface::external);
         let mut current = self.active_task.lock();
         self.check()?;
         ensure!(
             Arc::ptr_eq(&self.token, &self.interrupt.abort_flag()),
             "任务已切换"
         );
+        if panel && current.surface.is_some() {
+            return Err(
+                continuity::Attention("目标窗口暂时不可见，保留原窗口等待继续".into()).into(),
+            );
+        }
+        if let Some(next) = &mut target {
+            if current
+                .surface
+                .as_ref()
+                .is_some_and(|s| s.requested && s.same_window(next))
+            {
+                next.requested = true;
+            }
+        }
+        self.watch.bind(target.clone());
         current.surface = target;
         Ok(())
     }
-    fn yield_to_user(&self) -> Result<()> {
-        // Never interrupt a replacement task when a stale callback unwinds.
-        self.token.store(true, Ordering::Release);
-        self.takeover.notify_one();
-        anyhow::bail!("目标窗口已切换，暂停执行")
+    fn yield_to_user(&self, cause: FocusLoss) -> Result<()> {
+        self.pause_for_page(cause.message())
     }
     pub(super) async fn require_surface(&self) -> Result<()> {
         let expected = self.active_task.lock().surface.clone();
@@ -885,37 +1213,126 @@ impl Execution {
             .as_ref()
             .map(|s| s.app_pid)
             .filter(|p| *p > 0);
-        if !tokio::task::spawn_blocking(move || {
-            #[cfg(feature = "desktop-check")]
-            if expected
-                .as_ref()
-                .is_none_or(|s| observed.is_some_and(|p| p != s.pid))
-            {
-                eprintln!(
-                    "SURFACE missing={} observation_changed=true",
-                    expected.is_none()
-                );
+        let Some(s) = expected.and_then(Surface::external) else {
+            return self.yield_to_user(FocusLoss::Unbound);
+        };
+        if observed.is_some_and(|p| s.pid != p) {
+            return self.yield_to_user(FocusLoss::StaleObservation);
+        }
+        let mut waiting = false;
+        loop {
+            self.check()?;
+            let original = s.clone();
+            if tokio::task::spawn_blocking(move || original.current()).await? {
+                break;
             }
-            expected.is_some_and(|s| observed.is_none_or(|p| s.pid == p) && s.current())
-        })
-        .await?
-        {
-            return self.yield_to_user();
+            if !waiting {
+                waiting = true;
+                bridge::set_waiting(Some("等原窗口回来"));
+                bridge::append_log("原窗口暂时离开前台，独立工作继续");
+                self.interrupt.invalidate_input();
+            }
+            tokio::time::sleep(Duration::from_millis(280)).await;
+        }
+        if waiting {
+            bridge::set_waiting(None);
         }
         self.check()
     }
-    pub(super) fn guard_cover(&self, hit_pid: i32, x: f64, y: f64) -> Result<()> {
-        let occluded = self.active_task.lock().surface.as_ref().is_some_and(|s| {
-            hit_pid != s.pid && s.window.as_ref().is_some_and(|win| win.contains(x, y))
-        });
-        if occluded {
-            return self.yield_to_user();
+
+    pub(super) async fn guard_cover(&self, hit_pid: i32, x: f64, y: f64) -> Result<()> {
+        let previous = self.covered.lock().take();
+        let Some(s) = self.active_task.lock().surface.clone() else {
+            return self.check();
+        };
+        if hit_pid == s.pid || !s.window.as_ref().is_some_and(|w| w.contains(x, y)) {
+            return self.check();
         }
-        self.check()
+        if previous.is_some_and(|v| {
+            v.repeated(&s, hit_pid, (x, y))
+                && !self.interrupt.changed_since(v.since)
+                && !self.watch.away()
+        }) {
+            bridge::append_log("重新观察后相同位置仍被同一进程遮挡，未重复等待或输入");
+            // Preserve both facts. The task is paused and this invocation
+            // stopped before dispatch. A generic pause alone does not say
+            // whether an earlier write landed.
+            self.check()?;
+            return Err(
+                anyhow::Error::new(doudive_macos_sys::input::InputBarrier::CoveredPoint).context(
+                    continuity::Attention("原位置仍被其他窗口遮挡，移开遮挡后说「继续」".into()),
+                ),
+            );
+        }
+        if hit_pid == std::process::id() as i32 {
+            self.wait_for_input(true).await?;
+            if tokio::task::spawn_blocking(move || bridge::PillPassThrough::avoid(x, y)).await? {
+                bridge::append_log("已移开悬浮条，重新定位控件");
+            }
+        }
+        bridge::set_waiting(Some("等遮挡移开"));
+        bridge::append_log("命中其他进程，暂缓本次操作并复查位置");
+        let waiting = Instant::now();
+        let result = await_clear_point(Duration::from_millis(1450), || async {
+            self.check()?;
+            // Moving the window can leave the old point permanently outside
+            // the target. Reacquire after a real edit or a desktop switch.
+            if self.interrupt.changed_since(waiting) || self.watch.away() {
+                return Ok(true);
+            }
+            Ok(tokio::task::spawn_blocking(move || {
+                let _pass = bridge::PillPassThrough::acquire();
+                doudive_macos_sys::hit_test(x, y).is_some_and(|h| h.pid == s.pid)
+            })
+            .await?)
+        })
+        .await;
+        bridge::set_waiting(None);
+        self.check()?;
+        if result.as_ref().is_err_and(|e| {
+            e.downcast_ref::<doudive_macos_sys::input::InputBarrier>()
+                == Some(&doudive_macos_sys::input::InputBarrier::CoveredPoint)
+        }) {
+            *self.covered.lock() = Some(Obstruction {
+                target: s,
+                blocker: hit_pid,
+                point: (x, y),
+                since: waiting,
+            });
+        }
+        result
     }
 }
 
 impl DoudiveRuntime {
+    // Submitting from the settings window asks AppKit to restore the last
+    // external app. Activation is asynchronous, sometimes later than Return.
+    // Wait only for this handoff. Never activate an app or adopt another
+    // window here, even if the other window has the same title.
+    fn await_keyboard_handoff(self: &Arc<Self>, surface: Surface, stamp: Stamp) {
+        let weak = Arc::downgrade(self);
+        self.rt_handle.spawn(async move {
+            for _ in 0..24 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let Some(rt) = weak.upgrade() else { return };
+                if rt.stamp() != stamp || rt.editing_command.load(Ordering::Acquire) {
+                    return;
+                }
+                match bridge::frontmost_app_info() {
+                    Some((pid, _)) if pid == std::process::id() as i32 => continue,
+                    Some((pid, _)) if surface.identifies(pid) && surface.current() => {
+                        rt.admit("继续", stamp, None);
+                        return;
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(rt) = weak.upgrade().filter(|rt| rt.stamp() == stamp) {
+                rt.tip("请先回到刚才的窗口，再说「继续」");
+            }
+        });
+    }
+
     pub(super) fn stamp(&self) -> Stamp {
         self.active_task.lock().stamp()
     }
@@ -999,29 +1416,108 @@ impl DoudiveRuntime {
         {
             return None;
         }
+        if (stamp.occupied || stamp.paused)
+            && !matches!(action, Route::Stop | Route::Pause | Route::Mute)
+        {
+            let addressed = wake(trim(raw));
+            if (typed || addressed.is_some() || !self.settings.read().require_wake_word)
+                && !raw.contains(['?', '？'])
+                && self.restrict_delivery(addressed.unwrap_or(raw), stamp, session)
+            {
+                return None;
+            }
+            if matches!(action, Route::Resume | Route::Guide(_))
+                && self.active_task.lock().audit.lock().scope_changed
+            {
+                self.tip("请指定要查的来源，例如「只看火山和腾讯」");
+                return None;
+            }
+        }
         if stamp.paused && matches!(action, Route::Resume | Route::Guide(_)) {
             if matches!(action, Route::Guide(_)) && !typed && wake(trim(raw)).is_none() {
                 return None;
             }
-            let surface = self.active_task.lock().surface.clone();
-            if surface.is_some_and(|s| !s.current()) {
+            let surface = {
+                let work = self.active_task.lock();
+                if matches!(action, Route::Resume)
+                    && work
+                        .journey
+                        .as_ref()
+                        .is_some_and(brain::Journey::public_read)
+                {
+                    None
+                } else {
+                    work.surface.clone()
+                }
+            };
+            let may_return =
+                matches!(action, Route::Resume) && self.active_task.lock().may_return(stamp);
+            if let Some(s) = surface.filter(|s| !s.current() && !may_return) {
+                if typed
+                    && matches!(action, Route::Resume)
+                    && s.has_window()
+                    && !s.identifies(std::process::id() as i32)
+                    && bridge::frontmost_app_info()
+                        .is_some_and(|(pid, _)| pid == std::process::id() as i32)
+                {
+                    self.await_keyboard_handoff(s, stamp);
+                    return None;
+                }
                 self.tip("请先回到刚才的窗口，再说「继续」");
                 return None;
             }
         }
         match action {
-            Route::Ignore => {}
+            Route::Ignore => {
+                if !typed
+                    && (stamp.occupied || stamp.paused)
+                    && !self.settings.read().require_wake_word
+                    && live::directed_speech(raw)
+                {
+                    measure!(
+                        self.diagnostic(),
+                        "voice_not_replaced",
+                        paused = stamp.paused
+                    );
+                    bridge::voice_stage(if stamp.paused {
+                        bridge::VoiceStage::Paused
+                    } else {
+                        bridge::VoiceStage::Busy
+                    });
+                }
+            }
             Route::Clear => self.clear_marks(),
             Route::FollowMark => self.follow_mark(stamp, session, raw),
             Route::Pause => {
                 let work = self.active_task.lock();
                 if stamp.occupied && work.stamp() == stamp {
-                    self.interrupt.abort_flag().store(true, Ordering::Release);
+                    bridge::append_log("收到暂停指令，正在保留进度");
+                    self.interrupt.cancel();
                     self.takeover.notify_one();
                 }
             }
             Route::Resume => {
-                if stamp.paused && !stamp.occupied {
+                if typed && stamp.occupied && self.interrupt.abort_flag().load(Ordering::Acquire) {
+                    // After an explicit pause a fast Return
+                    // can beat the owner's cancellation cleanup by one tick.
+                    let weak = Arc::downgrade(self);
+                    self.rt_handle.spawn(async move {
+                        for _ in 0..80 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            let Some(rt) = weak.upgrade() else { return };
+                            let now = rt.stamp();
+                            if now.generation != stamp.generation {
+                                return;
+                            }
+                            if !now.occupied {
+                                if now.paused {
+                                    rt.admit("继续", now, None);
+                                }
+                                return;
+                            }
+                        }
+                    });
+                } else if stamp.paused && !stamp.occupied {
                     let goal = {
                         let lock = self.active_task.lock();
                         if lock.stamp() != stamp {
@@ -1081,7 +1577,7 @@ impl DoudiveRuntime {
         None
     }
 
-    fn redirect(
+    pub(super) fn redirect(
         self: &Arc<Self>,
         goal: String,
         session: Option<&AtomicBool>,
@@ -1101,6 +1597,89 @@ impl DoudiveRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_command_panel_is_only_an_activation_gap_and_can_never_replace_an_owner() {
+        let own = std::process::id() as i32;
+        let panel = Surface {
+            pid: own,
+            window: None,
+            requested: false,
+        };
+        let other = Surface {
+            pid: own + 1,
+            ..panel.clone()
+        };
+        assert!(panel.pending_handoff(Some(own)));
+        assert!(!panel.pending_handoff(Some(other.pid)));
+        assert!(!panel.pending_handoff(None));
+        assert!(!other.pending_handoff(Some(other.pid)));
+        assert!(panel.clone().external().is_none());
+        assert!(other.clone().external().is_some());
+        let watch = continuity::Watch::default();
+        watch.bind(Some(panel.clone()));
+        assert!(watch.unbound());
+        watch.bind(Some(other));
+        watch.bind(Some(panel));
+        assert!(!watch.unbound());
+        assert!(watch
+            .launch(|| {
+                assert!(watch.launching() && watch.private_screen());
+                assert!(watch.launch(|| Ok(())).is_err());
+                anyhow::bail!("rejected")
+            })
+            .is_err());
+        assert!(!watch.unbound() && !watch.switching() && !watch.private_screen());
+        watch.launch(|| Ok(())).unwrap();
+        assert!(!watch.launching() && watch.switching() && watch.private_screen());
+        assert!(watch.unbound());
+        watch.bind(None);
+        assert!(watch.unbound() && !watch.private_screen());
+    }
+    #[test]
+    fn a_previous_blocker_does_not_cover_other_apps_points_or_targets() {
+        let target = Surface {
+            pid: 31,
+            window: None,
+            requested: true,
+        };
+        let last = Obstruction {
+            target: target.clone(),
+            blocker: 42,
+            point: (46., 77.),
+            since: Instant::now(),
+        };
+        assert!(last.repeated(&target, 42, (46.1, 77.)));
+        assert!(!last.repeated(&target, 43, (46., 77.)));
+        assert!(!last.repeated(&target, 42, (50., 77.)));
+        assert!(!last.repeated(&Surface { pid: 72, ..target }, 42, (46., 77.)));
+    }
+    #[tokio::test]
+    async fn a_foreign_point_is_never_an_admission_or_an_unbounded_wait() {
+        use doudive_macos_sys::input::{InputBarrier, StaleClick};
+        let cleared = await_clear_point(Duration::from_secs(1), || async { Ok(true) }).await;
+        assert!(cleared.unwrap_err().is::<StaleClick>());
+        for immediate in [true, false] {
+            let blocked = await_clear_point(Duration::from_millis(10), || async {
+                if immediate {
+                    Ok(false)
+                } else {
+                    std::future::pending().await
+                }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                blocked.downcast_ref::<InputBarrier>(),
+                Some(&InputBarrier::CoveredPoint)
+            );
+            assert!(can_reobserve(&blocked.to_string()));
+        }
+        let cancelled = await_clear_point(Duration::from_secs(1), || async {
+            anyhow::bail!("cancelled")
+        })
+        .await;
+        assert_eq!(cancelled.unwrap_err().to_string(), "cancelled");
+    }
     #[test]
     fn marker_permission_does_not_change_goals() {
         assert_eq!(
@@ -1336,6 +1915,44 @@ mod tests {
         work.invalidate();
         work.completed_at = Some(Instant::now());
         assert_eq!(work.completed_during(during), None);
+    }
+
+    #[test]
+    fn conversational_continue_resumes_only_the_current_task() {
+        for input in [
+            "继续啊",
+            "请继续吧。",
+            "接着做啊",
+            "继续执行",
+            "继续刚才的任务！",
+        ] {
+            assert_eq!(route(input, true, false, true), Route::Resume, "{input}");
+            assert_eq!(route(input, false, false, true), Route::Resume, "{input}");
+        }
+        for input in [
+            "继续啊？",
+            "我等会儿继续啊",
+            "继续输入这个词",
+            "先不要继续啊",
+            "继续啊，先别保存",
+            "继续说",
+        ] {
+            assert_ne!(route(input, true, false, true), Route::Resume, "{input}");
+        }
+    }
+
+    #[test]
+    fn a_manual_pause_survives_the_temporary_review_window_until_stop() {
+        let mut slot = Work {
+            goal: Some("整理资料".into()),
+            ..Default::default()
+        };
+        slot.pause_until_continue();
+        slot.paused_at = Some(Instant::now() - RESUME_LIMIT);
+        assert!(slot.stamp().paused);
+        assert!(!slot.expire(slot.stamp()));
+        slot.invalidate();
+        assert!(!slot.stamp().paused);
     }
 
     #[test]

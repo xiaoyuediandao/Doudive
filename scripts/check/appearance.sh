@@ -2,8 +2,8 @@
 # Offline, foreground-free tests. The optional gallery export uses libwebp.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --export ) ]]; then
-    echo "usage: $0 [--export]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --export && "$1" != --motion && "$1" != --frames && "$1" != --icon ) ]]; then
+    echo "usage: $0 [--export|--frames|--motion|--icon]" >&2
     exit 2
 fi
 out=target/appearance
@@ -11,12 +11,36 @@ src=crates/doudive-bridge/objc
 mkdir -p "$out"
 clang -fobjc-arc -O1 -Wall -Werror -Wno-deprecated-declarations -mmacosx-version-min=14.0 \
     -I "$src" scripts/check/appearance.m "$src/doudive_theme.m" \
-    -framework AppKit -framework Carbon -framework QuartzCore -o "$out/check"
+    -framework AppKit -framework ApplicationServices -framework CoreText -framework Carbon -framework QuartzCore -o "$out/check"
+if [[ "${1:-}" == --frames ]]; then
+    "$out/check" "$out/motion" --frames
+    exit
+elif [[ "${1:-}" == --icon ]]; then
+    mkdir -p "$out/AppIcon.iconset"
+    "$out/check" "$out/AppIcon.iconset" --icon
+    iconutil -c icns -o "$out/AppIcon.icns" "$out/AppIcon.iconset"
+    exit
+elif [[ "${1:-}" == --motion ]]; then
+    mkdir -p build
+    command -v ffmpeg >/dev/null
+    "$out/check" "$out/motion" --movie | ffmpeg -hide_banner -loglevel error -y \
+        -f rawvideo -pix_fmt rgba -s 1600x1000 -framerate 60 -i pipe:0 \
+        -vf scale=out_color_matrix=bt709 -c:v libx264 -preset fast -crf 15 -pix_fmt yuv420p \
+        -colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags +faststart \
+        "$out/motion.mp4"
+    mv "$out/motion.mp4" "build/Doudive-动效预览.mp4"
+    ffmpeg -hide_banner -loglevel error -y -i "build/Doudive-动效预览.mp4" \
+        -vf "scale=1120:700:flags=lanczos" -c:v libvpx-vp9 -pix_fmt yuv420p \
+        -crf 24 -b:v 0 -row-mt 1 -threads 6 -speed 4 -tile-columns 2 -an "$out/motion.webm"
+    mv "$out/motion.webm" docs/appearance/motion.webm
+    exit
+fi
 "$out/check" "$out"
 if [[ "${1:-}" == --export ]]; then
+    cp "$out/overview.png" "$out/white-panel.png" docs/appearance/
     command -v cwebp >/dev/null
-    mkdir -p docs/appearance/{bay,jade,dusk}-{light,dark}
-    printf '%s\0' "$out"/{bay,jade,dusk}-{light,dark}/*.png | xargs -0 -n1 -P6 bash -c '
+    mkdir -p docs/appearance/{bay,jade,dusk,sunset}-{light,dark}
+    printf '%s\0' "$out"/{bay,jade,dusk,sunset}-{light,dark}/*.png | xargs -0 -n1 -P6 bash -c '
         f="${1#target/appearance/}"
         cwebp -quiet -lossless -metadata icc "$1" -o "docs/appearance/${f%.png}.webp"
     ' _

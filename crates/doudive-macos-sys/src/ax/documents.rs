@@ -24,11 +24,10 @@ pub fn open_documents(pid: i32) -> Result<Vec<OpenDocument>> {
         let mut out = Vec::new();
         if CFGetTypeID(windows) == CFArrayGetTypeID() {
             for i in 0..CFArrayGetCount(windows).min(48) {
-                let el = CFArrayGetValueAtIndex(windows, i) as AXUIElementRef;
-                if el.is_null()
-                    || CFGetTypeID(el) != AXUIElementGetTypeID()
-                    || copy_bool_attr(el, "AXMinimized") == Some(true)
-                {
+                let Some(el) = child_at(windows, i) else {
+                    continue;
+                };
+                if copy_bool_attr(el, "AXMinimized") == Some(true) {
                     continue;
                 }
                 let Some(value) = copy_raw_attr(el, "AXDocument") else {

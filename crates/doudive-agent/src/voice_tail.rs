@@ -67,7 +67,7 @@ pub(in crate::orchestrator) fn comparison(text: &str) -> String {
             })
             && [
                 "人", "位", "名", "个", "件", "台", "份", "张", "辆", "箱", "套", "页", "项", "把",
-                "本", "家", "段", "次",
+                "本", "家", "段", "次", "款", "趟", "种",
             ]
             .iter()
             .any(|unit| rest.trim_start().starts_with(unit));

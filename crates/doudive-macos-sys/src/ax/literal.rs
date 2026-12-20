@@ -56,9 +56,7 @@ fn verified_hit(
             if copy_string_attr(el.0, "AXRole").as_deref() != Some("AXStaticText") {
                 continue;
             }
-            if copy_bool_attr(el.0, "AXProtectedContent") == Some(true)
-                || copy_bool_attr(el.0, "AXHidden") == Some(true)
-            {
+            if protected_content(el.0) || copy_bool_attr(el.0, "AXHidden") == Some(true) {
                 return None;
             }
             let (x, y, w, h) = copy_frame_attrs(el.0)?;

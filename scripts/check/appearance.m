@@ -9,6 +9,8 @@ void doudive_mic_request_permission(void) { abort(); }
 static void require(BOOL ok, NSString *reason) {
     if (!ok) { fprintf(stderr,"FAIL %s\n",reason.UTF8String); exit(1); }
 }
+#import "annotations.inc"
+
 static CGFloat linear(CGFloat channel) {
     return channel<=.04045 ? channel/12.92 : pow((channel+.055)/1.055,2.4);
 }
@@ -21,7 +23,7 @@ static void contrast(DDPalette palette, BOOL dark) {
         {DDInk,DDSurface},{DDInk,DDCanvas},{DDInk,DDInset},{DDSecondary,DDSurface},
         {DDSecondary,DDCanvas},{DDSecondary,DDSidebar},{DDAccentInk,DDSelection},
         {DDAccentInk,DDWash},{DDAccentFill,DDOnAccent},{DDSuccess,DDSurface},
-        {DDWarning,DDWarningWash},{DDDanger,DDOnAccent}
+        {DDWarning,DDWarningWash},{DDDanger,DDOnAccent},{DDOnSignal,DDSignal}
     };
     for (NSUInteger i=0;i<sizeof(pairs)/sizeof(pairs[0]);i++) {
         CGFloat a=brightness(DDPaletteColor(palette,pairs[i][0],dark));
@@ -32,14 +34,21 @@ static void contrast(DDPalette palette, BOOL dark) {
 
 // Read only the rendered ink inside each sample, ignoring the glass edges.
 // Coordinates and tolerance are in points so this works at 1x and 2x.
-static CGFloat inkCenter(NSBitmapImageRep *rep, NSRect box, BOOL dark) {
+static CGFloat measuredInk(NSBitmapImageRep *rep, NSRect box, BOOL dark, BOOL whiteOnAccent) {
     CGFloat scale=rep.pixelsWide/rep.size.width;
     NSInteger lo=rep.pixelsHigh,hi=-1;
+    // Normalized sRGB, eight-bit channels. Reading the integer samples avoids
+    // allocating and converting a separate NSColor for every pixel.
+    require(rep.samplesPerPixel==4 && rep.bitsPerSample==8 && rep.hasAlpha,@"expected RGBA capture");
+    require(NSContainsRect((NSRect){NSZeroPoint,rep.size},box),@"alignment sample out of bounds");
     for (NSInteger y=ceil(NSMinY(box)*scale);y<NSMaxY(box)*scale;y++) {
         for (NSInteger x=ceil(NSMinX(box)*scale);x<NSMaxX(box)*scale;x++) {
-            NSColor *c=[[rep colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-            CGFloat r=c.redComponent,g=c.greenComponent,b=c.blueComponent;
-            if (c.alphaComponent>.5 && (dark ? MAX(r,MAX(g,b))>.41 : MIN(r,MIN(g,b))<.68)) {
+            NSUInteger rgba[4];
+            [rep getPixel:rgba atX:x y:y];
+            if (rgba[3]<128) continue;
+            NSUInteger low=MIN(rgba[0],MIN(rgba[1],rgba[2]));
+            NSUInteger high=MAX(rgba[0],MAX(rgba[1],rgba[2]));
+            if (whiteOnAccent ? low>214 : (dark ? high>104 : low<174)) {
                 lo=MIN(lo,y); hi=MAX(hi,y);
                 break;
             }
@@ -48,7 +57,115 @@ static CGFloat inkCenter(NSBitmapImageRep *rep, NSRect box, BOOL dark) {
     require(hi>=lo,@"missing ink");
     return (lo+hi+1)/(2.*scale);
 }
+static CGFloat inkCenter(NSBitmapImageRep *rep, NSRect box, BOOL dark) {
+    return measuredInk(rep,box,dark,NO);
+}
 static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
+    // Sample each element separately against its row, not just its neighbour:
+    // two elements that drift together would otherwise still pass.
+    void (^check)(NSString *, CGFloat, CGFloat, CGFloat, CGFloat, BOOL) =
+    ^(NSString *part, CGFloat midY, CGFloat x, CGFloat width, CGFloat height, BOOL solid) {
+        NSRect box=NSMakeRect(x,midY-height/2,width,height);
+        CGFloat actual=measuredInk(rep,box,dark,solid);
+        require(fabs(actual-midY)<=1, [NSString stringWithFormat:
+            @"%@ %@ at x=%.1f: ink centre %.2f, expected %.2f",name,part,x,actual,midY]);
+    };
+    if ([name isEqual:@"appearance"]) {
+        check(@"brand",66,17,42,42,NO);
+        check(@"name",66,64,80,42,NO);
+        check(@"version",66,145,28,42,NO);
+        check(@"ready dot",530,24,12,20,NO);
+        check(@"ready status",530,42,120,20,NO);
+        for (DDNavButton *item in gUI.navItems) {
+            CGFloat row=NSMidY(item.frame);
+            check(@"navigation symbol",row,22,25,24,NO);
+            check(item.caption.stringValue,row,54,112,22,NO);
+        }
+        check(@"display mode",144,234,100,24,NO);
+        for (NSInteger i=0;i<DDModeCount;i++) {
+            check(@"mode choice",144,495+i*96,80,20,i==gUI.appearanceMode.selectedSegment);
+        }
+        for (DDPaletteButton *button in gUI.paletteButtons) {
+            CGFloat left=188+NSMinX(button.frame);
+            check(@"palette label",319,left+10,82,24,NO);
+            if (!button.checkmark.hidden) check(@"selected palette",319,left+NSMinX(button.checkmark.frame),24,24,NO);
+        }
+        check(@"preview text",451,397,127,20,NO);
+        check(@"preview mic",451,564,24,22,NO);
+        check(@"preview stop",451,592,24,28,NO);
+        check(@"preview mark",493,446,22,22,NO);
+        check(@"preview task",493,471,92,20,NO);
+    }
+    if([name hasPrefix:@"permission-"]){
+        check(@"heading",54.5,18,420,30,NO);
+        check(@"description",98.5,20,416,42,NO);
+        check(@"hint",346.5,20,416,39,NO);
+        check(@"primary action",392,265,157,28,YES);
+        if(![name isEqual:@"permission-ready"]){
+            check(@"later",392,22,100,28,NO);
+            check(@"illustration name",244,247,78,25,NO);
+        }
+    }
+    if ([name isEqual:@"general"]) {
+        check(@"mode and description",143,238,260,47,NO);
+        check(@"mode picker",143,537,180,19,NO);
+        check(@"mode arrow",143,752,18,20,NO);
+        check(@"show shortcut",437,237,245,22,NO);
+        check(@"voice shortcut",481,237,245,22,NO);
+        check(@"stop shortcut",525,237,245,22,NO);
+        check(@"first Esc",525,688,30,20,NO);
+        check(@"second Esc",525,735,30,20,NO);
+    }
+    if ([name isEqual:@"models"]) {
+        check(@"test symbol",50,693,25,20,NO);
+        check(@"test connection",50,722,60,20,NO);
+        check(@"model and description",141,237,235,44,NO);
+        check(@"selected model",141,538,182,19,NO);
+        check(@"model arrow",141,752,18,20,NO);
+        check(@"key state",342,635,141,20,NO);
+        check(@"key input",387,247,198,26,NO);
+        check(@"save key",387,697,65,19,NO);
+        check(@"custom prompt",519.5,229,544,34,NO);
+    }
+    if ([name isEqual:@"voice"]) {
+        check(@"voice and description",145.5,237,246,47,NO);
+        check(@"parallel speech and cost",210.5,237,378,47,NO);
+        check(@"key and status",276,238,209,46,NO);
+        check(@"key input",276,474,171,25,NO);
+        check(@"save key",276,701,58,19,NO);
+        check(@"fallback and description",352.5,238,223,47,NO);
+        check(@"wake word",447.5,238,370,47,NO);
+        check(@"automatic mute",514.5,238,360,47,NO);
+    }
+    if ([name isEqual:@"logs"]) {
+        check(@"clear history",50,704,72,19,NO);
+        check(@"request symbol",136,235,24,23,NO);
+        check(@"request heading",136,263,136,22,NO);
+        check(@"empty history",345,433,147,23,NO);
+        check(@"clear marks",512.5,230,101,18,NO);
+        check(@"clear memory",512.5,365,107,18,NO);
+    }
+    if ([name isEqual:@"mark"] || [name isEqual:@"waveform"]) {
+        check(name,rep.size.height/2,0,rep.size.width,rep.size.height,NO);
+    }
+    if ([name isEqual:@"privacy"]) {
+        for (NSInteger i=0;i<3;i++) {
+            CGFloat row=136.5+65*i;
+            check(@"permission icon",row,244,25,27,NO);
+            check(@"title and description",row,286,205,45,NO);
+            check(@"status",row,589,63,21,NO);
+            check(@"system settings",row,684,79,19,NO);
+        }
+    }
+    if ([name isEqual:@"confirm"] || [name isEqual:@"approval"]) {
+        check(@"hand",30,20,22,22,NO);
+        check(@"heading",30,56,245,28,NO);
+        check(@"detail",65,57,305,38,NO);
+        check(@"clock",104.5,19,16,17,NO);
+        check(@"time left",104.5,40,150,21,NO);
+        check(@"cancel",104.5,212,60,21,NO);
+        check(@"action",104.5,296,80,21,YES);
+    }
     if ([name isEqual:@"guide"]) {
         CGFloat field=inkCenter(rep,NSMakeRect(48,60,160,30),dark);
         CGFloat label=inkCenter(rep,NSMakeRect(326,62,62,26),dark);
@@ -57,17 +174,24 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
     if ([name isEqual:@"task-label"]) {
         CGFloat mark=inkCenter(rep,NSMakeRect(5,4,22,24),dark);
         CGFloat text=inkCenter(rep,NSMakeRect(31,5,rep.size.width-42,22),dark);
-        require(fabs(mark-16)<=.5 && fabs(text-16)<=.5 && fabs(text-mark)<=.5,@"task label alignment");
-        printf(" label %.2f / %.2f",mark,text);
+        require(fabs(mark-16)<=.5 && fabs(text-16)<=.5 && fabs(text-mark)<=.5,[NSString stringWithFormat:@"task label alignment %.2f / %.2f",mark,text]);
+        printf(" %.0fx label %.2f / %.2f",rep.pixelsWide/rep.size.width,mark,text);
+    }
+    if ([name isEqual:@"multiline"] || [name isEqual:@"multiline-active"]) {
+        BOOL active=[name isEqual:@"multiline-active"];
+        CGFloat mid=rep.size.height/2;
+        check(@"paragraph",mid,25,340,52,NO);
+        check(@"mic",mid,active?377:407,26,26,NO);
+        if (active) check(@"stop",mid,409,27,26,NO);
     }
     if ([@[@"command",@"editing",@"working",@"listening",@"paused"] containsObject:name]) {
         BOOL active=![@[@"command",@"editing"] containsObject:name];
-        CGFloat text=inkCenter(rep,NSMakeRect(22,13,147,28),dark);
-        CGFloat mic=inkCenter(rep,NSMakeRect(active?186:216,13,26,28),dark);
-        require(fabs(text-mic)<=1 && fabs(mic-27)<=1,
+        CGFloat text=inkCenter(rep,NSMakeRect(25,18,147,24),dark);
+        CGFloat mic=inkCenter(rep,NSMakeRect(active?189:219,18,26,24),dark);
+        require(fabs(text-mic)<=1 && fabs(mic-30)<=1 && fabs(text-30)<=1,
             [NSString stringWithFormat:@"%@ alignment %.2f / %.2f",name,text,mic]);
         if (active) {
-            CGFloat stop=inkCenter(rep,NSMakeRect(217,13,27,28),dark);
+            CGFloat stop=inkCenter(rep,NSMakeRect(220,17,27,26),dark);
             require(fabs(mic-stop)<=1 && fabs(text-stop)<=1,@"stop alignment");
         }
     }
@@ -75,6 +199,17 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
 static void preferences(void) {
     NSString *suite=[@"DoudiveCheck." stringByAppendingString:NSUUID.UUID.UUIDString];
     NSUserDefaults *prefs=[[NSUserDefaults alloc] initWithSuiteName:suite];
+    [prefs setObject:@"bay" forKey:@"DoudivePalette"];
+    DDRestoreAppearance(prefs);
+    require(DDCurrentPalette()==DDBay && [DDPaletteName(DDBay) isEqual:@"海湾蓝"],@"existing blue theme must stay blue");
+    NSColor *blue=[NSColor colorWithSRGBRed:20./255 green:86./255 blue:240./255 alpha:1];
+    require(CGColorEqualToColor(DDPaletteColor(DDBay,DDAccentFill,NO).CGColor,blue.CGColor),@"Feishu 2026 primary blue");
+    for(NSInteger i=0;i<DDPaletteCount;i++){
+        DDApplyAppearance(i,DDLight,prefs);
+        DDApplyAppearance(DDBay,DDFollowSystem,nil);
+        DDRestoreAppearance(prefs);
+        require(DDCurrentPalette()==i && DDCurrentMode()==DDLight,@"palette round trip");
+    }
     DDApplyAppearance(DDJade,DDDarkMode,prefs);
     DDApplyAppearance(DDBay,DDFollowSystem,nil);
     require(!NSApp.appearance,@"follow system");
@@ -95,28 +230,230 @@ static DDGuideView *guideSample(void) {
 }
 
 static NSString *folder;
+static NSBitmapImageRep *bitmap(NSSize points, NSInteger scale) {
+    NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:round(points.width*scale) pixelsHigh:round(points.height*scale)
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    rep.size=points;
+    return rep;
+}
+static NSBitmapImageRep *inSRGB(NSBitmapImageRep *rep) {
+    return [rep bitmapImageRepByConvertingToColorSpace:NSColorSpace.sRGBColorSpace
+        renderingIntent:NSColorRenderingIntentRelativeColorimetric];
+}
+static void savePNG(NSBitmapImageRep *rep, NSString *name) {
+    NSData *png=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    NSString *file=[folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"png"]];
+    require([png writeToFile:file atomically:YES],file);
+}
+static void bubbleAlignment(DoudiveOverlayView *view, CALayer *live, BOOL dark) {
+    // The first layer survives theme switches. Also cover manual and soft
+    // breaks, fallback fonts, and short strings with Latin descenders.
+    NSArray *cards=@[live,
+        [view makeSpeechBubble:@"请在这里填写项目名称。修改时请保留备注里的原文，填好后先不要提交。" atPoint:NSZeroPoint],
+        [view makeSpeechBubble:@"Doudive，按 ⌘D 打开麦克风。" atPoint:NSZeroPoint],
+        [view makeSpeechBubble:@"Agjpq / English" atPoint:NSZeroPoint],
+        [view makeSpeechBubble:@"第一行\n第二行\n第三行\n第四行\n第五行\n第六行\n第七行\n第八行" atPoint:NSZeroPoint]];
+    for (NSUInteger i=0;i<cards.count;i++) {
+        CALayer *card=cards[i];
+        // The gallery draws the full shadow outside the exported bounds.
+        card.shadowOpacity=0;
+        [card removeAllAnimations];
+        NSSize size=card.bounds.size;
+        if (i==1 || i==4) require(size.height>=(i==1?60:180),@"bubble lost a line");
+        for (NSInteger scale=1;scale<=2;scale++) @autoreleasepool {
+            card.contentsScale=scale;
+            [card setNeedsDisplay]; [card displayIfNeeded];
+            NSBitmapImageRep *rep=bitmap(size,scale);
+            [card renderInContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep].CGContext];
+            NSBitmapImageRep *rgb=inSRGB(rep);
+            if (scale==2 && i<2) savePNG(rgb,i==0?@"bubble":@"wrapped");
+            rgb.size=size;
+            CGFloat offset=inkCenter(rgb,NSInsetRect(card.bounds,12,4),dark)-NSMidY(card.bounds);
+            require(fabs(offset)<=.5,[NSString stringWithFormat:@"bubble %lu at %ldx shifted %.2f pt",i,scale,offset]);
+        }
+    }
+}
+// Exercise both rounding paths even if the only attached display is Retina.
+// Keep the native backing when it already has the requested resolution.
+static NSBitmapImageRep *capture(NSView *view, NSInteger scale) {
+    NSSize points=view.bounds.size;
+    NSBitmapImageRep *rep;
+    if (view.window.backingScaleFactor==scale) {
+        rep=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    } else {
+        rep=bitmap(points,scale);
+    }
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
+    return inSRGB(rep);
+}
+
 static void shot(NSView *view, NSString *name) {
     [view layoutSubtreeIfNeeded];
     [view setNeedsDisplay:YES];
     [view.window displayIfNeeded]; [CATransaction flush];
     [view.effectiveAppearance performAsCurrentDrawingAppearance:^{
-        NSBitmapImageRep *rep=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
-        [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
-        alignment(rep,name,DDDark(view.effectiveAppearance));
-        // Normalize the capture to the same sRGB space as the source tokens.
-        NSBitmapImageRep *rgb=[rep bitmapImageRepByConvertingToColorSpace:NSColorSpace.sRGBColorSpace
-            renderingIntent:NSColorRenderingIntentRelativeColorimetric];
-        NSData *png=[rgb representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        NSString *file=[folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"png"]];
-        if (![png writeToFile:file atomically:YES]) abort();
+        for (NSInteger scale=1;scale<=2;scale++) @autoreleasepool {
+            NSBitmapImageRep *rgb=capture(view,scale);
+            require(rgb.pixelsWide==round(NSWidth(view.bounds)*scale),@"capture resolution");
+            // Color conversion can reset the logical size to pixels. Measure in points.
+            NSSize imageSize=rgb.size;
+            rgb.size=view.bounds.size;
+            alignment(rgb,name,DDDark(view.effectiveAppearance));
+            if (scale==2) {
+                rgb.size=imageSize;
+                savePNG(rgb,name);
+            }
+        }
     }];
 }
 
+static void editorAlignment(DDCommandBar *bar) {
+    // Changing the number of trailing actions also changes where text wraps.
+    // Check the actual clip view and caret after widening and shrinking it.
+    DDCommandEditor *editor=bar.editor;
+    bar.editing=YES;
+    for (NSInteger state=0;state<=3;state+=3) {
+        [bar setStatusCode:(int32_t)state];
+        for (NSString *text in @[@"先核对预算。\n", @"请填写项目名称，并检查日期。备注里已有的内容请保留，不要自动提交。",
+                                  @"第一行\n第二行\n第三行\n第四行\n第五行\n第六行",
+                                  [@"备注\n" stringByPaddingToLength:1024 withString:@"保留原文。\n" startingAtIndex:0]]) {
+            editor.string=text;
+            editor.selectedRange=NSMakeRange(text.length,0);
+            [bar render:NO];
+            require(bar.wrapped && NSHeight(bar.glass.frame)<=180,@"bounded multiline editor");
+            require(fabs(NSMidY(bar.scroll.frame)-NSMidY(bar.content.bounds))<=.5,@"centred editor");
+            require(NSMaxX(bar.scroll.frame)<=NSMinX(bar.mic.frame),@"editor overlaps mic");
+            require(NSMaxY(bar.scroll.documentVisibleRect)>=NSHeight(editor.frame)-1,@"caret in view");
+            require((NSHeight(editor.frame)>NSHeight(bar.scroll.frame))==(text.length==1024),@"six visible lines");
+        }
+    }
+    [bar setStatusCode:0];
+    editor.string=@"短指令";
+    [bar render:NO];
+    require(NSEqualSizes(bar.glass.frame.size,NSMakeSize(240,36)),@"restore single line");
+    bar.editing=NO;
+}
+
+// Rasterise each size from the same paths used in NSDockTile.
+static void exportDockIcon(void) {
+    for(NSInteger points=16;points<=512;points*=2){
+        if(points==64)continue;
+        for(NSInteger scale=1;scale<=2;scale++)@autoreleasepool {
+            NSInteger size=points*scale;
+            NSBitmapImageRep *rep=bitmap(NSMakeSize(size,size),1);
+            [NSGraphicsContext saveGraphicsState];
+            NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            DDDrawTile(NSMakeRect(0,0,size,size),DDBay,YES,1,0);
+            [NSGraphicsContext restoreGraphicsState];
+            savePNG(inSRGB(rep),[NSString stringWithFormat:@"icon_%ldx%ld%@",points,points,scale==2?@"@2x":@""]);
+        }
+    }
+}
+
+// A compact side-by-side for the README. Draw off the same native bitmaps
+// that passed centring checks, including transparency and 2x scaling.
+static void comparisonSheet(NSString *base) {
+    NSSize size=NSMakeSize(18+354*DDPaletteCount,464);
+    NSBitmapImageRep *out=bitmap(NSMakeSize(size.width*2,size.height*2),1);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+    CGContextRef cg=NSGraphicsContext.currentContext.CGContext;
+    CGContextScaleCTM(cg,2,2);
+    [DDPaletteColor(DDBay,DDCanvas,YES)setFill];NSRectFill((NSRect){NSZeroPoint,size});
+    for(NSInteger i=0;i<DDPaletteCount;i++) for(NSInteger d=0;d<=1;d++) @autoreleasepool {
+        NSString *dir=[base stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"%@-%@",DDPaletteID(i),d?@"dark":@"light"]];
+        [NSGraphicsContext saveGraphicsState];
+        CGContextTranslateCTM(cg,16+i*354,16+d*222);
+        NSRect rect=NSMakeRect(0,0,340,210);
+        NSBezierPath *shape=DDRound(rect,17);[shape addClip];
+        DDHorizon(rect,i,d,.118);
+        DDOrb(NSMakeRect(20,163,25,25),i,d,NO,1,0);
+        DDHintLine(DDPaletteName(i),53,175,15,DDPaletteColor(i,DDInk,d));
+        DDHintLine(d?@"深色":@"浅色",289,175,12,DDPaletteColor(i,DDSecondary,d));
+        for(NSString *name in @[@"listening",@"task-label"]) {
+            NSImage *im=[[NSImage alloc]initWithContentsOfFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".png"]]];
+            require(im!=nil,@"native sample missing");
+            NSImageRep *rep=im.representations.firstObject;
+            CGFloat w=rep.pixelsWide/2.,h=rep.pixelsHigh/2.;
+            CGFloat center=[name isEqual:@"listening"]?110:70;
+            [im drawInRect:NSMakeRect(170-w*.5,center-h*.5,w,h)];
+        }
+        [[DDPaletteColor(i,DDBrandLight,d)colorWithAlphaComponent:.28]setStroke];
+        shape.lineWidth=1.5;[shape stroke];
+        [NSGraphicsContext restoreGraphicsState];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+    folder=base;savePNG(inSRGB(out),@"overview");
+}
+
+#include "motion.inc"
+
+// Regression for the moving grey crescents caused by window shadows on a
+// changing alpha mask. Sweep both corners and straight runs on clear pixels.
+static void checkHalo(void) {
+    for(NSInteger scale=1;scale<=2;scale++) @autoreleasepool{
+        NSBitmapImageRep *reference=nil;
+        NSUInteger changed=0;
+        for(NSInteger n=0;n<24;n++)@autoreleasepool{
+            NSBitmapImageRep *rep=bitmap(NSMakeSize(264*scale,60*scale),1);
+            [NSGraphicsContext saveGraphicsState];
+            NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            CGContextScaleCTM(NSGraphicsContext.currentContext.CGContext,scale,scale);
+            DDDrawRim(NSMakeRect(12,12,240,36),18,n/24.,.86,YES,NO,n==14,132);
+            [NSGraphicsContext restoreGraphicsState];
+            if(!reference){reference=rep;continue;}
+            for(NSInteger y=0;y<rep.pixelsHigh;y++){
+                const unsigned char *a=reference.bitmapData+y*reference.bytesPerRow;
+                const unsigned char *b=rep.bitmapData+y*rep.bytesPerRow;
+                for(NSInteger x=0;x<rep.pixelsWide;x++,a+=4,b+=4){
+                    CGFloat dx=MAX(0,fabs((x+.5)/scale-132)-102);
+                    CGFloat dy=(y+.5)/scale-30;
+                    if(dx*dx+dy*dy>20*20)require(abs(a[3]-b[3])<=1,@"moving halo changed the outer silhouette");
+                    if(abs(a[0]-b[0])>32 || abs(a[1]-b[1])>32 || abs(a[2]-b[2])>32)changed++;
+                }
+            }
+        }
+        require(changed>1000,@"edge must still move");
+    }
+}
+static void whitePanel(DDCommandBar *bar,NSString *base) {
+    // Match the reported 620 x 244 capture, including hover and the
+    // detached activity mark. No capture of the desktop or other windows.
+    [bar positionActivity];
+    bar.dismiss.hidden=NO;bar.ring.focused=YES;bar.ring.phase=.86;
+    [bar.ring setNeedsDisplay:YES];
+    NSImage *capsule=motionImage(bar,2),*mark=motionImage(bar.indicator.contentView,2);
+    NSBitmapImageRep *rep=bitmap(NSMakeSize(620,244),1);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    [NSColor.whiteColor setFill];NSRectFill(NSMakeRect(0,0,620,244));
+    [capsule drawInRect:NSMakeRect(58,88,528,120)];[mark drawInRect:NSMakeRect(290,40,64,64)];
+    [NSGraphicsContext restoreGraphicsState];
+    NSString *saved=folder;folder=base;
+    savePNG(inSRGB(rep),@"white-panel");folder=saved;
+    bar.dismiss.hidden=YES;bar.ring.focused=NO;bar.ring.phase=.555;
+    [bar.ring setNeedsDisplay:YES];
+}
+
+
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc!=2) return 2;
+        if (argc!=2 && argc!=3) return 2;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        if(argc==3 && !strcmp(argv[2],"--icon")){
+            folder=[NSString stringWithUTF8String:argv[1]];
+            exportDockIcon();
+            return 0;
+        }
+        motionChecks();
+        if(argc==3)return proofFrames([NSString stringWithUTF8String:argv[1]],strcmp(argv[2],"--movie")==0);
+        annotationChecks();
+        checkHalo();
+        transitionChecks();
         preferences();
         gUI=[DoudiveUIController new];
         [gUI setupFloatingPanel];
@@ -138,6 +475,16 @@ int main(int argc, char **argv) {
         gUI.customPromptField.stringValue=@"在目标应用内完成操作，保留结果供检查。只在我提问时简短回答。";
         [(DDEntryPanel *)gUI.customPromptField.superview layoutField];
         [gUI updateSettingsLabels];
+        require(gUI.parallelSpeechCheck.enabled,@"parallel speech with configured live key");
+        gUI.parallelSpeechCheck.state=NSControlStateValueOn;
+        [gUI updateSettingsLabels];
+        require([gUI.speechStatus.stringValue containsString:@"双路已开启"],@"dual input is identified");
+        gUI.captureModeSeg.selectedSegment=2;
+        [gUI updateSettingsLabels];
+        require(!gUI.parallelSpeechCheck.enabled && [gUI.speechStatus.stringValue containsString:@"语音已关闭"],@"muted input");
+        gUI.captureModeSeg.selectedSegment=1;
+        gUI.parallelSpeechCheck.state=NSControlStateValueOff;
+        [gUI updateSettingsLabels];
         require(gUI.tabs.numberOfTabViewItems==6,@"six tabs");
         require(gUI.appearanceMode.segmentCount==DDModeCount,@"mode choices");
         require(gUI.paletteButtons.count==DDPaletteCount,@"palette choices");
@@ -149,6 +496,9 @@ int main(int argc, char **argv) {
         [gUI.completionCheck performClick:nil];
         require(gUI.completionCheck.state==NSControlStateValueOff,@"toggle reset");
         DDCommandBar *bar=gUI.bar;
+        require(!bar.window.hasShadow && !bar.indicator.hasShadow,@"never derive system shadows from the bloom's alpha mask");
+        bar.immediate=YES;
+        editorAlignment(bar);
         DoudiveOverlayView *overlay=[[DoudiveOverlayView alloc] initWithFrame:NSMakeRect(0,0,470,200)];
         NSWindow *overlayWindow=[[NSWindow alloc] initWithContentRect:overlay.frame
              styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
@@ -165,11 +515,11 @@ int main(int argc, char **argv) {
         field.stroke=DDColor(DDBorder);
         DDText(field,@"请输入项目名称",NSInsetRect(field.bounds,10,0),13,NSFontWeightRegular,DDMuted());
         [root addSubview:guide];
+        DDPermissionIntro *intro=[DDPermissionIntro new];
         DDLogoView *logo=[[DDLogoView alloc] initWithFrame:NSMakeRect(0,0,150,150)];
         NSWindow *markWindow=[[NSWindow alloc] initWithContentRect:logo.bounds
               styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         markWindow.contentView=logo;
-        bar.immediate=YES;
         NSArray *names=@[@"general",@"models",@"voice",@"privacy",@"logs",@"appearance"];
         for(NSInteger dark=0;dark<=1;dark++) {
             for(NSInteger palette=0;palette<DDPaletteCount;palette++) @autoreleasepool {
@@ -186,8 +536,9 @@ int main(int argc, char **argv) {
                         @"overlay accent");
                 require(CGColorEqualToColor(bubble.backgroundColor,DDPaletteColor(palette,DDSurface,dark).CGColor),@"bubble color");
                 folder=[[NSString stringWithUTF8String:argv[1]] stringByAppendingPathComponent:
-                    [NSString stringWithFormat:@"%@-%@",@[@"bay",@"jade",@"dusk"][palette],dark?@"dark":@"light"]];
+                    [NSString stringWithFormat:@"%@-%@",DDPaletteID(palette),dark?@"dark":@"light"]];
                 [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+                bubbleAlignment(overlay,bubble,dark);
                 for (NSInteger i=0;i<(NSInteger)names.count;i++) {
                     DDNavButton *nav=gUI.navItems[i];
                     [nav sendAction:nav.action to:nav.target];
@@ -195,6 +546,14 @@ int main(int argc, char **argv) {
                     shot(gUI.settingsWindow.contentView,names[i]);
                 }
                 shot(logo,@"mark");
+                [intro showStep:DDScreenStep];
+                shot(intro.panel.contentView,@"permission-screen");
+                [intro showStep:DDControlStep];
+                shot(intro.panel.contentView,@"permission-control");
+                [intro showStep:DDMicStep];
+                shot(intro.panel.contentView,@"permission-mic");
+                [intro showStep:DDReadyStep];
+                shot(intro.panel.contentView,@"permission-ready");
                 [gUI configureConfirmation:@"要移除这一行吗？" detail:@"请核对资料中要移除的行\n「基础远程巡检维护包」" remaining:8];
                 shot(gUI.confirmPanel.contentView,@"confirm");
                 [gUI configureConfirmation:@"允许这次操作吗？" detail:@"确认后将提交当前表单。" remaining:8];
@@ -211,22 +570,35 @@ int main(int argc, char **argv) {
                 bar.taskCaption=@""; bar.code=0;
                 [bar refresh]; [bar render:NO];
                 shot(bar,@"command");
+                if(palette==DDBay && !dark)whitePanel(bar,[NSString stringWithUTF8String:argv[1]]);
                 bar.voice=YES;
                 [bar updateMic]; [bar refresh]; [bar render:NO];
+                bar.mic.level=.54;bar.ring.energy=.54;[bar.mic setNeedsDisplay:YES];[bar.ring setNeedsDisplay:YES];
                 shot(bar,@"listening");
+                for (uint32_t stage=1;stage<=11;stage++) {
+                    [bar setVoiceStage:stage];
+                    NSString *shown=bar.placeholder.stringValue;
+                    require(shown.length && [shown isEqualToString:bar.voiceNotice],@"voice notice");
+                    CGFloat width=[shown sizeWithAttributes:@{NSFontAttributeName:bar.placeholder.font}].width;
+                    require(width+4 <= NSWidth(bar.placeholder.frame),[NSString stringWithFormat:@"voice notice width %u",stage]);
+                }
                 [bar positionActivity];
                 shot(bar.indicator.contentView,@"waveform");
                 bar.voice=NO; bar.held=YES;
                 [bar updateMic]; [bar refresh]; [bar render:NO]; shot(bar,@"paused");
+                require(!bar.voiceNotice && !bar.voicePrompt,@"closing a session clears voice state");
                 bar.held=NO; [bar refresh];
                 bar.editor.string=@"帮我打开项目周报";
                 [bar render:NO]; bar.ring.focused=YES; [bar.ring setNeedsDisplay:YES]; shot(bar,@"editing");
                 bar.editor.string=@"先把项目名称填成「海风」，备注保留原文。\n填好后停在预览页，等我检查。";
                 [bar render:NO]; shot(bar,@"multiline");
+                [bar setStatusCode:3]; [bar render:NO]; shot(bar,@"multiline-active");
+                [bar setStatusCode:0];
                 bar.ring.focused=NO; [bar.ring setNeedsDisplay:YES];
                 puts(" PASS");
             }
         }
+        comparisonSheet([NSString stringWithUTF8String:argv[1]]);
     }
     return 0;
 }

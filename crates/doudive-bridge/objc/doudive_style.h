@@ -22,12 +22,24 @@ static NSImage *DDSymbol(NSString *name, CGFloat size, NSFontWeight weight){
 // The menu mask, settings logo and task marker use the same silhouette.
 // Coordinates are in a centred, 18-point square with y pointing upwards.
 static NSBezierPath *DDPetals(void) {
-    NSBezierPath *p=[NSBezierPath bezierPath];
-    for (NSInteger i=0; i<6; i++) {
-        CGFloat a=M_PI_2+i*M_PI/3.;
-        [p appendBezierPathWithOvalInRect:NSMakeRect(4.1*cos(a)-4.75,4.1*sin(a)-4.75,9.5,9.5)];
-    }
-    return p;
+    // One continuous silhouette keeps both the bevel and menu mask seamless.
+    static NSBezierPath *shape;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        shape=[NSBezierPath bezierPath];
+        for(int i=0;i<12;i++){
+            CGFloat a=i*M_PI/6, b=(i+1)*M_PI/6;
+            CGFloat r0=(i&1)?8.72:7.51,r1=16.23-r0;
+            CGFloat start=(i&1)?.238:.094,end=.332-start;
+            NSPoint p=NSMakePoint(r0*cos(a),r0*sin(a)),q=NSMakePoint(r1*cos(b),r1*sin(b));
+            if(!i)[shape moveToPoint:p];
+            [shape curveToPoint:q
+                  controlPoint1:NSMakePoint(p.x-start*p.y,p.y+start*p.x)
+                  controlPoint2:NSMakePoint(q.x+end*q.y,q.y-end*q.x)];
+        }
+        [shape closePath];
+    });
+    return [shape copy];
 }
 static NSBezierPath *DDPointer(void) {
     NSBezierPath *p=[NSBezierPath bezierPath];
@@ -58,21 +70,13 @@ static NSImage *DDMenuMark(void) {
     return mark;
 }
 
-static void DDDrawLogo(NSRect rect, DDPalette palette, BOOL dark, BOOL flipped) {
-    [NSGraphicsContext saveGraphicsState];
-    DDMarkTransform(rect,flipped);
-    NSGradient *gradient=[[NSGradient alloc] initWithStartingColor:DDPaletteColor(palette,DDBrandDeep,dark)
-        endingColor:DDPaletteColor(palette,DDBrandLight,dark)];
-    [gradient drawInBezierPath:DDPetals() angle:54];
-    [DDColor(DDOnAccent) setFill]; [DDPointer() fill];
-    [NSGraphicsContext restoreGraphicsState];
-}
+#import "doudive_light.h"
 
 @interface DDLogoView : NSView
 @end
 @implementation DDLogoView
 - (void)drawRect:(NSRect)rect {
-    DDDrawLogo(self.bounds,DDCurrentPalette(),DDDark(self.effectiveAppearance),self.isFlipped);
+    DDOrb(self.bounds,DDCurrentPalette(),DDDark(self.effectiveAppearance),self.isFlipped,1,0);
 }
 @end
 

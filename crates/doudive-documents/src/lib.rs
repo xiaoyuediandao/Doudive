@@ -263,6 +263,7 @@ impl Revision {
                 }
                 Ok(())
             },
+            |_| Ok(()),
         )
     }
 }
@@ -273,11 +274,22 @@ pub fn publish_markdown(
     date: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<PathBuf> {
+    publish_markdown_recording(markdown, date, cancelled, |_| Ok(()))
+}
+
+/// Record the actual candidate before link(2). A losing name race must
+/// record the next candidate too. No caller can supply a destination.
+pub fn publish_markdown_recording(
+    markdown: &str,
+    date: &str,
+    cancelled: impl Fn() -> bool,
+    record: impl Fn(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .context("无法定位下载目录")?;
-    publish_in_downloads(&home, markdown, date, cancelled)
+    publish_recorded(&home, markdown, date, cancelled, record)
 }
 
 /// Check an issued publication on resume without creating a new file.
@@ -305,11 +317,21 @@ pub fn matches_markdown(path: &Path, body: &str) -> bool {
     check(path, body).unwrap_or(false)
 }
 
+#[cfg(test)]
 fn publish_in_downloads(
     home: &Path,
     markdown: &str,
     date: &str,
     cancelled: impl Fn() -> bool,
+) -> Result<PathBuf> {
+    publish_recorded(home, markdown, date, cancelled, |_| Ok(()))
+}
+fn publish_recorded(
+    home: &Path,
+    markdown: &str,
+    date: &str,
+    cancelled: impl Fn() -> bool,
+    record: impl Fn(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     ensure!(
         date.len() == 10
@@ -350,6 +372,7 @@ fn publish_in_downloads(
             format!("资料整理-{date}{suffix}.md")
         },
         verify,
+        record,
     )
 }
 
@@ -359,6 +382,7 @@ fn publish_new(
     cancelled: impl Fn() -> bool,
     filename: impl Fn(usize) -> String,
     verify: impl Fn() -> Result<()>,
+    record: impl Fn(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     ensure!(!cancelled(), "任务已停止");
     let nonce = getrandom::u64().map_err(|_| anyhow::anyhow!("无法创建唯一的临时文件名"))?;
@@ -396,6 +420,12 @@ fn publish_new(
     for n in 1..=250 {
         ensure!(!cancelled(), "任务已停止");
         let path = parent.join(filename(n));
+        if path.try_exists()? {
+            continue;
+        }
+        record(&path)?;
+        ensure!(!cancelled(), "任务已停止");
+        verify()?;
         match fs::hard_link(&scratch, &path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

@@ -69,6 +69,28 @@ pub(super) async fn review(
     .context("语音复核连接不可用")
 }
 
+/// Only for repeatable reads or planning with no dispatched tool.
+/// A server's Retry-After always wins over the local backoff. Callers
+/// must skip an out-of-budget delay instead of shortening it.
+pub fn read_backoff(result: &reqwest::Result<Response>) -> Option<Duration> {
+    match result {
+        Ok(r) if matches!(r.status().as_u16(), 408 | 429 | 500..=599) => {
+            if let Some(value) = r.headers().get(reqwest::header::RETRY_AFTER) {
+                return Some(Duration::from_secs(
+                    value.to_str().ok()?.trim().parse().ok()?,
+                ));
+            }
+            Some(Duration::from_millis(if r.status().as_u16() == 429 {
+                650
+            } else {
+                160
+            }))
+        }
+        Err(_) if transient(result) => Some(Duration::from_millis(155)),
+        _ => None,
+    }
+}
+
 pub(super) async fn send(
     request: RequestBuilder,
     budget: Duration,
@@ -78,24 +100,24 @@ pub(super) async fn send(
     let start = Instant::now();
     let deadline = start + budget;
     let backup = available.then(|| request.try_clone()).flatten();
-    let first = if backup.is_some() && fast {
-        start + budget / 2
+    let first = if backup.is_some() {
+        start + if fast { budget / 2 } else { budget * 2 / 3 }
     } else {
         deadline
     };
     let result = timeout_at(first, request.send()).await;
-    let retry = match &result {
-        Ok(r) => transient(r),
-        Err(_) => fast,
+    let delay = match &result {
+        Ok(r) => read_backoff(r),
+        Err(_) => Some(Duration::from_millis(155)),
     };
     const MIN: Duration = Duration::from_millis(250);
-    if let Some(fresh) =
-        backup.filter(|_| retry && deadline.saturating_duration_since(Instant::now()) > MIN)
-    {
+    if let Some((fresh, delay)) = backup.zip(delay).filter(|(_, delay)| {
+        deadline.saturating_duration_since(Instant::now()) > delay.saturating_add(MIN)
+    }) {
         *available = false;
         drop(result);
-        tracing::warn!("retrying one unanswered model request inside the original budget");
-        sleep(Duration::from_millis(85)).await;
+        tracing::warn!("retrying unanswered model request within the original budget");
+        sleep(delay).await;
         return timeout_at(deadline, fresh.send())
             .await
             .context("方舟重新连接超时，未执行本次请求")?
@@ -208,8 +230,23 @@ mod tests {
         assert_eq!(exercise(502, "", true).await, (200, false));
     }
     #[tokio::test]
+    async fn rate_limits_and_gateway_errors_share_a_single_bounded_retry() {
+        for code in [408, 429, 500, 599] {
+            assert_eq!(exercise(code, "", false).await, (200, false));
+        }
+        assert_eq!(
+            exercise(429, "Retry-After: 60\r\n", false).await,
+            (429, true)
+        );
+        assert_eq!(
+            exercise(429, "Retry-After: 0\r\n", false).await,
+            (200, false)
+        );
+    }
+
+    #[tokio::test]
     async fn never_replay_an_accepted_or_rejected_stream() {
-        for code in [200, 400, 401, 403, 429] {
+        for code in [200, 400, 401, 403, 404, 422] {
             assert_eq!(exercise(code, "", false).await, (code, true));
         }
         assert_eq!(

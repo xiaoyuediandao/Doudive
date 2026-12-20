@@ -109,28 +109,77 @@ fn material_change(before: &Scene, now: &Scene) -> bool {
 
 pub(in crate::orchestrator) fn clock_requested(goal: &str) -> bool {
     let goal = goal.to_ascii_lowercase();
-    goal.contains(['秒', '分', '时'])
-        && (goal.contains(['等', '隔', '停', '后', '延']) || goal.contains('秒'))
-        || [
-            "wait ",
-            "pause ",
-            "seconds",
-            "minutes",
-            "delay ",
-            "after ",
-            "interval ",
-            " ms",
-        ]
-        .iter()
-        .any(|k| goal.contains(k))
+    // An isolated unit in a noun or two unrelated words anywhere in
+    // a long goal do not turn every model wait into a fixed delay.
+    // Keep uncertain explicit amounts conservative. This predicate
+    // only chooses how to wake an observation, never schedules input.
+    let amount = |c: char| c.is_numeric() || "零〇一二三四五六七八九十百千万两俩半几数".contains(c);
+    let quantified = [
+        "毫秒",
+        "秒",
+        "分钟",
+        "分半",
+        "小时",
+        "刻钟",
+        "分",
+        "时",
+        "milliseconds",
+        "second",
+        "minute",
+        "hour",
+        "sec",
+        "ms",
+        "min",
+        "s",
+    ]
+    .iter()
+    .any(|unit| {
+        goal.match_indices(unit).any(|(i, _)| {
+            let head = goal[..i].trim_end();
+            // Require a token boundary for abbreviated Latin units.
+            let tail = &goal[i + unit.len()..];
+            // Single-character units are also common parts of longer
+            // words and measurements. They need a time relation or
+            // an unambiguous end to the quantity.
+            if matches!(*unit, "分" | "时")
+                && tail.starts_with(char::is_alphabetic)
+                && !tail.starts_with(['后', '再', '半', '整'])
+            {
+                return false;
+            }
+            let suffix = if matches!(*unit, "second" | "minute" | "hour" | "sec" | "min") {
+                tail.strip_prefix('s').unwrap_or(tail)
+            } else {
+                tail
+            };
+            if unit.is_ascii() && suffix.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                return false;
+            }
+            head.trim_end_matches(['个', '多', '来'])
+                .trim_end()
+                .ends_with(amount)
+        })
+    });
+    quantified
+        || goal.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
+            matches!(
+                word,
+                "wait" | "pause" | "seconds" | "minutes" | "delay" | "interval"
+            )
+        })
         || [
             "等会",
             "等一会",
             "稍等",
             "等等",
             "等一下",
+            "等一等",
+            "等片刻",
+            "等一阵",
+            "停一会",
             "停顿",
             "延时",
+            "延迟",
             "倒计时",
         ]
         .iter()
@@ -149,6 +198,14 @@ mod tests {
             "稍等再点",
             "Wait 3 seconds",
             "pause 500 ms",
+            "留出 0.5 秒",
+            "过半分钟再切换",
+            "停三十毫秒后检查",
+            "间隔 1 个小时",
+            "过两分后操作",
+            "一点半再等十分钟",
+            "hold 300ms",
+            "allow 1.5s for warmup",
         ] {
             assert!(clock_requested(goal), "{goal}")
         }
@@ -156,6 +213,15 @@ mod tests {
             "等左边的数据加载出来就点开",
             "复制到表格",
             "Open the newest article",
+            "打开计量面板看每秒处理量，随后查看报告",
+            "显示时间和百分比，然后浏览详情",
+            "分两部分核对总分和满分率",
+            "看到一时无法读取的提示后回到主页",
+            "将九分熟和七分熟分开",
+            "Look up a definition after reading the clock",
+            "use 2 separate windows",
+            "compare 650 samples",
+            "30 stores",
         ] {
             assert!(!clock_requested(goal), "{goal}")
         }

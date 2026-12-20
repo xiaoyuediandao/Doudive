@@ -1,8 +1,10 @@
 use super::*;
 use std::collections::HashMap;
 
-pub(super) async fn exercise(check: &Check, voice: bool) -> Result<()> {
+pub(super) async fn exercise(check: &Check, mode: &str) -> Result<()> {
     let rt = &check.runtime;
+    let voice = mode == "markvoice";
+    let bench = mode == "markbench";
     let local = fs::read_to_string(check.dir.join("guide-location"))?
         .split_whitespace()
         .map(str::parse)
@@ -10,16 +12,34 @@ pub(super) async fn exercise(check: &Check, voice: bool) -> Result<()> {
     let positions: HashMap<String, [f64; 4]> =
         serde_json::from_slice(&fs::read(check.dir.join("guide-layout"))?)?;
     ensure!(
-        local.len() == 2 && positions.len() == 6,
+        local.len() == 2 && positions.len() == if bench { 7 } else { 6 },
         "missing test geometry"
     );
     let before = doudive_macos_sys::current_mouse_location();
     let mut serial = 0.;
+    let bench_cases = [
+        ("给项目名称打个圈", "项目名称", 2),
+        ("用箭头指向蓝色按钮，旁边写上「点这里」", "蓝色按钮", 1),
+        ("把备注框起来，提示「在这里填写项目说明」", "备注", 0),
+        ("圈出绿色按钮并用箭头指向它", "绿色按钮", 3),
+        ("在哪里勾选自动保存？", "自动保存", 1),
+        ("给蓝色按钮加个提示「点一下」", "蓝色按钮", 0),
+        ("帮我把自动保存画个圈", "自动保存", 2),
+        ("请在自动保存旁边画个对勾，别操作", "自动保存", 4),
+    ];
     let examples = if voice {
         check.clock.lock().await.reset_immediately();
         bridge::fixture_command(None);
         check.silence(940).await;
         vec![("", "绿色按钮", 1)]
+    } else if bench {
+        // Fail on a visual fallback, even when it would happen to be correct.
+        // This is an in-memory test setting, never a keychain change.
+        *rt.api_key.write() = (
+            doudive_config::SecretKey::new(""),
+            doudive_config::KeySource::Missing,
+        );
+        bench_cases.repeat(6)
     } else {
         vec![
             (
@@ -40,6 +60,7 @@ pub(super) async fn exercise(check: &Check, voice: bool) -> Result<()> {
             ("请圈出绿色按钮，并用箭头指向它。", "绿色按钮", 3),
         ]
     };
+    let total = examples.len();
     for (n, (prompt, expected, style)) in examples.into_iter().enumerate() {
         check.require_target()?;
         let t = if voice {
@@ -61,10 +82,17 @@ pub(super) async fn exercise(check: &Check, voice: bool) -> Result<()> {
             if voice {
                 check.silence(20).await;
             } else {
-                sleep(Duration::from_millis(12)).await;
+                sleep(Duration::from_millis(if bench { 2 } else { 12 })).await;
             }
         };
         let elapsed = now() - t;
+        if !voice {
+            println!(
+                "GUIDE_TIMING show={} return_ms={:.1}",
+                n,
+                bridge::fixture_ms_since_return()
+            );
+        }
         serial = state[8];
         let [l, t, r, b] = positions[expected];
         let wanted = [l + local[0], t + local[1], r + local[0], b + local[1]];
@@ -80,20 +108,31 @@ pub(super) async fn exercise(check: &Check, voice: bool) -> Result<()> {
                     || state[9] >= local[0] + r
                     || state[12] <= local[1] + y
                     || state[10] >= local[1] + b,
-                "label overlaps {control}"
+                "label {:?} overlaps {control} at {:?}",
+                &state[9..13],
+                [local[0] + x, local[1] + y, local[0] + r, local[1] + b]
             );
         }
-        let name = check.dir.join(format!("guide-{n}.png"));
-        ensure!(
-            bridge::guide_fixture(Some((&check.dir.join("screen.jpg"), &name))).is_some(),
-            "no render"
-        );
+        if !bench || n < bench_cases.len() {
+            let name = check.dir.join(format!("guide-{n}.png"));
+            ensure!(
+                bridge::guide_fixture(Some((&check.dir.join("screen.jpg"), &name))).is_some(),
+                "no render"
+            );
+        }
         ensure!(
             state[4] == style as f64 && state[5] >= 2. && state[6] == 0. && state[7] == 1.,
             "wrong mark, missing label or label covers the marked control"
         );
+        if let Some((_, rest)) = prompt.split_once('「').filter(|_| bench) {
+            let (caption, _) = rest.split_once('」').context("missing end quote")?;
+            ensure!(
+                state[5] == caption.encode_utf16().count() as f64,
+                "lost custom tip"
+            );
+        }
         ensure!(
-            error <= 12.,
+            error <= if bench { 3. } else { 12. },
             "mark is off target {wanted:?} got {:?}",
             &state[..4]
         );
@@ -103,14 +142,15 @@ pub(super) async fn exercise(check: &Check, voice: bool) -> Result<()> {
                 && rt.last_tip().is_none(),
             "instructions were acted on or a second reply was displayed"
         );
-        if !voice && style == 3 {
+        if !voice && n + 1 == total {
             // One distinct, controlled test click proves the marker lets
             // events pass to the exact app below and disappears afterwards.
             check.require_target()?;
             let x = (wanted[0] + wanted[2]) * 0.5;
             let y = (wanted[1] + wanted[3]) * 0.5;
             ensure!(
-                hit_test(x, y).is_some_and(|h| h.pid == check.pid),
+                hit_test(x, y).is_some_and(|h| h.pid == check.pid
+                    && (!bench || h.role == "AXCheckBox" && h.label == expected)),
                 "target is obscured"
             );
             InputController::new(Arc::new(AtomicBool::new(false)), None).click(
@@ -120,13 +160,23 @@ pub(super) async fn exercise(check: &Check, voice: bool) -> Result<()> {
             )?;
             sleep(Duration::from_millis(360)).await;
             let events = check.events();
+            let (down, change) = if bench {
+                ("event pointerdown INPUT", "checked true")
+            } else {
+                ("event pointerdown BUTTON", "绿色按钮")
+            };
             ensure!(
-                events.contains("event pointerdown BUTTON")
-                    && events.matches("绿色按钮").count() == 1
+                events.matches(down).count() == 1
+                    && events.matches(change).count() == 1
+                    && !events.contains("checked false")
                     && bridge::guide_fixture(None).is_none(),
                 "marker intercepted click or remained after click: {events:?}"
             );
             println!("GUIDE pointer passed to the target and cleared the marker");
+            continue;
+        }
+        if bench && n % 2 == 0 {
+            // Replace a still-visible mark without an intermediate clear.
             continue;
         }
         let start = if voice {
@@ -141,7 +191,7 @@ pub(super) async fn exercise(check: &Check, voice: bool) -> Result<()> {
             if voice {
                 check.silence(20).await;
             } else {
-                sleep(Duration::from_millis(10)).await;
+                sleep(Duration::from_millis(if bench { 2 } else { 10 })).await;
             }
         }
         ensure!(
@@ -150,9 +200,180 @@ pub(super) async fn exercise(check: &Check, voice: bool) -> Result<()> {
         );
         println!("GUIDE clear={}ms", now() - start);
         if !voice {
+            println!(
+                "GUIDE_TIMING clear={} return_ms={:.1}",
+                n,
+                bridge::fixture_ms_since_return()
+            );
+        }
+        if !voice && !bench {
             sleep(Duration::from_millis(96)).await;
         }
     }
+    Ok(())
+}
+
+// Unlike a painted check, these are explicit requests for actual edits.
+// Compare WebKit's change events with a fresh, independent AX observation.
+pub(super) async fn toggle(check: &Check) -> Result<()> {
+    let rt = &check.runtime;
+    let ax = doudive_macos_sys::AxEngine::new();
+    let mut checked = false;
+    for (prompt, expected) in [
+        ("请勾选自动保存，其他都不改。", true),
+        ("请确保自动保存已勾选，已经选中就保持原样。", true),
+        ("请取消勾选自动保存，其他都不改。", false),
+    ] {
+        check.require_target()?;
+        let offset = check.events().len();
+        let start = now();
+        bridge::fixture_command(Some(prompt));
+        let changed = format!("checked {expected}");
+        let keep = checked == expected;
+        let elapsed = loop {
+            let events = check.events();
+            if keep && rt.is_task_running() {
+                break 0;
+            }
+            if let Some(time) = events[offset..]
+                .lines()
+                .find(|s| s.ends_with(&changed))
+                .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+            {
+                break time.saturating_sub(start);
+            }
+            ensure!(
+                now() < start + 12_000 && rt.last_error().is_none(),
+                "missing checkbox change, events={events:?}, error={:?}",
+                rt.last_error()
+            );
+            sleep(Duration::from_millis(20)).await;
+        };
+        while rt.is_task_running() && now() < start + 15_000 {
+            sleep(Duration::from_millis(20)).await;
+        }
+        check.require_target()?;
+        let events = check.events();
+        let log = &events[offset..];
+        let view = ax.retry_frontmost_with_hint(Some(check.pid), None, rt.display_geom(), 80);
+        ensure!(
+            !rt.is_task_running()
+                && rt.last_error().is_none()
+                && bridge::visible_marker() == 0
+                && if keep {
+                    log.is_empty()
+                } else {
+                    log.matches("checked ").count() == 1
+                }
+                && log.lines().all(|line| line.ends_with(&changed)
+                    || line.ends_with("自动保存 on")
+                    || line.ends_with("event pointerdown INPUT")
+                    || line.ends_with("event focusin INPUT"))
+                && view.elements.iter().any(|el| el.role == "AXCheckBox"
+                    && el.title == "自动保存"
+                    && el.checked == Some(expected)),
+            "wrong state or unexpected edits, events={log:?}, error={:?}",
+            rt.last_error()
+        );
+        if keep {
+            println!(
+                "GUIDE already_checked no input verified_ms={}",
+                now() - start
+            );
+        } else {
+            println!(
+                "GUIDE toggle={expected} event_ms={elapsed} verified_ms={}",
+                now() - start
+            );
+        }
+        checked = expected;
+    }
+    Ok(())
+}
+
+// Hold a real visual lookup on loopback until the user clears it or
+// replaces it with an exact named control. The same reply must be usable
+// when uninterrupted, so a broken mock cannot make the race tests pass.
+pub(super) async fn race(check: &Check) -> Result<()> {
+    use serde_json::json;
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    let rt = &check.runtime;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let key = doudive_config::SecretKey::new("local-test");
+    rt.ark
+        .write()
+        .update_credentials(format!("http://{}", listener.local_addr()?), key.clone());
+    *rt.api_key.write() = (key, doudive_config::KeySource::Missing);
+    let origin = fs::read_to_string(check.dir.join("guide-location"))?
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<f64>, _>>()?;
+    let controls: HashMap<String, [f64; 4]> =
+        serde_json::from_slice(&fs::read(check.dir.join("guide-layout"))?)?;
+    let [l, t, r, b] = controls["绿色按钮"];
+    let geom = rt.display_geom();
+    let (x, y) = geom.logical_to_norm(l + origin[0], t + origin[1]);
+    let (x2, y2) = geom.logical_to_norm(r + origin[0], b + origin[1]);
+    let result = json!({"box":[x,y,x2,y2],"tip":"旧标记"});
+    let body = json!({"output":[{"type":"message","content":[{"type":"output_text","text":result.to_string()}]}]}).to_string();
+    let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+    let clear = "清除刚才的屏幕标记";
+    let replace = "用箭头指向蓝色按钮";
+    let failed = "HTTP/1.1 503 Busy\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+    for (next, style, response) in [
+        (None, Some(2.), reply.as_str()),
+        (Some(clear), None, reply.as_str()),
+        (Some(replace), Some(1.), reply.as_str()),
+        (Some(clear), None, failed),
+        (Some(replace), Some(1.), failed),
+    ] {
+        check.require_target()?;
+        bridge::fixture_command(Some("把未命名的图标圈出来"));
+        let mut stream = network::incoming(&listener).await?;
+        let start = now();
+        let mut shown = None;
+        if let Some(cmd) = next {
+            // Opening the keyboard cancels the old request outright. Send
+            // the event directly so the old lookup really remains in flight.
+            rt.handle_bridge_event(BridgeEvent::TextSubmit(cmd.to_owned()));
+            if cmd == replace {
+                while now() < start + 2400 && bridge::guide_fixture(None).is_none() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                shown = bridge::guide_fixture(None).map(|v| v[8]);
+                ensure!(shown.is_some(), "new cue blocked by old lookup");
+                println!("GUIDE replacement_ms={}", now() - start);
+            } else {
+                sleep(Duration::from_millis(180)).await;
+            }
+        }
+        ensure!(rt.is_task_running(), "old lookup was not in flight");
+        stream.write_all(response.as_bytes()).await?;
+        drop(stream);
+        while (rt.is_task_running() || (style.is_some() && bridge::guide_fixture(None).is_none()))
+            && now() < start + 3800
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+        sleep(Duration::from_millis(120)).await;
+        let state = bridge::guide_fixture(None);
+        ensure!(
+            !rt.is_task_running()
+                && rt.last_error().is_none()
+                && rt.last_tip().is_none()
+                && check.events().is_empty()
+                && state.map(|v| v[4]) == style
+                && shown.is_none_or(|serial| state.is_some_and(|v| v[8] == serial)),
+            "late reply changed the active cue, next={next:?}, state={state:?}, error={:?}",
+            rt.last_error()
+        );
+        if state.is_some() {
+            bridge::fixture_command(Some(clear));
+            sleep(Duration::from_millis(160)).await;
+            ensure!(bridge::guide_fixture(None).is_none(), "clear failed");
+        }
+    }
+    println!("GUIDE delayed lookup, clear and replacement passed");
     Ok(())
 }
 
@@ -313,6 +534,199 @@ pub(super) async fn follow(check: &Check, mode: &str) -> Result<()> {
             log == check.events() && rt.last_tip().is_some_and(|s| s.contains("没有可点击")),
             "replayed consumed mark"
         );
+    }
+    Ok(())
+}
+
+// The application never sees the layout file or receives the expected
+// coordinates. A newly created native window owns the ground truth.
+pub(super) async fn native(check: &Check) -> Result<()> {
+    let rt = &check.runtime;
+    *rt.api_key.write() = (
+        doudive_config::SecretKey::new(""),
+        doudive_config::KeySource::Missing,
+    );
+    let before = doudive_macos_sys::current_mouse_location();
+    let mut serial = 0.;
+    for round in 0..6 {
+        let path = check.dir.join(format!("native-{round}.json"));
+        if round > 0 {
+            fs::write(check.dir.join("rebuild"), [])?;
+            let start = now();
+            while !path.exists() {
+                ensure!(now() < start + 2000, "AppKit did not rebuild the controls");
+                sleep(Duration::from_millis(8)).await;
+            }
+            // Let the frame producer catch up before timing from Return.
+            sleep(Duration::from_millis(125)).await;
+        }
+        let items: Vec<(String, [f64; 4])> = serde_json::from_slice(&fs::read(path)?)?;
+        ensure!(items.len() == 8, "native ground truth missing");
+        for (index, (name, rect)) in items.iter().enumerate() {
+            check.require_target()?;
+            let n = round * items.len() + index;
+            let style = (n % 5) as i32;
+            let prompt = match style {
+                0 => format!("框住「{name}」"),
+                1 => format!("Where is \"{name}\"?"),
+                2 => format!("把「{name}」圈起来，提示「点击此处」"),
+                3 => format!("用箭头和画圈标出「{name}」"),
+                _ => format!("在「{name}」旁边画个勾"),
+            };
+            let t = now();
+            bridge::fixture_command(Some(&prompt));
+            let state = loop {
+                if let Some(v) = bridge::guide_fixture(None).filter(|v| v[8] > serial) {
+                    break v;
+                }
+                ensure!(
+                    now() < t + 3300 && rt.last_error().is_none(),
+                    "native mark {n} missing for {name}, err={:?}",
+                    rt.last_error()
+                );
+                sleep(Duration::from_millis(2)).await;
+            };
+            let elapsed = bridge::fixture_ms_since_return();
+            serial = state[8];
+            let diff = rect
+                .iter()
+                .zip(state)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0., f64::max);
+            println!("GUIDE_TIMING show={n} return_ms={elapsed:.1}");
+            println!("NATIVE round={round} style={style} max_error_pt={diff:.1}");
+            ensure!(
+                diff <= 3.
+                    && state[4] == style as f64
+                    && state[5] > 0.
+                    && state[6] == 0.
+                    && state[7] == 1.,
+                "native target displaced {name}, wanted={rect:?} got={state:?}"
+            );
+            for (_, [l, t, r, b]) in &items {
+                ensure!(state[11]<=*l || state[9]>=*r || state[12]<=*t || state[10]>=*b,
+                    "native badge covered a control, style {style} target {rect:?} badge {:?} neighbour {:?}",&state[9..13],[l,t,r,b]);
+            }
+            ensure!(
+                check.events().is_empty()
+                    && before == doudive_macos_sys::current_mouse_location()
+                    && rt.last_tip().is_none(),
+                "unexpected native input or extra reply"
+            );
+            if round == 0 && index < 5 {
+                let path = check.dir.join(format!("guide-{n}.png"));
+                ensure!(
+                    bridge::guide_fixture(Some((&check.dir.join("screen.jpg"), &path))).is_some(),
+                    "native image missing"
+                );
+            }
+        }
+        bridge::fixture_command(Some("清除刚才的标记"));
+        let t = now();
+        while bridge::guide_fixture(None).is_some() && now() < t + 1200 {
+            sleep(Duration::from_millis(2)).await;
+        }
+        ensure!(
+            bridge::guide_fixture(None).is_none() && check.events().is_empty(),
+            "native clear failed"
+        );
+    }
+    Ok(())
+}
+
+// Return an observation-local ID only after the control has moved, or a
+// visually identical AppKit object has replaced it. Detect stale handles
+// independently of frame differences and the normalized AX coordinates.
+pub(super) async fn drift(check: &Check) -> Result<()> {
+    use serde_json::{json, Value};
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    let rt = &check.runtime;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let key = doudive_config::SecretKey::new("local-test");
+    rt.ark
+        .write()
+        .update_credentials(format!("http://{}", listener.local_addr()?), key.clone());
+    *rt.api_key.write() = (key, doudive_config::KeySource::Missing);
+    let items: Vec<(String, [f64; 4])> =
+        serde_json::from_slice(&fs::read(check.dir.join("native-0.json"))?)?;
+    let name = items[0].0.replace(' ', "");
+    for (op, expected) in [
+        ("", Some(0)),
+        ("move", Some(3)),
+        ("move", Some(0)),
+        ("replace", None),
+    ] {
+        check.require_target()?;
+        bridge::fixture_command(Some("请用箭头指向屏幕上的目标图标"));
+        let (mut stream, note, _) = network::observed(&listener).await?;
+        let input: Value = serde_json::from_str(&note)?;
+        let tree = input["visible_elements"]
+            .as_str()
+            .context("no visual observations")?;
+        let id = tree
+            .lines()
+            .find_map(|l| {
+                l.split_once(&format!("Button\"{name}\""))
+                    .map(|(id, _)| id.trim_end_matches('*'))
+            })
+            .context("missing requested control in model observation")?;
+        let start = now();
+        if !op.is_empty() {
+            let ack = check.dir.join("native-ack");
+            fs::write(check.dir.join("native-change"), op)?;
+            while !ack.exists() && now() < start + 2200 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            ensure!(fs::read_to_string(&ack)? == op, "wrong native change");
+            fs::remove_file(ack)?;
+        }
+        sleep(Duration::from_millis(170)).await;
+        let result = json!({"id":id,"tip":"请看这里"});
+        let body=json!({"output":[{"type":"message","content":[{"type":"output_text","text":result.to_string()}]}]}).to_string();
+        let reply=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        stream.write_all(reply.as_bytes()).await?;
+        drop(stream);
+        while (rt.is_task_running()
+            || (expected.is_some()
+                && bridge::guide_fixture(None).is_none()
+                && rt.last_error().is_none()))
+            && now() < start + 3500
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+        sleep(Duration::from_millis(100)).await;
+        let state = bridge::guide_fixture(None);
+        ensure!(
+            !rt.is_task_running() && check.events().is_empty(),
+            "delayed mark caused input"
+        );
+        if let Some(i) = expected {
+            let v = state
+                .with_context(|| format!("missing current cue for {op}: {:?}", rt.last_error()))?;
+            let diff = items[i]
+                .1
+                .iter()
+                .zip(v)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0., f64::max);
+            ensure!(
+                diff <= 3. && v[4] == 1.,
+                "delayed cue used stale position, op={op}, error={diff:.1} pt"
+            );
+            println!(
+                "GUIDE drift observed={} error_pt={diff:.1}",
+                if op.is_empty() { "initial" } else { op }
+            );
+            bridge::fixture_command(Some("清除刚才的标记"));
+            sleep(Duration::from_millis(110)).await;
+            ensure!(bridge::guide_fixture(None).is_none(), "stale marker");
+        } else {
+            ensure!(
+                state.is_none() && rt.last_error().is_some(),
+                "replaced control was marked"
+            );
+            println!("GUIDE drift rejected same-label replacement");
+        }
     }
     Ok(())
 }

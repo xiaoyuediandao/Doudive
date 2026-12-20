@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+mod checkpoint;
+pub use checkpoint::Checkpoint;
+
 pub const DEFAULT_ARK_BASE_URL: &str = "https://ark.cn-beijing.volces.com/api/v3";
 pub const DEFAULT_SYSTEM_ONE_URL: &str = "https://ark.cn-beijing.volces.com/api/v1/systemone";
 /// Primary operational model for screenshot + accessibility observations.
@@ -319,6 +322,8 @@ pub struct Settings {
     pub capture_strategy: CaptureStrategy,
     pub enable_system_one_probe: bool,
     pub prefer_realtime: bool,
+    /// A second, duration-billed service. Existing installations must opt in.
+    pub parallel_speech: bool,
     pub require_wake_word: bool,
     pub pause_on_other_mic: bool,
     pub enable_ax_tree: bool,
@@ -350,6 +355,7 @@ impl Default for Settings {
             capture_strategy: CaptureStrategy::ImageAndAudio,
             enable_system_one_probe: true,
             prefer_realtime: true,
+            parallel_speech: false,
             require_wake_word: false,
             pause_on_other_mic: true,
             enable_ax_tree: true,
@@ -580,6 +586,16 @@ pub fn read_dotenv_key(path: &Path, key_name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paid_parallel_speech_requires_opt_in_and_survives_reopening_settings() {
+        let mut old: Settings = toml::from_str("prefer_realtime = true\n").unwrap();
+        assert!(!old.parallel_speech);
+        old.parallel_speech = true;
+        let saved = toml::to_string(&old).unwrap();
+        let loaded: Settings = toml::from_str(&saved).unwrap();
+        assert!(loaded.prefer_realtime && loaded.parallel_speech);
+    }
 
     #[test]
     fn overlay_defaults_follow_the_app_without_clobbering_custom_colors() {

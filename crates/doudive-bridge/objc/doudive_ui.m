@@ -80,7 +80,9 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @end
 
 #import "doudive_command.h"
+#import "doudive_flight.h"
 #import "doudive_appearance.h"
+#import "doudive_permissions.h"
 
 #ifdef DOUDIVE_SPARKLE
 #import <Sparkle/Sparkle.h>
@@ -96,6 +98,9 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 
 @property (nonatomic, strong) DoudiveFloatingPanel *floatingPanel;
 @property (nonatomic,strong) DDCommandBar *bar;
+@property (nonatomic,strong) DDDockFlight *flight;
+@property (nonatomic,strong) DDPermissionIntro *intro;
+@property (nonatomic) BOOL initialPermissionsReceived;
 @property (nonatomic,strong) NSMenuItem *modeMenu;
 @property (nonatomic,strong) NSMenuItem *modelMenu;
 @property (nonatomic, strong) DoudiveFloatingPanel *confirmPanel;
@@ -129,6 +134,8 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic,strong) DDToggle *docCheck;
 @property (nonatomic,strong) NSArray<DDNavButton*> *navItems;
 @property (nonatomic,strong) NSSegmentedControl *appearanceMode;
+@property (nonatomic,strong) DDPreviewBackdrop *preview;
+@property (nonatomic,strong) NSButton *previewButton;
 @property (nonatomic,strong) NSArray<DDPaletteButton *> *paletteButtons;
 @property (nonatomic,strong) NSArray<NSButton*> *permissionButtons;
 @property(nonatomic,strong) NSPopUpButton *voiceKey,*panelKey;
@@ -151,6 +158,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic,assign) BOOL canHear;
 @property (nonatomic, strong) DDToggle *axCheck;
 @property (nonatomic, strong) DDToggle *realtimeCheck;
+@property (nonatomic, strong) DDToggle *parallelSpeechCheck;
 @property (nonatomic, strong) DDToggle *wakeCheck;
 @property (nonatomic, strong) DDToggle *sharedMicCheck;
 @property (nonatomic, strong) NSTextField *customPromptField;
@@ -261,12 +269,21 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     [self setupFloatingPanel];
     [self setupConfirmPillPanel];
     [self setupSettingsWindow];
+#ifndef DOUDIVE_DESKTOP_CHECK
+    if([NSBundle.mainBundle.bundleURL.pathExtension isEqualToString:@"app"]) {
+        self.flight=[[DDDockFlight alloc]initWithBar:self.bar];
+        self.bar.activityChanged=^(BOOL show){ [weak.flight moveToTop:show]; };
+    }
+#endif
     [self.floatingPanel orderFrontRegardless];
     [self registerGlobalHotkeys];
     doudive_overlay_init();
 
+    // All consumers of the startup state now exist. A fixed delay could
+    // fire before AppKit finished constructing the bar and its log view.
     DoudiveCallbacks cbs = doudive_get_callbacks();
-    if (cbs.on_refresh_permissions) cbs.on_refresh_permissions();
+    if (cbs.on_ui_ready) cbs.on_ui_ready();
+    else if (cbs.on_refresh_permissions) cbs.on_refresh_permissions();
 }
 
 - (void)rememberTarget:(NSRunningApplication *)app {
@@ -305,6 +322,11 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     NSMenuItem *prefsItem = [[NSMenuItem alloc] initWithTitle:@"设置…" action:@selector(menuOpenSettings:) keyEquivalent:@","];
     prefsItem.target = self;
     [appMenu addItem:prefsItem];
+    // Window sharing can obscure the traffic lights. Close only our
+    // settings, preserving the floating command and any paused task.
+    NSMenuItem *closePrefs = [[NSMenuItem alloc] initWithTitle:@"关闭设置窗口" action:@selector(menuCloseSettings:) keyEquivalent:@"w"];
+    closePrefs.target = self;
+    [appMenu addItem:closePrefs];
     [appMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 Doudive" action:@selector(menuQuit:) keyEquivalent:@"q"];
     quitItem.target = self;
@@ -390,18 +412,20 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 - (void)setupFloatingPanel {
     NSScreen *screen=NSScreen.mainScreen ?: NSScreen.screens.firstObject;
     NSRect visible=screen?screen.visibleFrame:NSMakeRect(0,0,1440,900);
-    NSRect frame=NSMakeRect(round(NSMidX(visible)-129),NSMaxY(visible)-53,258,48);
+    NSRect frame=NSMakeRect(round(NSMidX(visible)-132),NSMaxY(visible)-62,264,60);
     DoudiveFloatingPanel *p=[[DoudiveFloatingPanel alloc]initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     p.level=NSFloatingWindowLevel+2;
-    p.opaque=NO;p.backgroundColor=NSColor.clearColor;p.hasShadow=YES;
+    // WindowServer outlines the moving alpha mask of transparent windows.
+    // A native shadow would trace the bloom as two detached grey crescents.
+    p.opaque=NO;p.backgroundColor=NSColor.clearColor;p.hasShadow=NO;
     p.hidesOnDeactivate=NO;p.becomesKeyOnlyIfNeeded=YES;
     p.animationBehavior=NSWindowAnimationBehaviorNone;
     p.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
     p.title=@"Doudive";
     self.floatingPanel=p;
-    self.bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,258,48)];
+    self.bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,264,60)];
     self.bar.menu=[self.statusItem.menu copy];
     __weak typeof(self) weakSelf=self;
     self.bar.moved=^(NSRect f){[weakSelf repositionConfirmPanel:f];};
@@ -422,7 +446,8 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
                 [s.floatingPanel orderOut:nil]; [s.bar syncActivity];
                 break;
             case 4:
-                if(s.bar.active) [s onStopClicked:nil];
+                // One Escape exits the editor. The physical double-Escape
+                // monitor still owns the global stop shortcut.
                 [s returnKeyboardToTarget];break;
         }
     };
@@ -512,6 +537,13 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     [self.settingsWindow makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }
+- (void)menuCloseSettings:(id)sender {
+    (void)sender;
+    if (self.settingsWindow.isVisible && !self.settingsWindow.attachedSheet) {
+        [self.settingsWindow performClose:nil];
+        [self returnKeyboardToTarget];
+    }
+}
 - (void)menuQuit:(id)sender { (void)sender; [NSApp terminate:nil]; }
 
 - (void)onTextEnter:(id)sender {
@@ -546,6 +578,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     if(!voice){
         if(self.bar.code==1 || self.bar.voicePrompt)self.bar.code=0;
         self.bar.voicePrompt=nil;
+        self.bar.voiceNotice=nil;
         self.bar.diagnosticLevel=nil;
     }
     [self.bar updateMic];[self.bar refresh];
@@ -616,6 +649,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
         @"require_wake_word": @(self.wakeCheck.state == NSControlStateValueOn),
         @"pause_on_other_mic": @(self.sharedMicCheck.state == NSControlStateValueOn),
         @"prefer_realtime": @(self.realtimeCheck.state == NSControlStateValueOn),
+        @"parallel_speech": @(self.parallelSpeechCheck.state == NSControlStateValueOn),
         @"custom_instructions": self.customPromptField.stringValue ?: @"",
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
@@ -628,6 +662,37 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     [self updateSettingsLabels];
 }
 
+- (NSUInteger)permissionMask {
+    return (self.canSee?1u:0u)|(self.canAct?2u:0u)|(self.canHear?4u:0u);
+}
+- (void)showPermissionIntro:(id)sender {
+    if(!self.intro) {
+        self.intro=[DDPermissionIntro new];
+        self.intro.preferences=NSUserDefaults.standardUserDefaults;
+        __weak typeof(self) weak=self;
+        self.intro.request=^(DDPermissionStep step){
+            switch(step){
+                case DDScreenStep: [weak onOpenScreenPerm:nil];break;
+                case DDControlStep: [weak onOpenAxPerm:nil];break;
+                case DDMicStep: [weak onOpenMicPerm:nil];break;
+                default: break;
+            }
+        };
+        self.intro.refresh=^{[weak onRefreshPermsClicked:nil];};
+    }
+    [self.intro present:self.permissionMask];
+    if(sender)[self onRefreshPermsClicked:nil];
+}
+- (void)receivePermissions {
+    [self.intro update:self.permissionMask];
+    if(self.initialPermissionsReceived)return;
+    self.initialPermissionsReceived=YES;
+#ifndef DOUDIVE_DESKTOP_CHECK
+    if(self.flight && (!self.canSee || !self.canAct) &&
+       ![NSUserDefaults.standardUserDefaults boolForKey:DDIntroFinished] && !self.intro.panel.visible)
+        [self showPermissionIntro:nil];
+#endif
+}
 - (void)onOpenScreenPerm:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_open_permission) c.on_open_permission(0); }
 - (void)onOpenAxPerm:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_open_permission) c.on_open_permission(1); }
 - (void)onOpenMicPerm:(id)sender {
@@ -680,6 +745,238 @@ void doudive_app_quit(void) {
     });
 }
 
+// Restore visibility for one identified running browser. No URL dispatch, tab switch or input.
+// The execution owner must still check the current document and address.
+bool doudive_resume_browser(const char *bundle) {
+    @autoreleasepool {
+        NSString *identity = (bundle && *bundle) ? [NSString stringWithUTF8String:bundle] : nil;
+        if (!identity) {
+            NSURL *handler = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:
+                [NSURL URLWithString:@"https://example.org/"]];
+            if (!handler) return false;
+            identity = [NSBundle bundleWithURL:handler].bundleIdentifier;
+        }
+        if (!identity.length) return false;
+        NSArray<NSRunningApplication *> *apps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:identity];
+        if (apps.count != 1) return false;
+        NSRunningApplication *app = apps.firstObject;
+        if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular ||
+            app.processIdentifier == NSProcessInfo.processInfo.processIdentifier) return false;
+        if (app.active) return true;
+        // NSRunningApplication can decline activation when the command
+        // panel is non-activating. Hand off on the main queue. Request
+        // reactivation only for this same, still-running application URL.
+        NSURL *path = app.bundleURL;
+        if (!path.isFileURL) return false;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (app.terminated || app.active) return;
+            if (app.hidden) [app unhide];
+            if (NSApp.active) [NSApp yieldActivationToApplication:app];
+            if ([app activateWithOptions:0]) return;
+            if (app.terminated || ![app.bundleURL isEqual:path]) return;
+            NSWorkspaceOpenConfiguration *options = NSWorkspaceOpenConfiguration.configuration;
+            options.activates = YES;
+            options.createsNewApplicationInstance = NO;
+            options.allowsRunningApplicationSubstitution = NO;
+            options.addsToRecentItems = NO;
+            options.promptsUserIfNeeded = NO;
+            [NSWorkspace.sharedWorkspace openApplicationAtURL:path configuration:options completionHandler:nil];
+        });
+        return true;
+    }
+}
+
+// Only resolve an exact system-provided name. Do not expose installed
+// applications, paths or a model-supplied bundle id to the planner.
+static NSDictionary<NSString *, NSString *> *DDSystemAppNames(void) {
+        static NSDictionary<NSString *, NSString *> *aliases;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSMutableDictionary *index = [NSMutableDictionary dictionary];
+            NSFileManager *fm = NSFileManager.defaultManager;
+            for (NSString *folder in @[@"/System/Applications", @"/System/Applications/Utilities"]) {
+                for (NSString *file in [fm contentsOfDirectoryAtPath:folder error:nil]) {
+                    if (![file.pathExtension isEqualToString:@"app"]) continue;
+                    NSString *path = [folder stringByAppendingPathComponent:file];
+                    NSString *base = file.stringByDeletingPathExtension;
+                    NSString *label = [fm displayNameAtPath:path];
+                    if ([label.pathExtension isEqualToString:@"app"]) label = label.stringByDeletingPathExtension;
+                    for (NSString *key in @[base.lowercaseString, label.lowercaseString ?: @""]) {
+                        if (!key.length) continue;
+                        NSString *old = index[key];
+                        index[key] = old && ![old isEqualToString:base] ? @"" : base;
+                    }
+                }
+            }
+            aliases = [index copy];
+        });
+        return aliases;
+}
+
+bool doudive_system_app_name(const char *name, char *buf, size_t buf_len) {
+    if (!name || !*name || !buf || !buf_len) return false;
+    @autoreleasepool {
+        NSString *query = [NSString stringWithUTF8String:name].lowercaseString;
+        if (!query.length || query.length > 100) return false;
+        if ([query isEqual:@"浏览器"] || [query isEqual:@"默认浏览器"]) {
+            // Resolve the installed HTTPS handler locally. This lookup
+            // opens no page and does not change the user's default.
+            NSURL *handler = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:
+                [NSURL URLWithString:@"https://example.org/"]];
+            if (!handler.isFileURL || ![handler.pathExtension.lowercaseString isEqual:@"app"])return false;
+            NSString *app = handler.lastPathComponent.stringByDeletingPathExtension;
+            return app.length && [app getCString:buf maxLength:buf_len encoding:NSUTF8StringEncoding];
+        }
+        NSString *resolved = DDSystemAppNames()[query];
+        return resolved.length && [resolved getCString:buf maxLength:buf_len encoding:NSUTF8StringEncoding];
+    }
+}
+
+// Only compare a literal bundle file name. Never match a document title
+// or allow the caller to supply a path. Resolver and hinting use the same
+// boundary, and a collision between running instances is ambiguous.
+static NSString *DDRunningName(NSRunningApplication *app) {
+    if (app.terminated || !app.finishedLaunching ||
+        app.activationPolicy != NSApplicationActivationPolicyRegular ||
+        !app.bundleIdentifier.length || !app.bundleURL.fileURL ||
+        [app.bundleIdentifier isEqual:NSBundle.mainBundle.bundleIdentifier] ||
+        ![app.bundleURL.pathExtension.lowercaseString isEqual:@"app"]) return nil;
+    return app.bundleURL.lastPathComponent.stringByDeletingPathExtension;
+}
+
+int32_t doudive_running_native_pid(const char *name) {
+    if (!name || !*name) return 0;
+    @autoreleasepool {
+        NSString *query = [NSString stringWithUTF8String:name];
+        if (!query.length || query.length > 100) return 0;
+        int32_t pid = 0;
+        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+            NSString *base = DDRunningName(app);
+            if (!base.length || [base caseInsensitiveCompare:query] != NSOrderedSame) continue;
+            if (pid) return 0;
+            pid = app.processIdentifier;
+        }
+        return pid > 0 && doudive_native_container(pid, "about:blank") ? pid : 0;
+    }
+}
+
+// A resume must never start a process, issue an open-file event, switch
+// documents, or retry against a different owner. Caller retains the AX
+// window before activation and compares it again afterwards.
+bool doudive_return_to_native(int32_t pid, int32_t from) {
+    @autoreleasepool {
+        if (pid <= 0 || from <= 0 || pid == from) return false;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (!DDRunningName(app).length || app.hidden ||
+            !doudive_native_container(pid, "about:blank")) return false;
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != from ||
+            app.terminated) return false;
+        return [app activateWithOptions:0];
+    }
+}
+
+// Only return fragments actually present in this request. Canonical
+// identities stay on this host and are used only to merge aliases.
+bool doudive_app_mentions(const char *goal, char *buf, size_t buf_len) {
+    if (!goal || !*goal || !buf || !buf_len) return false;
+    @autoreleasepool {
+        NSString *text = [NSString stringWithUTF8String:goal];
+        if (!text.length || text.length > 2200) return false;
+        NSDictionary *names = DDSystemAppNames();
+        NSMutableArray *matches = [NSMutableArray array];
+        for (NSString *key in names) {
+            if (key.length < 2 || ![names[key] length]) continue;
+            NSRange found = [text rangeOfString:key options:NSCaseInsensitiveSearch];
+            if (found.location != NSNotFound)
+                [matches addObject:[text substringWithRange:found]];
+        }
+        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+            NSString *base = DDRunningName(app);
+            if (base.length < 2 || names[base.lowercaseString]) continue;
+            NSRange found = [text rangeOfString:base options:NSCaseInsensitiveSearch];
+            if (found.location != NSNotFound)
+                [matches addObject:[text substringWithRange:found]];
+        }
+        NSData *json = [NSJSONSerialization dataWithJSONObject:matches options:0 error:nil];
+        if (!json.length || json.length >= buf_len) return false;
+        memcpy(buf, json.bytes, json.length);
+        buf[json.length] = 0;
+        return true;
+    }
+}
+
+// System resources can be installed by the OS download service. Ownership
+// of a single file cannot prove its enclosing directories are protected.
+// Use the resolved local path and reject writable or untrusted ancestors.
+static bool DDReadOnlySystemResource(NSString *path) {
+    if (![path hasPrefix:@"/System/Library/"] || path.length > 4096) return false;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSUInteger depth = 0; depth < 48; ++depth) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+        if (!attrs[NSFilePosixPermissions] || [fm isWritableFileAtPath:path] ||
+            ([attrs[NSFilePosixPermissions] unsignedIntegerValue] & 0022) != 0) return false;
+        NSString *type = attrs[NSFileType];
+        if (![type isEqual:NSFileTypeDirectory] &&
+            (depth != 0 || ![type isEqual:NSFileTypeRegular])) return false;
+        bool system = [attrs[NSFileOwnerAccountID] isEqual:@0];
+        if ([path isEqualToString:@"/System/Library"]) return system;
+        if (!system && ![attrs[NSFileOwnerAccountName] isEqualToString:@"_nsurlsessiond"]) return false;
+        path = path.stringByDeletingLastPathComponent;
+    }
+    return false;
+}
+
+// Native apps may render their own results in an anonymous HTML view.
+// Keep all registered web handlers under the browser controls policy.
+bool doudive_native_container(int32_t pid, const char *location) {
+    @autoreleasepool {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (!app.bundleIdentifier.length || !app.bundleURL ||
+            app.activationPolicy != NSApplicationActivationPolicyRegular) return false;
+        NSBundle *bundle = [NSBundle bundleWithURL:app.bundleURL];
+        if (![bundle.bundleIdentifier isEqualToString:app.bundleIdentifier]) return false;
+        // Renderers can load an embedded resource or an OS-managed asset
+        // outside the app bundle. Never accept an arbitrary user file.
+        NSString *address = location ? [NSString stringWithUTF8String:location] : nil;
+        if (![address isEqualToString:@"about:blank"]) {
+            NSURL *url = address ? [NSURL URLWithString:address] : nil;
+            if (!url.fileURL || url.host.length || url.query || url.fragment ||
+                !bundle.resourceURL || !url.path.isAbsolutePath) return false;
+            NSString *path = url.URLByResolvingSymlinksInPath.URLByStandardizingPath.path;
+            if ([url.path hasPrefix:@"/System/Library/"]) {
+                if (!DDReadOnlySystemResource(path)) return false;
+            } else {
+                NSString *base = bundle.resourceURL.URLByResolvingSymlinksInPath.URLByStandardizingPath.path;
+                if (!base.length || (![url.path isEqualToString:base] &&
+                                     ![url.path hasPrefix:[base stringByAppendingString:@"/"]])) return false;
+                if (![path isEqualToString:base] && ![path hasPrefix:[base stringByAppendingString:@"/"]])
+                    return false;
+            }
+        }
+        for (NSDictionary *entry in [bundle objectForInfoDictionaryKey:@"CFBundleURLTypes"]) {
+            for (NSString *scheme in entry[@"CFBundleURLSchemes"]) {
+                if ([scheme.lowercaseString isEqual:@"https"] || [scheme.lowercaseString isEqual:@"http"])
+                    return false;
+            }
+        }
+        static NSSet *browsers;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSMutableSet *handlers = [NSMutableSet set];
+            for (NSString *scheme in @[@"https", @"http"]) {
+                NSURL *url = [NSURL URLWithString:[scheme stringByAppendingString:@"://example.invalid/"]];
+                for (NSURL *path in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenURL:url]) {
+                    NSString *identifier = [NSBundle bundleWithURL:path].bundleIdentifier;
+                    if (identifier) [handlers addObject:identifier];
+                }
+            }
+            browsers = [handlers copy];
+        });
+        return browsers.count && ![browsers containsObject:app.bundleIdentifier];
+    }
+}
+
 bool doudive_frontmost_bundle_id(char *buf, size_t buf_len) {
     if (!buf || buf_len == 0) return false;
     @autoreleasepool {
@@ -708,6 +1005,26 @@ bool doudive_frontmost_app_info(int32_t *out_pid, char *name_buf, size_t name_le
         }
         return true;
     }
+}
+
+// Called only when AX still hits Doudive despite temporary click-through.
+// Move only our non-activating bar, never the user's windows or an active editor.
+bool doudive_pill_avoid(double x, double y) {
+    __block BOOL moved=NO;
+    void (^apply)(void)=^{
+        NSWindow *panel=gUI.floatingPanel;
+        if (!panel.isVisible || panel.isKeyWindow || gUI.bar.ring.focused) return;
+        NSPoint point=NSMakePoint(x,NSMaxY(NSScreen.screens.firstObject.frame)-y);
+        if (!NSPointInRect(point,panel.frame) && !NSPointInRect(point,gUI.bar.indicator.frame)) return;
+        NSScreen *screen=panel.screen ?: NSScreen.mainScreen;
+        NSInteger previous=gUI.bar.alignment;
+        gUI.bar.alignment=point.x < NSMidX(screen.visibleFrame) ? 1 : -1;
+        [gUI.bar position];
+        moved=!NSPointInRect(point,panel.frame) && !NSPointInRect(point,gUI.bar.indicator.frame);
+        if (!moved) {gUI.bar.alignment=previous;[gUI.bar position];}
+    };
+    if(NSThread.isMainThread) apply(); else dispatch_sync(dispatch_get_main_queue(),apply);
+    return moved;
 }
 
 void doudive_pill_pass_through(bool enabled) {
@@ -759,6 +1076,12 @@ void doudive_ui_set_voice_progress(uint32_t characters, bool ended) {
     });
 }
 
+void doudive_ui_voice_stage(uint32_t stage) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gUI.bar setVoiceStage:stage];
+    });
+}
+
 void doudive_ui_voice_report(bool active, bool media) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [gUI setDiagnosticActive:active media:media];
@@ -783,6 +1106,15 @@ void doudive_ui_export_voice_report(const uint8_t *bytes, size_t length, const c
             [gUI showReport:payload log:path media:media];
         });
     }
+}
+
+void doudive_ui_set_waiting(const char *message) {
+    NSString *hint = message && *message ? [NSString stringWithUTF8String:message] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gUI.bar.waiting == hint || [gUI.bar.waiting isEqualToString:hint]) return;
+        gUI.bar.waiting = hint;
+        [gUI.bar refresh];
+    });
 }
 
 void doudive_ui_set_held(bool paused) {
@@ -833,7 +1165,7 @@ void doudive_ui_set_waveform(const float *bars16) {
     float avg = acc / 16.0f;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gUI && gUI.bar.voice) {
-            gUI.bar.mark.energy = (CGFloat)avg;
+            gUI.bar.energy = DDUnit((avg-.06)*1.9);
         }
     });
 }
@@ -930,6 +1262,7 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
         gUI.sharedMicCheck.state = [d[@"pause_on_other_mic"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         gUI.wakeCheck.state = [d[@"require_wake_word"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         gUI.realtimeCheck.state = [d[@"prefer_realtime"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        gUI.parallelSpeechCheck.state = [d[@"parallel_speech"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         [gUI updateSettingsLabels];
     });
 }
@@ -938,7 +1271,9 @@ void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gUI) return;
         gUI.canSee=screen_ok;gUI.canAct=ax_ok;gUI.canHear=mic_ok;
+        gUI.flight.canLocate=ax_ok;
         [gUI updateSettingsLabels];
+        [gUI receivePermissions];
     });
 }
 
@@ -1024,7 +1359,7 @@ bool doudive_fixture_preview(const char *dir, int page, bool dark) {
             bar.hovering=NO;
             [bar updateFocus];[bar updateMic];[bar refresh];[bar render:NO];
             if (!bar.editor.window || bar.editor.window!=gUI.floatingPanel ||
-                bar.stop.hidden==bar.active || bar.indicator.visible!=bar.active ||
+                bar.stop.hidden==bar.active || bar.indicator.visible!=(bar.active || focus) ||
                 !bar.indicator.ignoresMouseEvents || bar.placeholder.hidden!=(bar.editor.string.length>0) ||
                 bar.ring.focused!=focus || !bar.dismiss.hidden || NSWidth(bar.glass.frame)>430 ||
                 (page==10 && (!bar.wrapped || NSHeight(bar.glass.frame)<70)) ||
@@ -1163,7 +1498,7 @@ bool doudive_fixture_edit(int32_t phase){
             [editor selectAll:nil];[editor insertText:@"改成标题" replacementRange:editor.selectedRange];
             [bar setStatusCode:0];ok=YES;
         }else if(phase==2){
-            if(bar.transition || bar.active || bar.indicator.visible || !bar.stop.hidden ||
+            if(bar.transition || bar.active || !bar.indicator.visible || !bar.stop.hidden ||
                 panel.firstResponder!=editor || !bar.ring.focused ||
                 ![editor.string isEqual:@"改成标题"] || NSWidth(bar.glass.frame)!=240 ||
                 NSHeight(bar.glass.frame)!=36 || fabs(NSMidX(panel.frame)-center)>.51 ||
@@ -1186,6 +1521,10 @@ bool doudive_fixture_edit(int32_t phase){
 
 // Compiled only for the separate desktop_check example. Exercise the actual
 // control, editor, submit target and focus handoff, including the main queue.
+static _Atomic double fixtureReturn;
+double doudive_fixture_ms_since_return(void) {
+    return (CACurrentMediaTime()-atomic_load(&fixtureReturn))*1000.;
+}
 void doudive_fixture_command(const char *text) {
     NSString *command = text ? [NSString stringWithUTF8String:text] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1198,6 +1537,7 @@ void doudive_fixture_command(const char *text) {
         [gUI.floatingPanel makeFirstResponder:gUI.bar.editor];
         gUI.bar.editor.string=command;
         [gUI.bar render:NO];
+        atomic_store(&fixtureReturn,CACurrentMediaTime());
         [gUI.bar.editor insertNewline:nil];
     });
 }

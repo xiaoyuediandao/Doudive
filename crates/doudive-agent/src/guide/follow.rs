@@ -102,6 +102,7 @@ fn requested_role(input: &str, role: &str) -> bool {
 fn permitted(e: &ReadableElement) -> bool {
     let name = e.title.trim();
     if !e.enabled
+        || e.occluded
         || e.value == "[secure]"
         || name != e.title
         || clip_label(name) != name
@@ -259,12 +260,20 @@ impl Anchor {
 }
 
 impl DoudiveRuntime {
-    pub(super) fn remember_mark(self: &Arc<Self>, anchor: Option<Anchor>, epoch: u64) {
+    // Enqueue display while holding the same lock as clear_marks. Otherwise
+    // a slow reply could publish a stale window after a successful clear.
+    pub(super) fn publish_mark(
+        self: &Arc<Self>,
+        anchor: Option<Anchor>,
+        epoch: u64,
+        enqueue: impl FnOnce(),
+    ) -> bool {
         let mut state = self.guide_anchor.lock();
         if self.guide_epoch.load(Ordering::Acquire) != epoch {
-            return;
+            return false;
         }
         *state = anchor.map(Arc::new);
+        enqueue();
         if state.is_some() {
             let weak = Arc::downgrade(self);
             self.rt_handle.spawn(async move {
@@ -277,6 +286,7 @@ impl DoudiveRuntime {
                 }
             });
         }
+        true
     }
 
     pub(in crate::orchestrator) fn follow_mark(
@@ -408,6 +418,9 @@ mod tests {
         s.elements[0].enabled = false;
         assert!(single(&s, rect).is_none());
         s.elements[0].enabled = true;
+        s.elements[0].occluded = true;
+        assert!(single(&s, rect).is_none());
+        s.elements[0].occluded = false;
         for title in ["确认付款", "Submit", "Delete", "安装工具", ""] {
             s.elements[0].title = title.into();
             assert!(single(&s, rect).is_none());

@@ -53,13 +53,10 @@ impl Graphics {
             return;
         }
         self.reads += 1;
-        let Some(info) = NodeAttrs::control(el) else {
-            return;
-        };
-        if info.boolean(6) == Some(false) {
+        if copy_bool_attr(el, "AXEnabled") == Some(false) {
             return;
         }
-        let name = info.control_name();
+        let name = control_name(el);
         let label = name.trim();
         if !safe_label(label) {
             return;

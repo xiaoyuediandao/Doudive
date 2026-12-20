@@ -143,6 +143,16 @@ pub(in crate::orchestrator) fn guard(
     a: &AgentAction,
 ) -> Result<()> {
     let Some(s) = s else { return Ok(()) };
+    if matches!(
+        a,
+        AgentAction::Click { .. } | AgentAction::DoubleClick { .. }
+    ) && super::super::desktop::title_only(s)
+    {
+        ensure!(
+            !goal.contains("勾选") && !goal.contains("打勾"),
+            "目标控件已变化，当前只读到窗口标题。未点击，请先重新查看选项和选中状态"
+        );
+    }
     for item in reserved(s, goal) {
         let contains = |x: f64, y: f64| {
             (item.x1 as f64..=item.x2 as f64).contains(&x)
@@ -175,6 +185,22 @@ pub(in crate::orchestrator) fn guard(
 mod tests {
     use super::super::tests::{control, view};
     use super::*;
+    #[test]
+    fn a_window_title_alone_cannot_authorize_a_checkbox_click() {
+        let mut s = view(vec![control("AXStaticText", "设置", 420, 35)]);
+        s.web = None;
+        let click = AgentAction::Click {
+            x: 420.,
+            y: 310.,
+            target: "同步".into(),
+        };
+        assert!(guard(Some(&s), "取消勾选同步", &click).is_err());
+        assert!(guard(Some(&s), "点击工具栏", &click).is_ok());
+        let mut box_item = control("AXCheckBox", "同步", 420, 310);
+        box_item.checked = Some(false);
+        s.elements.push(box_item);
+        assert!(guard(Some(&s), "勾选同步", &click).is_ok());
+    }
     #[test]
     fn explicit_comparison_needs_the_actual_final_button() {
         let input = control("AXTextField", "有效日期", 460, 300);

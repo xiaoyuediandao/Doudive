@@ -28,6 +28,7 @@ struct RawCallbacks {
     on_refresh_permissions: extern "C" fn(),
     on_capture_stopped: extern "C" fn(),
     on_voice_report: extern "C" fn(bool),
+    on_ui_ready: extern "C" fn(),
 }
 
 extern "C" {
@@ -56,6 +57,12 @@ extern "C" {
     fn doudive_encode_aac(samples: *const i16, count: u32, output: *mut u8, capacity: u32) -> u32;
     fn doudive_mic_permission_status() -> i32;
     fn doudive_mic_request_permission();
+    fn doudive_resume_browser(bundle: *const c_char) -> bool;
+    fn doudive_return_to_native(pid: i32, from: i32) -> bool;
+    fn doudive_running_native_pid(name: *const c_char) -> i32;
+    fn doudive_system_app_name(name: *const c_char, buf: *mut c_char, buf_len: usize) -> bool;
+    fn doudive_app_mentions(goal: *const c_char, buf: *mut c_char, buf_len: usize) -> bool;
+    fn doudive_native_container(pid: i32, location: *const c_char) -> bool;
     fn doudive_frontmost_bundle_id(buf: *mut c_char, buf_len: usize) -> bool;
     fn doudive_frontmost_app_info(
         out_pid: *mut i32,
@@ -65,11 +72,14 @@ extern "C" {
 
     fn doudive_ui_toggle_pill();
     fn doudive_pill_pass_through(enabled: bool);
+    fn doudive_pill_avoid(x: f64, y: f64) -> bool;
     fn doudive_ui_set_task_caption(caption: *const c_char);
     fn doudive_ui_set_status(state_code: i32, status_text: *const c_char);
     fn doudive_ui_set_voice_progress(characters: u32, ended: bool);
+    fn doudive_ui_voice_stage(stage: u32);
     fn doudive_registered_shortcuts() -> u64;
     fn doudive_ui_set_held(paused: bool);
+    fn doudive_ui_set_waiting(message: *const c_char);
     fn doudive_ui_set_voice_mode(voice_mode: bool);
     fn doudive_ui_set_mode_label(mode_short_label: *const c_char);
     fn doudive_ui_set_model_label(model_id: *const c_char);
@@ -148,6 +158,7 @@ pub enum BridgeEvent {
     SaveRealtimeKey(SecretKey),
     OpenPermission(i32),
     RefreshPermissions,
+    UiReady,
     CaptureStopped,
 }
 
@@ -277,6 +288,9 @@ extern "C" fn cb_open_perm(kind: i32) {
 extern "C" fn cb_capture_stopped() {
     emit(BridgeEvent::CaptureStopped);
 }
+extern "C" fn cb_ui_ready() {
+    emit(BridgeEvent::UiReady);
+}
 extern "C" fn cb_refresh_perm() {
     emit(BridgeEvent::RefreshPermissions);
 }
@@ -310,6 +324,7 @@ where
         on_refresh_permissions: cb_refresh_perm,
         on_capture_stopped: cb_capture_stopped,
         on_voice_report: cb_voice_report,
+        on_ui_ready: cb_ui_ready,
     };
     unsafe { doudive_bridge_init(raw) };
 }
@@ -461,6 +476,63 @@ pub fn mic_permission_granted() -> bool {
     unsafe { doudive_mic_permission_status() == 2 }
 }
 
+/// Activate a single already running browser without opening a URL.
+pub fn resume_browser(bundle: Option<&str>) -> bool {
+    let Ok(id) = CString::new(bundle.unwrap_or_default()) else {
+        return false;
+    };
+    unsafe { doudive_resume_browser(id.as_ptr()) }
+}
+
+/// Request activation only. The caller has to revalidate the retained AX
+/// window before accepting a resume, even on a successful return.
+pub fn return_to_native(pid: i32, from: i32) -> bool {
+    pid > 0 && from > 0 && pid != from && unsafe { doudive_return_to_native(pid, from) }
+}
+
+/// A local identity for one unambiguous, already running native bundle.
+/// Never return paths or an inventory to a caller.
+pub fn running_native_pid(name: &str) -> Option<i32> {
+    let name = CString::new(name).ok()?;
+    let pid = unsafe { doudive_running_native_pid(name.as_ptr()) };
+    (pid > 0).then_some(pid)
+}
+
+pub fn system_app_name(name: &str) -> Option<String> {
+    let name = CString::new(name).ok()?;
+    let mut buf = [0u8; 512];
+    let ok = unsafe { doudive_system_app_name(name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    ok.then(|| {
+        unsafe { CStr::from_ptr(buf.as_ptr().cast()) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+/// Local planning hints. A mention alone does not authorize an app launch.
+pub fn app_mentions(goal: &str) -> Vec<String> {
+    let Ok(text) = CString::new(goal) else {
+        return vec![];
+    };
+    let mut buf = [0u8; 4096];
+    if !unsafe { doudive_app_mentions(text.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) } {
+        return vec![];
+    }
+    let bytes = unsafe { CStr::from_ptr(buf.as_ptr().cast()) }.to_bytes();
+    serde_json::from_slice::<Vec<String>>(bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| !v.is_empty() && goal.contains(v))
+        .collect()
+}
+
+pub fn native_container(pid: i32, location: &str) -> bool {
+    let Ok(url) = CString::new(location) else {
+        return false;
+    };
+    pid > 0 && unsafe { doudive_native_container(pid, url.as_ptr()) }
+}
+
 pub fn frontmost_bundle_id() -> Option<String> {
     let mut buf = [0u8; 256];
     let ok = unsafe { doudive_frontmost_bundle_id(buf.as_mut_ptr() as *mut c_char, buf.len()) };
@@ -494,6 +566,9 @@ pub fn frontmost_app_info() -> Option<(i32, String)> {
 /// hit testing for the stop button.
 pub struct PillPassThrough;
 impl PillPassThrough {
+    pub fn avoid(x: f64, y: f64) -> bool {
+        unsafe { doudive_pill_avoid(x, y) }
+    }
     pub fn acquire() -> Self {
         unsafe { doudive_pill_pass_through(true) };
         Self
@@ -528,6 +603,12 @@ pub fn registered_shortcuts() -> u64 {
     unsafe { doudive_registered_shortcuts() }
 }
 
+pub fn set_waiting(hint: Option<&str>) {
+    if let Ok(s) = std::ffi::CString::new(hint.unwrap_or_default()) {
+        unsafe { doudive_ui_set_waiting(s.as_ptr()) }
+    }
+}
+
 pub fn set_held(paused: bool) {
     unsafe { doudive_ui_set_held(paused) }
 }
@@ -551,6 +632,25 @@ pub fn set_model_label(model_id: &str) {
 /// Only counts cross into AppKit. A partial transcript may be private speech.
 pub fn set_voice_progress(characters: usize, ended: bool) {
     unsafe { doudive_ui_set_voice_progress(characters.min(4096) as u32, ended) };
+}
+
+/// Fixed, short-lived notices. Never put ASR, window or error text here.
+#[repr(u32)]
+pub enum VoiceStage {
+    Joined = 1,
+    Checking,
+    Planning,
+    Accepted,
+    Missed,
+    Superseded,
+    Busy,
+    Paused,
+    Single,
+    Incomplete,
+    Unhandled,
+}
+pub fn voice_stage(stage: VoiceStage) {
+    unsafe { doudive_ui_voice_stage(stage as u32) }
 }
 
 pub fn set_waveform(bars: &[f32; 16]) {
@@ -723,6 +823,14 @@ pub fn fixture_command(command: Option<&str>) {
     }
     let text = command.map(|value| CString::new(value).unwrap());
     unsafe { doudive_fixture_command(text.as_ref().map_or(std::ptr::null(), |s| s.as_ptr())) }
+}
+
+#[cfg(feature = "desktop-check")]
+pub fn fixture_ms_since_return() -> f64 {
+    extern "C" {
+        fn doudive_fixture_ms_since_return() -> f64;
+    }
+    unsafe { doudive_fixture_ms_since_return() }
 }
 
 #[cfg(feature = "desktop-check")]

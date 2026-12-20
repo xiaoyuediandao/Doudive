@@ -1,6 +1,8 @@
 #import "doudive_bridge.h"
 #import "doudive_theme.h"
+#import "doudive_placement.h"
 #import <AppKit/AppKit.h>
+#import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -24,6 +26,73 @@ static NSColor *colorFromHex(NSString *hex, NSColor *fallback) {
     }
     return fallback;
 }
+
+// Lay out once at the wrapping width. Centre the actual glyphs as one
+// block, including descenders and fallback fonts, without shifting line starts.
+static const CGFloat DDBubbleInsetX = 18;
+@interface DDBubbleLayer : CALayer {
+    CTFrameRef _layout;
+    CGFloat _textCenter;
+}
+@property(nonatomic, strong) NSColor *ink;
+- (instancetype)initWithAnnotation:(NSAttributedString *)text;
+@end
+
+@implementation DDBubbleLayer
+- (instancetype)initWithAnnotation:(NSAttributedString *)text {
+    if ((self = [super init])) {
+        CTFramesetterRef setter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+        CGPathRef path = CGPathCreateWithRect(CGRectMake(0, 0, 340, 240), NULL);
+        _layout = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), path, NULL);
+        CGPathRelease(path);
+        CFRelease(setter);
+
+        CFArrayRef lines = CTFrameGetLines(_layout);
+        CGRect ink = CGRectNull;
+        CGFloat width = 0;
+        for (CFIndex i = 0; i < CFArrayGetCount(lines); i++) {
+            CTLineRef line = CFArrayGetValueAtIndex(lines, i);
+            CGPoint origin;
+            CTFrameGetLineOrigins(_layout, CFRangeMake(i, 1), &origin);
+            CGRect box = CTLineGetImageBounds(line, NULL);
+            if (!CGRectIsEmpty(box)) ink = CGRectUnion(ink, CGRectOffset(box, origin.x, origin.y));
+            CGFloat advance = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+            width = MAX(width, origin.x + advance - CTLineGetTrailingWhitespaceWidth(line));
+        }
+        if (CGRectIsNull(ink)) return nil;
+        _textCenter = CGRectGetMidY(ink);
+        self.bounds = CGRectMake(0, 0, MAX(88, ceil(width) + 2 * DDBubbleInsetX),
+                                 MAX(44, ceil(ink.size.height) + 30));
+    }
+    return self;
+}
+- (instancetype)initWithLayer:(id)layer {
+    if ((self = [super initWithLayer:layer]) && [layer isKindOfClass:DDBubbleLayer.class]) {
+        DDBubbleLayer *original = layer;
+        if (original->_layout) _layout = CFRetain(original->_layout);
+        _textCenter = original->_textCenter;
+        _ink = original.ink;
+    }
+    return self;
+}
+- (void)dealloc { if (_layout) CFRelease(_layout); }
+- (void)drawInContext:(CGContextRef)ctx {
+    if (!_layout) return;
+    CGContextSaveGState(ctx);
+    // Core Text uses a bottom-left origin. Only flip the glyph context,
+    // not the positions of all annotations in the AppKit view.
+    if (self.contentsAreFlipped) {
+        CGContextTranslateCTM(ctx, 0, CGRectGetHeight(self.bounds));
+        CGContextScaleCTM(ctx, 1, -1);
+    }
+    CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+    CGContextSetFillColorWithColor(ctx, self.ink.CGColor);
+    CGFloat dy = CGRectGetMidY(self.bounds) - _textCenter;
+    CGContextTranslateCTM(ctx, DDBubbleInsetX, round(dy * self.contentsScale) / self.contentsScale);
+    CTFrameDraw(_layout, ctx);
+    CGContextRestoreGState(ctx);
+}
+@end
 
 /// Top-left flipped root view so CoreGraphics (x, y) coordinates map 1:1 without Y-inversion.
 @interface DoudiveOverlayView : NSView
@@ -54,7 +123,12 @@ static NSColor *colorFromHex(NSString *hex, NSColor *fallback) {
 
         _annotationsRoot = [CALayer layer];
         _annotationsRoot.frame = self.bounds;
-        _annotationsRoot.geometryFlipped = YES;
+        // Insert/remove cues on the next frame. Implicit transitions on
+        // the entire stack delay both the new cue and dismissal of the old
+        // one. Individual shapes still own their explicit pulse or fade.
+        _annotationsRoot.actions = @{@"sublayers": NSNull.null};
+        // The backing view already uses top-left coordinates. Flipping
+        // this sublayer again mirrors every target vertically on screen.
         [self.layer addSublayer:_annotationsRoot];
 
         // A contrasting outline keeps the pointer legible over other apps.
@@ -66,7 +140,13 @@ static NSColor *colorFromHex(NSString *hex, NSColor *fallback) {
         halo.frame = CGRectMake(-6, -6, 36, 36);
         halo.cornerRadius = 18;
         _halo = halo;
-        halo.borderWidth = 1.2;
+        halo.borderWidth = 1.15;
+        halo.shadowOffset = CGSizeZero;
+        halo.shadowOpacity = .85;
+        halo.shadowRadius = 9;
+        CGPathRef ring = CGPathCreateWithEllipseInRect(halo.bounds,NULL);
+        halo.shadowPath = ring;
+        CGPathRelease(ring);
         [_cursorLayer addSublayer:halo];
 
         CAShapeLayer *ptr = [CAShapeLayer layer];
@@ -121,13 +201,14 @@ static NSColor *colorFromHex(NSString *hex, NSColor *fallback) {
         [CATransaction setDisableActions:YES];
         self.halo.backgroundColor = [self.themeAccent colorWithAlphaComponent:.18].CGColor;
         self.halo.borderColor = [self.themeAccent colorWithAlphaComponent:.68].CGColor;
-        self.pointer.fillColor = DDColor(DDInk).CGColor;
-        self.pointer.strokeColor = DDColor(DDSurface).CGColor;
+        self.halo.shadowColor = DDColor(DDBrandDeep).CGColor;
+        self.pointer.fillColor = DDColor(DDOnSignal).CGColor;
+        self.pointer.strokeColor = NSColor.whiteColor.CGColor;
         self.pointer.shadowColor = DDColor(DDShadow).CGColor;
         self.borderFlashLayer.strokeColor = self.themeAccent.CGColor;
         for (CALayer *layer in self.annotationsRoot.sublayers) {
-            if ([layer.name isEqual:@"bubble"]) {
-                [self colorBubble:layer];
+            if ([layer isKindOfClass:DDBubbleLayer.class]) {
+                [self colorBubble:(DDBubbleLayer *)layer];
             } else if ([layer isKindOfClass:CAShapeLayer.class]) {
                 [self colorShape:(CAShapeLayer *)layer];
             }
@@ -148,35 +229,28 @@ static NSColor *colorFromHex(NSString *hex, NSColor *fallback) {
     }
 }
 
-- (void)colorBubble:(CALayer *)card {
+- (void)colorBubble:(DDBubbleLayer *)card {
     card.backgroundColor = self.themeBg.CGColor;
     card.borderColor = DDColor(DDBorder).CGColor;
     card.shadowColor = DDColor(DDShadow).CGColor;
-    CATextLayer *label = (CATextLayer *)card.sublayers.firstObject;
-    NSMutableAttributedString *text = [label.string mutableCopy];
-    [text addAttribute:NSForegroundColorAttributeName
-                 value:[self.themeText colorUsingColorSpace:NSColorSpace.sRGBColorSpace]
-                 range:NSMakeRange(0,text.length)];
-    label.string = text;
+    card.ink = [self.themeText colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    [card setNeedsDisplay];
 }
 
 - (CALayer *)makeSpeechBubble:(NSString *)text atPoint:(CGPoint)pt {
     if (!text || text.length == 0) return nil;
     NSFont *font = [NSFont systemFontOfSize:14.5 weight:NSFontWeightMedium];
-    CGFloat maxTextW = 340.0;
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
     para.lineSpacing = 4.5;
-    NSDictionary *attrs = @{ NSFontAttributeName: font, NSParagraphStyleAttributeName: para };
-    NSRect measured = [text boundingRectWithSize:NSMakeSize(maxTextW, 240.0)
-                                         options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)
-                                      attributes:attrs];
-    CGFloat padX = 18.0, padY = 13.0;
-    CGFloat w = ceil(MIN(MAX(measured.size.width + padX * 2.0, 88.0), maxTextW + padX * 2.0));
-    CGFloat h = ceil(measured.size.height + padY * 2.0);
+    NSDictionary *attrs = @{ NSFontAttributeName: font, NSParagraphStyleAttributeName: para,
+                             (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES };
+    NSAttributedString *annotation = [[NSAttributedString alloc] initWithString:text attributes:attrs];
+    DDBubbleLayer *card = [[DDBubbleLayer alloc] initWithAnnotation:annotation];
+    if (!card) return nil;
+    CGFloat w = card.bounds.size.width, h = card.bounds.size.height;
     CGFloat x = MAX(20.0, MIN(pt.x, self.bounds.size.width - w - 20.0));
     CGFloat y = MAX(88.0, MIN(pt.y, self.bounds.size.height - h - 24.0));
 
-    CALayer *card = [CALayer layer];
     card.frame = CGRectMake(x, y, w, h);
     card.cornerRadius = 16.0;
     card.name = @"bubble";
@@ -185,26 +259,96 @@ static NSColor *colorFromHex(NSString *hex, NSColor *fallback) {
     card.shadowRadius = 20.0;
     card.shadowOffset = CGSizeMake(0, 6);
 
-    CATextLayer *txt = [CATextLayer layer];
-    txt.frame = CGRectMake(padX, padY, w - padX * 2.0, h - padY * 2.0 + 4.0);
-    txt.contentsScale = NSScreen.mainScreen.backingScaleFactor ?: 2.0;
-    NSAttributedString *as = [[NSAttributedString alloc] initWithString:text attributes:@{
-        NSFontAttributeName: font,
-        NSForegroundColorAttributeName: self.themeText,
-        NSParagraphStyleAttributeName: para
-    }];
-    txt.string = as;
-    txt.wrapped = YES;
-    [card addSublayer:txt];
+    card.contentsScale = self.window.backingScaleFactor ?: NSScreen.mainScreen.backingScaleFactor ?: 2;
     [self.effectiveAppearance performAsCurrentDrawingAppearance:^{ [self colorBubble:card]; }];
 
-    // Gentle spring fade-in
+    if(DDReducedMotion())return card;
+    // Make instructions readable on the very first frame.
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    fade.fromValue = @(0.0);
+    fade.fromValue = @0.85;
     fade.toValue = @(1.0);
-    fade.duration = 0.18;
+    fade.duration = 0.09;
     [card addAnimation:fade forKey:@"fadeIn"];
     return card;
+}
+
+- (NSArray<NSValue *> *)occupiedFrames {
+    NSMutableArray *frames = [NSMutableArray array];
+    for (CALayer *other in self.annotationsRoot.sublayers) {
+        if ([other.name isEqual:@"spotlight"] || [other.name isEqual:@"ripple"]) continue;
+        CGRect avoid = [other.name isEqual:@"arrow"]
+            ? CGPathGetPathBoundingBox(((CAShapeLayer *)other).path) : other.frame;
+        [frames addObject:[NSValue valueWithRect:CGRectInset(avoid, -8, -8)]];
+    }
+    return frames;
+}
+
+- (CGFloat)coveredArea:(CGRect)frame by:(NSArray<NSValue *> *)frames {
+    CGFloat area = 0;
+    for (NSValue *v in frames) {
+        CGRect overlap = CGRectIntersection(frame, v.rectValue);
+        area += CGRectGetWidth(overlap)*CGRectGetHeight(overlap);
+    }
+    return area;
+}
+
+- (void)placeObstructedCard:(CALayer *)card avoiding:(NSArray<NSValue *> *)frames {
+    NSRect usable = NSMakeRect(20, 88, NSWidth(self.bounds)-40, NSHeight(self.bounds)-112);
+    NSRect free = DDNearestFreeRect(usable, card.frame, frames);
+    if (!NSIsEmptyRect(free)) card.frame = free;
+}
+
+// Measure the actual wrapped card before choosing a side. Clamping a
+// fixed offset to the display can otherwise hide the indicated control.
+- (void)addCaption:(NSString *)text near:(CGRect)target preferBelow:(BOOL)below {
+    CALayer *card = [self makeSpeechBubble:text atPoint:CGPointZero];
+    if (!card) return;
+    CGFloat w = CGRectGetWidth(card.bounds), h = CGRectGetHeight(card.bounds);
+    CGFloat x = CGRectGetMidX(target)-w/2, y = CGRectGetMidY(target)-h/2;
+    CGFloat above = CGRectGetMinY(target)-h-12, under = CGRectGetMaxY(target)+12;
+    CGPoint choices[] = {
+        {x, below ? under : above}, {x, below ? above : under},
+        {CGRectGetMaxX(target)+12, y}, {CGRectGetMinX(target)-12-w, y},
+    };
+    NSArray *frames = [self occupiedFrames];
+    CGFloat best = CGFLOAT_MAX;
+    for (int i = 0; i < 4; ++i) {
+        CGRect frame = CGRectMake(MAX(20, MIN(round(choices[i].x), NSWidth(self.bounds)-w-20)),
+                                  MAX(88, MIN(round(choices[i].y), NSHeight(self.bounds)-h-24)), w, h);
+        CGRect overlap = CGRectIntersection(frame, CGRectInset(target, -6, -6));
+        CGFloat cost = [self coveredArea:frame by:frames];
+        if (!CGRectIsEmpty(overlap)) cost += w*h*100 + CGRectGetWidth(overlap)*CGRectGetHeight(overlap);
+        if (cost < best) {
+            best = cost;
+            card.frame = frame;
+            if (cost == 0) break;
+        }
+    }
+    if (best > 0) {
+        NSValue *focus = [NSValue valueWithRect:CGRectInset(target,-6,-6)];
+        [self placeObstructedCard:card avoiding:[frames arrayByAddingObject:focus]];
+    }
+    [self.annotationsRoot addSublayer:card];
+}
+
+// A summary may arrive immediately after a teaching step. Leave the
+// user's instructions in place and take the first clear row below the bar.
+- (void)addTip:(CALayer *)card {
+    CGRect frame = card.frame;
+    frame.origin.x = round((NSWidth(self.bounds)-CGRectGetWidth(frame))/2);
+    NSArray *frames = [self occupiedFrames];
+    CGFloat best = CGFLOAT_MAX;
+    for (int i=0; i<6 && CGRectGetMaxY(frame)<=NSHeight(self.bounds)-24; i++) {
+        CGFloat cost = [self coveredArea:frame by:frames];
+        if (cost < best) {
+            best = cost;
+            card.frame = frame;
+            if (cost == 0) break;
+        }
+        frame.origin.y += CGRectGetHeight(frame)+12;
+    }
+    if (best > 0) [self placeObstructedCard:card avoiding:frames];
+    [self.annotationsRoot addSublayer:card];
 }
 
 @end
@@ -247,7 +391,17 @@ void doudive_overlay_move_cursor(double lx, double ly, bool visible) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
         [CATransaction begin];
+        BOOL appear=visible && gOverlayView.cursorLayer.hidden;
+        BOOL reduced=DDReducedMotion();
+        [CATransaction setDisableActions:reduced || appear];
         [CATransaction setAnimationDuration:visible ? 0.045 : 0.14];
+        if(appear && !reduced) {
+            CAKeyframeAnimation *light=[CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+            light.values=@[@.6,@1.16,@1.];
+            light.keyTimes=@[@0.,@.57,@1.];
+            light.duration=.31;
+            [gOverlayView.halo addAnimation:light forKey:@"arrival"];
+        }
         gOverlayView.cursorLayer.hidden = !visible;
         gOverlayView.cursorLayer.position = CGPointMake(lx + 15, ly + 15);
         [CATransaction commit];
@@ -266,6 +420,8 @@ void doudive_overlay_click_ripple(double lx, double ly) {
         ring.name = @"ripple";
         [gOverlayView colorShape:ring];
         ring.lineWidth = 2.2;
+        ring.shadowColor=DDColor(DDBrandLight).CGColor;
+        ring.shadowOffset=CGSizeZero;ring.shadowRadius=7;ring.shadowOpacity=.86;
         [gOverlayView.annotationsRoot addSublayer:ring];
 
         CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
@@ -275,7 +431,7 @@ void doudive_overlay_click_ripple(double lx, double ly) {
         fade.fromValue = @(0.92);
         fade.toValue = @(0.0);
         CAAnimationGroup *grp = [CAAnimationGroup animation];
-        grp.animations = @[scale, fade];
+        grp.animations = DDReducedMotion()?@[fade]:@[scale, fade];
         grp.duration = 0.42;
         grp.fillMode = kCAFillModeForwards;
         grp.removedOnCompletion = NO;
@@ -308,33 +464,39 @@ void doudive_overlay_add_circle(double lx, double ly, double radius, const char 
         pulse.toValue = @(1.07);
         pulse.duration = 0.85;
         pulse.autoreverses = YES;
-        pulse.repeatCount = HUGE_VALF;
-        [circle addAnimation:pulse forKey:@"pulse"];
+        pulse.repeatCount = 2;
+        if(!DDReducedMotion())[circle addAnimation:pulse forKey:@"pulse"];
         [gOverlayView.annotationsRoot addSublayer:circle];
 
-        CALayer *badge = [gOverlayView makeSpeechBubble:lbl atPoint:CGPointMake(lx - 48, ly + r + 12)];
-        if (badge) [gOverlayView.annotationsRoot addSublayer:badge];
+        [gOverlayView addCaption:lbl near:circle.frame preferBelow:YES];
     });
+}
+
+static CGRect DDOverlayBox(CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y2, CGFloat minimum) {
+    CGFloat w = MAX(fabs(x2-x1), minimum), h = MAX(fabs(y2-y1), minimum);
+    return CGRectMake((x1+x2-w)/2, (y1+y2-h)/2, w, h);
+}
+
+// Called on the main queue. A spotlight and its frame must be inserted in
+// the same turn, so an intervening clear cannot leave an orphaned label.
+static void DDAddBox(CGRect frame, NSString *label, BOOL dashed) {
+    CAShapeLayer *box = [CAShapeLayer layer];
+    box.frame = frame;
+    CGPathRef p = CGPathCreateWithRoundedRect(box.bounds, 10, 10, NULL);
+    box.path = p;
+    CGPathRelease(p);
+    box.lineWidth = 2.6;
+    if (dashed) box.lineDashPattern = @[@6, @4];
+    [gOverlayView colorShape:box];
+    [gOverlayView.annotationsRoot addSublayer:box];
+    [gOverlayView addCaption:label near:frame preferBelow:NO];
 }
 
 void doudive_overlay_add_box(double lx1, double ly1, double lx2, double ly2, const char *label, bool dashed_dry_run) {
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
-        CGFloat x = MIN(lx1, lx2), y = MIN(ly1, ly2);
-        CGFloat w = MAX(fabs(lx2 - lx1), 24.0), h = MAX(fabs(ly2 - ly1), 24.0);
-        CAShapeLayer *box = [CAShapeLayer layer];
-        box.frame = CGRectMake(x, y, w, h);
-        CGPathRef p = CGPathCreateWithRoundedRect(CGRectMake(0, 0, w, h), 10, 10, NULL);
-        box.path = p;
-        CGPathRelease(p);
-        box.lineWidth = 2.6;
-        if (dashed_dry_run) box.lineDashPattern = @[@6, @4];
-        [gOverlayView colorShape:box];
-        [gOverlayView.annotationsRoot addSublayer:box];
-
-        CALayer *badge = [gOverlayView makeSpeechBubble:lbl atPoint:CGPointMake(x, y - 52)];
-        if (badge) [gOverlayView.annotationsRoot addSublayer:badge];
+        DDAddBox(DDOverlayBox(lx1, ly1, lx2, ly2, 24), lbl, dashed_dry_run);
     });
 }
 
@@ -368,8 +530,7 @@ void doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, c
         arrow.shadowRadius = 6;
         [gOverlayView.annotationsRoot addSublayer:arrow];
 
-        CALayer *badge = [gOverlayView makeSpeechBubble:lbl atPoint:CGPointMake((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5 - 32)];
-        if (badge) [gOverlayView.annotationsRoot addSublayer:badge];
+        [gOverlayView addCaption:lbl near:CGRectMake(lx2-18, ly2-18, 36, 36) preferBelow:ly1 < ly2];
     });
 }
 
@@ -377,14 +538,13 @@ void doudive_overlay_add_spotlight(double lx1, double ly1, double lx2, double ly
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
-        CGFloat x = MIN(lx1, lx2), y = MIN(ly1, ly2);
-        CGFloat w = MAX(fabs(lx2 - lx1), 36.0), h = MAX(fabs(ly2 - ly1), 36.0);
+        CGRect focus = CGRectInset(DDOverlayBox(lx1, ly1, lx2, ly2, 36), -8, -8);
 
         CAShapeLayer *dim = [CAShapeLayer layer];
         dim.frame = gOverlayView.bounds;
         CGMutablePathRef path = CGPathCreateMutable();
         CGPathAddRect(path, NULL, gOverlayView.bounds);
-        CGPathAddRoundedRect(path, NULL, CGRectMake(x - 8, y - 8, w + 16, h + 16), 12, 12);
+        CGPathAddRoundedRect(path, NULL, focus, 12, 12);
         dim.path = path;
         CGPathRelease(path);
         dim.name = @"spotlight";
@@ -392,7 +552,7 @@ void doudive_overlay_add_spotlight(double lx1, double ly1, double lx2, double ly
         dim.fillColor = [[NSColor blackColor] colorWithAlphaComponent:0.42].CGColor;
         [gOverlayView.annotationsRoot addSublayer:dim];
 
-        doudive_overlay_add_box(x - 8, y - 8, x + w + 8, y + h + 8, lbl.UTF8String, false);
+        DDAddBox(focus, lbl, NO);
     });
 }
 
@@ -404,10 +564,7 @@ void doudive_overlay_tip(const char *text) {
         [lastTip removeFromSuperlayer];
         CALayer *badge = [gOverlayView makeSpeechBubble:txt atPoint:CGPointMake(0,96)];
         if (!badge) return;
-        CGRect frame = badge.frame;
-        frame.origin.x = round((gOverlayView.bounds.size.width - frame.size.width) / 2);
-        badge.frame = frame;
-        [gOverlayView.annotationsRoot addSublayer:badge];
+        [gOverlayView addTip:badge];
         lastTip = badge;
         double delay = MIN(9.0, MAX(2.6, 1 + txt.length * 0.11));
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(), ^{

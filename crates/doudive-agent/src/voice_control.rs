@@ -64,6 +64,12 @@ impl Input<'_> {
         // A second item may drop a leading negation. Only authority-
         // reducing commands may be acted on from such a suffix.
         if self.split && !restrictive {
+            if !strict
+                && !rt.editing_command.load(Ordering::Acquire)
+                && rt.restrict_delivery(text, self.stamp, Some(self.active))
+            {
+                return;
+            }
             if command == Some(SessionControl::Resume) && rt.stamp() == self.stamp {
                 rt.tip("没听清完整的继续指令，任务仍暂停");
             }

@@ -131,13 +131,38 @@ impl<C: Criterion> Agenda<C> {
         self.steps.iter().all(|e| e.proof.is_some())
     }
 
-    pub fn ready(&self) -> impl Iterator<Item = usize> + '_ {
-        let blocked = self
-            .steps
+    /// At most one effect can be waiting for a receipt. Restoring its
+    /// index must force inspection before any later input.
+    pub fn unverified_effect(&self) -> Option<usize> {
+        self.steps
             .iter()
-            .any(|e| matches!(e.phase, Phase::Held | Phase::Denied));
+            .position(|e| e.issued && e.proof.is_none())
+    }
+
+    /// The owner may narrow an accepted request before the last effect
+    /// has been issued. Topological order makes this a leaf. Dropping its
+    /// reservation invalidates just that ticket, preserving other work,
+    /// proofs and repair budgets. Never treat cancellation as a receipt.
+    pub fn withdraw_terminal(&mut self, index: usize) -> Result<(), AgendaError> {
+        let entry = self.steps.last().ok_or(AgendaError::Size)?;
+        if index == 0
+            || index != self.steps.len() - 1
+            || entry.issued
+            || entry.proof.is_some()
+            || entry.phase != Phase::Ready
+        {
+            return Err(AgendaError::NotReady);
+        }
+        self.steps.pop();
+        Ok(())
+    }
+
+    pub fn ready(&self) -> impl Iterator<Item = usize> + '_ {
+        // A held or denied goal blocks its descendants through missing
+        // proofs. Independent observers can still finish. issue() retains
+        // exclusive ownership of all unverified effects.
         self.steps.iter().enumerate().filter_map(move |(i, e)| {
-            (!blocked
+            (!matches!(e.phase, Phase::Held | Phase::Denied)
                 && e.active.is_none()
                 && e.proof.is_none()
                 && e.goal.after.iter().all(|&j| self.steps[j].proof.is_some()))
@@ -284,6 +309,42 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn a_revoked_last_outcome_does_not_grant_or_cancel_any_other_outcome() {
+        let mut g = graph();
+        let active = g.begin(0).unwrap();
+        assert_eq!(g.withdraw_terminal(2), Err(NotReady));
+        assert_eq!(g.withdraw_terminal(usize::MAX), Err(NotReady));
+        g.withdraw_terminal(3).unwrap();
+        assert!(!g.complete());
+        g.issue(&active).unwrap();
+        g.verify(active, 1).unwrap();
+        g.resume();
+        assert_eq!(g.ready().collect::<Vec<_>>(), [1]);
+        let other = g.begin(1).unwrap();
+        g.verify(other, 2).unwrap();
+        let last = g.begin(2).unwrap();
+        g.withdraw_terminal(2).unwrap();
+        assert_eq!(g.issue(&last), Err(Stale));
+        assert_eq!(g.verify(last, 3), Err(Stale));
+        assert!(g.complete());
+        assert_eq!(g.withdraw_terminal(1), Err(NotReady));
+        assert_eq!(g.entries().len(), 2);
+    }
+
+    #[test]
+    fn withdrawal_never_erases_a_possible_side_effect_or_the_entire_agenda() {
+        let mut g = Agenda::new(vec![step(1, &[]), step(2, &[])], 0).unwrap();
+        let last = g.begin_input(1).unwrap();
+        assert_eq!(g.withdraw_terminal(1), Err(NotReady));
+        g.resume();
+        assert_eq!(g.withdraw_terminal(1), Err(NotReady));
+        assert_eq!(g.verify(last, 2), Err(Stale));
+        assert_eq!(g.begin(1).unwrap().phase(), Phase::Inspect);
+        let mut one = Agenda::new(vec![step(1, &[])], 0).unwrap();
+        assert_eq!(one.withdraw_terminal(0), Err(NotReady));
+        assert!(!one.complete());
+    }
+    #[test]
     fn malformed_graphs_are_never_started() {
         for bad in [
             vec![],
@@ -339,6 +400,27 @@ mod tests {
         g.verify(last, 1).unwrap();
         assert_eq!(g.ready().collect::<Vec<_>>(), [1]);
     }
+    #[test]
+    fn a_blocked_branch_does_not_freeze_its_siblings_or_unlock_dependents() {
+        for cause in [Failure::Human, Failure::Denied] {
+            let mut g = graph();
+            let first = g.begin_input(0).unwrap();
+            g.fail(first, cause).unwrap();
+            assert_eq!(g.ready().collect::<Vec<_>>(), [1]);
+            let sibling = g.begin(1).unwrap();
+            assert_eq!(g.issue(&sibling), Err(NotReady));
+            g.verify(sibling, 2).unwrap();
+            assert!(g.begin(2).is_err() && g.begin(3).is_err());
+            assert!(!g.complete());
+            g.resume();
+            if cause == Failure::Human {
+                assert_eq!(g.begin(0).unwrap().phase(), Phase::Inspect);
+            } else {
+                assert!(g.ready().next().is_none());
+            }
+        }
+    }
+
     #[test]
     fn local_repair_is_bounded_and_cannot_change_the_contract() {
         let mut g = graph();

@@ -66,6 +66,9 @@ fn permits_tick(goal: &str) -> bool {
     let lower = goal.to_ascii_lowercase();
     !goal.trim().is_empty()
         && !effect::clock_requested(goal)
+        // Observing a time value is still sensitive to ticks even
+        // when the user never asked for a deliberate delay.
+        && !goal.contains('秒') && !goal.contains("时钟")
         && ![
             "时长", "时间", "计时", "用时", "耗时", "同步", "定时", "clock", "timer", "duration",
             "elapsed", "time ",
@@ -355,6 +358,13 @@ impl Point {
 }
 
 impl Commit {
+    pub fn native_button(&self) -> bool {
+        self.previous.web.is_none()
+            && self.previous.document.is_none()
+            && !self.previous.incomplete
+            && self.control.role == "AXButton"
+    }
+
     pub fn names(&self, title: &str) -> bool {
         self.control.title == title
     }
@@ -394,13 +404,24 @@ impl Commit {
     }
 
     pub fn validates(&self, g: DisplayGeometry, lx: f64, ly: f64) -> bool {
+        self.validates_timed(g, lx, ly, &mut Default::default())
+    }
+
+    pub fn validates_timed(
+        &self,
+        g: DisplayGeometry,
+        lx: f64,
+        ly: f64,
+        timing: &mut doudive_macos_sys::ax::ReadTimings,
+    ) -> bool {
         if !self.surface.current() {
             return false;
         }
         let pid = self.previous.app_pid;
-        let fresh =
+        let (fresh, elapsed_read) =
             self.reader
-                .retry_frontmost_with_hint(Some(pid), Some(&self.previous.app_name), g, 168);
+                .timed_retry(Some(pid), Some(&self.previous.app_name), g, 168);
+        *timing = elapsed_read;
         let (x, y) = g.logical_to_norm(lx, ly);
         let elapsed = self.capture_ms.and_then(|before| {
             let now = std::time::SystemTime::now()
@@ -558,6 +579,7 @@ mod tests {
         assert_eq!(compare_during(&old, &new, Some(410)), Some(Change::Revised));
         assert!(permits_tick("打开筛选"));
         assert!(!permits_tick("等一秒再点"));
+        assert!(!permits_tick("只观察每秒处理量"));
         assert!(!permits_tick("按耗时从长到短排"));
     }
     #[test]

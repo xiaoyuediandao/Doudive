@@ -3,6 +3,7 @@
 //! independently. The observer and realtime peer can request a new look
 //! or point out a named target. They have no way to synthesize an input.
 use super::*;
+use doudive_kernel::agenda::{Agenda, AgendaError, Attempt, Criterion};
 use doudive_macos_sys::AxSnapshot;
 use std::sync::atomic::AtomicU64;
 use tokio::sync::Notify;
@@ -82,6 +83,10 @@ struct State {
     offered_at: Option<Instant>,
     opportunity: Arc<Notify>,
     rank: Option<(usize, Instant)>,
+    // A unique match seen *during* an effect can rank ready siblings
+    // without waiting for a round trip. It never supplies an argument.
+    scene_rank: Option<(usize, Instant)>,
+    local_picks: u64,
     refresh: Option<Arc<Notify>>,
     // Task-only history of transitions. No text or object handles.
     recent: std::collections::VecDeque<(usize, usize, bool)>,
@@ -95,6 +100,7 @@ impl State {
         self.offered.clear();
         self.alternatives = 0;
         self.rank = None;
+        self.scene_rank = None;
         self.offered_at = None;
     }
     fn changed(&mut self) {
@@ -102,7 +108,39 @@ impl State {
         self.hint = None;
         self.changes += 1;
     }
-    fn observe(&mut self, v: Visible, revised: bool) {
+    fn consider_scene(&mut self, began: Instant) {
+        let Some(v) = self.latest.as_ref().filter(|v| !v.incomplete && !v.dialog) else {
+            self.scene_rank = None;
+            self.rank = None;
+            return;
+        };
+        // The effect may finish before its independent proof arrives.
+        // A normal repaint during that check must not erase the ordering
+        // preference collected during the effect. No GUI handle survives.
+        if self.in_flight == 0 {
+            return;
+        }
+        if self.scene_rank.take().is_some() {
+            self.rank = None;
+            self.opportunity.notify_one();
+        }
+        if self.speaking != 0
+            || self.offered.len() < 2
+            || self.offered_at.is_none_or(|at| began < at)
+        {
+            return;
+        }
+        let mut matches = self
+            .offered
+            .iter()
+            .filter(|(_, name)| v.names.contains(name) || v.visual.contains(name));
+        if let (Some(&(index, _)), None) = (matches.next(), matches.next()) {
+            self.scene_rank = Some((index, began));
+            // An old preference cannot reappear if this match goes away.
+            self.rank = None;
+        }
+    }
+    fn observe_at(&mut self, v: Visible, revised: bool, began: Instant) {
         self.sampled += 1;
         if self.in_flight > 0 {
             self.during_input += 1;
@@ -116,7 +154,12 @@ impl State {
             self.recent.pop_front();
         }
         self.latest = Some(v);
+        self.consider_scene(began);
         self.changed();
+    }
+    #[cfg(test)]
+    fn observe(&mut self, v: Visible, revised: bool) {
+        self.observe_at(v, revised, Instant::now());
     }
 }
 
@@ -180,16 +223,8 @@ impl Execution {
         measure!(self.diagnostic(), "input_held", speaking = true);
         // One owner waits. Capture, readback, planning and the speech
         // session keep running. Never submit a stale input on timeout.
-        if tokio::time::timeout(Duration::from_secs(25), self.feed.listen())
-            .await
-            .is_err()
-        {
-            return self.pause_for_page("仍在等待语音指令，已暂停输入");
-        }
+        self.feed.listen().await;
         self.check()?;
-        if self.active_task.lock().surface.is_some() {
-            self.require_surface().await?;
-        }
         measure!(
             self.diagnostic(),
             "input_released",
@@ -220,6 +255,21 @@ impl Feed {
     }
     pub fn speaking(&self) -> bool {
         self.0.lock().speaking != 0
+    }
+    // A new utterance can begin during the asynchronous window check.
+    // Reserve the effect against the *same* lock as speech onset. The
+    // synchronous agenda update has no I/O and does not call the host.
+    pub fn try_issue<C: Criterion>(
+        &self,
+        agenda: &mut Agenda<C>,
+        attempt: &Attempt,
+    ) -> Result<bool, AgendaError> {
+        let state = self.0.lock();
+        if state.speaking != 0 {
+            return Ok(false);
+        }
+        agenda.issue(attempt)?;
+        Ok(true)
     }
     async fn listen(&self) {
         loop {
@@ -266,12 +316,13 @@ impl Feed {
                             feed.events().clear();
                             let mut state = feed.0.lock();
                             state.withdraw();
-                            state.observe(
+                            state.observe_at(
                                 Visible {
                                     dialog: true,
                                     ..Default::default()
                                 },
                                 false,
+                                current.began,
                             );
                         } else {
                             let editing = feed.0.lock().in_flight != 0;
@@ -286,7 +337,7 @@ impl Feed {
                             if !visible.visual.is_empty() {
                                 state.optical_matches += 1;
                             }
-                            state.observe(visible, changed);
+                            state.observe_at(visible, changed, current.began);
                         }
                     }
                 }
@@ -317,6 +368,7 @@ impl Feed {
                                 if let Some(latest)=s.latest.as_mut().filter(|v| v.visual!=names){
                                     latest.visual=names;
                                     s.optical_matches+=1;
+                                    s.consider_scene(current.began);
                                     s.changed();
                                 }
                             }
@@ -355,6 +407,7 @@ impl Feed {
         if s.offered != options {
             s.offered = options;
             s.rank = None;
+            s.scene_rank = None;
             s.alternatives = EPOCH.fetch_add(1, Ordering::Relaxed);
             s.offered_at = Some(Instant::now());
             s.opportunity.notify_one();
@@ -366,11 +419,22 @@ impl Feed {
     /// recompute readiness and all preconditions at use, including on resume.
     pub fn take_rank(&self) -> Option<usize> {
         let mut s = self.0.lock();
-        let (index, at) = s.rank.take()?;
-        (s.speaking == 0
-            && at.elapsed() < Duration::from_secs(8)
-            && s.offered.iter().any(|(i, _)| *i == index))
-        .then_some(index)
+        if s.speaking != 0 || s.in_flight != 0 {
+            return None;
+        }
+        let local = s.scene_rank.take();
+        let remote = s.rank.take();
+        let fresh = |&(index, at): &(usize, Instant)| {
+            at.elapsed() < Duration::from_secs(8) && s.offered.iter().any(|(i, _)| *i == index)
+        };
+        let remote = remote.filter(fresh);
+        if let Some((index, _)) = local.filter(fresh) {
+            if remote.is_none_or(|(other, _)| other != index) {
+                s.local_picks += 1;
+            }
+            return Some(index);
+        }
+        remote.map(|(index, _)| index)
     }
     /// Give the duplex peer and fast local executor the first chance.
     /// No extra model request on a quick task or an ordered sequence.
@@ -382,6 +446,7 @@ impl Feed {
                 s.offered_at.filter(|_| {
                     s.offered.len() >= 2
                         && s.rank.is_none()
+                        && s.scene_rank.is_none()
                         && s.alternatives != last
                         && s.speaking == 0
                 })
@@ -396,7 +461,11 @@ impl Feed {
                 continue;
             }
             let s = self.0.lock();
-            if s.offered_at != Some(at) || s.rank.is_some() || s.speaking != 0 {
+            if s.offered_at != Some(at)
+                || s.rank.is_some()
+                || s.scene_rank.is_some()
+                || s.speaking != 0
+            {
                 continue;
             }
             let visible = s.latest.as_ref().map(|v| {
@@ -417,6 +486,7 @@ impl Feed {
         if epoch == 0
             || s.alternatives != epoch
             || s.rank.is_some()
+            || s.scene_rank.is_some()
             || s.speaking != 0
             || !s.offered.iter().any(|(i, _)| *i == index)
         {
@@ -435,6 +505,7 @@ impl Feed {
             effects = s.effects,
             during_input = s.during_input,
             optical_matches = s.optical_matches,
+            local_picks = s.local_picks,
             verified = s.steps.0,
             planned = s.steps.1
         );
@@ -489,6 +560,9 @@ impl Feed {
             let Some((i, _)) = s.offered.get(slot - 1) else {
                 return false;
             };
+            if s.scene_rank.is_some_and(|(local, _)| local != *i) {
+                return false;
+            }
             s.rank = Some((*i, Instant::now()));
             s.hint = Some(Hint::Refresh);
         } else if let Some(name) = s
@@ -566,6 +640,88 @@ mod tests {
         assert!(!other.suggest(v, fresh * 10 + 1));
     }
     #[test]
+    fn a_unique_live_match_orders_siblings_without_a_remote_reply() {
+        let feed = Feed::default();
+        feed.test_view();
+        feed.offer(vec![(2, "备忘录".into()), (4, "地图".into())]);
+        let effect = feed.input();
+        let old = feed.feedback(0).unwrap().0;
+        assert!(feed.suggest(old, old * 10 + 1));
+        let pixels = Visible {
+            visual: vec!["地图".into()],
+            ..Default::default()
+        };
+        feed.0.lock().observe(pixels, false);
+        assert!(!feed.suggest(old, old * 10 + 1));
+        let current = feed.feedback(old).unwrap().0;
+        assert!(!feed.suggest(current, current * 10 + 1));
+        assert!(feed.take_rank().is_none());
+        assert_eq!(feed.started(), 1);
+        drop(effect);
+        // The next view has arrived, but the owner has not checked the
+        // receipt yet. It may still verify or refuse the previous effect.
+        feed.0.lock().observe(Visible::default(), true);
+        assert_eq!(feed.take_rank(), Some(4));
+        assert_eq!(feed.take_rank(), None);
+        assert_eq!(feed.0.lock().local_picks, 1);
+    }
+
+    #[test]
+    fn only_one_current_admitted_match_can_supply_local_priority() {
+        let options = || vec![(2, "备忘录".into()), (4, "地图".into())];
+        for blocked in [
+            view("页面推荐的其他应用"),
+            Visible {
+                visual: vec!["地图".into()],
+                ..view("备忘录")
+            },
+            Visible {
+                dialog: true,
+                ..view("地图")
+            },
+            Visible {
+                incomplete: true,
+                ..view("地图")
+            },
+        ] {
+            let feed = Feed::default();
+            let effect = feed.input();
+            feed.offer(options());
+            feed.0.lock().observe(view("地图"), true);
+            feed.0.lock().observe(blocked, true);
+            drop(effect);
+            assert_eq!(feed.take_rank(), None);
+        }
+        for case in 0..5 {
+            let feed = Feed::default();
+            let before = Instant::now() - Duration::from_millis(1);
+            let effect = feed.input();
+            feed.offer(options());
+            match case {
+                0 => feed.0.lock().observe_at(view("地图"), false, before),
+                1 => {
+                    feed.0.lock().observe(view("地图"), false);
+                    drop(feed.speech());
+                }
+                2 => {
+                    feed.0.lock().observe(view("地图"), false);
+                    feed.offer(vec![(4, "地图".into()), (6, "预览".into())]);
+                }
+                3 => {
+                    feed.offer(vec![(4, "地图".into())]);
+                    feed.0.lock().observe(view("地图"), false);
+                }
+                _ => {
+                    feed.0.lock().observe(view("地图"), false);
+                    feed.0.lock().scene_rank.as_mut().unwrap().1 -= Duration::from_secs(10);
+                }
+            }
+            drop(effect);
+            assert_eq!(feed.take_rank(), None, "case {case}");
+        }
+    }
+
+    #[test]
     fn ranking_is_single_use_never_an_executable_and_speech_revokes_it() {
         let feed = Feed::default();
         feed.0.lock().observe(view("控件"), false);
@@ -604,6 +760,53 @@ mod tests {
         assert!(!feed.prefer(next, 3));
         assert_eq!(feed.take_rank(), Some(7));
     }
+    #[tokio::test]
+    async fn speech_starting_during_preflight_can_still_withdraw_the_reserved_output() {
+        use doudive_kernel::agenda::Milestone;
+        struct Checked;
+        impl Criterion for Checked {
+            type Proof = ();
+            fn accepts(&self, _: &()) -> bool {
+                true
+            }
+        }
+        for withdraw in [false, true] {
+            let mut agenda = Agenda::new(
+                vec![
+                    Milestone {
+                        criterion: Checked,
+                        after: vec![],
+                    },
+                    Milestone {
+                        criterion: Checked,
+                        after: vec![0],
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+            let first = agenda.begin(0).unwrap();
+            agenda.verify(first, ()).unwrap();
+            let file = agenda.begin(1).unwrap();
+            let feed = Feed::default();
+            feed.listen().await;
+            let control = feed.speech();
+            assert!(!feed.try_issue(&mut agenda, &file).unwrap());
+            if withdraw {
+                agenda.withdraw_terminal(1).unwrap();
+            }
+            drop(control);
+            feed.listen().await;
+            if withdraw {
+                assert!(feed.try_issue(&mut agenda, &file).is_err());
+                assert!(agenda.complete());
+            } else {
+                assert!(feed.try_issue(&mut agenda, &file).unwrap());
+                assert!(agenda.withdraw_terminal(1).is_err());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn microphone_holds_only_effects_and_a_late_review_cannot_release_the_next_utterance() {
         let feed = Feed::default();

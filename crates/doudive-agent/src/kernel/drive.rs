@@ -13,7 +13,7 @@ pub(in crate::orchestrator) fn offer(scene: &desktop::Scene, goal: &str) -> Opti
     }
     Some(json!({
         "type":"function","name":"gui_plan",
-        "description":"同一窗口里连续操作优先一次完成。steps 按顺序列出 2 到 12 个目标。target 用当前 AX_TREE id。带 value 表示设置文本、原生下拉选项或勾选状态 on/off。不带 value 表示点击具名 Button 或 Tab。可先设置多项再点按钮。用户依次点名的多个当前按钮可按顺序用 id。需要等待才出现的目标也要列入 steps，target 写用户明确说出的完整名称，客户端负责等待和验证，不能猜测。遇到需要判断、重名、弹层、提交或危险动作就拆开。调用后等待实际结果。",
+        "description":"同一窗口里连续操作优先一次完成。steps 按顺序列出 2 到 12 个目标。同一目标不得在计划中重复出现，需重复时按进度逐次判断。target 用当前 AX_TREE id。带 value 表示设置文本、原生下拉选项或勾选状态 on/off。不带 value 表示点击具名 Button 或 Tab。可先设置多项再点按钮。用户依次点名的多个当前按钮可按顺序用 id。需要等待才出现的目标也要列入 steps，target 写用户明确说出的完整名称，客户端负责等待和验证，不能猜测。遇到需要判断、重名、弹层、提交或危险动作就拆开。调用后等待实际结果。",
         "parameters":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{
             "steps":{"type":"array","minItems":2,"maxItems":Plan::LIMIT,"items":{
                 "type":"object","additionalProperties":false,"required":["target"],

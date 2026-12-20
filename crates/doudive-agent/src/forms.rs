@@ -30,7 +30,7 @@ pub(super) mod rows;
 #[path = "forms/verbatim.rs"]
 pub(super) mod verbatim;
 use super::*;
-pub(super) use checks::VerifiedChoices;
+pub(super) use checks::{annotate as annotate_choices, VerifiedChoices};
 use doudive_ark::types::FieldEdit;
 use doudive_macos_sys::{AxSnapshot, ReadableElement};
 
@@ -549,8 +549,31 @@ impl Execution {
         #[cfg(feature = "desktop-check")]
         eprintln!("FORM {} fields {} choices", plan.len(), choices.len());
         let mut done = Vec::with_capacity(plan.len());
+        let mut protected = Vec::new();
         for (el, action) in plan {
             self.check()?;
+            // The flat form protocol contains independent fields. A
+            // protected field has no receipt and does not consume an input.
+            if let Err(error) = self
+                .watch
+                .protect(self.observation.lock().as_ref(), &action)
+            {
+                if !error.is::<continuity::Attention>() {
+                    return Err(error);
+                }
+                protected.push(
+                    if !el.title.is_empty()
+                        && el.title.chars().count() <= 32
+                        && context.contains(&el.title)
+                        && !brain::sensitive(&el.title)
+                    {
+                        format!("「{}」", el.title)
+                    } else {
+                        format!("第 {} 个字段", done.len() + protected.len() + 1)
+                    },
+                );
+                continue;
+            }
             let (x, y) = geom.norm_to_logical(el.cx as f64, el.cy as f64);
             let id = el.id.clone();
             let scalar = el.role == "AXSlider";
@@ -567,15 +590,14 @@ impl Execution {
             })
             .await?;
             if let Err(why) = matches {
-                // A foreign panel over our field cannot be resolved by
-                // replanning inside the same application. Hand off once.
+                // Recheck the window before reacquiring a covered field.
                 let cover = tokio::task::spawn_blocking(move || {
                     let _pass = bridge::PillPassThrough::acquire();
                     doudive_macos_sys::hit_test(x, y).map(|h| h.pid)
                 })
                 .await?;
                 if let Some(pid) = cover {
-                    self.guard_cover(pid, x, y)?;
+                    self.guard_cover(pid, x, y).await?;
                 }
                 anyhow::bail!("目标控件刚刚移动或被遮挡 ({id} · {why})，已核对 {:?}。请先检查弹窗或滚动位置，只继续未完成项",done);
             }
@@ -634,6 +656,14 @@ impl Execution {
             done.push(id);
         }
         self.execute_choices(inv, step, &choices, &mut done).await?;
+        if !protected.is_empty() {
+            return Err(continuity::Attention(format!(
+                "已核对 {} 项，保留了你手动改过的{}。请确认这些字段应使用的内容",
+                done.len(),
+                protected.join("、")
+            ))
+            .into());
+        }
         Ok((
             format!(
                 "Verified {} fields: {}. Check updated screen before continuing.{}",

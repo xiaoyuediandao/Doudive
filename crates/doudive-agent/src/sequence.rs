@@ -361,7 +361,10 @@ fn glossary(s: &AxSnapshot) -> Vec<String> {
 pub(super) fn unique<'a>(view: &'a AxSnapshot, label: &str) -> Result<Option<&'a ReadableElement>> {
     let mut matching = controls(view).filter(|el| el.title.trim().to_lowercase() == label);
     let one = matching.next();
-    ensure!(matching.next().is_none(), "有重名控件，请指明位置");
+    ensure!(
+        matching.next().is_none(),
+        continuity::Ambiguous(label.to_owned())
+    );
     Ok(one.filter(|el| el.enabled && el.checked != Some(true)))
 }
 
@@ -433,6 +436,18 @@ impl Cursor {
         }
     }
 }
+/// Only active waiting consumes the readback interval. A handoff never
+/// clears the pending click, changes its target, or counts as a receipt.
+struct StepClock(Instant);
+impl StepClock {
+    fn elapsed(&mut self, now: Instant, yielded: bool) -> Duration {
+        if yielded {
+            self.0 = now;
+        }
+        now.saturating_duration_since(self.0)
+    }
+}
+
 // The only write side of the sequence. Keep the task token and expected
 // surface fixed even though each observation carries a new AX handle set.
 impl Execution {
@@ -493,7 +508,7 @@ impl Execution {
             if self.resumed.is_some()
                 || first.elements.len() > 64
                 || first.web.as_ref().is_some_and(|w| w.in_dialog)
-                || unique(first, &program.0[0])?.is_none()
+                || unique(first, &program.0[0]).is_ok_and(|target| target.is_none())
             {
                 return Ok(false);
             }
@@ -520,7 +535,9 @@ impl Execution {
             }
         };
         let start = Instant::now();
-        let mut checkpoint = start;
+        let mut clock = StepClock(start);
+        let mut pending_origin = None;
+        let mut ambiguous = 0u8;
         let mut scene = initial;
         self.bind_surface(Some(cursor.surface.clone()))?;
         let mut stale = 0;
@@ -534,16 +551,31 @@ impl Execution {
                 self.require_surface().await?;
                 return Ok(true);
             }
+            if ready.is_some_and(|s| {
+                s.app_pid == cursor.pid
+                    && (brain::handoff(s) || s.web.as_ref().is_some_and(|w| w.in_dialog))
+            }) {
+                self.await_handback(desktop, &scene, false).await?;
+                scene = desktop.next().await?;
+                clock.0 = Instant::now();
+                continue;
+            }
             let complete = ready
+                .filter(|s| !s.incomplete)
                 .map(|s| cursor.on_surface(s))
                 .transpose()?
                 .unwrap_or(false);
             if let Some(s) = ready.filter(|_| complete) {
                 if cursor.pending && cursor.receipt(s, &program.0) {
+                    if let Some(origin) = pending_origin.take() {
+                        self.controller.lock().confirm_press(origin)?;
+                    }
+                    ambiguous = 0;
+                    stale = 0;
                     cursor.next += 1;
                     cursor.pending = false;
                     self.remember_path(&cursor);
-                    checkpoint = Instant::now();
+                    clock.0 = Instant::now();
                     if cursor.next == program.0.len() {
                         self.require_surface().await?;
                         self.nack_context.lock().take();
@@ -701,13 +733,28 @@ impl Execution {
                         }
                         // Discard the pre-verification image, then follow the
                         // normal transition, focus and hit-testing rules.
-                        checkpoint = Instant::now();
+                        clock.0 = Instant::now();
                         scene = desktop.next().await?;
                         continue;
                     }
                 }
                 if !cursor.pending {
-                    if let Some(el) = unique(s, &program.0[cursor.next])? {
+                    let target = match unique(s, &program.0[cursor.next]) {
+                        Err(e) if e.is::<continuity::Ambiguous>() => {
+                            self.remember_path(&cursor);
+                            if ambiguous >= 2 {
+                                return Err(continuity::Attention(e.to_string()).into());
+                            }
+                            ambiguous += 1;
+                            tokio::time::sleep(Duration::from_millis(200 * u64::from(ambiguous)))
+                                .await;
+                            desktop.applied();
+                            scene = desktop.next().await?;
+                            continue;
+                        }
+                        result => result?,
+                    };
+                    if let Some(el) = target {
                         let x = el.cx as f64;
                         let y = el.cy as f64;
                         ensure!(
@@ -721,7 +768,19 @@ impl Execution {
                             if cursor.next == 0 && self.resumed.is_none() {
                                 return Ok(false);
                             }
-                            anyhow::bail!("无法核实控件，已保留当前进度")
+                            self.remember_path(&cursor);
+                            if stale < 3 {
+                                stale += 1;
+                                tokio::time::sleep(Duration::from_millis(180 * stale)).await;
+                                desktop.applied();
+                                scene = desktop.next().await?;
+                                continue;
+                            }
+                            return Err(continuity::Attention(format!(
+                                "无法核对「{}」，请指明位置",
+                                program.0[cursor.next]
+                            ))
+                            .into());
                         }
                         self.require_surface().await?;
                         let action = ToolInvocation {
@@ -756,6 +815,8 @@ impl Execution {
                         );
                         // Same risk, focus, confirmation and last-millisecond
                         // hit testing as a normal model proposal.
+                        let origin = self.controller.lock().source();
+                        let before = self.feed.started();
                         match self
                             .execute_invocation(&action, g, &bytes, None, context, settings)
                             .await
@@ -764,36 +825,74 @@ impl Execution {
                                 ensure!(changed, "没有执行点击，已停止");
                                 stale = 0;
                             }
-                            Err(e)
-                                if e.is::<doudive_macos_sys::input::StaleClick>() && stale < 2 =>
-                            {
-                                // Guaranteed pre-mouse-down. Rebind once the
-                                // display reports a new candidate.
-                                stale += 1;
+                            Err(e) if e.is::<doudive_macos_sys::input::StaleClick>() => {
                                 cursor.pending = false;
                                 self.remember_path(&cursor);
+                                if self.interrupt.input_idle(true)
+                                    && !self.interrupt.changed_since(scene.began)
+                                {
+                                    stale += 1;
+                                    if stale > 3 {
+                                        return Err(continuity::Attention(format!(
+                                            "「{}」位置仍在变化，请核对目标",
+                                            program.0[cursor.next]
+                                        ))
+                                        .into());
+                                    }
+                                }
+                                self.wait_for_input(true).await?;
                             }
-                            Err(e) => return Err(e),
+                            Err(e) if before == self.feed.started() => {
+                                cursor.pending = false;
+                                self.remember_path(&cursor);
+                                return Err(e);
+                            }
+                            Err(_) => {
+                                self.check()?;
+                                // The dispatch may already have landed. Stay
+                                // in receipt-only mode even across a resume.
+                                pending_origin = Some(origin);
+                                bridge::append_log("按下结果待核实，回读下一步，不重发点击");
+                            }
                         }
-                        checkpoint = Instant::now();
+                        clock.0 = Instant::now();
                         desktop.applied();
                     }
                 }
             }
-            if checkpoint.elapsed() > Duration::from_millis(3300) {
+            let yielded = self.interrupt.changed_since(clock.0)
+                || !self.interrupt.input_idle(true)
+                || self.watch.away()
+                || self.frames.latest().is_none();
+            let elapsed = clock.elapsed(Instant::now(), yielded);
+            if elapsed >= Duration::from_secs(12) {
+                self.remember_path(&cursor);
                 let label = program.0.get(cursor.next).map_or("控件", String::as_str);
-                if cursor.pending {
-                    anyhow::bail!("已尝试点击「{label}」，未核实页面变化，没有重复点击")
-                }
-                anyhow::bail!("未看到唯一的「{label}」，已停在当前页面")
+                let why = if cursor.pending {
+                    format!("「{label}」未收到可核对的结果，未重复点击")
+                } else {
+                    format!("仍未找到「{label}」，请确认控件位置")
+                };
+                return Err(continuity::Attention(format!(
+                    "已核实 {}/{} 项。{why}",
+                    cursor.next,
+                    program.0.len()
+                ))
+                .into());
             }
-            // Wake on the first coherent observation. Only nudge AX if
-            // the renderer did not emit any pixels in the meantime.
+            // Continue to wake immediately on a real update. Back off
+            // only the fresh AX walks on a quiet screen.
+            let delay = if elapsed > Duration::from_secs(6) {
+                560
+            } else if elapsed > Duration::from_millis(3300) {
+                320
+            } else if complete {
+                145
+            } else {
+                70
+            };
             scene = desktop
-                .on_change(
-                    Duration::from_millis(if complete { 145 } else { 70 }),
-                    !complete,
-                )
+                .on_change(Duration::from_millis(delay), !complete)
                 .await?;
         }
     }
@@ -801,6 +900,51 @@ impl Execution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_extended_handoff_does_not_exhaust_the_readback_clock() {
+        let t = Instant::now();
+        let mut clock = StepClock(t);
+        assert_eq!(
+            clock.elapsed(t + Duration::from_secs(2), false),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            clock.elapsed(t + Duration::from_secs(90), true),
+            Duration::ZERO
+        );
+        assert_eq!(
+            clock.elapsed(t + Duration::from_secs(91), false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            clock.elapsed(t + Duration::from_secs(103), false),
+            Duration::from_secs(13)
+        );
+    }
+
+    #[test]
+    fn the_offline_practice_targets_need_a_unique_control_after_relocation() {
+        use forms::tests::{control, view};
+        let program = Sequence::read(
+            "请依次点击「准备材料」、「核对清单」、「生成预览」。",
+            &Settings::default(),
+        )
+        .unwrap();
+        assert_eq!(program.0, ["准备材料", "核对清单", "生成预览"]);
+        let mut s = view(vec![
+            control("AXButton", "准备材料", 100, 90),
+            control("AXButton", "准备材料", 350, 250),
+        ]);
+        // A namesake in the browser toolbar is outside the page.
+        assert_eq!(unique(&s, &program.0[0]).unwrap().unwrap().cx, 350);
+        s.elements[0] = control("AXButton", "准备材料", 100, 190);
+        assert!(unique(&s, &program.0[0])
+            .unwrap_err()
+            .is::<continuity::Ambiguous>());
+        s.elements.swap_remove(0);
+        assert_eq!(unique(&s, &program.0[0]).unwrap().unwrap().cx, 350);
+    }
+
     #[test]
     fn screen_labels_are_a_set_not_a_hint() {
         use forms::tests::{control, view};

@@ -6,12 +6,14 @@ static NSString *const PaletteKey = @"DoudivePalette";
 static NSString *const ModeKey = @"DoudiveAppearance";
 static _Atomic NSInteger currentPalette = DDBay;
 static DDAppearanceMode currentMode = DDFollowSystem;
-static NSArray<NSString *> *paletteIDs(void) { return @[@"bay", @"jade", @"dusk"]; }
+// These keys are persisted by earlier builds. Keep each user’s selected slot.
+static NSArray<NSString *> *paletteIDs(void) { return @[@"bay", @"jade", @"dusk", @"sunset"]; }
 static NSArray<NSString *> *modeIDs(void) { return @[@"system", @"light", @"dark"]; }
 
+NSString *DDPaletteID(DDPalette palette) { return paletteIDs()[palette]; }
 DDPalette DDCurrentPalette(void) { return atomic_load(&currentPalette); }
 DDAppearanceMode DDCurrentMode(void) { return currentMode; }
-NSString *DDPaletteName(DDPalette palette) { return @[@"海湾蓝", @"松石青", @"暮光紫"][palette]; }
+NSString *DDPaletteName(DDPalette palette) { return @[@"海湾蓝", @"极光青", @"星云紫", @"日落橙"][palette]; }
 
 BOOL DDDark(NSAppearance *appearance) {
     return [[appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]]
@@ -38,26 +40,29 @@ void DDRestoreAppearance(NSUserDefaults *defaults) {
     DDApplyAppearance(palette, mode, nil);
 }
 
-// A single accent per scheme. Separate text, solid and pale treatments keep
-// small labels readable. Success, caution and destructive actions stay fixed.
+// Static controls use the high-contrast fill and ink. Only the live pointer,
+// its light trail and the glass edge use the wider spectral range.
 typedef struct { unsigned light, dark; } DDPair;
 static const DDPair shared[DDColorCount] = {
-    [DDSurface]     = {0xFFFFFF, 0x202630},
-    [DDInset]       = {0xF7F9FC, 0x171C25},
-    [DDControl]     = {0xEFF2F7, 0x303845},
-    [DDBorder]      = {0xDDE3ED, 0x384251},
-    [DDSeparator]   = {0xE9EDF4, 0x323B48},
-    [DDInk]         = {0x182235, 0xF2F5FA},
-    [DDSecondary]   = {0x58667E, 0xB1BDCF},
     [DDOnAccent]    = {0xFFFFFF, 0xFFFFFF},
-    [DDSuccess]     = {0x087552, 0x66DBAF},
-    [DDWarning]     = {0x995006, 0xFFC27A},
-    [DDWarningWash] = {0xFFF1D9, 0x49351F},
-    [DDDanger]      = {0xC13345, 0xC9384B},
-    [DDShadow]      = {0x0B1E40, 0x030710}
+    [DDOnSignal]    = {0x0A1018, 0x080C14},
+    [DDSuccess]     = {0x00694C, 0x58E7AE},
+    [DDWarning]     = {0x8F4900, 0xFFC170},
+    [DDWarningWash] = {0xFFF0DA, 0x422817},
+    [DDDanger]      = {0xC12A44, 0xC33148},
+    [DDShadow]      = {0x1C143B, 0x020107}
 };
 static const DDPair schemes[DDPaletteCount][DDColorCount] = {
+    // Preserve the original Bay appearance. The Feishu 2026 guide-line
+    // ramp (#1456F0 > #3EC3F7 > #CEEAFE) lights the edge and live signal.
     [DDBay] = {
+        [DDSurface]     = {0xFFFFFF, 0x202630},
+        [DDInset]       = {0xF7F9FC, 0x171C25},
+        [DDControl]     = {0xEFF2F7, 0x303845},
+        [DDBorder]      = {0xDDE3ED, 0x384251},
+        [DDSeparator]   = {0xE9EDF4, 0x323B48},
+        [DDInk]         = {0x182235, 0xF2F5FA},
+        [DDSecondary]   = {0x58667E, 0xB1BDCF},
         [DDCanvas]     = {0xF7F9FD, 0x131923},
         [DDSidebar]    = {0xEEF3FC, 0x192130},
         [DDAccentInk]  = {0x144FCE, 0x9DBBFF},
@@ -65,38 +70,73 @@ static const DDPair schemes[DDPaletteCount][DDColorCount] = {
         [DDSelection]  = {0xDCE9FF, 0x223A64},
         [DDWash]       = {0xEBF3FF, 0x1F3250},
         [DDBrandLight] = {0x3EC3F7, 0x60D4FF},
-        [DDBrandDeep]  = {0x1456F0, 0x517DFF}
+        [DDBrandDeep]  = {0x1456F0, 0x517DFF},
+        [DDGlint]      = {0x80A3FF, 0xCEEAFE},
+        [DDSignal]     = {0x3EC3F7, 0x60D4FF},
+        [DDOnSignal]   = {0x072B62, 0x06295C},
+        [DDSuccess]    = {0x087552, 0x66DBAF},
+        [DDWarning]    = {0x995006, 0xFFC27A},
+        [DDWarningWash]= {0xFFF1D9, 0x49351F},
+        [DDDanger]     = {0xC13345, 0xC9384B},
+        [DDShadow]     = {0x0B1E40, 0x030710}
     },
     [DDJade] = {
-        [DDCanvas]     = {0xF5FAF9, 0x111C1F},
-        [DDSurface]    = {0xFFFFFF, 0x202F32},
-        [DDControl]    = {0xEAF2F0, 0x324345},
-        [DDInset]      = {0xF6FAF9, 0x162326},
-        [DDBorder]     = {0xD6E5E2, 0x354B4C},
-        [DDSeparator]  = {0xE5EFED, 0x304244},
-        [DDSidebar]    = {0xEAF5F3, 0x162729},
-        [DDAccentInk]  = {0x006B65, 0x73E3D3},
-        [DDAccentFill] = {0x007B73, 0x087E76},
-        [DDSelection]  = {0xCFF0E9, 0x164641},
-        [DDWash]       = {0xE1F7F2, 0x173C3C},
-        [DDBrandLight] = {0x33D6C0, 0x56EFCE},
-        [DDBrandDeep]  = {0x00788B, 0x16A4C0}
+        [DDCanvas]     = {0xF3F9F8, 0x080F12},
+        [DDSidebar]    = {0xE8F3F1, 0x0C171B},
+        [DDSurface]    = {0xFFFFFF, 0x122024},
+        [DDInset]      = {0xF4FAF9, 0x0B1519},
+        [DDControl]    = {0xE4F0EE, 0x24383C},
+        [DDBorder]     = {0xD2E4E1, 0x2D4046},
+        [DDSeparator]  = {0xE4F0EE, 0x22353B},
+        [DDInk]        = {0x0F2126, 0xEFFFFB},
+        [DDSecondary]  = {0x456168, 0xA1C1C2},
+        [DDAccentInk]  = {0x006060, 0x79F5D8},
+        [DDAccentFill] = {0x006F6D, 0x007269},
+        [DDSelection]  = {0xC6F3E7, 0x103D3C},
+        [DDWash]       = {0xE0FAF1, 0x153B36},
+        [DDBrandDeep]  = {0x007ABB, 0x1CA7FF},
+        [DDBrandLight] = {0x00B98D, 0x39FFBF},
+        [DDGlint]      = {0x97CE21, 0xC6FF61},
+        [DDSignal]     = {0xB5ED3B, 0xC7FC50}
     },
     [DDDusk] = {
-        [DDCanvas]     = {0xF9F8FD, 0x191724},
-        [DDSurface]    = {0xFFFFFF, 0x2A2739},
-        [DDControl]    = {0xF0EEF7, 0x39364A},
-        [DDInset]      = {0xF9F8FC, 0x201D2D},
-        [DDBorder]     = {0xE4DFF0, 0x433F55},
-        [DDSeparator]  = {0xEDEAF4, 0x3A374C},
-        [DDSidebar]    = {0xF1EEFB, 0x231F33},
-        [DDAccentInk]  = {0x5934C6, 0xC7B2FF},
-        [DDAccentFill] = {0x6742D8, 0x7651DB},
-        [DDSelection]  = {0xE8DFFF, 0x403065},
-        [DDWash]       = {0xF1ECFF, 0x342952},
-        [DDBrandLight] = {0xB58AFB, 0xD4A6FF},
-        [DDBrandDeep]  = {0x5C3FFB, 0x8061FC}
-    }
+        [DDCanvas]     = {0xF7F7FC, 0x0C0C13},
+        [DDSidebar]    = {0xEFEEF8, 0x11101B},
+        [DDSurface]    = {0xFFFFFF, 0x181822},
+        [DDInset]      = {0xF8F8FF, 0x0F0F19},
+        [DDControl]    = {0xEDECF7, 0x2A293A},
+        [DDBorder]     = {0xDFDDEF, 0x343345},
+        [DDSeparator]  = {0xECEAF6, 0x2B293B},
+        [DDInk]        = {0x1A192D, 0xF8F7FF},
+        [DDSecondary]  = {0x5E5B73, 0xB3AFC8},
+        [DDAccentInk]  = {0x5634BF, 0xC9B6FF},
+        [DDAccentFill] = {0x633DE1, 0x7142DE},
+        [DDSelection]  = {0xE3DCFF, 0x302452},
+        [DDWash]       = {0xF0ECFF, 0x28233F},
+        [DDBrandDeep]  = {0x523CF8, 0x7361FF},
+        [DDBrandLight] = {0xBD57F7, 0xEA8EFF},
+        [DDGlint]      = {0x427EFF, 0x72C6FF},
+        [DDSignal]     = {0x26E898, 0x4BF4AD}
+    },
+    [DDSunset] = {
+        [DDCanvas]     = {0xFCF8F4, 0x120E0F},
+        [DDSidebar]    = {0xF8EEE8, 0x1B1313},
+        [DDSurface]    = {0xFFFEFB, 0x241B1B},
+        [DDInset]      = {0xFFF8F3, 0x180F11},
+        [DDControl]    = {0xF8EDE7, 0x392B29},
+        [DDBorder]     = {0xECDCD4, 0x483534},
+        [DDSeparator]  = {0xF5EAE3, 0x392928},
+        [DDInk]        = {0x291912, 0xFFF7EF},
+        [DDSecondary]  = {0x765749, 0xCBB2A9},
+        [DDAccentInk]  = {0x9D310A, 0xFFB58A},
+        [DDAccentFill] = {0xBE3E0F, 0xBD3F18},
+        [DDSelection]  = {0xFFE0CC, 0x4F271B},
+        [DDWash]       = {0xFFF0E3, 0x46241A},
+        [DDBrandDeep]  = {0xEA3274, 0xFF4579},
+        [DDBrandLight] = {0xFF720D, 0xFF8737},
+        [DDGlint]      = {0xFFB016, 0xFFE574},
+        [DDSignal]     = {0xFFB936, 0xFFCF60}
+    },
 };
 
 static NSColor *rgb(unsigned hex) {
@@ -137,4 +177,18 @@ NSColor *DDColor(DDColorRole role) {
         }
     });
     return dynamic[role];
+}
+
+void DDGlow(NSPoint center,CGFloat rx,CGFloat ry,NSColor *color,CGFloat strength) {
+    if(strength<=0 || rx<=0 || ry<=0)return;
+    NSGradient *falloff=[[NSGradient alloc] initWithColorsAndLocations:
+        [color colorWithAlphaComponent:MIN(1.,strength)],(CGFloat)0,
+        [color colorWithAlphaComponent:MIN(1.,strength*.35)],(CGFloat).42,
+        [color colorWithAlphaComponent:0],(CGFloat)1,nil];
+    CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx,center.x,center.y);
+    CGContextScaleCTM(ctx,1,ry/rx);
+    [falloff drawFromCenter:NSZeroPoint radius:0 toCenter:NSZeroPoint radius:rx options:0];
+    CGContextRestoreGState(ctx);
 }

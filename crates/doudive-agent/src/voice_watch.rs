@@ -43,7 +43,9 @@ impl Receipts {
         }
     }
     pub(super) fn new_utterance(&mut self) {
+        self.pending.clear();
         self.closed = false;
+        self.qualified = false;
         self.question = None;
     }
     pub(super) fn answered(&mut self) {
@@ -95,6 +97,19 @@ impl Receipts {
         self.closed = !declined.is_empty();
         declined
     }
+    pub(super) fn decline(
+        &mut self,
+        seen: &mut HashSet<String>,
+        socket: &Duplex,
+        probe: &voice_report::Probe,
+    ) -> Result<()> {
+        let unused = self.unclaimed(seen);
+        if !unused.is_empty() {
+            socket.results(&unused)?;
+            measure!(probe, "tools_declined", count = unused.len());
+        }
+        Ok(())
+    }
 }
 
 type Attached = (perception::Feed, Arc<AtomicBool>);
@@ -138,6 +153,28 @@ pub(super) struct Follow {
     last_at: Option<Instant>,
     sent: u32,
     reviewed: bool,
+}
+
+// The watch tool carries a decimal identifier. The peer may echo the
+// refresh label too. Only a zero slot can ever mean "look again", and
+// Feed still checks the complete scene version and owner before use.
+fn watch_choice(value: &Value) -> Option<u64> {
+    if let Some(id) = value.as_u64() {
+        return Some(id);
+    }
+    let s = value.as_str()?;
+    let digits = if let Some(id) = s.strip_prefix("refresh ") {
+        if !id.ends_with('0') {
+            return None;
+        }
+        id
+    } else {
+        s
+    };
+    if digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 impl Follow {
@@ -246,11 +283,7 @@ impl Follow {
         let choice = serde_json::from_str::<Value>(&call.arguments).ok();
         let applied = choice
             .as_ref()
-            .and_then(|v| {
-                v["choice"]
-                    .as_u64()
-                    .or_else(|| v["choice"].as_str()?.parse().ok())
-            })
+            .and_then(|v| watch_choice(&v["choice"]))
             .is_some_and(|s| feed.suggest(self.last, s));
         measure!(
             probe,
@@ -327,6 +360,36 @@ mod tests {
         assert!(r.review(Some("new"), 8, &tx).is_none());
         r.answered();
         assert!(r.unclaimed(&mut HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn refresh_can_never_select_a_control_or_refresh_a_different_scene() {
+        assert_eq!(watch_choice(&Value::from(1011)), Some(1011));
+        assert_eq!(watch_choice(&Value::from("1011")), Some(1011));
+        for raw in [
+            "",
+            "+1010",
+            "01010",
+            "refresh 1011",
+            "refresh 1010 1020",
+            "refresh 1010\n",
+            "1010 then 1011",
+            "点击 1010",
+            "184467440737095516160",
+        ] {
+            assert_eq!(watch_choice(&Value::from(raw)), None, "{raw:?}");
+        }
+        let feed = perception::Feed::default();
+        feed.test_view();
+        let old = feed.feedback(0).unwrap().0;
+        let request = watch_choice(&Value::from(format!("refresh {old}0"))).unwrap();
+        feed.progress(1, 2);
+        let now = feed.feedback(old).unwrap().0;
+        assert!(!feed.suggest(old, request));
+        assert!(!feed.suggest(now, request));
+        assert!(feed.suggest(now, now * 10));
+        assert_eq!(feed.focus(), None);
+        assert_eq!(feed.started(), 0);
     }
 
     #[test]

@@ -120,6 +120,8 @@ struct Media {
 #[derive(Default)]
 struct Recording {
     events: Vec<u8>,
+    status: crate::voice_status::Status,
+    notices: Vec<String>,
     mic: Meter,
     queued: Meter,
     total_mic: u64,
@@ -139,6 +141,13 @@ fn line(bytes: &mut Vec<u8>, item: Value) {
 }
 impl Recording {
     fn measure(&mut self, ms: u64, event: &'static str, fields: Value) {
+        if let Some(note) = self.status.observe(event, &fields) {
+            // The existing meter worker drains these once a second. Never
+            // call into AppKit from a speech or task callback under lock.
+            if self.notices.len() < 8 {
+                self.notices.push(note);
+            }
+        }
         line(
             &mut self.events,
             json!({"ms":ms,"event":event,"fields":fields}),
@@ -293,8 +302,14 @@ impl Probe {
         Some((rec, ms))
     }
     pub(super) fn finish(self, rt: &tokio::runtime::Handle) {
-        let Some((rec, ms)) = self.seal() else { return };
+        let Some((mut rec, ms)) = self.seal() else {
+            return;
+        };
         let Some(session) = self.0 else { return };
+        for message in rec.notices.drain(..) {
+            bridge::append_log(&message);
+        }
+        bridge::append_log(&format!("语音诊断 · {}", rec.status.summary()));
         bridge::voice_report(false, false);
         rt.spawn_blocking(move || {
             let path = session
@@ -358,6 +373,7 @@ impl DoudiveRuntime {
             real_source = source(realtime),
             ark_source = source(ark),
             prefer_realtime = settings.prefer_realtime,
+            parallel_speech = settings.parallel_speech,
             wake_word = settings.require_wake_word,
             other_mic = settings.pause_on_other_mic,
             video_mode = settings.capture_strategy == CaptureStrategy::AutoVideoAudio,
@@ -409,13 +425,18 @@ impl DoudiveRuntime {
                 let fixture = rt.has_fixture();
                 if tokio::task::spawn_blocking(move || {
                     let stats = (!fixture).then(bridge::mic_stats);
+                    let mut notices = Vec::new();
                     probe.record(|rec, ms| {
                         if let Some(stats) = stats {
                             rec.measure(ms, "driver", json!(stats));
                         }
                         let (db, n) = rec.tick(ms);
+                        notices = std::mem::take(&mut rec.notices);
                         bridge::voice_meter(db, n, (LIMIT.as_secs() - ms / 1000) as u32);
                     });
+                    for message in notices {
+                        bridge::append_log(&message);
+                    }
                     probe.flush();
                     if let Some(frame) = frame {
                         let ms = start.elapsed().as_millis() as u64;
@@ -472,6 +493,59 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     const PRIVATE: &str = "只在本地出现的文字 Test-42";
+
+    #[test]
+    fn held_speech_is_distinct_from_a_new_task_and_contains_no_transcript() {
+        let probe = Probe::new(false, None);
+        measure!(probe, "begin", schema = 1, wake_word = true);
+        probe.text("asr_final", PRIVATE);
+        for _ in 0..2 {
+            measure!(probe, "onset", held = true, occupied = false);
+        }
+        measure!(probe, "asr", finalized = true, chars = 19);
+        measure!(probe, "control_input", chars = 19, held = true);
+        measure!(probe, "work_begin", voice = false, chars = 19);
+        measure!(
+            probe,
+            "live_during_work",
+            audio_packets = 52,
+            video_frames = 2
+        );
+        let (rec, _) = probe.seal().unwrap();
+        assert_eq!(rec.notices.len(), 3);
+        assert!(rec.notices[0].contains("豆豆，继续"));
+        assert!(rec.notices[1].contains("暂停中收到 19 字"));
+        assert!(rec.notices[2].contains("52 个音频包和 2 帧画面"));
+        assert!(!rec.notices.concat().contains(PRIVATE));
+        assert!(rec
+            .status
+            .summary()
+            .contains("核对插话 1 次 · 启动语音任务 0 次，文字任务 1 次"));
+        assert!(validate(&rec.events).contains(&"control_input".to_owned()));
+    }
+
+    #[test]
+    fn late_final_and_a_draft_cannot_be_counted_as_dispatch() {
+        let probe = Probe::new(false, None);
+        probe.audio(&[0.25; 320], false);
+        measure!(probe, "wire", packets = 49);
+        measure!(probe, "wire", packets = 0);
+        measure!(probe, "asr", finalized = false, chars = 12);
+        measure!(probe, "asr", finalized = true, chars = 20);
+        measure!(probe, "asr", finalized = true, chars = 17);
+        measure!(probe, "split_result", ok = false, chars = 0);
+        measure!(probe, "split_result", ok = false, chars = 32);
+        measure!(probe, "speech_prompt", shown = true);
+        measure!(probe, "missing_asr", held = false);
+        let (rec, _) = probe.seal().unwrap();
+        assert_eq!(rec.notices.len(), 2);
+        assert!(rec.notices[0].contains("未通过"));
+        assert!(rec.notices[1].contains("需要确认"));
+        let summary = rec.status.summary();
+        assert!(summary.contains("已收到非零音频 · 已发出实时音频包"));
+        assert!(summary.contains("最终字幕 2 条，未及时收到字幕 1 次"));
+        assert!(summary.contains("启动语音任务 0 次"));
+    }
 
     fn validate(bytes: &[u8]) -> Vec<String> {
         let text = std::str::from_utf8(bytes).unwrap();

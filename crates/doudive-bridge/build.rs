@@ -8,9 +8,13 @@ fn main() {
     println!("cargo:rerun-if-changed=objc/doudive_report.inc");
     println!("cargo:rerun-if-changed=objc/doudive_overlay.m");
     println!("cargo:rerun-if-changed=objc/doudive_guide.m");
+    println!("cargo:rerun-if-changed=objc/doudive_placement.h");
     println!("cargo:rerun-if-changed=objc/doudive_ui.m");
     println!("cargo:rerun-if-changed=objc/doudive_command.h");
     println!("cargo:rerun-if-changed=objc/doudive_style.h");
+    println!("cargo:rerun-if-changed=objc/doudive_light.h");
+    println!("cargo:rerun-if-changed=objc/doudive_flight.h");
+    println!("cargo:rerun-if-changed=objc/doudive_permissions.h");
     println!("cargo:rerun-if-changed=objc/doudive_theme.h");
     println!("cargo:rerun-if-changed=objc/doudive_theme.m");
     println!("cargo:rerun-if-changed=objc/doudive_appearance.h");
@@ -53,6 +57,8 @@ fn main() {
         "Foundation",
         "QuartzCore",
         "CoreGraphics",
+        "CoreText",
+        "ApplicationServices",
         "Vision",
         "CoreMedia",
         "CoreVideo",

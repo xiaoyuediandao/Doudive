@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod activity;
 #[path = "brain.rs"]
 mod brain;
+#[path = "continuity.rs"]
+mod continuity;
 #[path = "decision.rs"]
 mod decision;
 #[path = "desktop.rs"]
@@ -140,6 +142,8 @@ impl Scope {
 }
 
 struct Execution {
+    watch: continuity::Watch,
+    covered: Mutex<Option<focus::Obstruction>>,
     feed: perception::Feed,
     audit: Arc<Mutex<brain::Audit>>,
     private: Arc<AtomicBool>,
@@ -156,6 +160,7 @@ struct Execution {
     decision_frame: Mutex<Option<Arc<RawFrame>>>,
     verified_choices: Mutex<forms::VerifiedChoices>,
     voice_origin: Option<focus::Surface>,
+    voice_plan: Mutex<Option<brain::VoicePlan>>,
     layer_history: Mutex<desktop::transition::History>,
 }
 
@@ -182,6 +187,7 @@ pub struct DoudiveRuntime {
     pub sys_one: Arc<RwLock<SystemOneClient>>,
     pub frames: FrameHub,
     capturing: Mutex<bool>,
+    restarting_capture: AtomicBool,
     pub audio: AudioPipeline,
     realtime_key: RwLock<(SecretKey, KeySource)>,
     live: Mutex<Option<live::LiveInput>>,
@@ -194,6 +200,7 @@ pub struct DoudiveRuntime {
     /// Compact NACK/steering ledger preserved across Human-Wins interventions (cleared on hard Stop/ClearMemory).
     nack_context: Mutex<Option<String>>,
     active_task: Mutex<focus::Work>,
+    recovery: std::sync::OnceLock<doudive_config::Checkpoint>,
     guide_epoch: std::sync::atomic::AtomicU64,
     guide_anchor: Mutex<Option<Arc<guide::follow::Anchor>>>,
     inspection: tokio::sync::Mutex<()>,
@@ -228,13 +235,15 @@ impl DoudiveRuntime {
         let wake = takeover.clone();
         let interrupt = Arc::new(HumanInterruptMonitor::spawn(Some(Arc::new(
             move |reason: InterruptReason| {
-                wake.notify_one();
-                if reason == InterruptReason::DoubleEscape {
-                    bridge::request_stop();
-                }
-                bridge::hide_confirm_banner();
                 bridge::overlay_move_cursor(0.0, 0.0, false);
-                bridge::append_log(&format!("已交还控制 · {}", reason.label()));
+                if reason == InterruptReason::DoubleEscape {
+                    wake.notify_one();
+                    bridge::hide_confirm_banner();
+                    bridge::request_stop();
+                    bridge::append_log("双击 Esc，已停止任务");
+                } else {
+                    bridge::append_log(&format!("让出输入，后台继续 · {}", reason.label()));
+                }
             },
         ))));
 
@@ -254,6 +263,7 @@ impl DoudiveRuntime {
             sys_one: Arc::new(RwLock::new(sys_one)),
             frames: FrameHub::new(),
             capturing: Mutex::new(false),
+            restarting_capture: AtomicBool::new(false),
             audio: AudioPipeline::new(),
             realtime_key: RwLock::new(resolve_realtime_key()),
             live: Mutex::new(None),
@@ -265,6 +275,7 @@ impl DoudiveRuntime {
             skills: Mutex::default(),
             nack_context: Mutex::new(None),
             active_task: Mutex::default(),
+            recovery: Default::default(),
             guide_epoch: std::sync::atomic::AtomicU64::new(1),
             guide_anchor: Mutex::default(),
             inspection: tokio::sync::Mutex::new(()),
@@ -365,8 +376,7 @@ impl DoudiveRuntime {
             }
             BridgeEvent::CaptureStopped => {
                 if *self.capturing.lock() {
-                    self.stop_active_task();
-                    self.tip("屏幕采集已中断，已停止操作。请检查录屏权限并重试");
+                    self.pause_capture();
                 }
             }
             BridgeEvent::ClipReady(mp4) => {
@@ -376,15 +386,9 @@ impl DoudiveRuntime {
             }
             BridgeEvent::EditorFocus(editing) => {
                 self.editing_command.store(editing, Ordering::Release);
-                // A non-activating AppKit panel can own the keyboard even
-                // while AX reports another process as frontmost. Revoke
-                // the active input token too (e.g. keyboard focus via AX).
-                if editing {
-                    let slot = self.active_task.lock();
-                    if slot.stamp().occupied {
-                        self.interrupt.abort_flag().store(true, Ordering::Release);
-                        self.takeover.notify_one();
-                    }
+                self.interrupt.editor_focus(editing);
+                if editing && self.active_task.lock().stamp().occupied {
+                    bridge::append_log("指令栏正在编辑，后台工作继续");
                 }
             }
             BridgeEvent::TextSubmit(text) => {
@@ -475,10 +479,10 @@ impl DoudiveRuntime {
                 };
                 open_system_settings(pk);
             }
-            BridgeEvent::RefreshPermissions => {
+            BridgeEvent::RefreshPermissions | BridgeEvent::UiReady => {
                 self.refresh_permissions();
                 if !doudive_macos_sys::check_screen_recording() && *self.capturing.lock() {
-                    self.stop_active_task();
+                    self.pause_capture();
                 }
             }
         }
@@ -546,6 +550,9 @@ impl DoudiveRuntime {
         }
         if let Some(b) = v.get("prefer_realtime").and_then(|x| x.as_bool()) {
             s.prefer_realtime = b;
+        }
+        if let Some(b) = v.get("parallel_speech").and_then(|x| x.as_bool()) {
+            s.parallel_speech = b;
         }
         if let Some(b) = v.get("require_wake_word").and_then(Value::as_bool) {
             s.require_wake_word = b;
@@ -686,9 +693,8 @@ impl DoudiveRuntime {
     }
     #[cfg(feature = "desktop-check")]
     pub fn test_takeover(&self) {
-        // Same revocation token and wake-up as the physical event tap,
-        // without moving a person's mouse during a desktop test.
-        self.interrupt.abort_flag().store(true, Ordering::Release);
+        // Compatibility fixture for an explicit pause, not a physical gesture.
+        self.interrupt.cancel();
         self.takeover.notify_one();
     }
     #[cfg(feature = "desktop-check")]
@@ -970,6 +976,7 @@ impl DoudiveRuntime {
     fn abort_locked(&self, slot: &mut focus::Work) {
         slot.invalidate();
         bridge::set_held(false);
+        bridge::set_waiting(None);
         self.clear_marks();
         self.interrupt.trigger_manual_stop();
         if let Some(handle) = slot.handle.take() {
@@ -986,9 +993,50 @@ impl DoudiveRuntime {
         bridge::overlay_move_cursor(0., 0., false);
     }
 
+    fn pause_capture(self: &Arc<Self>) {
+        self.interrupt.invalidate_input();
+        self.release_capture();
+        self.frames.clear();
+        self.recover_capture();
+    }
+
+    fn recover_capture(self: &Arc<Self>) {
+        if self.restarting_capture.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        self.rt_handle.spawn(async move {
+            let mut warned = false;
+            let mut delay = 180;
+            while let Some(rt) = weak.upgrade() {
+                {
+                    let work = rt.active_task.lock();
+                    if !work.stamp().occupied && rt.voice_mode.lock().is_none() {
+                        break;
+                    }
+                    if rt.frames.latest().is_some() {
+                        bridge::append_log("屏幕已恢复，重新核对原窗口");
+                        break;
+                    }
+                    if !warned && !doudive_macos_sys::check_screen_recording() {
+                        rt.tip("请在系统设置中允许录屏，恢复后会自动核对原窗口");
+                        warned = true;
+                    }
+                    rt.ensure_capture();
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                delay = (delay * 2).min(2000);
+            }
+            if let Some(rt) = weak.upgrade() {
+                rt.restarting_capture.store(false, Ordering::Release);
+            }
+        });
+    }
+
     fn cancel_work(&self) {
         let mut slot = self.active_task.lock();
         self.abort_locked(&mut slot);
+        self.clear_recovery();
         bridge::set_task_caption(None);
     }
 
@@ -1017,6 +1065,13 @@ impl DoudiveRuntime {
             );
             return false;
         }
+        let same_task = amendment && goal.is_some() && goal == slot.goal;
+        // Keep the exact window through cancellation of the old owner.
+        // Other tasks and public read journeys never inherit desktop focus.
+        let original = same_task.then(|| slot.resume_surface()).flatten();
+        let old_watch = same_task.then(|| slot.watch.clone());
+        let planning = same_task && slot.planning;
+        let until = same_task.then_some(slot.recover_until).flatten();
         let resumed = amendment.then(|| {
             self.nack_context
                 .lock()
@@ -1042,10 +1097,15 @@ impl DoudiveRuntime {
         };
         let allowance = slot.next_allowance(goal.as_deref(), amendment, &origin);
         let private = amendment && slot.private.load(Ordering::Acquire);
-        let receipts =
-            (amendment && goal.is_some() && goal == slot.goal).then(|| slot.audit.clone());
+        let audit = slot.next_audit(goal.as_deref(), amendment);
         self.abort_locked(&mut slot);
-        slot.audit = receipts.unwrap_or_default();
+        if !same_task {
+            self.clear_recovery()
+        }
+        slot.planning = planning;
+        slot.surface = original;
+        slot.recover_until = until;
+        slot.audit = audit;
         #[cfg(feature = "desktop-check")]
         if let Some(limit) = allowance.as_ref() {
             eprintln!("INPUT_LIMIT remaining={}", limit.remaining());
@@ -1070,6 +1130,14 @@ impl DoudiveRuntime {
         // The caption at the acoustic endpoint can still be provisional.
         // Report the size of the goal actually accepted, without its text.
         let count = slot.goal.as_deref().map_or(0, live::recognized_chars);
+        if source == "已接收语音指令" {
+            let multi = slot.goal.as_deref().is_some_and(brain::compound);
+            bridge::voice_stage(if multi {
+                bridge::VoiceStage::Planning
+            } else {
+                bridge::VoiceStage::Accepted
+            });
+        }
         measure!(
             report,
             "work_begin",
@@ -1094,6 +1162,9 @@ impl DoudiveRuntime {
         self.last_error.lock().take();
         self.last_tip.lock().take();
         self.ensure_capture();
+        if !self.has_fixture() && !*self.capturing.lock() {
+            self.recover_capture();
+        }
         let token = self.interrupt.abort_flag();
         let me = self.clone();
         let feed = perception::Feed::default();
@@ -1101,7 +1172,13 @@ impl DoudiveRuntime {
         let (audio_before, video_before) = live_stats.sent();
         slot.feed = Some(feed.clone());
         slot.private.store(private, Ordering::Release);
+        if let Some(old) = old_watch {
+            slot.watch.inherit_edits(&old);
+        }
+        slot.watch.bind(slot.surface.clone());
         let job = Execution {
+            watch: slot.watch.clone(),
+            covered: Mutex::default(),
             feed: feed.clone(),
             audit: slot.audit.clone(),
             private: slot.private.clone(),
@@ -1112,11 +1189,12 @@ impl DoudiveRuntime {
             marked: None,
             runtime: me.clone(),
             token: token.clone(),
-            ax: AxEngine::new(),
+            ax: AxEngine::new().with_native_container(bridge::native_container),
             observation: Mutex::new(None),
             decision_frame: Mutex::new(None),
             verified_choices: Mutex::default(),
             voice_origin: None,
+            voice_plan: Mutex::default(),
             layer_history: Mutex::default(),
         };
         self.audio.set_barge_in_strict(true);
@@ -1156,66 +1234,93 @@ impl DoudiveRuntime {
                 return;
             }
             slot.feed = None;
+            bridge::set_waiting(None);
             if me.voice_mode.lock().is_none() {
                 me.release_capture();
             }
-            if token.load(Ordering::Acquire) {
-                if !matches!(
-                    me.interrupt.last_reason(),
-                    Some(InterruptReason::ManualStop | InterruptReason::DoubleEscape)
-                ) {
+            let cancelled = token.load(Ordering::Acquire);
+            let stopped = matches!(
+                me.interrupt.last_reason(),
+                Some(InterruptReason::ManualStop | InterruptReason::DoubleEscape)
+            );
+            let scope_changed = slot.audit.lock().scope_changed;
+            let progress = slot.resumable_after(result.as_ref().err());
+            use continuity::Hold;
+            let hold = Hold::decide(
+                result.as_ref().err(),
+                stopped,
+                cancelled,
+                scope_changed,
+                progress,
+            );
+            me.interrupt.set_agent_executing(false);
+            me.audio.set_barge_in_strict(false);
+            bridge::hide_confirm_banner();
+            bridge::overlay_move_cursor(0., 0., false);
+            me.pending_confirm.lock().take();
+            if let Some(hold) = hold {
+                let in_session = slot.retain_in_session(hold);
+                if hold == Hold::Explicit || in_session {
+                    slot.pause_until_continue();
+                } else {
                     slot.pause();
                 }
-                let held = slot.stamp();
-                if held.paused {
-                    let weak = Arc::downgrade(&me);
-                    me.rt_handle.spawn(async move {
-                        tokio::time::sleep(focus::RESUME_LIMIT).await;
-                        if let Some(rt) = weak.upgrade() {
-                            let mut slot = rt.active_task.lock();
-                            if slot.expire(held) {
-                                bridge::set_task_caption(None);
-                                bridge::set_held(false);
-                                rt.nack_context.lock().take();
-                            }
-                        }
-                    });
-                } else {
-                    slot.goal = None;
-                    slot.allowance = None;
-                    bridge::set_task_caption(None);
-                    slot.surface = None;
-                    slot.last_match = None;
-                    slot.path = None;
-                    slot.journey = None;
-                    me.nack_context.lock().take();
-                }
-                *me.last_error.lock() = Some(
-                    if held.paused {
-                        "已让出控制权 · 说「继续」可接着做"
-                    } else {
-                        "任务已被中止"
+                if slot.stamp().paused {
+                    if in_session {
+                        bridge::append_log("保留本次运行内未完成的任务，等你说继续后重新核对现场");
+                    } else if hold != Hold::Explicit {
+                        me.expire_paused(&slot);
                     }
-                    .into(),
-                );
-                me.interrupt.set_agent_executing(false);
-                bridge::hide_confirm_banner();
-                bridge::overlay_move_cursor(0., 0., false);
-                me.audio.set_barge_in_strict(false);
-                me.pending_confirm.lock().take();
-                me.conversation.lock().take();
-                bridge::set_held(held.paused);
-                me.idle();
-                if held.paused {
-                    let note = if me.settings.read().require_wake_word {
-                        "已暂停 · 在原窗口说「豆豆，继续」或输入「继续」"
-                    } else {
-                        "已暂停 · 在原窗口说或输入「继续」"
+                    me.conversation.lock().take();
+                    bridge::set_held(true);
+                    let (hint, problem) = match hold {
+                        Hold::Scope => (
+                            Some("等你指定来源"),
+                            "已撤销未执行的保存，请指定要查的来源".to_owned(),
+                        ),
+                        Hold::Explicit => (None, "已暂停，输入「继续」接着做".into()),
+                        Hold::Network => (
+                            Some("网络中断，可继续"),
+                            "网络重试后仍未连接，已保留进度".into(),
+                        ),
+                        Hold::Review => (
+                            Some("有步骤待核对"),
+                            result
+                                .as_ref()
+                                .err()
+                                .map(ToString::to_string)
+                                .unwrap_or_default(),
+                        ),
                     };
-                    me.tip(note);
+                    bridge::set_waiting(hint);
+                    *me.last_error.lock() = Some(problem.clone());
+                    me.idle();
+                    let progress = if scope_changed || slot.private.load(Ordering::Acquire) {
+                        String::new()
+                    } else {
+                        slot.journey
+                            .as_ref()
+                            .map(brain::Journey::partial)
+                            .map(|s| format!("\n{s}"))
+                            .unwrap_or_default()
+                    };
+                    me.tip(&format!("{problem}{progress}"));
+                    return;
                 }
-                return;
             }
+            let incomplete = if result.is_err() && !stopped && !slot.private.load(Ordering::Acquire)
+            {
+                slot.journey
+                    .as_ref()
+                    .map(brain::Journey::partial)
+                    .map(|s| format!("\n{s}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            me.clear_recovery();
+            slot.recover_until = None;
+            slot.planning = false;
             slot.goal = None;
             slot.allowance = None;
             slot.audit = Arc::default();
@@ -1229,11 +1334,10 @@ impl DoudiveRuntime {
                 *me.last_error.lock() = Some(err.to_string());
                 me.nack_context.lock().take();
                 me.conversation.lock().take();
-                me.tip(&format!("已停止 · {err}"));
+                if !stopped {
+                    me.tip(&format!("已停止 · {err}{incomplete}"));
+                }
             }
-            me.interrupt.set_agent_executing(false);
-            me.audio.set_barge_in_strict(false);
-            bridge::overlay_move_cursor(0., 0., false);
             me.idle();
         }));
         true
@@ -1338,10 +1442,7 @@ impl Execution {
     }
     fn pause_for_page(&self, reason: &str) -> Result<()> {
         self.check()?;
-        bridge::append_log(reason);
-        self.token.store(true, Ordering::Release);
-        self.takeover.notify_one();
-        anyhow::bail!("已暂停并保留任务进度")
+        Err(continuity::Attention(reason.to_owned()).into())
     }
     fn remember_match(&self, m: &forms::matching::Match) {
         let mut current = self.active_task.lock();
@@ -1383,12 +1484,18 @@ impl Execution {
         } else {
             initial
         };
+        let task_started = Instant::now();
         let settings = self.settings.read().clone();
         ensure!(!self.api_key.read().0.is_empty(), "请先配置方舟密钥");
-        ensure!(
-            check_permissions().screen_recording,
-            "请先允许 Doudive 录屏"
-        );
+        // Public reads and composition can run without a screen. The first
+        // screen-dependent operation waits for a fresh frame.
+        if self.active_task.lock().surface.is_none() && !self.has_fixture() {
+            let ax = settings.enable_ax_tree;
+            let window = tokio::task::spawn_blocking(move || focus::Surface::capture(ax)).await?;
+            if let Some(s) = window.filter(|s| !s.is_own()) {
+                self.watch.bind(Some(s));
+            }
+        }
         #[cfg(feature = "desktop-check")]
         if opening.is_some() {
             doudive_macos_sys::control_stamp("permissions");
@@ -1407,25 +1514,36 @@ impl Execution {
         if self.voice_origin.is_some() {
             self.require_surface().await?;
         }
-        let mut opening = opening;
-        let mut monitor =
-            if matches!(initial, UserInputTurn::Text(_)) && !document::requested(&context) {
-                let Some(monitor) = self
-                    .engage(&context, &settings, spoken, voice.as_ref(), &mut opening)
-                    .await?
-                else {
-                    return Ok(());
-                };
-                monitor
-            } else {
-                brain::Monitor::default()
-            };
-        if self.scope.unrestricted()
-            && self.resumed.is_none()
-            && self.edit_document(&context, &settings).await?
-        {
-            return Ok(());
+        let resume_origin = if self.resumed.is_some() {
+            self.active_task.lock().resume_surface()
+        } else {
+            None
+        };
+        if let Some(origin) = &resume_origin {
+            self.resume_window(origin).await?;
         }
+        let mut opening = opening;
+        let mut monitor = if matches!(initial, UserInputTurn::Text(_)) {
+            // An adapter hint is not task ownership. Only a completed
+            // adapter can consume the goal. A declined edit still goes
+            // through planning and whole-task verification. Errors,
+            // including denied permissions, must never fall through.
+            if self.scope.unrestricted()
+                && self.resumed.is_none()
+                && self.edit_document(&context, &settings).await?
+            {
+                return Ok(());
+            }
+            let Some(monitor) = self
+                .engage(&context, &settings, spoken, voice.as_ref(), &mut opening)
+                .await?
+            else {
+                return Ok(());
+            };
+            monitor
+        } else {
+            brain::Monitor::default()
+        };
         #[cfg(feature = "desktop-check")]
         ensure!(
             self.fixture_word.lock().is_none(),
@@ -1460,6 +1578,7 @@ impl Execution {
         let mut detail = desktop::detail::Detail::default();
         let mut stalled = false;
         let mut consecutive_stalls: usize = 0;
+        let mut pending_stall = None;
         let mut consecutive_errors: usize = 0;
         let mut blocked_proposal = false;
         let mut prev_action = None;
@@ -1503,6 +1622,7 @@ impl Execution {
         .iter()
         .any(|term| context.contains(term));
         let mut empty_replies = 0;
+        let mut reset_refused = self.audit.lock().reset_blocked();
         let mut order_redirects = 0u8;
         let mut expected_order: Option<forms::reorder::Expected> = None;
         let resume_match = self
@@ -1554,20 +1674,27 @@ impl Execution {
         let mut list_scan = desktop::list::Track::default();
         let mut opened_row: Option<desktop::list::Opened> = None;
         let limited = self.controller.lock().limited();
-        let mut plans_allowed = settings.operating_mode == OperatingMode::Live
+        let scoped_inputs = settings.operating_mode == OperatingMode::Live
             && settings.enable_ax_tree
             && !settings.enable_session_cache
             && !crate::safety::ask_each(&context)
             && !crate::safety::ask_each(&settings.custom_instructions)
             && self.scope.unrestricted()
             && self.marked.is_none()
-            && self.resumed.is_none()
             && raw_goal.is_none()
             && research.is_none()
             && reference.is_none()
             && !optimize
             && match_limit.is_none()
             && !grounding::wants_reply(&context);
+        let mut plans_allowed = scoped_inputs && self.resumed.is_none();
+        // Dropping an inapplicable batch must not revoke an independent
+        // single operation in a later window. Only real/uncertain effects
+        // or a resumed job require the extra replay check.
+        let mut check_edit_history = self.resumed.is_some();
+        let mut check_fresh_revision = false;
+        let mut last_edit_state = None;
+        let revision_requested = document::requested(&context);
         let mut pending_option: Option<forms::option::Pending> = None;
         let mut choice_review: Option<forms::option::Choice> = None;
         let copying =
@@ -1608,10 +1735,23 @@ impl Execution {
         // each page. Limit consecutive failed attempts without progress
         // separately from total progress or the next page never gets a turn.
         let mut invalidated = 0usize;
+        // Requested reads of intermediate results are not failed predictions.
+        let mut stale_predictions = 0usize;
+        let mut retried_stream = false;
         let mut since_input = 0usize;
+        let mut ambiguous_controls = 0usize;
         let mut recheck = None::<desktop::settle::Binding>;
+        let mut launched = resume_origin;
         let retries = settings.max_steps_per_turn.clamp(MAX_CHANGES, 28);
-        'control: for tick in 1..=settings.max_steps_per_turn.saturating_add(retries) {
+        let mut tick = 0usize;
+        let mut yielded = 0usize;
+        'control: loop {
+            // Voluntary handoffs consume neither an action nor a render
+            // retry. Only pre-dispatch transitions can increase yielded.
+            if invalidated.saturating_sub(yielded) > retries {
+                return self.pause_for_page("多次重读后仍缺少稳定的界面回执，请核对当前步骤");
+            }
+            tick += 1;
             let step = tick - invalidated;
             if step > settings.max_steps_per_turn {
                 break;
@@ -1664,6 +1804,20 @@ impl Execution {
             let frame = observed.frame.clone();
             let geom = frame.geometry;
             self.check()?;
+            if let Some(target) = launched.take() {
+                if !observed
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| s.same_window(&target))
+                    || !observed
+                        .controls
+                        .as_ref()
+                        .is_some_and(|s| target.identifies(s.app_pid))
+                    || !target.current()
+                {
+                    return self.pause_for_page("打开的应用窗口已经切换，未向其他窗口输入");
+                }
+            }
             if recheck
                 .take()
                 .is_some_and(|guard| !guard.matches(&observed))
@@ -1684,15 +1838,234 @@ impl Execution {
                     );
                 }
             }
+            let panel = observed.command_panel();
+            if panel {
+                if acted
+                    || step != 1
+                    || research.is_some()
+                    || at_stop
+                    || self.marked.is_some()
+                    || monitor.outstanding()
+                    || raw_goal.is_some()
+                {
+                    return self.pause_for_page("目标窗口尚未接管键盘，请回到原窗口后继续");
+                }
+                if !observed.pending_handoff() {
+                    desktop.applied();
+                    invalidated += 1;
+                    continue 'control;
+                }
+            }
             monitor.admit_scene(self, &observed)?;
             self.bind_surface(observed.surface.clone())?;
             if settings.operating_mode == OperatingMode::Live
                 && observed.controls.as_ref().is_some_and(brain::handoff)
             {
-                self.private.store(true, Ordering::Release);
-                return self.pause_for_page("请先自行完成验证，处理好后可以继续");
+                self.await_handback(&mut desktop, &observed, false).await?;
+                invalidated += 1;
+                yielded += 1;
+                continue 'control;
             }
             monitor.inspect(self, &context, &observed)?;
+            // The screen-wide pixel detector may miss small but genuine
+            // changes. Wait for the next AX sample before spending the
+            // recovery budget or asking another model to take over.
+            if let Some(pixel_stall) = pending_stall.take() {
+                stalled = pixel_stall && !monitor.native_press_responded(self, &observed);
+                if stalled {
+                    self.controller.lock().impasse();
+                    consecutive_stalls += 1;
+                } else {
+                    consecutive_stalls = 0;
+                }
+            }
+            let just_edited = std::mem::take(&mut check_fresh_revision);
+            if research.is_none() && !at_stop && self.marked.is_none() {
+                let pending = monitor.resume_review(self, &observed, &settings, &context);
+                let resuming = pending.is_some();
+                let proof = pending.or_else(|| {
+                    if !just_edited || review.unresolved() || panel {
+                        return None;
+                    }
+                    monitor.fresh_revision(self, &observed, &context)
+                });
+                if let Some(proof) = proof {
+                    if !resuming {
+                        bridge::append_log("已读回本次修订，直接核对完整要求");
+                    }
+                    let read = brain::Readback {
+                        scene: &observed,
+                        proof: &proof,
+                        claim: "",
+                    };
+                    if monitor
+                        .review_readback(self, &context, read, &settings, spoken, &mut desktop)
+                        .await?
+                    {
+                        monitor.finish(self, &context)?;
+                        self.nack_context.lock().take();
+                        self.conversation.lock().take();
+                        let status = if resuming {
+                            "已接续并复核整项任务，未重发操作"
+                        } else {
+                            "已依据最新修订回执复核整项任务"
+                        };
+                        bridge::append_log(&format!(
+                            "{status} · 本次用时 {} ms",
+                            task_started.elapsed().as_millis()
+                        ));
+                        if settings.completion_tip {
+                            self.tip(if resuming {
+                                "已核实上次操作的结果"
+                            } else {
+                                "已核实修订结果"
+                            });
+                        }
+                        return Ok(());
+                    }
+                    if resuming {
+                        monitor.premature(self, &context)?;
+                    } else {
+                        monitor.after_verified_edit();
+                    }
+                    desktop.applied();
+                    invalidated += 1;
+                    continue 'control;
+                }
+                let next = if panel {
+                    let name = self.initial_app(&context, &settings, spoken).await?;
+                    // The OS may finish activation while the text-only
+                    // planner is working. Discard the choice and re-read.
+                    if !observed.pending_handoff() || self.interrupt.changed_since(observed.began) {
+                        desktop.applied();
+                        invalidated += 1;
+                        continue 'control;
+                    }
+                    let Some(name) = name else {
+                        return self
+                            .pause_for_page("没有可核实的工作窗口，请切到目标应用后说「继续」");
+                    };
+                    bridge::append_log("指令栏没有可操作窗口，先切换到原话指定的应用并核对");
+                    brain::SceneTurn::Open(name)
+                } else {
+                    monitor
+                        .scene_turn(
+                            self,
+                            &context,
+                            &observed,
+                            &settings,
+                            spoken,
+                            settings.max_steps_per_turn.saturating_sub(step) + 1,
+                        )
+                        .await?
+                };
+                match next {
+                    brain::SceneTurn::Actor => {}
+                    brain::SceneTurn::Refresh => {
+                        launched = observed.surface.clone();
+                        invalidated += 1;
+                        desktop.applied();
+                        continue 'control;
+                    }
+                    brain::SceneTurn::Open(app_name) => {
+                        let prior = desktop::launch_pid(&app_name);
+                        let call = ToolInvocation {
+                            call_id: String::new(),
+                            name: "gui_open_app".into(),
+                            arguments_raw: String::new(),
+                            action: AgentAction::OpenApp {
+                                app_name: app_name.clone(),
+                            },
+                        };
+                        if panel {
+                            self.observation.lock().take();
+                        } else {
+                            self.adopt_observation(observed.controls.clone());
+                            self.require_surface().await?;
+                        }
+                        let (_, _, changed, _) = self
+                            .execute_invocation(&call, geom, &[], None, &context, &settings)
+                            .await?;
+                        ensure!(changed, "未能确认应用切换");
+                        monitor.applied(self, &context, &call.action);
+                        since_input = 0;
+                        ledger.push(format!("已请求打开应用 {app_name}，等待窗口验证"));
+                        acted = true;
+                        prev_action = Some(call.action);
+                        desktop.applied();
+                        let Some(owner) = desktop.arrive_app(self, &app_name, prior).await? else {
+                            return self
+                                .pause_for_page("已请求打开应用，尚未核实目标窗口，未继续输入");
+                        };
+                        launched = Some(owner);
+                        self.field.lock().take();
+                        self.decision_frame.lock().take();
+                        *self.verified_choices.lock() = Default::default();
+                        self.feed.events().clear();
+                        baseline = Default::default();
+                        memory = Default::default();
+                        pending_option = None;
+                        follow = None;
+                        list_scan = Default::default();
+                        opened_row = None;
+                        desktop.applied();
+                        bridge::append_log("已核实目标应用和窗口，接着检查未完成的操作");
+                        continue 'control;
+                    }
+                    brain::SceneTurn::Press(action) => {
+                        if monitor
+                            .dispatch_key(self, &action, &context, &observed, &settings)
+                            .await?
+                        {
+                            acted = true;
+                            ledger.push(format!(
+                                "已发送一次{}，等待实际显示",
+                                action.short_description()
+                            ));
+                            prev_action = Some(action);
+                        } else {
+                            invalidated += 1;
+                        }
+                        launched = observed.surface.clone();
+                        desktop.applied();
+                        continue 'control;
+                    }
+                    brain::SceneTurn::Complete(display) => {
+                        desktop.applied();
+                        let mut latest = desktop.next().await?;
+                        self.require_surface().await?;
+                        for delay in [150, 340, 700] {
+                            if brain::same_view(&observed, &latest)
+                                && monitor.confirmed_display(&latest, &display)
+                            {
+                                break;
+                            }
+                            self.check()?;
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            desktop.applied();
+                            latest = desktop.next().await?;
+                            self.require_surface().await?;
+                        }
+                        if !brain::same_view(&observed, &latest)
+                            || !monitor.confirmed_display(&latest, &display)
+                        {
+                            monitor.changed_during_review();
+                            return self
+                                .pause_for_page("复核时最终显示发生变化，已保留输入回执，未重做");
+                        }
+                        self.nack_context.lock().take();
+                        self.conversation.lock().take();
+                        bridge::append_log(&format!(
+                            "模型复核通过 · 已验证全部阶段 · 本次用时 {} ms",
+                            task_started.elapsed().as_millis()
+                        ));
+                        if settings.completion_tip {
+                            self.tip("已逐步核实最终显示");
+                        }
+                        return Ok(());
+                    }
+                }
+            }
 
             if let Some(site) = research.as_ref().filter(|_| settings.enable_ax_tree) {
                 ensure!(
@@ -1762,16 +2135,29 @@ impl Execution {
             // the next screen frame can arrive while AX is being read.
             // If pixels have actually changed, align them with the new
             // controls before deriving scroll hints and planning a click.
-            let frame = if let Some(fresh) = self.frames.latest().filter(|fresh| {
-                fresh.seq > frame.seq
-                    && fresh.geometry.display_id == geom.display_id
-                    && fresh.width == frame.width
-                    && fresh.height == frame.height
-                    && (resampled
-                        || (step == 1 && research.is_some())
-                        || doudive_vision::luma_diff_ratio(&frame.luma_sig, &fresh.luma_sig)
-                            >= 0.002)
-            }) {
+            let frame = if let Some(fresh) = desktop
+                .latest()
+                .filter(|scene| {
+                    scene.began >= observed.began
+                        && scene
+                            .surface
+                            .as_ref()
+                            .zip(observed.surface.as_ref())
+                            .is_some_and(|(a, b)| a.same_source(b))
+                        && !self.interrupt.changed_since(observed.began)
+                        && !scene.controls.as_ref().is_some_and(brain::handoff)
+                })
+                .map(|s| s.frame.clone())
+                .filter(|fresh| {
+                    fresh.seq > frame.seq
+                        && fresh.geometry.display_id == geom.display_id
+                        && fresh.width == frame.width
+                        && fresh.height == frame.height
+                        && (resampled
+                            || (step == 1 && research.is_some())
+                            || doudive_vision::luma_diff_ratio(&frame.luma_sig, &fresh.luma_sig)
+                                >= 0.002)
+                }) {
                 #[cfg(feature = "desktop-check")]
                 eprintln!(
                     "FRAME refresh step={step} seq={} -> {}",
@@ -1795,7 +2181,12 @@ impl Execution {
                 .as_ref()
                 .map(|s| {
                     (
-                        s.to_prompt_text(if reading { 220 } else { 142 }),
+                        monitor.scene_prompt(
+                            self,
+                            s,
+                            |id| observed.handles.native_search(id),
+                            if reading { 220 } else { 142 },
+                        ),
                         s.elapsed_ms,
                     )
                 })
@@ -1934,6 +2325,9 @@ impl Execution {
             }
             if let Some(s) = snapshot.as_ref() {
                 forms::protected::annotate(&mut ax_text, s, &context);
+                if !acted && settings.operating_mode == OperatingMode::Live {
+                    forms::annotate_choices(&mut ax_text, s);
+                }
             }
             use handbook::receipt::State;
             let mut selected = false;
@@ -2008,7 +2402,10 @@ impl Execution {
                 !final_preview || outcome == State::Verified,
                 "预览内容又有变化，已停止以便核对"
             );
-            if outcome == State::Verified && !monitor.outstanding() {
+            if outcome == State::Verified && monitor.needs_review() {
+                ax_text.push_str("\n刚才的局部操作已核对，不要重做。检查用户要求的最终结果是否可见，仍有缺项则只完成余下部分。");
+            }
+            if outcome == State::Verified && monitor.can_close() {
                 monitor.finish(self, &context)?;
                 self.require_surface().await?;
                 #[cfg(feature = "desktop-check")]
@@ -2673,7 +3070,7 @@ impl Execution {
                         .lock()
                         .as_ref()
                         .is_some_and(|s| previous.in_transition(s)),
-                    "没有读到下一项，已暂停以避免重复点击"
+                    "没有读到下一项，未重复点击"
                 );
                 if let Some(item) = live_match.as_ref().filter(|m| m.follows(&previous)) {
                     let click = ToolInvocation {
@@ -2794,7 +3191,7 @@ impl Execution {
                 // A stale bookmark cannot answer the user. Discard it and
                 // return to exactly the first step of the verified site flow.
                 if let Some(old) = info.direct.take() {
-                    self.return_home(old, &context, &info.site, &settings)
+                    self.return_home(&mut desktop, old, &context, &info.site, &settings)
                         .await?;
                     invalidated += 1;
                     list_scan.applied(None);
@@ -2983,12 +3380,12 @@ impl Execution {
             {
                 memory.observe(&observed, step, &context, &mut ax_text);
                 baseline.observe(&observed, &mut ax_text);
-                kernel::edit::sliders(&observed, &mut ax_text, &self.controller.lock().edits);
+                kernel::edit::sliders(&observed, &mut ax_text, &self.audit.lock().edits);
             }
             let surfaced = if settings.operating_mode == OperatingMode::Live {
+                self.audit.lock().edits.annotate(&observed, &mut ax_text);
                 let mut owner = self.controller.lock();
                 owner.append(&mut ax_text, &context);
-                owner.edits.annotate(&observed, &mut ax_text);
                 let newly_visible = owner.surfaced(observed.controls.as_ref(), &context);
                 if owner.pending_entry(&context) {
                     Some(format!("之前只收到点击记录，尚无已核实的文本写入。核对原指令和当前值。需要填写且尚未完成时继续填写，只要求定位或值已正确就停止。不要重复点击。{}",newly_visible.unwrap_or_default()))
@@ -3001,6 +3398,18 @@ impl Execution {
             if let Some(ref note) = surfaced {
                 ax_text.push('\n');
                 ax_text.push_str(note);
+            }
+            if research.is_none()
+                && !at_stop
+                && self.marked.is_none()
+                && monitor
+                    .status_changed(self, &context, &observed, &settings, spoken, &mut desktop)
+                    .await?
+            {
+                // A late response invalidated the whole observation,
+                // including the image and every actor reference.
+                desktop.applied();
+                continue 'control;
             }
             monitor.append(self, &mut ax_text)?;
             let latest_image = || MultimodalPart::ImageJpeg {
@@ -3114,28 +3523,90 @@ impl Execution {
             context_tools.extend(advice.tool());
             context_tools.extend(rank.as_ref().map(decision::rank::Offer::tool));
             context_tools.extend(offer.as_ref().map(forms::advance::Offer::tool));
-            let edit_tool = if plans_allowed
-                && !limited
-                && !at_stop
-                && !copying
-                && copies.is_empty()
-                && order.is_none()
-                && reserved.is_none()
-                && !review.unresolved()
-                && context_tools.is_empty()
-                && viewport == desktop::scroll::State::Clear
+            // A verified, current editor can accept one anchored revision.
+            // Do not give a resumed task permission to replay a batch.
+            let edit_block = if !scoped_inputs {
+                Some("当前输入模式受限")
+            } else if check_edit_history
+                && (self.private.load(Ordering::Acquire)
+                    || !self.audit.lock().can_resume_edit(&context))
             {
-                kernel::edit::offer(&observed, &context, &self.controller.lock().edits)
+                Some("先前操作或续做需要核对")
+            } else if limited || at_stop {
+                Some("任务权限或停止点限制")
+            } else if copying || !copies.is_empty() || order.is_some() || reserved.is_some() {
+                Some("另有操作占用")
+            } else if review.unresolved() || !context_tools.is_empty() {
+                Some("有待核对操作或其他工具")
+            } else if viewport != desktop::scroll::State::Clear {
+                Some("画面尚未稳定")
             } else {
                 None
             };
+            let mut edit_tool = edit_block
+                .is_none()
+                .then(|| kernel::edit::offer(&observed, &context, &self.audit.lock().edits))
+                .flatten();
+            let edit_scope = edit_tool.as_mut().and_then(|tool| {
+                let scope = kernel::edit::Scope::offer(&observed, &context)?;
+                scope.describe(tool);
+                Some(scope)
+            });
             let edit_offered = edit_tool.is_some();
+            let guard = kernel::edit::Guard::new(observed.controls.as_ref(), &context);
+            let body = observed
+                .controls
+                .as_ref()
+                .is_some_and(|s| guard.has_body(s));
+            let revision_only = settings.operating_mode == OperatingMode::Live
+                && observed.controls.as_ref().is_some_and(|s| {
+                    if !guard.pending_revision(s) {
+                        return false;
+                    }
+                    let audit = self.audit.lock();
+                    audit.revising(s, &context) && !audit.edits.needs_revision(&observed)
+                });
+            let edit_state = if body || revision_requested || revision_only {
+                Some(if edit_offered {
+                    if kernel::edit::local_revision(&observed) {
+                        "已识别唯一聚焦的正文，提供原文选区修订"
+                    } else {
+                        "已识别有名称的编辑区域，提供局部修订"
+                    }
+                } else {
+                    edit_block.unwrap_or_else(|| {
+                        kernel::edit::unavailable(&observed, &context, &self.audit.lock().edits)
+                    })
+                })
+            } else {
+                None
+            };
+            if edit_state != last_edit_state {
+                if let Some(reason) = edit_state {
+                    bridge::append_log(&format!("局部修订 · {reason}"));
+                }
+                last_edit_state = edit_state;
+            }
             if edit_offered {
                 if let Some(MultimodalPart::Text(view)) = parts.last_mut() {
-                    view.push_str("\n对已有文本做局部修订时优先用 gui_edit。按画面原文匹配，AX 的值可能已截断。一次列出该编辑框的全部改动，同一片段的全部替换仅列一次并设 all=true，保留其余内容和换行。确认写入后该框只读。");
+                    if body {
+                        view.push_str("\n当前聚焦已有正文。要改正文时直接用 gui_edit 按原文定位。不可点击猜位置、直接打字或先全选。读回修订后按是否满足任务决定下一步，不要把修订当作查阅或搜索。");
+                    }
+                    if edit_scope.is_some() {
+                        view.push_str("\n本帧有可独立核对的同列重复项。改这处时 gui_edit 只填原话中的原词和替换词，不附加整行、空格或行号。本机会按原话独立定位唯一一项，不执行整列替换。");
+                    } else {
+                        view.push_str("\n对已有文本做局部修订时优先用 gui_edit。按画面原文匹配，AX 的值可能已截断。一次列出该编辑框的全部改动，受工具数量上限约束。局部修订只匹配唯一片段，重名时加上同行上下文，保留其余内容和换行。确认写入后该框只读。");
+                    }
                 }
             }
             let plan_tool = if plans_allowed
+                && !revision_only
+                && !(edit_offered && body && kernel::edit::local_revision(&observed))
+                && !observed
+                    .controls
+                    .as_ref()
+                    .is_some_and(|s| self.audit.lock().panel_pending(s))
+                && !monitor.comparing()
                 && !limited
                 && !at_stop
                 && !copying
@@ -3163,6 +3634,16 @@ impl Execution {
                 // task template or synthetic label is embedded here.
                 if let Some(MultimodalPart::Text(view)) = parts.last_mut() {
                     view.push_str("\n本屏支持 gui_plan。先设置再点击时，steps 按顺序合并确定的设置和按钮，按钮项省略 value。当前控件用 id，用户已点名、需要等待才出现的后续目标也放入同一个计划，用完整名称，客户端会等候并核对。未点名的按钮按当前进度一次只点一个。");
+                }
+            }
+            if revision_only {
+                context_tools.clear();
+                if let Some(MultimodalPart::Text(view)) = parts.last_mut() {
+                    if edit_offered {
+                        view.push_str("\n当前阶段要求局部修订。请依据原话和现场，只通过 gui_edit 精确匹配所需文字。不要发按键或打开查找替换面板。");
+                    } else {
+                        view.push_str("\n当前无法核实修改位置。只允许检查现状，不得间接写入或把未修改说成完成。");
+                    }
                 }
             }
             context_tools.extend(plan_tool);
@@ -3201,6 +3682,7 @@ impl Execution {
             // streaming request. This only changes effort for the default
             // stateless planner. Never switch a user's custom model.
             let compare = !alternate
+                && !monitor.comparing()
                 && plans_allowed
                 && settings.allows_recovery_model()
                 && model == doudive_config::DEFAULT_ACTION_MODEL
@@ -3233,6 +3715,7 @@ impl Execution {
             );
             let req = ResponsesTurnRequest {
                 read_only: at_stop,
+                revision_only,
                 review_viewport: viewport == desktop::scroll::State::Review,
                 allow_zoom: detail.available(self.controller.lock().delivered()),
                 context_tools,
@@ -3258,6 +3741,20 @@ impl Execution {
                     3072
                 }),
             };
+            if interruptible
+                && (self.interrupt.changed_since(observed.began)
+                    || self.watch.away()
+                    || self.frames.latest().is_none())
+            {
+                self.wait_for_input(false).await?;
+                self.wait_for_screen().await?;
+                yielded += 1;
+                (turn, chain, chain_steps) = checkpoint.context("目标无法恢复")?;
+                links = recall;
+                desktop.applied();
+                invalidated += 1;
+                continue 'control;
+            }
             let origin = self.controller.lock().source();
             let (tx, mut rx) = mpsc::unbounded_channel();
             let client = self.ark.read().clone();
@@ -3306,6 +3803,11 @@ impl Execution {
                     None => standard(tx).await,
                 }
             });
+            // The stateless comparison runs concurrently with the ordinary
+            // actor. Any intervening revision still invalidates both.
+            monitor
+                .compare_options(self, &context, &settings, spoken)
+                .await?;
             let mut outputs = Vec::new();
             let mut finished = false;
             let mut pause_batch = false;
@@ -3328,11 +3830,12 @@ impl Execution {
                         // any input, even if the screen has reverted by now.
                         streams.abort_all();
                         self.require_surface().await?;
-                        if invalidated >= retries {
+                        if stale_predictions >= retries {
                             return self.pause_for_page("多次观察到短暂结果，请核对当前任务进度");
                         }
                         (turn,chain,chain_steps)=checkpoint.context("目标无法恢复")?;
                         recheck=desktop::settle::Binding::unchanged(&observed);
+                        stale_predictions+=1;
                         invalidated+=1;
                         since_input=0;
                         measure!(probe,"observation_won",step=step,elapsed_ms=start.elapsed().as_millis());
@@ -3347,8 +3850,14 @@ impl Execution {
                         // checking focus or preparing another request.
                         streams.abort_all();
                         self.require_surface().await?;
-                        if since_input>=MAX_CHANGES || invalidated>=retries {
-                            return self.pause_for_page("页面持续变化，已保留进度，等页面稳定后可继续");
+                        if stale_predictions>=retries {
+                            return self.pause_for_page("多次重读后页面仍不稳定，未发送旧操作。请核对当前页面");
+                        }
+                        if since_input>=MAX_CHANGES {
+                            self.wait_for_input(true).await?;
+                            desktop.applied();
+                            tokio::time::sleep(Duration::from_millis(680)).await;
+                            since_input=0;
                         }
                         let since=Instant::now();
                         let recovery=desktop.settle_revision(self,&observed,change,prev_action.as_ref()).await?;
@@ -3357,7 +3866,7 @@ impl Execution {
                             landed=matches!(&recovery,desktop::settle::Recovery::Settled(b) if b.replaced));
                         let replaced=match recovery {
                             desktop::settle::Recovery::Pause=>{
-                                return self.pause_for_page("未能核实新页面，保留进度并暂停，未执行旧操作");
+                                return self.pause_for_page("多次重读仍无法核对目标页面，未执行旧操作。请确认原页面");
                             }
                             desktop::settle::Recovery::Refresh=>false,
                             desktop::settle::Recovery::Settled(binding)=>{
@@ -3367,6 +3876,7 @@ impl Execution {
                             }
                         };
                         since_input+=1;
+                        stale_predictions+=1;
                         invalidated+=1;
                         #[cfg(feature="desktop-check")]
                         eprintln!("REPLAN view={} step={step} after_ms={} issued=0",observed.number,start.elapsed().as_millis());
@@ -3427,19 +3937,53 @@ impl Execution {
                         elapsed_ms = start.elapsed().as_millis()
                     );
                 }
-                if let StreamEvent::InvalidCall(id) = ev {
-                    self.controller.lock().impasse();
-                    outputs.push((id,"INVALID_ARGUMENTS: This call was not executed. Read the screen again and provide valid JSON matching the declared tool schema. Do not repeat earlier successful actions.".into()));
-                    if !finished {
-                        pause_batch = true;
-                        mutating = true;
-                        consecutive_errors += 1;
-                        ensure!(consecutive_errors < 3, "模型连续返回无效操作参数");
-                        bridge::append_log("收到无效的操作参数，已跳过并重新定位");
+                if let StreamEvent::InvalidCall(id, issue) = ev {
+                    if finished || pause_batch {
+                        outputs.push((id, "Skipped after an earlier action.".into()));
+                        continue;
                     }
+                    self.controller.lock().impasse();
+                    self.audit
+                        .lock()
+                        .blocked(brain::Rejection::InvalidArguments(issue));
+                    outputs.push((id, format!("INVALID_ARGUMENTS: {}", issue.guidance())));
+                    pause_batch = true;
+                    mutating = true;
+                    consecutive_errors += 1;
+                    ensure!(
+                        consecutive_errors < 3,
+                        continuity::Exhausted("模型连续返回无效操作参数")
+                    );
+                    bridge::append_log(&format!("{issue}，已跳过本步和本批后续操作"));
                     continue;
                 }
                 if let StreamEvent::ToolCallReady(mut inv) = ev {
+                    if finished || pause_batch {
+                        outputs.push((
+                            inv.call_id,
+                            "Skipped. Observe the updated screen before further actions.".into(),
+                        ));
+                        continue;
+                    }
+                    // A manual edit may have made a coordinate or typed
+                    // suffix obsolete without changing the sampled pixels.
+                    if inv.action.is_mutating_os_action()
+                        && self.interrupt.changed_since(observed.began)
+                        && interruptible
+                        && !dispatched
+                        && outputs.is_empty()
+                    {
+                        streams.abort_all();
+                        self.wait_for_input(true).await?;
+                        (turn, chain, chain_steps) = checkpoint.context("目标无法恢复")?;
+                        links = recall;
+                        self.field.lock().take();
+                        self.decision_frame.lock().take();
+                        desktop.applied();
+                        invalidated += 1;
+                        yielded += 1;
+                        continue 'control;
+                    }
                     #[cfg(feature = "desktop-check")]
                     if self.has_fixture() && !copies.is_empty() {
                         eprintln!(
@@ -3447,6 +3991,122 @@ impl Execution {
                             inv.name,
                             copies.iter().filter(|v| v.current()).count()
                         );
+                    }
+                    if revision_only && kernel::edit::indirect(&inv.action)
+                        || guard.refuses(observed.controls.as_ref(), &inv.action)
+                        || edit_offered && kernel::edit::would_rewrite(&observed, &inv.action)
+                    {
+                        self.audit.lock().blocked(brain::Rejection::MissingAnchor);
+                        ensure!(
+                            consecutive_errors < 2,
+                            continuity::Exhausted("局部修订仍无法定位，保留原文")
+                        );
+                        consecutive_errors += 1;
+                        bridge::append_log("正文写入位置未经核实，已拦下直接输入并要求重新定位");
+                        outputs.push((inv.call_id, kernel::edit::NEED_ANCHOR.into()));
+                        mutating = true;
+                        pause_batch = true;
+                        continue;
+                    }
+                    if monitor.repeats_entry(self, &inv.action, &observed) {
+                        self.audit.lock().blocked(brain::Rejection::RepeatedEntry);
+                        if consecutive_errors >= 2 {
+                            return self.pause_for_page("该输入已核实，仍缺后续结果，已保留现场");
+                        }
+                        consecutive_errors += 1;
+                        bridge::append_log(
+                            "本轮刚核实的值仍在原位置，已拦下同值填写，未点击或发字",
+                        );
+                        outputs.push((inv.call_id,"目标字段已持有刚核实的完整值，未重复操作。先读已显示的结果，核对是否满足原要求。".into()));
+                        mutating = true;
+                        pause_batch = true;
+                        continue;
+                    }
+                    if let Some(reason) =
+                        monitor.transfer_rejection(self, &context, &inv.action, &observed)
+                    {
+                        self.audit.lock().blocked(reason);
+                        if consecutive_errors >= 2 {
+                            return self.pause_for_page("无法核实下一步切换，已保留各窗口回执");
+                        }
+                        consecutive_errors += 1;
+                        bridge::append_log(reason.guidance());
+                        outputs.push((inv.call_id, reason.guidance().into()));
+                        mutating = true;
+                        pause_batch = true;
+                        continue;
+                    }
+                    let leaving = matches!(inv.action, AgentAction::OpenApp { .. });
+                    let obstacle = monitor.obstacle_must_be_checked(
+                        &inv.action,
+                        &context,
+                        observed.controls.as_ref(),
+                    );
+                    if dispatched && (leaving || obstacle) && monitor.needs_review() {
+                        outputs.push((
+                            inv.call_id,
+                            "刚才已经发出操作，先读新的界面再决定是否切换。".into(),
+                        ));
+                        pause_batch = true;
+                        mutating = true;
+                        continue;
+                    }
+                    if !dispatched
+                        && obstacle
+                        && monitor
+                            .recheck_obstacle(self, &observed, &context, &mut desktop)
+                            .await?
+                    {
+                        outputs.push((inv.call_id, "原有提示已经变化，请核对最新结果。".into()));
+                        mutating = true;
+                        pause_batch = true;
+                        continue;
+                    }
+                    let mut witness = monitor.witness(self, &inv, &observed, &context);
+                    if !dispatched && (leaving || matches!(inv.action, AgentAction::Done { .. })) {
+                        monitor
+                            .recover_quotes(
+                                self,
+                                &context,
+                                brain::QuoteTurn {
+                                    scene: &observed,
+                                    proof: &mut witness,
+                                    leaving,
+                                },
+                                &settings,
+                                spoken,
+                                &mut desktop,
+                            )
+                            .await?;
+                    }
+                    if let Some(reason) = leaving
+                        .then(|| {
+                            monitor.transfer_gap(
+                                self,
+                                &witness,
+                                &observed,
+                                desktop.latest().as_deref(),
+                            )
+                        })
+                        .flatten()
+                    {
+                        self.audit.lock().blocked(reason);
+                        bridge::append_log(&format!(
+                            "暂缓切换 · 只读结果 {} 条 · {}",
+                            witness.content_count(),
+                            reason.guidance()
+                        ));
+                        ensure!(
+                            consecutive_errors < 2,
+                            continuity::Exhausted("无法核实切换前的结果，未向其他应用转交")
+                        );
+                        consecutive_errors += 1;
+                        let why = reason.guidance().to_owned();
+                        outputs.push((inv.call_id, why.clone()));
+                        step_actions.push(why);
+                        mutating = true;
+                        pause_batch = true;
+                        continue;
                     }
                     let inspect_finish = match &inv.action {
                         AgentAction::Done { summary }
@@ -3457,7 +4117,18 @@ impl Execution {
                             dispatched
                                 || monitor.outstanding()
                                 || !monitor
-                                    .review(self, &context, summary, &settings, spoken)
+                                    .review_readback(
+                                        self,
+                                        &context,
+                                        brain::Readback {
+                                            scene: &observed,
+                                            proof: &witness,
+                                            claim: summary,
+                                        },
+                                        &settings,
+                                        spoken,
+                                        &mut desktop,
+                                    )
                                     .await?
                         }
                         _ => false,
@@ -3489,21 +4160,17 @@ impl Execution {
                         ));
                         continue;
                     }
-                    if finished {
-                        outputs.push((inv.call_id, "Skipped after final action".into()));
-                        continue;
-                    }
-                    if pause_batch {
-                        outputs.push((
-                            inv.call_id,
-                            "Skipped. Observe the updated screen before further actions.".into(),
-                        ));
-                        continue;
+                    if reset_refused
+                        && crate::safety::guard_discard(&inv.action, None, &context).is_err()
+                    {
+                        return self
+                            .pause_for_page("清除操作未获授权，已阻止重复尝试，原有内容仍保留");
                     }
                     if settings.operating_mode == OperatingMode::Live
                         && inv.action.is_mutating_os_action()
                         && !self.current_proposal(origin, &inv.action)
                     {
+                        self.audit.lock().blocked(brain::Rejection::ViewChanged);
                         outputs.push((inv.call_id, "动作所依据的观察已失效，未执行。".into()));
                         pause_batch = true;
                         mutating = true;
@@ -3519,41 +4186,121 @@ impl Execution {
                         && settings.enable_ax_tree
                         && self.scope.unrestricted()
                         && self.marked.is_none()
-                        && matches!(inv.name.as_str(), "gui_click" | "gui_fill")
+                        && matches!(
+                            inv.name.as_str(),
+                            "gui_click" | "gui_double_click" | "gui_fill"
+                        )
                         && !grounding::wants_address(&context)
                     {
-                        if let Some(view) = self.observation.lock().as_ref() {
-                            if let Err(error) =
+                        let resolution =
+                            self.observation.lock().as_ref().map(|view| {
                                 kernel::targets::resolve(&mut inv.action, view, enlarged)
-                            {
-                                ensure!(
-                                    consecutive_errors < 2,
-                                    "控件位置或名称已变化，请重新指定目标"
-                                );
-                                consecutive_errors += 1;
-                                outputs.push((inv.call_id, error.to_string()));
-                                mutating = true;
-                                pause_batch = true;
-                                continue;
-                            }
+                            });
+                        if let Some(Err(error)) = resolution {
+                            self.audit.lock().blocked(brain::Rejection::TargetMismatch);
+                            ensure!(
+                                consecutive_errors < 2,
+                                continuity::Exhausted("控件位置或名称已变化，请重新指定目标")
+                            );
+                            consecutive_errors += 1;
+                            outputs.push((inv.call_id, error.to_string()));
+                            mutating = true;
+                            pause_batch = true;
+                            continue;
                         }
                     }
-                    if let AgentAction::Edit { edit } = &inv.action {
+                    if let Some(reason) =
+                        monitor.unexpected_input(self, &observed, &inv.action, &settings)
+                    {
+                        self.audit.lock().blocked(reason);
+                        ensure!(
+                            consecutive_errors < 2,
+                            continuity::Exhausted("现场或按键进度仍有歧义，未继续输入")
+                        );
+                        consecutive_errors += 1;
+                        let why = reason.guidance().to_owned();
+                        outputs.push((inv.call_id, why.clone()));
+                        step_actions.push(why);
+                        mutating = true;
+                        pause_batch = true;
+                        continue;
+                    }
+                    if let Some(why) = monitor.compare_target(
+                        self,
+                        &inv.action,
+                        &observed,
+                        desktop.latest().as_deref(),
+                    )? {
+                        self.audit.lock().blocked(brain::Rejection::ChangedOptions);
+                        outputs.push((inv.call_id, why.clone()));
+                        step_actions.push(why);
+                        mutating = true;
+                        pause_batch = true;
+                        continue;
+                    }
+                    if let AgentAction::Edit { edit, selection } = &inv.action {
                         let resolved = if edit_offered && !dispatched && outputs.is_empty() {
-                            kernel::edit::resolve(&observed, &context, edit)
+                            match (&edit_scope, selection) {
+                                (Some(scope), Some(selection)) => {
+                                    let answer = self
+                                        .locate_edit(&context, scope, &settings, spoken)
+                                        .await?;
+                                    if self.interrupt.changed_since(observed.began)
+                                        || !desktop.latest().is_some_and(|scene| {
+                                            scope.current(&observed, &scene, &context)
+                                        })
+                                    {
+                                        Err(kernel::edit::SelectionIssue::Changed.into())
+                                    } else {
+                                        kernel::edit::resolve(
+                                            &observed,
+                                            &context,
+                                            edit,
+                                            Some((scope, *selection, answer)),
+                                        )
+                                    }
+                                }
+                                (None, None) => {
+                                    kernel::edit::resolve(&observed, &context, edit, None)
+                                }
+                                _ => Err(anyhow::anyhow!("本次编辑范围与当前可用工具不一致")),
+                            }
                         } else {
                             Err(anyhow::anyhow!("本轮未提供局部修订"))
                         };
                         match resolved {
-                            Ok(action) => inv.action = action,
+                            Ok(action) => {
+                                if edit_scope.is_some() {
+                                    bridge::append_log(
+                                        "已按原始条件核对唯一记录和替换值，仍需复查原文选区",
+                                    );
+                                }
+                                inv.action = action;
+                            }
                             Err(reason) => {
-                                let msg = format!("未修改。{reason}。请重新核对原文和指定片段。");
+                                let msg = if edit_scope.is_some() {
+                                    let issue = reason
+                                        .downcast_ref::<kernel::edit::SelectionIssue>()
+                                        .copied()
+                                        .unwrap_or(kernel::edit::SelectionIssue::Field);
+                                    let why = brain::Rejection::EditCondition(issue);
+                                    self.audit.lock().blocked(why);
+                                    bridge::append_log(&format!(
+                                        "未核实原始选择条件与唯一记录，未发出修改 · {issue}"
+                                    ));
+                                    format!("本次未修改。{issue}")
+                                } else {
+                                    format!("未修改。{reason}。请重新核对原文和指定片段。")
+                                };
                                 outputs.push((inv.call_id, msg.clone()));
                                 step_actions.push(msg);
                                 pause_batch = true;
                                 mutating = true;
                                 consecutive_errors += 1;
-                                ensure!(consecutive_errors < 3, "无法在原文中定位修订范围");
+                                ensure!(
+                                    consecutive_errors < 3,
+                                    continuity::Exhausted("无法在原文中定位修订范围")
+                                );
                                 continue;
                             }
                         }
@@ -3599,6 +4346,7 @@ impl Execution {
                                 owner.impasse();
                             }
                             plans_allowed = false;
+                            check_edit_history |= report.applied;
                             links = report.message.clone();
                         }
                         if report.applied {
@@ -3635,7 +4383,10 @@ impl Execution {
                         )
                     {
                         consecutive_errors += 1;
-                        ensure!(consecutive_errors < 3, "任务需要实际操作，未确认目标");
+                        ensure!(
+                            consecutive_errors < 3,
+                            continuity::Exhausted("任务需要实际操作，未确认目标")
+                        );
                         outputs.push((inv.call_id,"当前为执行模式，标注不能完成任务。核对现实界面，直接执行尚未完成的操作。".into()));
                         pause_batch = true;
                         mutating = true;
@@ -3668,7 +4419,7 @@ impl Execution {
                         "已停在指定页面，请核对结果"
                     );
                     if rule.conflicts(&inv.action, self.observation.lock().as_ref()) {
-                        ensure!(rule_conflicts < 2, "当前选择与参考条件不一致，已暂停");
+                        ensure!(rule_conflicts < 2, "当前选择与参考条件不一致，未确认该选项");
                         rule_conflicts += 1;
                         outputs.push((
                             inv.call_id,
@@ -3749,7 +4500,7 @@ impl Execution {
                             );
                             ensure!(
                                 rank.is_some() && consecutive_errors < 2,
-                                "筛选条件或排序无法核对，未打开记录"
+                                continuity::Exhausted("筛选条件或排序无法核对，未打开记录")
                             );
                             consecutive_errors += 1;
                             let correction="上次选择没有执行。请用 gui_open_ranked 逐个填写所有筛选限制和唯一排序列，values 必须为原文字符串数组。没有唯一解时结束。";
@@ -3792,7 +4543,10 @@ impl Execution {
                                 drag_expected = list.after_drag();
                             } else {
                                 consecutive_errors += 1;
-                                ensure!(consecutive_errors < 3, "未能确认列表位置，已停止拖动");
+                                ensure!(
+                                    consecutive_errors < 3,
+                                    continuity::Exhausted("未能确认列表位置，已停止拖动")
+                                );
                                 outputs.push((
                                     inv.call_id,
                                     if list.pending() {
@@ -3860,7 +4614,10 @@ impl Execution {
                         } else {
                             self.controller.lock().impasse();
                             consecutive_errors += 1;
-                            ensure!(consecutive_errors < 2, "未能进一步核实画面，已停止重复放大");
+                            ensure!(
+                                consecutive_errors < 2,
+                                continuity::Exhausted("未能进一步核实画面，已停止重复放大")
+                            );
                             outputs.push((inv.call_id,"没有新的局部信息。根据已见证据决定下一步，结果已呈现就结束，勿重复放大。".into()));
                         }
                         continue;
@@ -3885,7 +4642,7 @@ impl Execution {
                         consecutive_errors += 1;
                         ensure!(
                             consecutive_errors < 3,
-                            "需核实原文和目标栏位，已停止键盘操作"
+                            continuity::Exhausted("需核实原文和目标栏位，已停止键盘操作")
                         );
                         outputs.push((
                             inv.call_id,
@@ -3941,13 +4698,16 @@ impl Execution {
                         consecutive_errors += 1;
                         ensure!(
                             consecutive_errors < 3,
-                            "无法核对来源和目标，请将原文及对应栏位完整露出"
+                            continuity::Exhausted("无法核对来源和目标，请将原文及对应栏位完整露出")
                         );
                         continue;
                     }
                     if let Some(row) = reserved.as_ref().filter(|r| r.protects(&inv.action)) {
                         consecutive_errors += 1;
-                        ensure!(consecutive_errors < 3, "未覆盖待移除的原记录，请核对目标行");
+                        ensure!(
+                            consecutive_errors < 3,
+                            continuity::Exhausted("未覆盖待移除的原记录，请核对目标行")
+                        );
                         outputs.push((inv.call_id, row.note.clone()));
                         mutating = true;
                         pause_batch = true;
@@ -3978,11 +4738,16 @@ impl Execution {
                             && !desktop::effect::clock_requested(&context)
                         {
                             self.check()?;
+                            let began = Instant::now();
                             let changed =
                                 desktop::effect::Effects::wait_for_change(&desktop, &observed, ms)
                                     .await?;
+                            let elapsed_ms = began.elapsed().as_millis() as u64;
                             self.check()?;
                             self.require_surface().await?;
+                            if !self.private.load(Ordering::Acquire) {
+                                self.audit.lock().waited(changed, elapsed_ms);
+                            }
                             let result = if changed {
                                 "界面已变化，需根据最新画面继续"
                             } else {
@@ -3990,6 +4755,12 @@ impl Execution {
                             };
                             #[cfg(feature = "desktop-check")]
                             eprintln!("WAIT requested_ms={ms} changed={changed}");
+                            let status = if changed {
+                                "等待时检测到界面变化，正在重新读取"
+                            } else {
+                                "等待后未观察到变化，正在重新核对剩余目标"
+                            };
+                            bridge::append_log(&format!("{status} · 实际 {elapsed_ms} ms"));
                             outputs.push((inv.call_id, result.to_string()));
                             // A wait is not input and cannot reset the
                             // post-input barrier or validate old actions.
@@ -4048,7 +4819,12 @@ impl Execution {
                             Err(e) => {
                                 #[cfg(feature = "desktop-check")]
                                 eprintln!("LIST_REJECT step={step}");
-                                ensure!(consecutive_errors < 2, "无法核对列表中的完整编号，已停止");
+                                ensure!(
+                                    consecutive_errors < 2,
+                                    continuity::Exhausted(
+                                        "无法核对列表中的完整编号，请核对当前列表"
+                                    )
+                                );
                                 consecutive_errors += 1;
                                 links = e.to_string();
                                 outputs.push((inv.call_id, links.clone()));
@@ -4076,8 +4852,14 @@ impl Execution {
                             .is_some_and(|m| visits.repeating(m) || visits.ineffective(m, stalled))
                     {
                         self.controller.lock().impasse();
-                        ensure!(!refused_visit, "当前页面没有进展，已阻止重复点击");
+                        self.audit.lock().blocked(brain::Rejection::RepeatedPress);
+                        if refused_visit {
+                            return self.pause_for_page(
+                                "当前控件和内容没有进展，已阻止重复点击并保留进度",
+                            );
+                        }
                         refused_visit = true;
+                        bridge::append_log("控件和内容均未变化，已拦下重复点击并反馈给模型");
                         #[cfg(feature = "desktop-check")]
                         eprintln!("VISIT unchanged step={step}");
                         outputs.push((inv.call_id,"前面已走过相同操作，已拦截重复点击。请根据当前画面及之前的观察完成剩余目标，若结果已出现立即结束。不得重走相同路径。".into()));
@@ -4085,16 +4867,25 @@ impl Execution {
                         pause_batch = true;
                         continue;
                     }
-                    let signature = inv.action.short_description();
+                    let signature = inv.operation_description();
                     let is_repeat_tracked = inv.action.is_mutating_os_action()
                         && !matches!(inv.action, AgentAction::Scroll { .. });
                     if is_repeat_tracked {
                         if (visit.is_none() || !allow_repeat)
-                            && prev_action.as_ref() == Some(&inv.action)
+                            && prev_action.as_ref().is_some_and(|old| {
+                                old == &inv.action
+                                    || stalled && visits::same_input(old, &inv.action)
+                            })
+                            // The visit guard above still rejects cycles
+                            // and unchanged controls. A new input position
+                            // on a verified panel is not a retry.
+                            && !monitor.confirmed_progress(self, &observed, &inv.action)
                         {
                             repeat += 1;
                             if repeat >= 2 {
-                                anyhow::bail!("上一步没有产生预期变化，已阻止重复操作");
+                                return self.pause_for_page(
+                                    "上一步重复执行仍未核实，已拦截下一次操作并保留进度",
+                                );
                             }
                             if stalled
                                 || matches!(
@@ -4112,6 +4903,7 @@ impl Execution {
                                     ),
                                 ));
                                 mutating = true;
+                                pause_batch = true;
                                 continue;
                             }
                         } else {
@@ -4164,8 +4956,36 @@ impl Execution {
                     if conditional.is_some() {
                         eprintln!("FOLLOW proposed step={step}");
                     }
-                    let press = monitor.prepare_press(self, &inv.action, &observed)?;
-                    let outcome = self
+                    let press = match monitor.prepare_press(self, &inv.action, &observed) {
+                        Err(e) if e.is::<continuity::Ambiguous>() => {
+                            if !interruptible
+                                || !outputs.is_empty()
+                                || ambiguous_controls >= 2
+                                || stale_predictions >= retries
+                            {
+                                return self.pause_for_page(&e.to_string());
+                            }
+                            streams.abort_all();
+                            ambiguous_controls += 1;
+                            stale_predictions += 1;
+                            invalidated += 1;
+                            (turn, chain, chain_steps) = checkpoint.context("目标无法恢复")?;
+                            links = recall;
+                            tokio::time::sleep(Duration::from_millis(
+                                200 * ambiguous_controls as u64,
+                            ))
+                            .await;
+                            desktop.applied();
+                            continue 'control;
+                        }
+                        result => result?,
+                    };
+                    let press_origin = self.controller.lock().source();
+                    let prior = match &inv.action {
+                        AgentAction::OpenApp { app_name } => desktop::launch_pid(app_name),
+                        _ => None,
+                    };
+                    let mut outcome = self
                         .execute_proposal(
                             &inv,
                             &mut review,
@@ -4183,11 +5003,15 @@ impl Execution {
                         )
                         .await;
                     if let Some(press) = press {
-                        press.settle(self, &outcome)?;
+                        press
+                            .settle(self, &mut outcome, &mut desktop, &observed, press_origin)
+                            .await?;
                     }
                     match outcome {
                         Ok((mut result, done, changed, _)) => {
                             if changed {
+                                ambiguous_controls = 0;
+                                monitor.selected(self, &observed, &inv.action);
                                 monitor.applied(self, &context, &inv.action);
                                 if let Some(mark) = visit {
                                     visits.applied(mark);
@@ -4262,6 +5086,18 @@ impl Execution {
                                 expected_order = drag_expected;
                             }
                             acted |= inv.action.is_mutating_os_action() && changed;
+                            if changed {
+                                check_fresh_revision = inv.name == "gui_edit"
+                                    && settings.operating_mode == OperatingMode::Live
+                                    && kernel::edit::local_revision(&observed)
+                                    && self.scope.unrestricted()
+                                    && !limited
+                                    && !copying
+                                    && copies.is_empty()
+                                    && order.is_none()
+                                    && follow.is_none()
+                                    && !review.unresolved();
+                            }
                             if matches!(inv.action, AgentAction::SiteSearch { .. }) && changed {
                                 used_search = true;
                             }
@@ -4278,8 +5114,42 @@ impl Execution {
                             // Honor `final=true` fast-path ONLY on step 1 (single-turn commands).
                             // On step >= 2 (multi-step workflows), require explicit `done()` after
                             // visual verification so long workflows never stop prematurely mid-task.
-                            if let AgentAction::OpenUrl { url, .. } = &inv.action {
-                                navigation = Some(url.clone());
+                            if let AgentAction::OpenUrl { url, browser } = &inv.action {
+                                if changed {
+                                    navigation = Some((url.clone(), browser.clone()));
+                                }
+                            }
+                            if let AgentAction::OpenApp { app_name } = &inv.action {
+                                if changed
+                                    && settings.operating_mode == OperatingMode::Live
+                                    && settings.enable_ax_tree
+                                {
+                                    let Some(owner) =
+                                        desktop.arrive_app(self, app_name, prior).await?
+                                    else {
+                                        return self.pause_for_page(
+                                            "已请求打开应用，尚未核实目标窗口，未继续输入",
+                                        );
+                                    };
+                                    monitor
+                                        .transferred(self, &context, app_name, witness, &observed);
+                                    launched = Some(owner);
+                                    self.field.lock().take();
+                                    self.decision_frame.lock().take();
+                                    *self.verified_choices.lock() = Default::default();
+                                    self.feed.events().clear();
+                                    baseline = Default::default();
+                                    memory = Default::default();
+                                    pending_option = None;
+                                    follow = None;
+                                    list_scan = Default::default();
+                                    opened_row = None;
+                                    advanced = true;
+                                    desktop.applied();
+                                    bridge::append_log(
+                                        "已核实目标应用和窗口，接着检查未完成的操作",
+                                    );
+                                }
                             }
                             let awaiting_entry = changed
                                 && matches!(
@@ -4387,7 +5257,23 @@ impl Execution {
                             step_actions.push(format!("{signature} -> {brief}"));
                             outputs.push((inv.call_id, result));
                         }
-                        Err(err) if err.is::<doudive_macos_sys::input::SelectionCovered>() => {
+                        Err(err) if err.is::<crate::safety::UnrequestedReset>() => {
+                            if reset_refused {
+                                return self.pause_for_page("实际控件仍是清除操作，已保留进度");
+                            }
+                            reset_refused = true;
+                            pause_batch = true;
+                            mutating = true;
+                            bridge::append_log("未请求清空，已阻止并要求重新规划");
+                            outputs.push((inv.call_id, err.to_string()));
+                        }
+                        Err(err)
+                            if err.is::<doudive_macos_sys::input::SelectionCovered>()
+                                || err.is::<doudive_macos_sys::input::PartialScroll>() =>
+                        {
+                            if err.is::<doudive_macos_sys::input::PartialScroll>() {
+                                self.wait_for_input(true).await?;
+                            }
                             // The new layer, not the menu item, is the next
                             // planning surface. No continuation from this view
                             // survives, and no stale click retry is possible.
@@ -4418,20 +5304,33 @@ impl Execution {
                         // down. Never replay a batch or an uncertain write.
                         Err(err)
                             if err.is::<doudive_macos_sys::input::StaleClick>()
-                                && matches!(inv.action, AgentAction::Click { .. })
-                                && inv.name == "gui_click"
+                                && kernel::kind(&inv.action).is_some()
                                 && interruptible
                                 && outputs.is_empty()
                                 && !started_matching
                                 && reference.is_none() =>
                         {
                             streams.abort_all();
+                            self.wait_for_input(true).await?;
                             self.require_surface().await?;
-                            ensure!(
-                                since_input < MAX_CHANGES && invalidated < retries,
-                                "控件持续变化，已停止点击"
-                            );
+                            if stale_predictions >= retries {
+                                return self
+                                    .pause_for_page("多次重读后仍无法定位，请确认要操作的控件");
+                            }
+                            if matches!(
+                                inv.action,
+                                AgentAction::Fill { .. } | AgentAction::TypeText { .. }
+                            ) {
+                                bridge::append_log(
+                                    "输入前现场变化，本次未发出点击或按键，重新读取原窗口",
+                                );
+                            }
+                            if since_input >= MAX_CHANGES {
+                                tokio::time::sleep(Duration::from_millis(680)).await;
+                                since_input = 0;
+                            }
                             since_input += 1;
+                            stale_predictions += 1;
                             invalidated += 1;
                             #[cfg(feature = "desktop-check")]
                             eprintln!("REPLAN before_mouse_down step={step} issued=0");
@@ -4448,6 +5347,10 @@ impl Execution {
                             let mut msg = err.to_string();
                             #[cfg(feature = "desktop-check")]
                             eprintln!("action error {msg}");
+                            if err.is::<doudive_macos_sys::input::StaleClick>() {
+                                self.wait_for_input(true).await?;
+                                msg = "目标控件已变化，发送前已撤回。重新核对现场，不重复已完成的操作。".into();
+                            }
                             if !can_reobserve(&msg) {
                                 return Err(err);
                             }
@@ -4495,12 +5398,18 @@ impl Execution {
                             }
                             pause_batch = true;
                             consecutive_errors += 1;
-                            bridge::append_log(&format!(
-                                "⚠️ 操作未成功（将反馈模型自愈）: {signature} · {msg}"
-                            ));
                             if consecutive_errors >= 4 {
-                                return Err(err);
+                                bridge::append_log(&format!(
+                                    "连续未能执行，已停止重试 · {signature} · {msg}"
+                                ));
+                                return Err(continuity::Exhausted(
+                                    "多次未能核实目标，请核对当前窗口后说「继续」",
+                                )
+                                .into());
                             }
+                            bridge::append_log(&format!(
+                                "操作未成功，已反馈给模型 · {signature} · {msg}"
+                            ));
                             step_actions.push(format!("{signature} -> ERR({msg})"));
                             outputs.push((
                                 inv.call_id,
@@ -4512,6 +5421,14 @@ impl Execution {
                         }
                     }
                 }
+            }
+            // Locally committed input survives an SSE disconnect before
+            // response.completed. Never reuse a partial model response.
+            self.check()?;
+            ledger.record(step, &step_actions, &outputs);
+            if !step_actions.is_empty() {
+                let recent = ledger.recent();
+                *self.nack_context.lock() = Some(format!("目标: {context} | 进度: {recent}"));
             }
             let comp = if retire {
                 // This path requires a successful, committed action AND
@@ -4532,6 +5449,26 @@ impl Execution {
                     ok = response.is_ok(),
                     receipt = response.as_ref().is_ok_and(|r| r.response_id.is_some())
                 );
+                if !retried_stream
+                    && !dispatched
+                    && !acted
+                    && outputs.is_empty()
+                    && interruptible
+                    && response
+                        .as_ref()
+                        .is_err_and(doudive_ark::responses::lost_stream)
+                {
+                    retried_stream = true;
+                    self.check()?;
+                    (turn, chain, chain_steps) = checkpoint.context("目标无法恢复")?;
+                    links = recall;
+                    bridge::append_log("响应流中断，未发出操作，正在重读画面并重新请求");
+                    bridge::set_waiting(Some("正在重连"));
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    bridge::set_waiting(None);
+                    desktop.applied();
+                    continue 'control;
+                }
                 if alternate
                     && !dispatched
                     && outputs.is_empty()
@@ -4549,15 +5486,11 @@ impl Execution {
                 }
                 Some(response?)
             };
+            retried_stream = false;
             self.check()?;
             last_input_tokens = comp.as_ref().map_or(0, |c| c.usage.input_tokens);
             chain_steps += 1;
             scroll_watch.reviewed();
-            ledger.record(step, &step_actions, &outputs);
-            if !step_actions.is_empty() {
-                let recent = ledger.recent();
-                *self.nack_context.lock() = Some(format!("目标: {context} | 进度: {recent}"));
-            }
             let elapsed = start.elapsed().as_millis();
             let capture = cap_ms + enc_ms;
             let model_time = comp
@@ -4578,7 +5511,14 @@ impl Execution {
                 if monitor.outstanding()
                     || (grounding::wants_reply(&context)
                         && !monitor
-                            .review(self, &context, comp.full_text.trim(), &settings, spoken)
+                            .review(
+                                self,
+                                &context,
+                                comp.full_text.trim(),
+                                &Default::default(),
+                                &settings,
+                                spoken,
+                            )
                             .await?)
                 {
                     links = monitor.premature(self, &context)?;
@@ -4614,19 +5554,37 @@ impl Execution {
                     id,
                     outputs,
                 });
-            if finished || !mutating {
-                monitor.finish(self, &context)?;
-                *self.conversation.lock() = chain;
-                self.nack_context.lock().take();
-                return Ok(());
+            match monitor.after_response(finished, mutating, wait) {
+                brain::AfterResponse::Observe => {}
+                brain::AfterResponse::MissingEvidence => {
+                    links = monitor.premature(self, &context)?;
+                }
+                brain::AfterResponse::Complete => {
+                    monitor.finish(self, &context)?;
+                    *self.conversation.lock() = chain;
+                    self.nack_context.lock().take();
+                    if monitor.planning() {
+                        bridge::append_log(&format!(
+                            "已复核整项任务 · 本次用时 {} ms",
+                            task_started.elapsed().as_millis()
+                        ));
+                    }
+                    return Ok(());
+                }
             }
             ensure!(!stateful || chain.is_some(), "无法继续上一条指令");
             stalled = false;
-            if let Some(url) =
+            if let Some((url, browser)) =
                 navigation.filter(|_| settings.operating_mode != OperatingMode::DryRun)
             {
-                self.wait_for_navigation(&url, &before_sig, geom, settings.enable_ax_tree)
-                    .await?;
+                self.wait_for_navigation(
+                    &mut desktop,
+                    &url,
+                    browser.as_deref(),
+                    &before_sig,
+                    settings.enable_ax_tree,
+                )
+                .await?;
             } else if !wait
                 && !advanced
                 && receipt.progress().is_none()
@@ -4650,80 +5608,121 @@ impl Execution {
                     }
                 }
             }
-            if stalled {
-                self.controller.lock().impasse();
-                consecutive_stalls += 1;
-            } else {
-                consecutive_stalls = 0;
-            }
+            pending_stall = Some(stalled);
         }
-        anyhow::bail!("已达本轮最大步数");
+        let progress =
+            if !self.private.load(Ordering::Acquire) && self.active_task.lock().journey.is_none() {
+                self.audit.lock().recent_progress()
+            } else {
+                String::new()
+            };
+        self.pause_for_page(&format!(
+            "本轮已达 {} 步上限，剩余步骤尚未核实{progress}",
+            settings.max_steps_per_turn
+        ))
     }
 
-    /// The first changed pixels after open(1) are often only the address
-    /// bar. Wait for document content, without a fixed delay on fast pages.
+    // Open(1) acknowledges a request, not a browser tab. Only a fresh
+    // observation of the destination may release the next prediction.
     async fn wait_for_navigation(
         &self,
+        desktop: &mut desktop::Desktop,
         url: &str,
+        browser: Option<&str>,
         before: &[u8],
-        geom: DisplayGeometry,
         use_ax: bool,
     ) -> Result<()> {
         let since = Instant::now();
         let url = doudive_macos_sys::input::validate_url(url)?;
-        let origin = url.origin().ascii_serialization();
-        let previous = self
-            .observation
-            .lock()
-            .as_ref()
-            .and_then(|s| s.document.clone());
         bridge::set_status(PillStatusCode::Thinking, "等待网页内容");
-        let mut next_probe = Duration::from_millis(110);
-        while since.elapsed() < Duration::from_millis(3400) {
+        desktop.applied();
+        let mut end = tokio::time::Instant::now() + Duration::from_secs(11);
+        while tokio::time::Instant::now() < end {
             self.check()?;
-            let changed = self
-                .frames
-                .latest()
-                .map_or(0., |f| doudive_vision::luma_diff_ratio(before, &f.luma_sig));
-            if use_ax && since.elapsed() >= next_probe {
-                let front = bridge::frontmost_app_info();
-                #[cfg(feature = "desktop-check")]
-                if let Some(pid) = *self.fixture_pid.lock() {
-                    ensure!(
-                        front.as_ref().is_some_and(|(p, _)| *p == pid),
-                        "测试窗口失去焦点"
-                    );
-                }
-                let ax = self.ax.clone();
-                let snap = tokio::task::spawn_blocking(move || {
-                    ax.capture_frontmost_with_hint(
-                        front.as_ref().map(|v| v.0),
-                        front.as_ref().map(|v| v.1.as_str()),
-                        geom,
-                        24,
-                    )
-                })
-                .await?;
-                let arrived = snap.document.as_ref().is_some_and(|doc| {
-                    doc.matches_destination(&url)
-                        || (previous.as_ref().is_none_or(|old| !old.same_page(doc))
-                            && (snap.web.as_ref().is_some_and(|p| p.origin == origin)
-                                || changed > 0.06))
-                });
-                if arrived && snap.elements.len() >= 4 && changed > 0.006 {
-                    break;
-                }
-                next_probe = since.elapsed() + Duration::from_millis(125);
-            }
-            if since.elapsed() >= Duration::from_millis(if use_ax { 3200 } else { 350 })
-                && changed > 0.06
-            {
+            let gap = if since.elapsed() < Duration::from_secs(3) {
+                110
+            } else {
+                350
+            };
+            let Some(scene) = desktop.until(&mut end, Duration::from_millis(gap)).await? else {
                 break;
+            };
+            let Some(window) = scene.surface.as_ref() else {
+                continue;
+            };
+            #[cfg(feature = "desktop-check")]
+            let browser = if self.fixture_navigation.lock().is_some() && self.has_fixture() {
+                None
+            } else {
+                browser
+            };
+            if !research::correct_app(browser, bridge::frontmost_bundle_id().as_deref()) {
+                continue;
             }
-            tokio::time::sleep(Duration::from_millis(32)).await;
+            if use_ax {
+                let Some(view) = scene
+                    .controls
+                    .as_ref()
+                    .filter(|s| window.identifies(s.app_pid))
+                else {
+                    continue;
+                };
+                let Some(doc) = view.document.as_ref().filter(|d| d.reached_url(&url)) else {
+                    continue;
+                };
+                if brain::handoff(view) {
+                    self.await_handback(desktop, &scene, false).await?;
+                    end = tokio::time::Instant::now() + Duration::from_secs(6);
+                    continue;
+                }
+                if view.elements.len() < 4 {
+                    continue;
+                }
+                let target = window.clone();
+                let page = doc.clone();
+                if !tokio::task::spawn_blocking(move || target.current() && page.original_tab())
+                    .await?
+                {
+                    continue;
+                }
+            } else {
+                // With AX explicitly disabled, never treat a manual switch
+                // or an unrelated process as a successful browser landing.
+                if self.interrupt.changed_since(since) {
+                    return self
+                        .pause_for_page("网页打开期间切换了窗口，无法核对目标标签页，未继续输入");
+                }
+                if !window.current()
+                    || since.elapsed() < Duration::from_millis(350)
+                    || doudive_vision::luma_diff_ratio(before, &scene.frame.luma_sig) <= 0.06
+                {
+                    continue;
+                }
+                let bundle = bridge::frontmost_bundle_id();
+                if ![
+                    "Safari",
+                    "Google Chrome",
+                    "Firefox",
+                    "Microsoft Edge",
+                    "Brave Browser",
+                    "Arc",
+                ]
+                .iter()
+                .any(|app| research::correct_app(Some(app), bundle.as_deref()))
+                {
+                    continue;
+                }
+            }
+            self.check()?;
+            self.bind_surface(Some(window.clone()))?;
+            self.watch.observe(&scene, &self.interrupt);
+            self.observation.lock().take();
+            self.field.lock().take();
+            self.decision_frame.lock().take();
+            desktop.applied();
+            return Ok(());
         }
-        let _ = self.frames.wait_for_settle(before, 40, 65, 210).await;
-        Ok(())
+        self.pause_for_page("已请求打开网页，仍无法核实目标标签页。请确认原网址，未重复打开")
     }
 
     async fn execute_invocation(
@@ -4764,11 +5763,39 @@ impl Execution {
         )
         .then(|| self.ax.prioritize_input());
         self.before_effect().await?;
+        let issued = Instant::now();
+        if inv.action.is_mutating_os_action()
+            && matches!(
+                settings.operating_mode,
+                OperatingMode::Live | OperatingMode::Background
+            )
+        {
+            self.wait_for_input(matches!(
+                inv.action,
+                AgentAction::Click { .. }
+                    | AgentAction::Scroll { .. }
+                    | AgentAction::RightClick { .. }
+                    | AgentAction::DoubleClick { .. }
+                    | AgentAction::Hover { .. }
+                    | AgentAction::Drag { .. }
+            ))
+            .await?;
+            if self.watch.stale(&self.interrupt) {
+                return Err(doudive_macos_sys::input::StaleClick.into());
+            }
+        }
+        self.watch
+            .protect(self.observation.lock().as_ref(), &inv.action)?;
         let ticket = self
             .controller
             .lock()
             .begin(&inv.action, settings.operating_mode)?;
-        let outcome = self
+        let trace = ticket
+            .as_ref()
+            .and_then(|_| kernel::kind(&inv.action))
+            .filter(|_| !self.private.load(Ordering::Acquire))
+            .map(|action| self.audit.lock().begin_feedback(action));
+        let mut outcome = self
             .perform_invocation(
                 (inv, bound),
                 geom,
@@ -4778,12 +5805,79 @@ impl Execution {
                 settings,
             )
             .await;
-        if let Some(ticket) = ticket {
-            self.controller
-                .lock()
-                .settle(ticket, &inv.action, user_context, &outcome);
+        if ticket.is_some()
+            && outcome
+                .as_ref()
+                .is_err_and(|e| e.is::<doudive_macos_sys::input::PostedText>())
+        {
+            match self.verify_posted_text(&inv.action, geom, issued).await {
+                Ok(()) => {
+                    bridge::append_log(
+                        "已从原窗口重读并核实查询框完整值，未重发输入，继续核对结果",
+                    );
+                    outcome = Ok((
+                        "Verified existing query after refresh; inspect results".into(),
+                        false,
+                        true,
+                        None,
+                    ));
+                }
+                Err(reason) => bridge::append_log(&format!("仅核对已发送文字 · {reason}")),
+            }
         }
-        let outcome = outcome?;
+        if let Some(ticket) = ticket {
+            let evidence =
+                self.controller
+                    .lock()
+                    .settle(ticket, &inv.action, user_context, &outcome);
+            if let Some(n) = trace.filter(|_| !self.token.load(Ordering::Acquire)) {
+                let mut audit = self.audit.lock();
+                audit.end_feedback(n, evidence, outcome.as_ref().err());
+                if outcome
+                    .as_ref()
+                    .is_ok_and(|r| r.0.starts_with("Opened dropdown"))
+                {
+                    audit.picker_unconfirmed(n);
+                }
+            }
+        }
+        if outcome.as_ref().is_ok_and(|r| r.2) && settings.operating_mode != OperatingMode::DryRun {
+            self.watch.effect(&inv.action, issued);
+        }
+        if outcome
+            .as_ref()
+            .is_ok_and(|r| r.0 == doudive_macos_sys::input::ALREADY_FILLED)
+        {
+            bridge::append_log("输入框已有相同值，未发送文字或回车，仍需核对实际结果");
+        } else if outcome.is_ok() {
+            bridge::append_log(&format!(
+                "⚡ [{:?}] {}",
+                settings.operating_mode,
+                inv.operation_description()
+            ));
+        }
+        let outcome = match outcome {
+            Err(e) if e.is::<doudive_macos_sys::input::PostedText>() => {
+                // Keep the typed delivery boundary, never reinterpret a
+                // nested error as a stale target or a safe preflight retry.
+                return Err(doudive_macos_sys::input::PostedText.into());
+            }
+            Err(e)
+                if !self.token.load(Ordering::Acquire)
+                    && e.chain().any(|cause| {
+                        matches!(
+                            cause.to_string().as_str(),
+                            "INTERRUPTED_BY_USER" | "操作已中止"
+                        )
+                    }) =>
+            {
+                return Err(continuity::Attention(
+                    "输入途中已让出控制，结果尚未核实。请核对当前内容，未重发操作".into(),
+                )
+                .into());
+            }
+            result => result?,
+        };
         if outcome.2
             && matches!(settings.operating_mode, OperatingMode::Live)
             && !self.token.load(Ordering::Acquire)
@@ -4830,8 +5924,10 @@ impl Execution {
         bridge::hide_confirm_banner();
         #[cfg(feature = "desktop-check")]
         eprintln!("CONFIRM approved={approved}");
-        ensure!(approved, "未获确认，这一步没有执行");
         self.interrupt.set_agent_executing(true);
+        if !approved {
+            return self.pause_for_page("未获确认，这一步没有执行");
+        }
         Ok(())
     }
 
@@ -5101,7 +6197,20 @@ impl Execution {
         } else {
             &inv.action
         };
-        let edits = self.controller.lock().edits.clone();
+        self.watch
+            .protect(self.observation.lock().as_ref(), action)?;
+        let edits = self.audit.lock().edits.clone();
+        // Composite calls, snapped targets and resumed calls must pass
+        // the same check as the original model proposal.
+        let guard = {
+            let view = self.observation.lock();
+            let guard = kernel::edit::Guard::new(view.as_ref(), user_context);
+            ensure!(
+                inv.name == "gui_edit" || !guard.refuses(view.as_ref(), action),
+                kernel::edit::NEED_ANCHOR
+            );
+            guard
+        };
         edits.allow(
             &self.ax,
             self.observation.lock().as_ref(),
@@ -5324,11 +6433,11 @@ impl Execution {
             doudive_macos_sys::control_stamp("fixture");
         }
         let desc = action.short_description();
-        bridge::append_log(&format!("⚡ [{:?}] {}", settings.operating_mode, desc));
 
         // 1. Dual-Tier Safety Check for mutating OS actions in Live / Background mode
         let mut sys_one_ms: Option<f64> = None;
         let mut target_pid = None;
+        let mut editor_interior = None;
         let mut direct_button = None;
         let mut point_anchor = None;
         let mut drop_anchor = None;
@@ -5386,7 +6495,7 @@ impl Execution {
                 })
                 .await?
                 .context("目标控件已变化，未找到拖拽终点")?;
-                self.guard_cover(endpoint.hit.pid, ex, ey)?;
+                self.guard_cover(endpoint.hit.pid, ex, ey).await?;
                 ensure!(
                     endpoint.hit.pid != std::process::id() as i32,
                     "拖拽终点被 Doudive 遮挡"
@@ -5430,7 +6539,7 @@ impl Execution {
                 })
                 .await?
                 {
-                    self.guard_cover(hit.pid, lx, ly)?;
+                    self.guard_cover(hit.pid, lx, ly).await?;
                 }
             }
             #[cfg(feature = "desktop-check")]
@@ -5459,12 +6568,79 @@ impl Execution {
                         "目标控件已变化，此处是展开列表。未点击。请点本轮唯一匹配的 Option，target 只写选项原文，去掉解释性前缀"
                     );
                 }
-                let (lx, ly) = geom.norm_to_logical(x, y);
-                let hit = tokio::task::spawn_blocking(move || {
+                let (mut lx, mut ly) = geom.norm_to_logical(x, y);
+                let mut hit = tokio::task::spawn_blocking(move || {
                     let _pass = bridge::PillPassThrough::acquire();
                     doudive_macos_sys::ax::hit_anchor(lx, ly)
                 })
                 .await?;
+                if let Some(anchor) = hit.as_ref() {
+                    self.guard_cover(anchor.hit.pid, lx, ly).await?;
+                }
+                if settings.enable_ax_tree
+                    && settings.operating_mode == OperatingMode::Live
+                    && self.marked.is_none()
+                    && self.scope.unrestricted()
+                {
+                    let pin = self
+                        .active_task
+                        .lock()
+                        .surface
+                        .as_ref()
+                        .and_then(|w| w.requested_bounds(geom));
+                    if let Some((pid, bounds)) = pin {
+                        kernel::targets::check_native_hit(
+                            action,
+                            pid,
+                            bounds,
+                            hit.as_ref().map(|a| &a.hit),
+                        )?;
+                        if matches!(
+                            action,
+                            AgentAction::Click { .. } | AgentAction::DoubleClick { .. }
+                        ) {
+                            if let Some(s) = self
+                                .observation
+                                .lock()
+                                .as_ref()
+                                .filter(|s| s.app_pid == pid)
+                            {
+                                kernel::targets::check_row(
+                                    action,
+                                    s,
+                                    hit.as_ref().map(|a| &a.hit),
+                                )?;
+                            }
+                        }
+                        if inv.name == "gui_fill"
+                            && native_edit.is_none()
+                            && bound.is_none()
+                            && continuation.is_none()
+                            && previous_field.is_none()
+                            && !self.private.load(Ordering::Acquire)
+                        {
+                            let interior = bounds.zip(hit.as_ref()).and_then(|(rect, h)| {
+                                let view = self.observation.lock();
+                                let view = view.as_ref().filter(|s| s.app_pid == pid)?;
+                                kernel::targets::Interior::new(view, action, &h.hit, rect)
+                            });
+                            if let Some(site) = interior {
+                                let ax = self.ax.clone();
+                                if let Some((px, py, checked)) =
+                                    tokio::task::spawn_blocking(move || {
+                                        site.probe(&ax, geom, (lx, ly))
+                                    })
+                                    .await?
+                                {
+                                    (lx, ly) = (px, py);
+                                    editor_interior = Some((px, py));
+                                    hit = Some(checked);
+                                    bridge::append_log("已在同一输入框内核实可用位置");
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(anchor) = hit {
                     let hit = anchor.hit.clone();
                     if matches!(action, AgentAction::Drag { .. })
@@ -5475,9 +6651,8 @@ impl Execution {
                     }
                     ensure!(
                         hit.pid != std::process::id() as i32,
-                        "目标被 Doudive 窗口遮挡，已停止"
+                        "目标控件已变化，悬浮条仍挡住目标，正在重新定位"
                     );
-                    self.guard_cover(hit.pid, lx, ly)?;
                     // A floating panel can cover a point that the document
                     // still reports as editable. Never click through apps.
                     if let Some(s) = self.observation.lock().as_ref() {
@@ -5487,6 +6662,9 @@ impl Execution {
                         }
                     }
                     crate::safety::guard_discard(action, Some(&hit.label), user_context)?;
+                    if matches!(action, AgentAction::Fill { .. }) && native_edit.is_none() {
+                        doudive_macos_sys::input::InputBarrier::check_editor(&hit.role)?;
+                    }
                     let observed = evaluate_local_risk(&AgentAction::Click {
                         x,
                         y,
@@ -5558,22 +6736,65 @@ impl Execution {
                                 "目标控件刚刚移动、被遮挡或不可用。请先滚动使其可见或处理弹窗",
                             )?;
                         }
-                        let valid = identity.as_ref().is_some_and(|(_, _, hit)| {
-                            hit.pid == s.app_pid
-                                && (hit.role == el.role
-                                    && (el.title.is_empty()
-                                        || hit.label.is_empty()
-                                        || hit.matches_name(&el.title))
-                                    || (hit.role == "AXStaticText" && hit.matches_name(&el.title))
-                                    || (hit.role == "AXTextField" && el.role == "AXSearchField")
-                                    || (hit.role == "AXGroup"
-                                        && matches!(action, AgentAction::Click { .. })
-                                        && {
-                                            let (lx, ly) = geom.norm_to_logical(x, y);
-                                            self.ax.toggle_owner_at(el, lx, ly)
-                                        }))
-                        });
+                        let hit = identity.as_ref().map(|(_, _, h)| h);
+                        let valid = if el.is_text_editor()
+                            && matches!(action, AgentAction::Fill { .. })
+                        {
+                            match kernel::targets::editor_hit(el, s.app_pid, hit, || {
+                                let (lx, ly) =
+                                    editor_interior.unwrap_or_else(|| geom.norm_to_logical(x, y));
+                                self.ax.field_at(el, lx, ly)
+                            }) {
+                                Ok(()) => true,
+                                Err(reason) => {
+                                    bridge::append_log(&format!("未能核对输入框 · {reason}"));
+                                    if continuation.is_none() {
+                                        use doudive_macos_sys::input::InputBarrier;
+                                        let wrapped = !el.focused
+                                            && hit.is_some_and(|h| {
+                                                h.pid == s.app_pid
+                                                    && matches!(
+                                                        h.role.as_str(),
+                                                        "AXGroup" | "AXStaticText" | "AXScrollArea"
+                                                    )
+                                            })
+                                            && matches!(
+                                                reason,
+                                                "命中了另一类控件" | "弹层或空白处遮挡"
+                                            );
+                                        return Err(if wrapped {
+                                            InputBarrier::InactiveEditor
+                                        } else {
+                                            InputBarrier::EditorHit
+                                        }
+                                        .into());
+                                    }
+                                    false
+                                }
+                            }
+                        } else {
+                            hit.is_some_and(|hit| {
+                                hit.pid == s.app_pid
+                                    && (hit.role == el.role
+                                        && (el.title.is_empty()
+                                            || hit.label.is_empty()
+                                            || hit.matches_name(&el.title))
+                                        || (hit.role == "AXStaticText"
+                                            && hit.matches_name(&el.title))
+                                        || (hit.role == "AXTextField"
+                                            && el.role == "AXSearchField")
+                                        || (hit.role == "AXGroup"
+                                            && matches!(action, AgentAction::Click { .. })
+                                            && {
+                                                let (lx, ly) = geom.norm_to_logical(x, y);
+                                                self.ax.toggle_owner_at(el, lx, ly)
+                                            }))
+                            })
+                        };
                         if !valid {
+                            if continuation.is_none() {
+                                return Err(kernel::targets::mismatch(s, el, hit).into());
+                            }
                             reject_before_press("目标控件刚刚移动或被遮挡。未点击，请先滚动、关闭弹窗或重新观察目标位置")?;
                         }
                     }
@@ -5699,6 +6920,19 @@ impl Execution {
             }
 
             if settings.enable_system_one_probe && local.suspicious && !needs_confirm {
+                let deferred;
+                let screenshot_jpeg = if exact && screenshot_jpeg.is_empty() {
+                    let frame = self
+                        .decision_frame
+                        .lock()
+                        .clone()
+                        .context("没有可用于安全复核的原始画面，未执行操作")?;
+                    let speed = settings.model_speed;
+                    deferred = frame.jpeg(speed.max_image_width(), speed.jpeg_quality())?;
+                    deferred.as_slice()
+                } else {
+                    screenshot_jpeg
+                };
                 let s1 = self.sys_one.read().clone();
                 let tag_editor = identity.as_ref().is_some_and(|(_, _, hit)| {
                     self.observation
@@ -5764,6 +6998,19 @@ impl Execution {
 
             self.check()?;
             if needs_confirm {
+                bridge::append_log(if protected {
+                    "等待确认 · 敏感数据操作"
+                } else if consent.is_some() {
+                    "等待确认 · 移除行"
+                } else if always_ask {
+                    "等待确认 · 按要求逐步确认"
+                } else if local.hard_block_confirm {
+                    "等待确认 · 本地安全检查要求确认"
+                } else if sys_one_ms.is_some() {
+                    "等待确认 · 安全模型要求确认"
+                } else {
+                    "等待确认 · 安全检查暂不可用"
+                });
                 #[cfg(feature = "desktop-check")]
                 eprintln!(
                     "CONFIRM required={} row={} preference={always_ask} probe={}",
@@ -5993,10 +7240,12 @@ impl Execution {
                 bridge::set_status(PillStatusCode::Executing, "打开网页");
                 let url = url.clone();
                 let browser = browser.clone();
-                self.run_blocking_input(
+                let watch = self.watch.clone();
+                self.blocking_input(
+                    false,
                     settings.action_speed,
                     settings.cursor_mode,
-                    move |ctl, _| ctl.open_url(&url, browser.as_deref()),
+                    move |ctl, _| watch.launch(|| ctl.open_url(&url, browser.as_deref())),
                 )
                 .await?;
                 Ok(("Opened URL".into(), false, true, sys_one_ms))
@@ -6016,8 +7265,10 @@ impl Execution {
                 let id = element_id.clone();
                 let expected = ax_identity.context("未核验无障碍控件")?;
                 let actual = expected.clone();
-                let token = self.token.clone();
+                let token = self.input_token(false).await?;
+                let input = self.feed.input();
                 if tokio::task::spawn_blocking(move || {
+                    let _in_flight = input;
                     ax.press_element_checked(&id, &actual, &token)
                 })
                 .await??
@@ -6067,7 +7318,7 @@ impl Execution {
                 let val = value.clone();
                 let expected = ax_identity.context("未核验无障碍控件")?;
                 let actual = expected.clone();
-                let token = self.token.clone();
+                let token = self.input_token(false).await?;
                 let original = self.observation.lock().as_ref().and_then(|s| {
                     s.elements
                         .iter()
@@ -6081,7 +7332,9 @@ impl Execution {
                         .cloned()
                 });
                 let fallback = original.clone();
+                let input = self.feed.input();
                 if tokio::task::spawn_blocking(move || {
+                    let _in_flight = input;
                     if let Some(field) = original {
                         let _pass = bridge::PillPassThrough::acquire();
                         ensure!(
@@ -6260,10 +7513,10 @@ impl Execution {
                     && !grounding::site_search_click(user_context, action);
                 bridge::set_status(PillStatusCode::Executing, &format!("点击 {target}"));
                 let (lx, ly) = geom.norm_to_logical(*x, *y);
-                let token = self.token.clone();
                 let editor_hit = point_anchor.as_ref().is_some_and(|a| a.text_control());
                 let pin = point_anchor.map(Arc::new);
                 let retained = pin.clone();
+                let times = exact.then(|| self.audit.clone());
                 self.run_blocking_input(
                     settings.action_speed,
                     settings.cursor_mode,
@@ -6281,7 +7534,7 @@ impl Execution {
                                 if !proof.validates(&ax, &surface, geom, lx, ly) {
                                     return Err(doudive_macos_sys::input::StaleClick.into());
                                 }
-                                if button.press_at(lx, ly, &token)? {
+                                if ctl.activate_button(button, lx, ly)? {
                                     #[cfg(feature = "desktop-check")]
                                     eprintln!("ACTIVATION verified AXPress");
                                     return Ok(());
@@ -6313,7 +7566,33 @@ impl Execution {
                                 ax.toggle_at(&el, lx, ly)
                             })
                         } else if let Some(commit) = commit {
-                            ctl.click_button(lx, ly, spd, || commit.validates(geom, lx, ly))
+                            let Some(times) = times else {
+                                return ctl
+                                    .click_button(lx, ly, spd, || commit.validates(geom, lx, ly));
+                            };
+                            let fast = spd == ActionSpeed::Fast
+                                && commit.native_button()
+                                && times.lock().pending_key();
+                            let started = Instant::now();
+                            let mut arrived = started;
+                            let mut proof = started;
+                            let mut read = Default::default();
+                            let verify = || {
+                                arrived = Instant::now();
+                                let valid = commit.validates_timed(geom, lx, ly, &mut read);
+                                proof = Instant::now();
+                                valid
+                            };
+                            if fast {
+                                ctl.press_native_key(lx, ly, verify)?;
+                            } else {
+                                ctl.click_button(lx, ly, spd, verify)?;
+                            }
+                            let held = proof.elapsed();
+                            times
+                                .lock()
+                                .time_press(arrived - started, proof - arrived, held, read);
+                            Ok(())
                         } else if let Some(original) = retained_control {
                             ctl.click_button(lx, ly, spd, || original.validates(lx, ly))
                         } else if direct_button.is_some() && ordinary_button {
@@ -6487,7 +7766,7 @@ impl Execution {
                 replace,
                 ..
             } => {
-                let (lx, ly) = geom.norm_to_logical(*x, *y);
+                let (lx, ly) = editor_interior.unwrap_or_else(|| geom.norm_to_logical(*x, *y));
                 let pid = target_pid
                     .or_else(|| {
                         bridge::frontmost_app_info()
@@ -6498,14 +7777,14 @@ impl Execution {
                 if let Some(edit) = native_edit {
                     self.check()?;
                     self.require_surface().await?;
-                    let token = self.token.clone();
+                    let token = self.input_token(false).await?;
                     let ax = self.ax.clone();
                     let verified = tokio::task::spawn_blocking(move || {
                         let _pass = bridge::PillPassThrough::acquire();
                         edit.assign(&ax, geom, pid, &token)
                     })
                     .await??;
-                    self.controller.lock().edits.record(verified);
+                    self.audit.lock().edits.record(verified);
                     return Ok((
                         if inv.name == "gui_form_range" {
                             "滑块已按最终数值读回核对。".into()
@@ -6519,7 +7798,7 @@ impl Execution {
                 }
                 if let Some(copy) = native_copy.cloned() {
                     self.check()?;
-                    let token = self.token.clone();
+                    let token = self.input_token(false).await?;
                     let ax = self.ax.clone();
                     if tokio::task::spawn_blocking(move || {
                         let _pass = bridge::PillPassThrough::acquire();
@@ -6579,6 +7858,7 @@ impl Execution {
                                 bridge::overlay_click_ripple(lx, ly);
                             }
                             if let Some((ax, field)) = editor {
+                                guard.field(&field)?;
                                 return ctl.write_editor(
                                     &text,
                                     do_replace,
@@ -6602,6 +7882,9 @@ impl Execution {
                                 );
                             } else {
                                 ctl.click(lx, ly, spd)?;
+                            }
+                            if let Some(f) = doudive_macos_sys::focused_text() {
+                                guard.live(&f)?;
                             }
                             ctl.fill_text_at(&text, do_replace, false, Some((lx, ly, pid)))
                         },
@@ -6641,11 +7924,12 @@ impl Execution {
                 bridge::set_status(PillStatusCode::Executing, "输入文本中…");
                 let txt = content.clone();
                 let sub = *submit;
-                self.run_blocking_input(
+                self.blocking_input(
+                    false,
                     settings.action_speed,
                     settings.cursor_mode,
                     move |ctl, _| {
-                        edits.keyboard(None)?;
+                        edits.keyboard(None, guard)?;
                         match previous_field {
                             Some(field) => {
                                 ctl.type_after_click(&txt, sub, field.at, &field.original)
@@ -6661,11 +7945,12 @@ impl Execution {
                 bridge::set_status(PillStatusCode::Executing, &format!("快捷键 {keys}"));
                 let k = keys.clone();
                 let bundle = bridge::frontmost_bundle_id();
-                self.run_blocking_input(
+                self.blocking_input(
+                    false,
                     settings.action_speed,
                     settings.cursor_mode,
                     move |ctl, _| {
-                        edits.keyboard(Some(&k))?;
+                        edits.keyboard(Some(&k), guard)?;
                         ctl.press_hotkey(&k, bundle.as_deref())
                     },
                 )
@@ -6683,10 +7968,14 @@ impl Execution {
             AgentAction::OpenApp { app_name } => {
                 bridge::set_status(PillStatusCode::Executing, &format!("打开 {app_name}"));
                 let name = app_name.clone();
+                let watch = self.watch.clone();
                 self.run_blocking_input(
                     settings.action_speed,
                     settings.cursor_mode,
-                    move |ctl, _| ctl.open_app(&name),
+                    move |ctl, _| {
+                        let canonical = bridge::system_app_name(&name);
+                        watch.launch(|| ctl.open_app(canonical.as_deref().unwrap_or(&name)))
+                    },
                 )
                 .await?;
                 Ok((format!("Opened app {app_name}"), false, true, sys_one_ms))
@@ -6704,13 +7993,27 @@ impl Execution {
         F: FnOnce(&InputController, ActionSpeed) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.before_effect().await?;
-        let abort_flag = self.token.clone();
+        self.blocking_input(true, speed, cursor_mode, op).await
+    }
+
+    async fn blocking_input<F, T>(
+        &self,
+        pointer: bool,
+        speed: ActionSpeed,
+        cursor_mode: CursorMode,
+        op: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(&InputController, ActionSpeed) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let abort_flag = self.input_token(pointer).await?;
         let sync_cb = Arc::new(|lx: f64, ly: f64| {
             bridge::overlay_move_cursor(lx, ly, true);
         });
         let io = self.ax.clone();
         let input = self.feed.input();
+        let text = self.watch.text_ledger();
         let res = tokio::task::spawn_blocking(move || {
             let _in_flight = input;
             let _pass = bridge::PillPassThrough::acquire();
@@ -6722,7 +8025,8 @@ impl Execution {
                 } else {
                     None
                 },
-            );
+            )
+            .with_text_ledger(text);
             let r = op(&ctl, speed);
             std::thread::sleep(Duration::from_millis(speed.step_dwell_ms()));
             r
@@ -6742,8 +8046,8 @@ fn brief_tip(msg: &str) -> String {
     if text.starts_with("已停止") {
         for (reason, summary) in [
             ("遮挡", "目标被遮挡，请先露出要操作的控件"),
-            ("超时", "连接超时，已暂停"),
-            ("已达本轮最大步数", "还有步骤没完成，已暂停"),
+            ("超时", "等待超时，本次任务已结束"),
+            ("已达本轮最大步数", "已达本轮上限，仍有步骤未完成"),
             ("无法核实输入结果", "输入未能核实，请检查当前字段"),
             ("移除的记录不符", "行内容与目标不符，已保留原记录"),
         ] {

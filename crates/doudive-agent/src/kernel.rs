@@ -25,7 +25,7 @@ mod view;
 pub(super) use drive::{offer, Run};
 pub(super) use view::{wide, FinalValues};
 
-fn kind(action: &AgentAction) -> Option<Action> {
+pub(super) fn kind(action: &AgentAction) -> Option<Action> {
     use AgentAction::*;
     Some(match action {
         Click { .. } | DoubleClick { .. } | RightClick { .. } | AxPress { .. } => Action::Press,
@@ -66,7 +66,6 @@ fn signature(s: &AxSnapshot) -> Option<u64> {
 #[derive(Default)]
 pub(super) struct Controller {
     task: Task,
-    pub(super) edits: edit::Ledger,
     progress: progress::Progress,
     // Only byte ranges in the user's own instruction. Never store
     // arbitrary page text, coordinates, credentials or input contents.
@@ -132,14 +131,23 @@ impl Controller {
         action: &AgentAction,
         goal: &str,
         result: &Result<(String, bool, bool, Option<f64>)>,
-    ) {
+    ) -> Evidence {
         let outcome = match result {
             Ok((_, _, false, _)) => Evidence::Rejected,
             Ok(_) if matches!(kind(action), Some(Action::Enter)) => Evidence::Verified,
             Ok(_) => Evidence::Delivered,
-            Err(e) if e.is::<doudive_macos_sys::input::SelectionCovered>() => Evidence::Delivered,
+            Err(e) if e.is::<doudive_macos_sys::input::PostedText>() => Evidence::Uncertain,
             Err(e)
-                if e.is::<doudive_macos_sys::input::StaleClick>()
+                if e.is::<doudive_macos_sys::input::SelectionCovered>()
+                    || e.is::<doudive_macos_sys::input::PartialScroll>() =>
+            {
+                Evidence::Delivered
+            }
+            Err(e)
+                if e.is::<crate::safety::UnrequestedReset>()
+                    || e.is::<doudive_macos_sys::input::StaleClick>()
+                    || e.downcast_ref::<doudive_macos_sys::input::InputBarrier>()
+                        == Some(&doudive_macos_sys::input::InputBarrier::CoveredPoint)
                     || can_reobserve(&e.to_string()) =>
             {
                 Evidence::Rejected
@@ -152,6 +160,14 @@ impl Controller {
             self.targets.pop_front();
         }
         self.targets.push_back(named(goal, action));
+        outcome
+    }
+    pub fn confirm_press(&mut self, origin: Proposal) -> Result<()> {
+        ensure!(
+            self.task.recovery() != Recovery::Halt || self.task.verify_last_press(origin),
+            "上一次操作与回执不匹配，未继续输入"
+        );
+        Ok(())
     }
     pub fn source(&self) -> Proposal {
         self.task.proposal()
@@ -343,6 +359,75 @@ impl Routing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_delivery_dominates_an_earlier_retryable_diagnostic() {
+        let mut c = Controller::default();
+        let a = AgentAction::TypeText {
+            content: "quartz".into(),
+            submit: true,
+        };
+        let t = c.begin(&a, OperatingMode::Live).unwrap().unwrap();
+        let e = anyhow::Error::new(doudive_macos_sys::input::StaleClick)
+            .context(doudive_macos_sys::input::PostedText);
+        assert_eq!(c.settle(t, &a, "test", &Err(e)), Evidence::Uncertain);
+        assert!(matches!(c.recovery(), Recovery::Halt));
+        assert!(c.begin(&a, OperatingMode::Live).is_err());
+    }
+    #[test]
+    fn pause_keeps_a_proven_pre_dispatch_barrier_separate_from_unknown_delivery() {
+        use doudive_macos_sys::input::{InputBarrier, PostedText};
+        let covered = || {
+            anyhow::Error::new(InputBarrier::CoveredPoint)
+                .context(continuity::Attention("hold".into()))
+        };
+        let action = AgentAction::Fill {
+            x: 120.,
+            y: 130.,
+            target: String::new(),
+            content: "stage".into(),
+            replace: true,
+        };
+        for (err, expected) in [
+            (covered(), Evidence::Rejected),
+            (covered().context(PostedText), Evidence::Uncertain),
+            (
+                anyhow::Error::new(continuity::Attention("hold".into())),
+                Evidence::Uncertain,
+            ),
+        ] {
+            assert!(err.is::<continuity::Attention>());
+            let mut c = Controller::default();
+            let t = c.begin(&action, OperatingMode::Live).unwrap().unwrap();
+            assert_eq!(c.settle(t, &action, "test", &Err(err)), expected);
+        }
+    }
+    #[test]
+    fn a_preflight_denial_does_not_halt_future_valid_actions() {
+        let mut c = Controller::default();
+        let a = AgentAction::Click {
+            x: 20.,
+            y: 10.,
+            target: "重置".into(),
+        };
+        let first = c.begin(&a, OperatingMode::Live).unwrap().unwrap();
+        assert!(matches!(
+            c.settle(
+                first,
+                &a,
+                "查看结果",
+                &Err(crate::safety::UnrequestedReset.into())
+            ),
+            Evidence::Rejected
+        ));
+        assert_eq!(c.task.delivered(), 0);
+        assert!(matches!(c.recovery(), Recovery::Refresh));
+        let other = AgentAction::Click {
+            x: 90.,
+            y: 11.,
+            target: "概览".into(),
+        };
+        assert!(c.begin(&other, OperatingMode::Live).is_ok());
+    }
     #[test]
     fn pause_and_replan_cannot_substitute_another_button_or_a_double_press() {
         let mut slot = focus::Work::default();

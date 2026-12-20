@@ -12,7 +12,7 @@ pub(in crate::orchestrator) enum Recovery {
 
 pub(in crate::orchestrator) struct Binding {
     window: focus::Surface,
-    document: Arc<Document>,
+    document: Option<Arc<Document>>,
     pub replaced: bool,
 }
 
@@ -20,7 +20,7 @@ impl Binding {
     pub(in crate::orchestrator) fn unchanged(scene: &Scene) -> Option<Self> {
         Some(Self {
             window: scene.surface.clone()?,
-            document: scene.controls.as_ref()?.document.clone()?,
+            document: Some(scene.controls.as_ref()?.document.clone()?),
             replaced: false,
         })
     }
@@ -28,11 +28,14 @@ impl Binding {
         next.surface
             .as_ref()
             .is_some_and(|w| self.window.same_window(w))
-            && next
-                .controls
-                .as_ref()
-                .and_then(|s| s.document.as_ref())
-                .is_some_and(|d| self.document.same_page(d))
+            && next.controls.as_ref().is_some_and(|s| {
+                self.window.identifies(s.app_pid)
+                    && match (&self.document, &s.document) {
+                        (Some(a), Some(b)) => a.same_page(b),
+                        (None, None) => s.web.is_none(),
+                        _ => false,
+                    }
+            })
     }
 }
 
@@ -51,7 +54,106 @@ impl Quiet {
 }
 
 impl Desktop {
+    // A burst of native layout changes invalidates a prediction once.
+    // Wait only after revocation and never carry an old proposal to a
+    // different window, renderer or process.
+    async fn settle_native(
+        &mut self,
+        task: &Execution,
+        old: &Scene,
+        window: &focus::Surface,
+    ) -> Result<Recovery> {
+        let binding = Binding {
+            window: window.clone(),
+            document: None,
+            replaced: false,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(850);
+        let mut quiet = Quiet::default();
+        let mut previous = None::<Arc<Scene>>;
+        loop {
+            task.check()?;
+            let Ok(next) =
+                tokio::time::timeout_at(deadline, self.on_change(Duration::from_millis(75), false))
+                    .await
+            else {
+                return Ok(if previous.is_some() {
+                    Recovery::Settled(binding)
+                } else {
+                    Recovery::Pause
+                });
+            };
+            let next = next?;
+            if !same_display(&old.frame, &next.frame)
+                || next
+                    .surface
+                    .as_ref()
+                    .is_some_and(|w| !window.same_window(w))
+            {
+                return Ok(Recovery::Pause);
+            }
+            let Some(now) = next
+                .controls
+                .as_ref()
+                .filter(|s| !s.incomplete && !s.elements.is_empty())
+            else {
+                previous = None;
+                continue;
+            };
+            if !binding.matches(&next) {
+                // A native host can acquire a web document while loading.
+                // Re-enter normal observation, with no retained action.
+                return Ok(
+                    if now.web.is_some()
+                        && window.identifies(now.app_pid)
+                        && next.surface.as_ref().is_some_and(|w| window.same_window(w))
+                    {
+                        Recovery::Refresh
+                    } else {
+                        Recovery::Pause
+                    },
+                );
+            }
+            let changed = previous.as_ref().is_none_or(|p| {
+                p.controls
+                    .as_ref()
+                    .is_none_or(|v| revision::compare(v, now).is_some())
+                    || visual::new_pixels(&p.frame, &next)
+            });
+            if quiet.ready(Instant::now(), changed) {
+                task.check()?;
+                return Ok(Recovery::Settled(binding));
+            }
+            previous = Some(next);
+        }
+    }
+
     pub(in crate::orchestrator) async fn settle_revision(
+        &mut self,
+        task: &Execution,
+        old: &Scene,
+        change: revision::Change,
+        last: Option<&AgentAction>,
+    ) -> Result<Recovery> {
+        let mut result = self.settle_once(task, old, change, last).await?;
+        // Each pass validates against the original identity. Neither a
+        // delayed render nor absence of evidence permits a new destination.
+        for delay in [200, 450, 950] {
+            if !matches!(result, Recovery::Pause) {
+                break;
+            }
+            task.check()?;
+            task.wait_for_screen().await?;
+            task.wait_for_input(false).await?;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            self.applied();
+            self.retry.store(true, Ordering::Release);
+            result = self.settle_once(task, old, change, last).await?;
+        }
+        Ok(result)
+    }
+
+    async fn settle_once(
         &mut self,
         task: &Execution,
         old: &Scene,
@@ -63,7 +165,7 @@ impl Desktop {
             .surface
             .as_ref()
             .zip(old.controls.as_ref())
-            .filter(|(w, s)| w.identifies(s.app_pid) && s.web.is_some())
+            .filter(|(w, s)| w.identifies(s.app_pid))
         else {
             return Ok(if replaced {
                 Recovery::Pause
@@ -71,6 +173,13 @@ impl Desktop {
                 Recovery::Refresh
             });
         };
+        if snapshot.web.is_none() {
+            return if replaced || snapshot.document.is_some() {
+                Ok(Recovery::Pause)
+            } else {
+                self.settle_native(task, old, window).await
+            };
+        }
         let expected = match last {
             Some(AgentAction::OpenUrl { url, .. }) if task.scope.unrestricted() => {
                 doudive_macos_sys::input::validate_url(url).ok()
@@ -146,7 +255,7 @@ impl Desktop {
                     task.check()?;
                     return Ok(Recovery::Settled(Binding {
                         window: owner.clone(),
-                        document: doc.clone(),
+                        document: Some(doc.clone()),
                         replaced,
                     }));
                 }

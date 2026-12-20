@@ -176,6 +176,7 @@ impl Execution {
     /// the user has not taken over, and no modal field is present.
     pub(in crate::orchestrator) async fn return_home(
         &self,
+        desktop: &mut desktop::Desktop,
         old: PreviousVisit,
         goal: &str,
         site: &str,
@@ -198,8 +199,13 @@ impl Execution {
             doc.public_view(site) && doc.is_current(),
             "官网页面已变化，未继续访问"
         );
-        let (before, url) = self.visit_public(&old.home, goal, settings).await?;
-        self.wait_for_navigation(&url, &before.luma_sig, before.geometry, true)
+        let AgentAction::OpenUrl { browser, .. } = &old.home.action else {
+            anyhow::bail!("官网入口已失效");
+        };
+        let (before, _) = self.visit_public(&old.home, goal, settings).await?;
+        desktop.applied();
+        desktop
+            .arrive(self, &before, site, browser.as_deref(), None)
             .await?;
         #[cfg(feature = "desktop-check")]
         doudive_macos_sys::control_stamp("site_restart");

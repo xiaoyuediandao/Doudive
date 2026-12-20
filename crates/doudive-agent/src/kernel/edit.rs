@@ -5,6 +5,17 @@ use doudive_kernel::Edit;
 use doudive_macos_sys::ax::{ControlIdentity, Document};
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
+#[path = "edit/comparison.rs"]
+mod comparison;
+#[path = "edit/selection.rs"]
+mod selection;
+pub(in crate::orchestrator) use selection::{Issue as SelectionIssue, Scope};
+#[path = "edit/guard.rs"]
+mod guard;
+#[path = "edit/receipt.rs"]
+mod receipt;
+pub(in crate::orchestrator) use guard::{indirect, unavailable, Guard, NEED_ANCHOR};
+pub(in crate::orchestrator) use receipt::Receipt;
 
 /// An anchored edit is a single transaction against the user's original.
 /// A later model turn sees the result, not a fresh authorization to edit it.
@@ -17,6 +28,7 @@ pub(in crate::orchestrator) struct Commit {
     scalar: bool,
     name: u64,
     page: Option<Arc<Document>>,
+    revision: Option<receipt::Revision>,
 }
 
 pub(super) fn name(e: &ReadableElement) -> u64 {
@@ -34,6 +46,7 @@ impl Commit {
             scalar: e.role == "AXSlider",
             name: name(e),
             page: s.document.clone(),
+            revision: None,
         })
     }
 }
@@ -146,11 +159,12 @@ impl Ledger {
 
     /// Focus can move after planning (including during a permission prompt).
     /// Repeat the opaque identity check just before keyboard delivery.
-    pub(in crate::orchestrator) fn keyboard(&self, keys: Option<&str>) -> Result<()> {
-        if self.0.is_empty() || keys.is_some_and(|k| !editing_keys(k)) {
+    pub(in crate::orchestrator) fn keyboard(&self, keys: Option<&str>, guard: Guard) -> Result<()> {
+        if (self.0.is_empty() && !guard.native) || keys.is_some_and(|k| !editing_keys(k)) {
             return Ok(());
         }
         if let Some(f) = doudive_macos_sys::focused_text() {
+            guard.live(&f)?;
             ensure!(
                 !self
                     .0
@@ -187,6 +201,7 @@ fn editing_keys(keys: &str) -> bool {
         }
     }
     match key {
+        "tab" => keys == "tab",
         "delete" | "backspace" | "forwarddelete" | "return" | "enter" => true,
         _ if command => matches!(key, "v" | "x" | "z" | "y"),
         _ if control => matches!(key, "d" | "h" | "k" | "u" | "w" | "y"),
@@ -225,11 +240,60 @@ fn draft_target(s: &AxSnapshot, e: &ReadableElement, target: &str, original: &st
             .any(|other| other.id != e.id && other.is_text_editor() && other.title == title)
 }
 
+// A native editor can lack a label. In that case require a complete
+// view with a *single*, already focused, editable object. This never
+// nominates a webpage, a second editor or a destination for a new draft.
+fn sole_native_editor(s: &AxSnapshot, e: &ReadableElement) -> bool {
+    e.title.is_empty()
+        && e.focused
+        && e.role == "AXTextArea"
+        && s.web.is_none()
+        && s.document.is_none()
+        && view::eligible(s)
+        && s.elements.iter().filter(|v| v.is_text_editor()).eq([e])
+}
+
+fn local_editor(s: &AxSnapshot) -> Option<&ReadableElement> {
+    let e = s.elements.iter().find(|e| e.is_text_editor())?;
+    (sole_native_editor(s, e) && view::inside(s, e) && plain(&e.value)).then_some(e)
+}
+pub(in crate::orchestrator) fn local_revision(scene: &desktop::Scene) -> bool {
+    scene.controls.as_ref().and_then(local_editor).is_some()
+}
+
+// A multi-line generic proposal would introduce Return or rewrite
+// unrelated lines. Ask for an unambiguous anchor instead. Never turn a
+// proposal into authority for a cheaper write or invent the target.
+pub(in crate::orchestrator) fn would_rewrite(scene: &desktop::Scene, a: &AgentAction) -> bool {
+    let Some(editor) = scene.controls.as_ref().and_then(local_editor) else {
+        return false;
+    };
+    let content = match a {
+        AgentAction::Fill {
+            x,
+            y,
+            replace: true,
+            content,
+            ..
+        } if editor.covers(*x, *y) => content,
+        AgentAction::TypeText {
+            content,
+            submit: false,
+        } => content,
+        _ => return false,
+    };
+    content.contains('\n')
+        && scene
+            .handles
+            .original_value(editor)
+            .is_some_and(|old| doudive_macos_sys::ax::local_change(&old, content).is_some())
+}
+
 fn candidate(s: &AxSnapshot, e: &ReadableElement, goal: &str) -> bool {
     e.role == "AXTextArea"
         && view::inside(s, e)
         && plain(&e.value)
-        && !e.title.is_empty()
+        && (!e.title.is_empty() || sole_native_editor(s, e))
         && !e.title.chars().any(char::is_control)
         && (e.focused
             || goal.contains(&e.title)
@@ -261,12 +325,19 @@ pub(in crate::orchestrator) fn offer(
         return None;
     }
     view::Surface::capture(scene)?;
+    let single = s.elements.iter().any(|e| sole_native_editor(s, e));
+    let description = if single {
+        "对当前唯一聚焦的正文只修订一处。field 必须是列出的 id，changes 只给一个含 find 和 replacement 的对象。禁止整框覆盖，必须在原文中唯一匹配。重复内容需用同行上下文区分，find 和 replacement 原样保留上下文、空格；不得跨行或使用 all。只能处理用户要求修改的位置，其他情况不要调用。如果满足全部目标设 final=true，客户端会独立核对。"
+    } else {
+        "对已有纯文本做局部修改，优先于整框重写。field 用目标编辑框 id。changes 必须在一次调用内提交此编辑框的全部修订。各项都在同一版原文中查找、一次替换、保留未涉及内容。成功后此框只读。如果本次修改即完成全部目标，填 final=true，客户端会独立复查。find 为不跨行的连续原文片段，重名时带上足够上下文。仅用户要求全部替换才填 all=true。各片段不可相交。不会模拟回车。"
+    };
+    let limit = if single { 1 } else { Edit::LIMIT };
     Some(json!({
         "type":"function","name":"gui_edit",
-        "description":"对已有纯文本做局部修改，优先于整框重写。field 用目标编辑框 id。changes 必须在一次调用内提交此编辑框的全部修订。各项都在同一版原文中查找、一次替换、保留未涉及内容。成功后此框只读。如果本次修改即完成全部目标，填 final=true，客户端会独立复查。find 为不跨行的连续原文片段，重名时带上足够上下文。仅用户要求全部替换才填 all=true。各片段不可相交。不会模拟回车。",
+        "description":description,
         "parameters":{"type":"object","additionalProperties":false,"required":["field","changes"],"properties":{
             "final":{"type":"boolean"},"field":{"type":"string","enum":fields},
-            "changes":{"type":"array","minItems":1,"maxItems":Edit::LIMIT,"items":{
+            "changes":{"type":"array","minItems":1,"maxItems":limit,"items":{
                 "type":"object","additionalProperties":false,"required":["find","replacement"],
                 "properties":{"find":{"type":"string"},"replacement":{"type":"string"},"all":{"type":"boolean"}}
             }}
@@ -278,6 +349,7 @@ pub(in crate::orchestrator) fn resolve(
     scene: &desktop::Scene,
     goal: &str,
     edit: &Edit,
+    constraint: Option<(&Scope, doudive_ark::types::EditSelection, Value)>,
 ) -> Result<AgentAction> {
     let s = scene.controls.as_ref().context("编辑框不可见")?;
     let e = s
@@ -287,11 +359,22 @@ pub(in crate::orchestrator) fn resolve(
         .context("无法唯一定位可修改的编辑框")?;
     let previous = scene.handles.original_value(e).context("无法读取原文")?;
     ensure!(plain(&previous), "无法核对纯文本内容");
+    if e.title.is_empty() {
+        ensure!(
+            edit.changes.len() == 1 && !edit.changes[0].all,
+            "只可选择一个唯一的原文片段，不支持批量覆盖"
+        );
+    }
     Ok(AgentAction::Fill {
         x: e.cx as f64,
         y: e.cy as f64,
         target: e.title.clone(),
-        content: edit.apply(&previous)?,
+        content: if let Some((scope, selection, answer)) = constraint {
+            ensure!(sole_native_editor(s, e), "原文窗口已变化");
+            scope.apply(&previous, goal, edit, selection, answer)?
+        } else {
+            edit.apply(&previous)?
+        },
         replace: true,
     })
 }
@@ -479,8 +562,15 @@ impl Assignment {
                 && previous.split('\n').count() == content.split('\n').count(),
             "原文或换行已发生变化"
         );
+        let mut commit = Commit::bind(ax, s, &e)?;
+        if e.title.is_empty() {
+            commit.revision = Some(
+                receipt::Revision::new(goal, &previous, content)
+                    .context("修订超出可核实的原文范围")?,
+            );
+        }
         Ok(Self {
-            commit: Commit::bind(ax, s, &e)?,
+            commit,
             editor: e,
             pid: s.app_pid,
             change: Change::Text(content.clone()),
@@ -515,6 +605,12 @@ impl Assignment {
             Change::Text(text) => text,
         };
         ensure!(self.commit.editor.matches(ax, e), "写入前编辑目标已变化");
+        if e.title.is_empty() {
+            ensure!(self.commit.page.is_none() && e.focused, "编辑目标已变化");
+            ax.replace_focused_span_checked(e, (x, y, pid), &text, aborted)?;
+            bridge::append_log("已复核原控件和选区，只改动选区并逐字读回全文");
+            return Ok(self.commit);
+        }
         ax.focus_verified_editor(e, (x, y, pid), aborted)?;
         ax.check_field_for_edit(e, x, y, aborted)
             .map_err(|why| anyhow::anyhow!("编辑框已变化，{why}"))?;
@@ -565,6 +661,38 @@ mod tests {
         for unsafe_text in ["\n", "a\r\nb", "a\n\tb", "a\n\0", "a\u{2028}\nb"] {
             assert!(!plain(unsafe_text));
         }
+    }
+
+    #[test]
+    fn an_unnamed_editor_requires_a_unique_complete_local_focus() {
+        use crate::orchestrator::forms::tests::{control, view as frame};
+        let mut e = control("AXTextArea", "", 240, 260);
+        e.value = "Samples\nLabel 17".into();
+        e.focused = true;
+        let eligible = |e: &ReadableElement| {
+            let mut s = frame(vec![e.clone()]);
+            s.web = None;
+            candidate(&s, e, "revise the label")
+        };
+        let mut s = frame(vec![e.clone()]);
+        assert!(!candidate(&s, &e, "replace a word"));
+        assert!(eligible(&e));
+        s.web = None;
+        s.incomplete = true;
+        assert!(!candidate(&s, &e, "revise the label"));
+        s.incomplete = false;
+        s.elements.push(control("AXTextField", "Other", 110, 205));
+        assert!(!candidate(&s, &e, "revise the label"));
+        e.focused = false;
+        assert!(!eligible(&e));
+        e.focused = true;
+        e.occluded = true;
+        assert!(!eligible(&e));
+        e.occluded = false;
+        e.value = "[secure]".into();
+        assert!(!eligible(&e));
+        e.value.clear();
+        assert!(!eligible(&e));
     }
 
     #[test]

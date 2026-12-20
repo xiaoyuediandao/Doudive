@@ -3,7 +3,7 @@
 use super::*;
 use doudive_macos_sys::AxSnapshot;
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize)]
 pub(super) struct ScopeKey {
     mode: OperatingMode,
     model: String,
@@ -72,16 +72,23 @@ pub(in crate::orchestrator) fn sensitive(t: &str) -> bool {
 /// executable shortcut. Such requests keep the full desktop context.
 pub(in crate::orchestrator) fn positive(goal: &str) -> bool {
     let t = goal.to_ascii_lowercase().replace("分别", "逐项");
-    !sensitive(goal)
+    unconditional(&t)
         && !any(
             &t,
             &[
-                "不",
-                "别",
-                "禁止",
-                "勿",
-                "无需",
-                "拒绝",
+                "不", "别", "禁止", "勿", "无需", "拒绝", "don't", "do not", "without ", "never ",
+                " not ",
+            ],
+        )
+}
+
+/// A later limitation can still leave an explicit first action intact.
+/// This is only a veto. It grants no permission to execute a prefix.
+pub(super) fn unconditional(lower: &str) -> bool {
+    !sensitive(lower)
+        && !any(
+            lower,
+            &[
                 "如果",
                 "除非",
                 "否则",
@@ -89,6 +96,10 @@ pub(in crate::orchestrator) fn positive(goal: &str) -> bool {
                 "要是",
                 "之前",
                 "取消",
+                "撤回",
+                "算了",
+                "cancel",
+                "never mind",
                 "如何",
                 "怎么",
                 "能否",
@@ -98,11 +109,6 @@ pub(in crate::orchestrator) fn positive(goal: &str) -> bool {
                 "能吗",
                 "?",
                 "？",
-                "don't",
-                "do not",
-                "without ",
-                "never ",
-                " not ",
                 "except ",
                 "if ",
                 "unless ",
@@ -112,30 +118,95 @@ pub(in crate::orchestrator) fn positive(goal: &str) -> bool {
             ],
         )
 }
+// A URL path (e.g. /Downloads/report.md) may name the input document.
+// It confers no permission to write and cannot choose the output format.
+pub(super) fn instruction(goal: &str) -> std::borrow::Cow<'_, str> {
+    if !goal.contains("https://") {
+        return std::borrow::Cow::Borrowed(goal);
+    }
+    let mut rest = goal;
+    let mut text = String::with_capacity(goal.len());
+    while let Some((prefix, tail)) = rest.split_once("https://") {
+        text.push_str(prefix);
+        text.push(' ');
+        rest = &tail[url_end(tail)..];
+    }
+    text.push_str(rest);
+    std::borrow::Cow::Owned(text)
+}
+
+fn word(t: &str, token: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    t.match_indices(token)
+        .any(|(i, _)| !t[..i].ends_with(part) && !t[i + token.len()..].starts_with(part))
+}
+
+fn markdown(t: &str) -> bool {
+    word(t, "markdown") || word(t, "md")
+}
+
+// A question about the subject can contain an interrogative negation.
+// Keep the stricter command policy for the delivery clause itself.
+pub(super) fn report_positive(goal: &str) -> bool {
+    if positive(goal) {
+        return true;
+    }
+    let mut checked = String::new();
+    for clause in goal.split_inclusive(['，', ',', '。', '；', ';', '？', '?', '\n']) {
+        if !output_requested(clause)
+            && !any(
+                clause,
+                &[
+                    "写", "给我", "创建", "新建", "生成", "打开", "访问", "提交", "发送", "点击",
+                    "上传", "删除",
+                ],
+            )
+        {
+            let info = clause
+                .replace("主要是", "主要看")
+                .replace("是不是", "是否")
+                .replace("区别", "差异");
+            checked.push_str(
+                if info.contains("是否") || info.contains("什么") || info.contains("哪些") {
+                    info.trim_end_matches(['？', '?'])
+                } else {
+                    &info
+                },
+            );
+        } else {
+            checked.push_str(clause);
+        }
+    }
+    positive(&checked)
+}
+
 pub(super) fn explicit_save(goal: &str) -> bool {
-    let t = goal.to_ascii_lowercase();
-    positive(goal)
-        && any(&t, &["下载目录", "下载文件夹", "downloads"])
-        && any(
-            &t,
-            &[
-                "markdown",
-                "md格式",
-                ".md",
-                "md 文件",
-                "md文件",
-                "md 格式",
-                "格式为md",
-                "格式为 md",
-            ],
-        )
-        && any(
-            &t,
-            &[
-                "写", "保存", "生成", "导出", "存到", "存入", "另存", "创建", "输出", "save ",
-                "write ", "export ", "create ",
-            ],
-        )
+    let t = instruction(goal).to_ascii_lowercase();
+    let requested_copy = [
+        "给我一份",
+        "给我一个",
+        "给一份",
+        "留一份",
+        "放一份",
+        "出一份",
+    ]
+    .iter()
+    .any(|verb| t.split_once(verb).is_some_and(|(_, tail)| markdown(tail)));
+    (any(&t, &["下载目录", "下载文件夹"]) || word(&t, "downloads"))
+        && markdown(&t)
+        && report_positive(goal)
+        && (requested_copy
+            || any(
+                &t,
+                &[
+                    "写", "保存", "生成", "导出", "存到", "存入", "另存", "创建", "新建", "输出",
+                    "save ", "write ", "export ", "create ",
+                ],
+            ))
+        && !t.contains(['/', '\\', '~', '“', '”', '「', '」', '"'])
+        && !t.match_indices(".md").any(|(i, _)| {
+            t[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        })
         && !any(
             &t,
             &[
@@ -147,10 +218,20 @@ pub(super) fn explicit_save(goal: &str) -> bool {
                 "命名",
                 "文件名",
                 "叫做",
+                "名为",
+                "已有",
+                "现有",
+                "只读",
+                "找到原",
                 "上传",
                 "发送",
                 "发给",
+                "转发",
                 "桌面",
+                "为什么",
+                "他说",
+                "她说",
+                "这句话",
                 "overwrite",
                 "replace ",
                 "append ",
@@ -161,27 +242,28 @@ pub(super) fn explicit_save(goal: &str) -> bool {
             ],
         )
 }
+
 pub(super) fn output_requested(goal: &str) -> bool {
-    any(
-        &goal.to_ascii_lowercase(),
-        &[
-            "保存",
-            "存入",
-            "存到",
-            "下载目录",
-            "下载文件夹",
-            "写个文件",
-            "写入文件",
-            "导出",
-            "另存",
-            "markdown",
-            ".md",
-            "downloads",
-            "save ",
-            "export ",
-            "write a file",
-        ],
-    )
+    let t = instruction(goal).to_ascii_lowercase();
+    markdown(&t)
+        || word(&t, "downloads")
+        || any(
+            &t,
+            &[
+                "保存",
+                "存入",
+                "存到",
+                "下载目录",
+                "下载文件夹",
+                "写个文件",
+                "写入文件",
+                "导出",
+                "另存",
+                "save ",
+                "export ",
+                "write a file",
+            ],
+        )
 }
 
 /// An unlisted site is a candidate for an explicit confirmation only.
@@ -239,18 +321,27 @@ pub(super) fn explicit_page(url: &str) -> Option<Page> {
         address: parsed.to_string(),
         label: host.to_owned(),
         original: None,
+        query: None,
     })
 }
+fn url_end(part: &str) -> usize {
+    part.find(|c: char| {
+        !c.is_ascii() || c.is_whitespace() || ",;\"'<>()[{}".contains(c) || c == ']'
+    })
+    .unwrap_or(part.len())
+}
+
+pub(super) fn url_literals(goal: &str) -> impl Iterator<Item = &str> {
+    goal.match_indices("https://").map(|(i, _)| {
+        let part = &goal[i..];
+        part[..url_end(part)].trim_end_matches('.')
+    })
+}
+
 pub(super) fn urls(goal: &str) -> Option<Vec<Page>> {
     let mut result = Vec::new();
-    for (i, _) in goal.match_indices("https://") {
-        let part = &goal[i..];
-        let end = part
-            .find(|c: char| {
-                !c.is_ascii() || c.is_whitespace() || ",;\"'<>()[{}".contains(c) || c == ']'
-            })
-            .unwrap_or(part.len());
-        let page = explicit_page(part[..end].trim_end_matches('.'))?;
+    for literal in url_literals(goal) {
+        let page = explicit_page(literal)?;
         if result.contains(&page) || result.len() >= 8 {
             return None;
         }
@@ -313,7 +404,7 @@ pub(in crate::orchestrator) fn disclosure(action: &AgentAction, private: bool) -
                 check(&field.value)?;
             }
         }
-        Edit { edit } => {
+        Edit { edit, .. } => {
             for change in &edit.changes {
                 check(&change.find)?;
                 check(&change.replacement)?;

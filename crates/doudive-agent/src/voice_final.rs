@@ -29,16 +29,28 @@ impl FinalInput {
     pub(super) fn unconfirmed(&self) -> bool {
         self.waiting.is_some()
     }
+    pub(super) fn waiting_for(&self, id: &str) -> bool {
+        !id.is_empty() && self.waiting.as_ref().is_some_and(|(key, _, _)| key == id)
+    }
 
     // One output for one locally ended turn. A cancelled turn never
     // leaves a runnable prediction, even if its transcript arrives later.
     pub(super) fn intercept(&mut self, event: Event, frame: Option<&Observation>) -> Option<Event> {
-        let Some((id, _, _)) = &self.waiting else {
+        self.defer(event, frame, false)
+    }
+
+    pub(super) fn defer(
+        &mut self,
+        event: Event,
+        frame: Option<&Observation>,
+        pending: bool,
+    ) -> Option<Event> {
+        if self.waiting.is_none() && !pending && self.output.is_none() {
             return Some(event);
-        };
+        }
         match &event {
             Event::Calls(_) | Event::Reply { .. } => {
-                if matches!(&event,Event::Reply{question_id,..} if !question_id.is_empty() && question_id!=id)
+                if matches!(&event,Event::Reply{question_id,..} if !question_id.is_empty() && self.waiting.as_ref().is_some_and(|(id,_,_)|question_id!=id))
                 {
                     return None;
                 }
@@ -172,5 +184,27 @@ mod tests {
         hold.confirm("1", "打开 Safari。", &voice_report::Probe::default());
         assert!(hold.ready().is_some());
         assert!(!hold.take().0);
+    }
+}
+
+#[cfg(test)]
+mod deferred_output_tests {
+    use super::*;
+    #[test]
+    fn simultaneous_second_reading_defers_a_tool_once_and_cancel_always_wins() {
+        let mut hold = FinalInput::default();
+        assert!(hold.defer(Event::Calls(Vec::new()), None, true).is_none());
+        assert!(hold.defer(Event::Done, None, true).is_none());
+        assert!(matches!(hold.ready(), Some(Event::Calls(_))));
+        assert!(hold.ready().is_none());
+        assert!(hold.defer(Event::Calls(Vec::new()), None, true).is_none());
+        assert!(matches!(
+            hold.defer(Event::Cancelled, None, true),
+            Some(Event::Cancelled)
+        ));
+        assert!(hold.ready().is_none());
+        assert!(hold.defer(Event::Done, None, true).is_none());
+        hold.clear();
+        assert!(hold.ready().is_none());
     }
 }

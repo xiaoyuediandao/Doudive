@@ -13,6 +13,7 @@ pub(super) struct ShortReview {
 #[derive(PartialEq, Eq)]
 enum Outcome {
     Control(SessionControl),
+    Limit(brain::DeliveryLimit),
     Unclear,
     Cancelled,
 }
@@ -66,6 +67,31 @@ fn checked_control(
         return None;
     }
     Some(control)
+}
+
+// Recovery may withdraw a pending effect. Never pass transcriber text
+// to the planner. A disagreement about the sources must not turn a
+// request for fewer sources into permission to look up all of them.
+fn checked_limit(partial: &str, first: &str, other: Option<&str>) -> Option<brain::DeliveryLimit> {
+    let other = other?;
+    let limit = brain::DeliveryLimit::read(first)?;
+    if brain::DeliveryLimit::read(other)? != limit {
+        return None;
+    }
+    let prefix = partial
+        .trim()
+        .trim_end_matches(['。', '.', '!', '！'])
+        .trim()
+        .to_ascii_lowercase();
+    if !partial.trim().is_empty()
+        && (prefix.is_empty()
+            || ![first, other]
+                .iter()
+                .any(|s| s.trim().to_ascii_lowercase().starts_with(&prefix)))
+    {
+        return None;
+    }
+    Some(limit)
 }
 
 impl ShortReview {
@@ -151,10 +177,14 @@ impl ShortReview {
             let outcome = if !current() {
                 Outcome::Cancelled
             } else {
-                checked
-                    .ok()
-                    .and_then(|(a, b)| checked_control(stamp, &partial, &a, b.as_deref()))
-                    .map_or(Outcome::Unclear, Outcome::Control)
+                checked.ok().map_or(Outcome::Unclear, |(a, b)| {
+                    if let Some(command) = checked_control(stamp, &partial, &a, b.as_deref()) {
+                        Outcome::Control(command)
+                    } else {
+                        checked_limit(&partial, &a, b.as_deref())
+                            .map_or(Outcome::Unclear, Outcome::Limit)
+                    }
+                })
             };
             (stamp, outcome)
         });
@@ -171,7 +201,11 @@ impl ShortReview {
         {
             return None;
         }
-        let matched = matches!(outcome, Outcome::Control(_));
+        let matched = match outcome {
+            Outcome::Control(_) => true,
+            Outcome::Limit(limit) => rt.apply_limit(limit, stamp, Some(active)),
+            _ => false,
+        };
         measure!(
             rt.diagnostic(),
             "short_review",
@@ -188,7 +222,7 @@ impl ShortReview {
             };
             bridge::append_log(&format!("两路复听一致 · {phrase}"));
             let _ = rt.admit(phrase, stamp, Some(active));
-        } else if stamp.paused {
+        } else if !matched && stamp.paused {
             rt.tip("短句未能确认，任务仍暂停");
         }
         Some(matched)
@@ -198,6 +232,36 @@ impl ShortReview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blind_readers_may_restrict_a_file_without_ever_supplying_an_action() {
+        let words = "先不要保存到文件里";
+        for partial in ["", "先不要", words] {
+            assert_eq!(
+                checked_limit(partial, words, Some("先不要保存到文件里。")),
+                Some(brain::DeliveryLimit::NoFile)
+            );
+        }
+        for bad in [
+            None,
+            Some("要保存"),
+            Some("暂停任务"),
+            Some("别保存？"),
+            Some("只看这两家先不要保存"),
+        ] {
+            assert_eq!(checked_limit("", words, bad), None);
+        }
+        for bad in [
+            "。",
+            "不要取消保存",
+            "他说不要保存",
+            "保存",
+            "要继续保存",
+            "继续？",
+        ] {
+            assert_eq!(checked_limit(bad, words, Some(words)), None);
+        }
+    }
 
     #[test]
     fn missing_final_review_cannot_reverse_a_partial_direction() {

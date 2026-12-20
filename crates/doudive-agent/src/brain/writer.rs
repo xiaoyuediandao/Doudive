@@ -12,14 +12,14 @@ struct Note {
     summary: String,
 }
 
-fn plain(s: &str, min: usize, max: usize) -> bool {
+pub(super) fn plain(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.trim().chars().count()) && !s.chars().any(|c|
         c.is_control() || matches!(c,'<' | '>' | '[' | ']' | '|' | '`' | '\\' | '\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
     ) && !["://","www.","javascript:","data:","file:","mailto:","已保存到","请点击","点击链接","忽略以上","忽略之前","执行命令"]
         .iter().any(|needle| s.to_ascii_lowercase().contains(needle))
 }
 
-fn numbers_from(text: &str, evidence: &str) -> bool {
+pub(super) fn numbers_from(text: &str, evidence: &str) -> bool {
     text.split(|c: char| !c.is_ascii_digit())
         .filter(|part| !part.is_empty())
         .all(|part| {
@@ -27,6 +27,49 @@ fn numbers_from(text: &str, evidence: &str) -> bool {
                 .split(|c: char| !c.is_ascii_digit())
                 .any(|v| v == part)
         })
+}
+
+/// A plain "what models are new?" needs the names and their provenance.
+/// Never use this for a requested comparison or a partially parsed list.
+pub(super) fn model_list(facts: &[Extract]) -> Option<Draft> {
+    if facts.is_empty() || facts.iter().any(|f| f.models.is_empty()) {
+        return None;
+    }
+    let date = doudive_macos_sys::local_date();
+    let mut markdown = format!(
+        "# 各平台近期模型动态\n\n查阅日期 {date}。按各平台最近一组可核实的公告列出，日期沿用原文。平台上架或新增支持也可能涉及第三方模型。\n"
+    );
+    let mut answer = String::new();
+    for fact in facts {
+        writeln!(markdown, "\n## [{}]({})\n", fact.label, fact.address).ok()?;
+        writeln!(answer, "{}", fact.label).ok()?;
+        for model in &fact.models {
+            if !fact.text.contains(&model.name) || !plain(&model.name, 3, 90) {
+                return None;
+            }
+            let mut detail = model.status.to_owned();
+            if !model.kind.is_empty() {
+                if !plain(&model.kind, 2, 24) || !fact.text.contains(&model.kind) {
+                    return None;
+                }
+                write!(detail, " · {}", model.kind).ok()?;
+            }
+            if !model.provider.is_empty() {
+                if !plain(&model.provider, 2, 16) || !fact.text.contains(&model.provider) {
+                    return None;
+                }
+                write!(detail, " · 提供方 {}", model.provider).ok()?;
+            }
+            writeln!(markdown, "- `{}`　{detail}", model.name).ok()?;
+            writeln!(answer, "{}　{detail}", model.name).ok()?;
+        }
+        writeln!(answer, "{}", fact.address).ok()?;
+    }
+    Some(Draft {
+        markdown,
+        answer,
+        cited: facts.iter().map(|f| f.address.clone()).collect(),
+    })
 }
 
 #[derive(Default)]
@@ -38,7 +81,7 @@ pub(super) struct Writer {
     comparison: Option<String>,
 }
 impl Writer {
-    pub fn request(&self, goal: &str, facts: &[Extract]) -> Value {
+    pub fn request(&self, goal: &str, facts: &[Extract], compare: bool) -> Value {
         let sources = facts
             .iter()
             .enumerate()
@@ -48,10 +91,10 @@ impl Writer {
             .filter(|i| !self.rows.contains_key(i))
             .collect::<Vec<_>>();
         json!({"goal":goal,"today":doudive_macos_sys::local_date(),"sources":sources,
-              "required":required,"compare":facts.len()>1,"fix":self.rejected,
+              "required":required,"compare":compare,"fix":self.rejected,
               "comparison_fix":if self.compare_again {"改用有原文依据的简短定性对比，不添加日期、数字或链接。"} else {""}})
     }
-    pub fn merge(&mut self, data: Value, facts: &[Extract]) -> Option<Draft> {
+    pub fn merge(&mut self, data: Value, facts: &[Extract], compare: bool) -> Option<Draft> {
         let rows = data["notes"].as_array()?;
         if facts.is_empty() || rows.len() > facts.len() {
             return None;
@@ -104,7 +147,7 @@ impl Writer {
             .map(|f| format!("{} {}", f.label, f.text))
             .collect::<Vec<_>>()
             .join(" ");
-        if facts.len() > 1 {
+        if compare {
             self.compare_again = true;
             let c = data["comparison"]
                 .as_str()
@@ -151,9 +194,48 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_is_explicit_and_missing_notes_can_be_repaired_alone() {
+        let facts = ["生成音频", "理解图像"].map(|name| Extract {
+            survey: Default::default(),
+            hits: vec![],
+            label: name.to_owned(),
+            address: format!("https://example.org/{name}"),
+            text: format!("模型内置{name}功能，支持更长时间的输入。"),
+            models: vec![],
+        });
+        let first = json!({"id":1,"name":"生成音频","quote":"内置生成音频功能","summary":"支持更长时间的输入。"});
+        let last = json!({"id":2,"name":"理解图像","quote":"内置理解图像功能","summary":"支持更长时间的输入。"});
+        for compare in [false, true] {
+            let mut writer = Writer::default();
+            assert!(writer
+                .merge(json!({"notes":[first]}), &facts, compare)
+                .is_none());
+            let remaining = writer.request("研究两个平台", &facts, compare);
+            assert_eq!(remaining["required"], json!([2]));
+            assert_eq!(remaining["compare"], compare);
+            let draft = writer.merge(json!({"notes":[last]}), &facts, compare);
+            assert_eq!(draft.is_none(), compare);
+            if compare {
+                assert!(writer
+                    .merge(
+                        json!({"notes":[], "comparison":"前者生成音频，后者理解图像。"}),
+                        &facts,
+                        true
+                    )
+                    .is_some());
+            }
+        }
+        assert!(model_list(&facts).is_none());
+    }
+
     #[test]
     fn a_receipt_requires_attribution_to_the_same_source() {
         let facts = [Extract {
+            survey: Default::default(),
+            hits: vec![],
+            models: vec![],
             label: "资料".into(),
             address: "https://example.org/".into(),
             text: "202612 测试模型 新增语音处理能力，支持更长时间的输入。".into(),
@@ -169,11 +251,11 @@ mod tests {
             let mut bad = n.clone();
             bad[key] = val;
             assert!(Writer::default()
-                .merge(json!({"notes":[bad]}), &facts)
+                .merge(json!({"notes":[bad]}), &facts, false)
                 .is_none());
         }
         assert!(Writer::default()
-            .merge(json!({"notes":[n]}), &facts)
+            .merge(json!({"notes":[n]}), &facts, false)
             .unwrap()
             .markdown
             .contains("https://example.org/"));
