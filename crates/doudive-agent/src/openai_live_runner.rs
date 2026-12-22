@@ -68,6 +68,14 @@ const PRECONNECT_AUDIO_SAMPLES: usize = 16_000 * 4;
 /// A spoken clause without closing punctuation is delivered after this much transcript silence.
 const CLAUSE_IDLE_FLUSH: Duration = Duration::from_millis(700);
 
+/// Local near-field RMS gate for `gpt-live-transcribe` (`turn_detection: null`).
+/// Zeroes out room noise and distant voices so they are never transcribed into stray turns,
+/// while preserving a 320ms pre-roll and 950ms hangover so near-field speech is never clipped.
+const GATE_MIN_RMS: f32 = 0.011;
+const GATE_MAX_RMS: f32 = 0.055;
+const GATE_PREROLL_SAMPLES: usize = 16_000 * 320 / 1000;
+const GATE_HANGOVER_SAMPLES: usize = 16_000 * 950 / 1000;
+
 const SKIP_USER_SPOKE: &str =
     "Not executed: the user spoke after this step was planned. Re-plan with the latest instruction.";
 const SKIP_SCREEN_MOVED: &str =
@@ -83,24 +91,24 @@ pub(crate) fn build_openai_realtime_prompt(
     let base = build_system_prompt(mode, custom_instructions);
     format!(
         "{base}\n\n[OpenAI 全双工实时桌面规则]\n\
-         - 每次推理前你都会收到当前唯一最新桌面截图及 `[AX_TREE]`（含前台应用、网页标题/URL 与 0–1000 归一化控件坐标）。\n\
-         - 【严禁空口描述】绝不要只输出文字假装已经操作！每一轮都必须调用具体工具：需要操作桌面就直接调 `gui_*`；仅当回答用户问题、任务已全部完成或用户要求停下时，才调用 `done(summary=\\\"...\\\")`。\n\
+         - 你是桌面操控执行器，不是纯聊天助手。每次推理前你都会收到当前唯一最新桌面截图及 `[AX_TREE]`（含前台应用、网页标题/URL 与 0–1000 归一化控件坐标）。\n\
+         - 【行动优先，严禁空口回复】凡是可以通过操作电脑完成的需求（打开应用/网页、搜索查资料、点击、输入、操控软件或游戏、屏幕标注等），必须立刻调用 `gui_*` / `annotate_*` 实际执行，严禁仅凭记忆调用 `done(summary)` 口头敷衍！仅当目标已全部完成、用户明确纯提问且无需操作桌面、或用户要求停下时，才调用 `done(summary)`。\n\
          - 【持续自主完成】除非目标已经完整达成或用户打断，不要做完一两步就调用 `done` 停下等待催促；持续观察最新画面并连续推进直到任务真正结束。\n\
-         - 若刚才只是环境噪声、咳嗽或与你无关的说话，继续推进原任务，不要因此调用 `done`。\n\
-         - 点击和输入优先引用 `[AX_TREE]` 控件 id（如 `target=\\\"e12 提交\\\"`）以触发精确中心吸附；看不清细节立刻调 `gui_zoom(x1,y1,x2,y2)` 看原图局部放大。\n\
-         - `done(summary)` 回复极简直接（1~2 句中文结论）；纯操作完成时 `summary` 留空或一句话确认。"
+         - 若刚才只是环境噪声、咳嗽或旁人无关说话，直接忽略并继续原任务（无任务时静默调用 `done(summary=\"\")`），不要弹出文字回复。\n\
+         - 点击和输入优先引用 `[AX_TREE]` 控件 id（如 `target=\"e12 提交\"`）以触发精确中心吸附；看不清细节立刻调 `gui_zoom(x1,y1,x2,y2)` 看原图局部放大。\n\
+         - 需要用 `done(summary)` 回答时：结论先行、简短分点（每点一行，可用 `- ` 列表、`**重点**` 与 `` `代码` `` 标记），避免大段堆砌；纯操作完成时 `summary` 留空。"
     )
 }
 
 /// Builds the concise universal prompt for the thin flagship streaming executor.
 fn build_flagship_custom_instructions(user_custom: &str) -> String {
     let core = "\
-【持续自主执行原则】\n\
-1. 每一轮必须调用工具：需要操作就直接调用 `gui_*`（同屏确定的连续动作可一次批量发出）；只有在用户目标已彻底达成、纯回答用户问题或用户要求停止时，才调用 `done(summary)`。\n\
-2. 切勿在中间步骤停下或只做一两步就调用 `done` 等待用户催促；任务未完成时也不要用 `done` 描述当前画面或状态来代替行动。只要目标尚未达成，就依据最新画面与 `[AX_TREE]` 持续推进与纠错。\n\
-3. 用户会边说边让你做：执行过程中用户新说的话会以 `[用户刚刚说]` 出现，可能还没说完。结合原目标判断它是补充、纠正、换任务还是停止，以最新为准；已听到的部分足以确定第一步时（例如先打开某个应用），立即动手，不必等整句说完。\n\
-4. 点击/输入控件时在 `target` 中带上 `[AX_TREE]` 的 `e编号` 和完整名称（如 `e14 搜索`），执行器会精确吸附控件中心；小字看不清可调用 `gui_zoom`。\n\
-5. `done(summary)` 保持简洁（1~2 句中文结论，除非用户要求详述）；纯操作任务完成后 `summary` 留空或简短确认。";
+【桌面执行器核心原则】\n\
+1. 行动优先：你是 macOS 桌面操控执行器，不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控软件/游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
+2. 持续自主推进：切勿做一两步就调用 `done` 等待催促，也不要用 `done` 复述当前画面或状态来代替行动。只要目标尚未达成，就持续依据最新画面与 `[AX_TREE]` 推进和纠错。\n\
+3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入，可能还没说完。若明显是旁人闲聊、视频声、口头禅或未对你说的话，直接忽略并继续当前任务（无活跃任务时静默 `done(summary=\"\")` 绝不弹窗）；若是补充、纠正、换任务或停止，立即服从；前半句已足以确定第一步（如先打开某应用）就立刻动手。\n\
+4. 精准定位：点击/输入控件时在 `target` 中带上 `[AX_TREE]` 的 `e编号` 和完整名称（如 `e14 搜索`），执行器会自动精确吸附控件中心；小字看不清调用 `gui_zoom`。\n\
+5. 回答排版：只有真正需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` `` 增强可读性），绝不堆砌长段文字；纯操作任务完成后 `summary` 留空。";
     if user_custom.trim().is_empty() {
         core.to_owned()
     } else {
@@ -172,15 +180,105 @@ fn remember_actions(rt: &DoudiveRuntime, history: &[String]) {
     remember(rt, format!("已执行：{}", recent.join(" → ")));
 }
 
-/// Splits streamed transcript text into clauses at sentence or clause punctuation.
-/// Returns the delivered clause (trimmed) and keeps the remainder buffered.
+/// Splits streamed transcript text into clauses at sentence or pause punctuation.
+/// Terminal punctuation (`。！？.!?`) flushes once ≥2 meaningful chars are accumulated;
+/// pause punctuation (`，；,;`) requires ≥4 chars so tiny stubs like `"嗯，"` or `"帮我，"`
+/// stay buffered to join the real command instead of triggering an empty reply.
 fn take_clause(buffer: &mut String) -> Option<String> {
-    const STOPS: [char; 10] = ['，', '。', '！', '？', '；', ',', '.', '!', '?', ';'];
-    let cut = buffer.rfind(|c| STOPS.contains(&c))?;
-    let end = cut + buffer[cut..].chars().next()?.len_utf8();
-    let clause: String = buffer.drain(..end).collect();
-    let clause = clause.trim().trim_end_matches(STOPS).trim().to_owned();
-    (!clause.is_empty()).then_some(clause)
+    const TERMINAL: [char; 6] = ['。', '！', '？', '.', '!', '?'];
+    const PAUSE: [char; 4] = ['，', '；', ',', ';'];
+    const ALL_STOPS: [char; 10] = ['，', '。', '！', '？', '；', ',', '.', '!', '?', ';'];
+
+    let cut = buffer.rfind(|c| ALL_STOPS.contains(&c))?;
+    let ch = buffer[cut..].chars().next()?;
+    let end = cut + ch.len_utf8();
+    let candidate = buffer[..cut].trim().trim_end_matches(ALL_STOPS).trim();
+    let meaningful = candidate.chars().filter(|c| c.is_alphanumeric()).count();
+
+    if meaningful == 0 {
+        // Pure punctuation noise: discard without firing.
+        buffer.drain(..end);
+        return None;
+    }
+    let min_chars = if TERMINAL.contains(&ch) { 2 } else { 4 };
+    if meaningful < min_chars && PAUSE.contains(&ch) {
+        return None;
+    }
+    if meaningful < min_chars {
+        // Short 1-char sentence like "停。": flush immediately only on terminal stop if alphanumeric.
+        if TERMINAL.contains(&ch) && meaningful >= 1 {
+            let clause = candidate.to_owned();
+            buffer.drain(..end);
+            return Some(clause);
+        }
+        return None;
+    }
+    let clause = candidate.to_owned();
+    buffer.drain(..end);
+    Some(clause)
+}
+
+/// Adaptive local near-field RMS gate for `gpt-live-transcribe` (`turn_detection: null`).
+/// Preserves a short pre-roll and hangover around active near-field speech while zeroing out
+/// quiet ambient audio so distant conversations/videos are not transcribed into stray tasks.
+struct NearFieldGate {
+    noise_floor: f32,
+    hangover: usize,
+    preroll: VecDeque<f32>,
+}
+
+impl NearFieldGate {
+    fn new() -> Self {
+        Self {
+            noise_floor: 0.004,
+            hangover: 0,
+            preroll: VecDeque::with_capacity(GATE_PREROLL_SAMPLES + 512),
+        }
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        (sum_sq / samples.len() as f32).sqrt()
+    }
+
+    fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        let rms = Self::rms(samples);
+        let threshold = (self.noise_floor * 2.6).clamp(GATE_MIN_RMS, GATE_MAX_RMS);
+
+        if rms >= threshold {
+            let was_closed = self.hangover == 0;
+            self.hangover = GATE_HANGOVER_SAMPLES;
+            if was_closed && !self.preroll.is_empty() {
+                let mut out = Vec::with_capacity(self.preroll.len() + samples.len());
+                out.extend(self.preroll.drain(..));
+                out.extend_from_slice(samples);
+                return out;
+            }
+            self.preroll.clear();
+            return samples.to_vec();
+        }
+
+        // Track background noise floor smoothly when below speech threshold.
+        self.noise_floor = (self.noise_floor * 0.96 + rms * 0.04).clamp(0.002, 0.020);
+        if self.hangover > 0 {
+            self.hangover = self.hangover.saturating_sub(samples.len());
+            return samples.to_vec();
+        }
+
+        // Gate is closed: ring-buffer recent samples for pre-roll and feed clean silence.
+        self.preroll.extend(samples.iter().copied());
+        if self.preroll.len() > GATE_PREROLL_SAMPLES {
+            let drop_n = self.preroll.len() - GATE_PREROLL_SAMPLES;
+            self.preroll.drain(..drop_n);
+        }
+        vec![0.0f32; samples.len()]
+    }
 }
 
 #[derive(Clone)]
@@ -1207,8 +1305,21 @@ async fn run_streaming_ears_session(
         transport.close();
         return;
     };
+    let mut near_gate = NearFieldGate::new();
     if !early_audio.is_empty() {
-        let _ = transport.send_audio_f32_16k(&early_audio);
+        let filtered = if live {
+            if NearFieldGate::rms(&early_audio) >= GATE_MIN_RMS {
+                near_gate.hangover = GATE_HANGOVER_SAMPLES;
+                early_audio
+            } else {
+                Vec::new()
+            }
+        } else {
+            early_audio
+        };
+        if !filtered.is_empty() {
+            let _ = transport.send_audio_f32_16k(&filtered);
+        }
     }
 
     // Live transcription streams words with punctuation while the user talks. Each finished
@@ -1223,7 +1334,12 @@ async fn run_streaming_ears_session(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(LiveUserCmd::Audio(samples)) => {
-                        let _ = transport.send_audio_f32_16k(&samples);
+                        if live {
+                            let gated = near_gate.process(&samples);
+                            let _ = transport.send_audio_f32_16k(&gated);
+                        } else {
+                            let _ = transport.send_audio_f32_16k(&samples);
+                        }
                     }
                     Some(LiveUserCmd::Text(_)) => {}
                     Some(LiveUserCmd::Shutdown) | None => break,
@@ -1231,7 +1347,10 @@ async fn run_streaming_ears_session(
             }
             _ = tokio::time::sleep_until(flush_at), if !clause.trim().is_empty() => {
                 let text = std::mem::take(&mut clause);
-                deliver_clause(&rt, text.trim());
+                let trimmed = text.trim();
+                if trimmed.chars().any(|c| c.is_alphanumeric()) {
+                    deliver_clause(&rt, trimmed);
+                }
             }
             ev = session.events.recv() => {
                 let Some(ev) = ev else {
@@ -1355,6 +1474,7 @@ pub(crate) async fn run_openai_flagship_loop(
     ));
     remember(exec, format!("用户：{goal}"));
 
+    let mut current_goal = goal.to_owned();
     let mut prev_response_id: Option<String> = None;
     let mut pending_outputs: Vec<(String, String)> = Vec::new();
     let mut chain_steps: usize = 0;
@@ -1464,7 +1584,7 @@ pub(crate) async fn run_openai_flagship_loop(
                     "[近期对话与操作记忆，供理解指代与上下文]\n{memory}\n"
                 ));
             }
-            prompt.push_str(&format!("用户指令（本次任务起点）：{goal}\n"));
+            prompt.push_str(&format!("用户指令（当前目标）：{current_goal}\n"));
             if !action_history.is_empty() {
                 let recent: Vec<&str> = action_history
                     .iter()
@@ -1481,9 +1601,12 @@ pub(crate) async fn run_openai_flagship_loop(
             ));
         }
         if !user_updates.is_empty() {
+            let joined = user_updates.join("；");
+            // Keep `current_goal` up to date across KV rebases so later steps don't revert
+            // to an early clause after the user expanded or switched the task.
+            current_goal = clip(&format!("{current_goal}；{joined}"), 280);
             prompt.push_str(&format!(
-                "[用户刚刚说（按时间顺序，以最新为准）] {}\n",
-                user_updates.join(" / ")
+                "[用户刚刚说（按时间顺序，若为无关环境音则忽略）] {joined}\n"
             ));
             user_updates.clear();
         }
@@ -1566,8 +1689,19 @@ pub(crate) async fn run_openai_flagship_loop(
                 remember_actions(exec, &action_history);
                 anyhow::bail!("INTERRUPTED_BY_USER");
             }
-            let StreamEvent::ToolCallReady(inv) = ev else {
-                continue;
+            let inv = match ev {
+                StreamEvent::ToolCallReady(inv) => inv,
+                StreamEvent::InvalidCall(call_id, issue) => {
+                    bridge::append_log(&format!("⚠️ 工具参数无效，已要求模型修正: {issue}"));
+                    step_outputs.push((
+                        call_id,
+                        format!(
+                            "ERROR: invalid tool arguments ({issue}). Fix the parameters and invoke a valid tool."
+                        ),
+                    ));
+                    continue;
+                }
+                _ => continue,
             };
             if let AgentAction::Done { summary } = &inv.action {
                 finished_summary = Some(summary.trim().to_owned());
@@ -1626,7 +1760,7 @@ pub(crate) async fn run_openai_flagship_loop(
             bridge::show_answer("");
             let desc = inv.action.short_description();
             bridge::set_status(PillStatusCode::Executing, &desc);
-            bridge::append_log(&format!("⚡ [{}] {desc}", settings.openai_model));
+            bridge::append_log(&format!("⚡ [第 {step} 步] {desc}"));
             if let Some(f) = exec.frames.latest() {
                 before_sig = f.luma_sig.clone();
             }
@@ -1714,41 +1848,57 @@ pub(crate) async fn run_openai_flagship_loop(
             } else {
                 summary
             };
-            if !reply.is_empty() {
-                bridge::show_answer(&reply);
-                remember(exec, format!("Doudive：{reply}"));
-            }
-            // Finish only if the user has nothing new. Checking the inbox under its lock makes
-            // the hand-off atomic with `deliver_user_utterance`.
-            if user_updates.is_empty() {
-                let maybe_next = {
-                    let mut slot = exec.agent_inbox.lock();
-                    match inbox.try_recv() {
-                        Ok(m) => Some(m),
-                        Err(_) => {
-                            if slot.as_ref().is_some_and(|(id, _)| *id == loop_id) {
-                                *slot = None;
-                            }
-                            None
+            // Check whether the user already spoke more instructions while this step was finishing.
+            let pending_user_clause = if user_updates.is_empty() {
+                let mut slot = exec.agent_inbox.lock();
+                match inbox.try_recv() {
+                    Ok(m) => Some(m),
+                    Err(_) => {
+                        if slot.as_ref().is_some_and(|(id, _)| *id == loop_id) {
+                            *slot = None;
                         }
+                        None
                     }
-                };
-                if let Some(m) = maybe_next {
-                    remember(exec, format!("用户：{m}"));
-                    user_updates.push(m);
-                } else {
-                    remember_actions(exec, &action_history);
-                    if let Some(ws) = ws_conn.take() {
-                        let mut warm = exec.warm_responses_ws.lock().await;
-                        *warm = Some(WarmResponsesWs {
-                            base_url: settings.openai_base_url.clone(),
-                            ws,
-                            last_used: Instant::now(),
-                        });
-                    }
-                    return Ok(());
                 }
+            } else {
+                None
+            };
+            if let Some(m) = pending_user_clause {
+                remember(exec, format!("用户：{m}"));
+                user_updates.push(m);
             }
+            if user_updates.is_empty() {
+                if !reply.is_empty() {
+                    bridge::show_answer(&reply);
+                    let one_line = reply.replace('\n', " ");
+                    bridge::append_log(&format!("💬 [回答] {}", clip(&one_line, 120)));
+                    // Keep memory summary compact so long prose answers never turn future
+                    // turns into a chat-only pattern.
+                    remember(exec, format!("Doudive：{}", clip(&one_line, 80)));
+                } else if !action_history.is_empty() {
+                    bridge::append_log(&format!(
+                        "✅ 任务完成（共执行 {} 步操作）",
+                        action_history.len()
+                    ));
+                }
+                remember_actions(exec, &action_history);
+                if let Some(ws) = ws_conn.take() {
+                    let mut warm = exec.warm_responses_ws.lock().await;
+                    *warm = Some(WarmResponsesWs {
+                        base_url: settings.openai_base_url.clone(),
+                        ws,
+                        last_used: Instant::now(),
+                    });
+                }
+                return Ok(());
+            }
+            // User already appended new instructions: skip showing the stale `done` reply and
+            // start a clean turn with the new words.
+            prev_response_id = None;
+            pending_outputs.clear();
+            chain_steps = 0;
+            bridge::set_status(PillStatusCode::Thinking, "按最新指令继续");
+            continue;
         }
 
         if step_outputs.is_empty() {
@@ -2022,12 +2172,12 @@ mod tests {
     #[test]
     fn prompts_enforce_tool_execution_and_continuous_completion() {
         let rt_prompt = build_openai_realtime_prompt(OperatingMode::Live, "");
-        assert!(rt_prompt.contains("严禁空口描述"));
+        assert!(rt_prompt.contains("行动优先"));
         assert!(rt_prompt.contains("AX_TREE"));
         assert!(rt_prompt.contains("gui_zoom"));
 
         let flag_prompt = build_flagship_custom_instructions("保持简洁");
-        assert!(flag_prompt.contains("持续自主执行原则"));
+        assert!(flag_prompt.contains("桌面执行器核心原则"));
         assert!(flag_prompt.contains("用户刚刚说"));
         assert!(flag_prompt.contains("保持简洁"));
     }
@@ -2044,6 +2194,34 @@ mod tests {
         let mut only_punct = String::from("，");
         assert_eq!(take_clause(&mut only_punct), None);
         assert!(only_punct.is_empty());
+
+        // Tiny comma stubs stay buffered instead of launching empty turns.
+        let mut stub = String::from("帮我，");
+        assert_eq!(take_clause(&mut stub), None);
+        stub.push_str("打开日历，");
+        assert_eq!(take_clause(&mut stub).as_deref(), Some("帮我，打开日历"));
+
+        // Explicit 1-char terminal command still flushes.
+        let mut stop = String::from("停。");
+        assert_eq!(take_clause(&mut stop).as_deref(), Some("停"));
+    }
+
+    #[test]
+    fn near_field_gate_zeroes_quiet_ambient_and_passes_speech_with_preroll() {
+        let mut gate = NearFieldGate::new();
+        let ambient = vec![0.002f32; 320];
+        let out_quiet = gate.process(&ambient);
+        assert!(out_quiet.iter().all(|&s| s == 0.0));
+
+        let loud = vec![0.08f32; 320];
+        let out_speech = gate.process(&loud);
+        // Includes buffered pre-roll + the speech frame itself.
+        assert_eq!(out_speech.len(), 640);
+        assert!(out_speech[320..].iter().all(|&s| (s - 0.08).abs() < 1e-6));
+
+        // Hangover keeps trailing quiet pause intact.
+        let out_pause = gate.process(&ambient);
+        assert_eq!(out_pause, ambient);
     }
 
     #[test]

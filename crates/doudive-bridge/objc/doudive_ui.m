@@ -740,6 +740,69 @@ static NSRunningApplication *DDVisibleOwner(void) {
 
 #pragma mark - Actions
 
+static NSAttributedString *DDStyledLogBatch(NSString *batch) {
+    NSMutableParagraphStyle *para=[NSMutableParagraphStyle new];
+    para.lineSpacing=3.5;
+    para.paragraphSpacing=5.0;
+    para.firstLineHeadIndent=0;
+    para.headIndent=64.0;
+    para.tabStops=@[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:64.0 options:@{}]];
+    para.lineBreakMode=NSLineBreakByWordWrapping;
+
+    NSFont *timeFont=[NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+    NSFont *bodyReg=[NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+    NSFont *bodyMed=[NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    NSFont *bodySemi=[NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
+    NSColor *muted=DDMuted();
+    NSColor *ink=DDColor(DDInk);
+    NSColor *accent=DDAccent();
+    NSColor *ok=DDColor(DDSuccess);
+    NSColor *warn=DDColor(DDWarning);
+    NSColor *err=DDColor(DDDanger);
+
+    NSMutableAttributedString *out=[[NSMutableAttributedString alloc] init];
+    NSArray<NSString *> *lines=[batch componentsSeparatedByString:@"\n"];
+    for (NSUInteger i=0; i<lines.count; i++) {
+        NSString *line=lines[i];
+        if (!line.length && i == lines.count - 1) continue;
+        NSString *ts=nil;
+        NSString *msg=line;
+        NSRange tab=[line rangeOfString:@"\t"];
+        if (tab.location != NSNotFound && tab.location <= 12) {
+            ts=[line substringToIndex:tab.location];
+            msg=[line substringFromIndex:NSMaxRange(tab)];
+        }
+        if (ts.length) {
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:[ts stringByAppendingString:@"\t"] attributes:@{
+                NSFontAttributeName: timeFont,
+                NSForegroundColorAttributeName: muted,
+                NSParagraphStyleAttributeName: para
+            }]];
+        }
+        NSFont *font=bodyReg;
+        NSColor *color=ink;
+        if ([msg hasPrefix:@"❌"] || [msg containsString:@"失败"] || [msg containsString:@"错误"]) {
+            font=bodySemi; color=err;
+        } else if ([msg hasPrefix:@"⚠️"] || [msg containsString:@"超时"] || [msg containsString:@"中断"] || [msg containsString:@"断开"] || [msg containsString:@"不可用"]) {
+            font=bodyMed; color=warn;
+        } else if ([msg hasPrefix:@"🗣️"] || [msg hasPrefix:@"➕"] || [msg hasPrefix:@"已接收"]) {
+            font=bodySemi; color=accent;
+        } else if ([msg hasPrefix:@"⚡"] || [msg hasPrefix:@"🔍"] || [msg hasPrefix:@"✅"]) {
+            font=bodyMed; color=ok;
+        } else if ([msg hasPrefix:@"💬"]) {
+            font=bodyMed; color=ink;
+        } else if (![msg hasPrefix:@"🌐"] && ![msg hasPrefix:@"🎙️"] && ![msg hasPrefix:@"连接检测"]) {
+            color=muted;
+        }
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:[msg stringByAppendingString:@"\n"] attributes:@{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: color,
+            NSParagraphStyleAttributeName: para
+        }]];
+    }
+    return out;
+}
+
 - (void)flushPendingLogs {
     atomic_store_explicit(&gLogFlushScheduled, false, memory_order_release);
     if (!self.logView || !self.settingsWindow.isVisible) return;
@@ -751,14 +814,11 @@ static NSRunningApplication *DDVisibleOwner(void) {
     }
     os_unfair_lock_unlock(&gLogLock);
     if (!batch.length) return;
-    NSAttributedString *as = [[NSAttributedString alloc] initWithString:batch attributes:@{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: DDColor(DDInk)
-    }];
+    NSAttributedString *as = DDStyledLogBatch(batch);
     NSTextStorage *storage = self.logView.textStorage;
-    if (storage.length + as.length > 32000) {
-        if (storage.length > 8000) {
-            NSRange cut = [storage.string rangeOfString:@"\n" options:0 range:NSMakeRange(8000, storage.length - 8000)];
+    if (storage.length + as.length > 48000) {
+        if (storage.length > 12000) {
+            NSRange cut = [storage.string rangeOfString:@"\n" options:0 range:NSMakeRange(12000, storage.length - 12000)];
             if (cut.location != NSNotFound) [storage deleteCharactersInRange:NSMakeRange(0, NSMaxRange(cut))];
         }
     }
@@ -1578,12 +1638,19 @@ void doudive_ui_append_log(const char *line) {
             [gUI consumeSettingsNotice:s];
         });
     }
+    time_t now = time(NULL);
+    struct tm tm_buf;
+    char ts[16] = "";
+    if (localtime_r(&now, &tm_buf)) {
+        snprintf(ts, sizeof(ts), "%02d:%02d:%02d\t", tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    }
     os_unfair_lock_lock(&gLogLock);
     if (!gPendingLog) gPendingLog = [[NSMutableString alloc] initWithCapacity:4096];
+    if (ts[0]) [gPendingLog appendString:[NSString stringWithUTF8String:ts]];
     [gPendingLog appendString:s];
     [gPendingLog appendString:@"\n"];
-    if (gPendingLog.length > 32000) {
-        NSRange cut = [gPendingLog rangeOfString:@"\n" options:0 range:NSMakeRange(8000, gPendingLog.length - 8000)];
+    if (gPendingLog.length > 48000) {
+        NSRange cut = [gPendingLog rangeOfString:@"\n" options:0 range:NSMakeRange(12000, gPendingLog.length - 12000)];
         if (cut.location != NSNotFound) {
             [gPendingLog deleteCharactersInRange:NSMakeRange(0, NSMaxRange(cut))];
         }

@@ -344,6 +344,9 @@ pub fn build_transcription_session_update(transcribe_model: &str) -> Value {
                         "type": "audio/pcm",
                         "rate": 24000
                     },
+                    "noise_reduction": {
+                        "type": "near_field"
+                    },
                     "transcription": {
                         "model": transcribe_model
                     },
@@ -414,6 +417,9 @@ pub fn build_session_update(config: &OpenAiRealtimeConfig) -> Value {
                 "format": {
                     "type": "audio/pcm",
                     "rate": 24000
+                },
+                "noise_reduction": {
+                    "type": "near_field"
                 },
                 "turn_detection": {
                     "type": "server_vad",
@@ -991,8 +997,33 @@ mod tests {
             true
         );
         assert_eq!(
+            payload["session"]["audio"]["input"]["noise_reduction"]["type"],
+            "near_field"
+        );
+        assert_eq!(
             payload["session"]["audio"]["input"]["transcription"]["model"],
             "gpt-4o-mini-transcribe"
+        );
+    }
+
+    #[test]
+    fn transcription_session_update_enables_near_field_and_null_vad_for_live_model() {
+        let live = build_transcription_session_update(DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL);
+        assert_eq!(live["session"]["type"], "transcription");
+        assert_eq!(
+            live["session"]["audio"]["input"]["noise_reduction"]["type"],
+            "near_field"
+        );
+        assert!(live["session"]["audio"]["input"]["turn_detection"].is_null());
+
+        let turn = build_transcription_session_update("gpt-4o-mini-transcribe");
+        assert_eq!(
+            turn["session"]["audio"]["input"]["noise_reduction"]["type"],
+            "near_field"
+        );
+        assert_eq!(
+            turn["session"]["audio"]["input"]["turn_detection"]["type"],
+            "server_vad"
         );
     }
 

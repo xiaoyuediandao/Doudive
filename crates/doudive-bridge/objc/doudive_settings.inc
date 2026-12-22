@@ -376,6 +376,7 @@
 
 - (void)buildLogPage {
     DDPane *page=[self addPage:@"运行记录" subtitle:@"日常记录仅保留在本次运行中。手动开始语音诊断后会生成本地文件。"];
+    [self button:@"复制记录" in:page frame:NSMakeRect(388,34.5,104,31) action:@selector(copyActivity:)];
     [self button:@"清空记录" in:page frame:NSMakeRect(500,34.5,104,31) action:@selector(clearActivity:)];
     DDPane *perf=DDCard(page,110,88);
     DDIcon(perf,@"waveform.path.ecg",NSMakeRect(16,16,20,20),14,DDAccent());
@@ -383,12 +384,12 @@
     self.telemetryLabel=DDWrap(perf,@"完成一次操作后，这里会显示响应时间。",NSMakeRect(18,37,538,43),12);
     self.telemetryLabel.selectable=YES;
     DDPane *card=DDCard(page,212,266);
-    NSScrollView *scroll=[[NSScrollView alloc]initWithFrame:NSMakeRect(15,13,544,239)];
+    NSScrollView *scroll=[[NSScrollView alloc]initWithFrame:NSMakeRect(12,10,548,246)];
     scroll.drawsBackground=NO; scroll.hasVerticalScroller=YES; scroll.autohidesScrollers=YES;
     NSTextView *log=[[NSTextView alloc]initWithFrame:scroll.bounds];
-    log.editable=NO;log.selectable=YES;log.drawsBackground=NO; log.verticallyResizable=YES;
+    log.editable=NO;log.selectable=YES;log.richText=YES;log.drawsBackground=NO; log.verticallyResizable=YES;
     log.horizontallyResizable=NO;log.textContainer.widthTracksTextView=YES;log.autoresizingMask=NSViewWidthSizable;
-    log.textContainerInset=NSMakeSize(0,2);
+    log.textContainerInset=NSMakeSize(6,6);
     [log setAccessibilityLabel:@"最近的操作和回答"];
     self.logView=log;scroll.documentView=log;[card addSubview:scroll];
     self.emptyLogLabel=DDText(card,@"暂无运行记录",card.bounds,13,NSFontWeightRegular,DDMuted());
@@ -398,6 +399,19 @@
     self.reportMeter=DDText(page,@"",NSMakeRect(302,497,154,31),12,NSFontWeightMedium,DDMuted());
     self.reportMeter.alignment=NSTextAlignmentRight;
     self.reportButton=[self button:@"语音诊断…" in:page frame:NSMakeRect(464,497,140,31) action:@selector(toggleVoiceReport:)];
+}
+- (void)copyActivity:(NSButton *)sender {
+    [self flushPendingLogs];
+    NSString *text=self.logView.string ?: @"";
+    if (!text.length) return;
+    NSPasteboard *pb=NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    if ([pb setString:text forType:NSPasteboardTypeString]) {
+        sender.title=@"已复制";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sender.title=@"复制记录";
+        });
+    }
 }
 - (void)clearActivity:(id)sender {
     (void)sender;
