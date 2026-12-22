@@ -105,11 +105,29 @@ pub(super) async fn send(
     } else {
         deadline
     };
-    let result = timeout_at(first, request.send()).await;
-    let delay = match &result {
-        Ok(r) => read_backoff(r),
-        Err(_) => Some(Duration::from_millis(155)),
-    };
+    let primary = request.send();
+    tokio::pin!(primary);
+    let result = timeout_at(first, &mut primary).await;
+    // A slow first byte does not imply failure. Keep the original request
+    // alive and race the one already-budgeted spare, never the SSE tools.
+    if result.is_err() {
+        if let Some(spare) = backup {
+            *available = false;
+            return timeout_at(deadline, async {
+                let other = spare.send();
+                tokio::pin!(other);
+                tokio::select! {
+                    biased;
+                    r = &mut primary => if transient(&r) { other.await } else { r },
+                    r = &mut other => if transient(&r) { primary.await } else { r },
+                }
+            })
+            .await
+            .context("方舟响应超时，未执行本次请求")?
+            .context("连接方舟失败");
+        }
+    }
+    let delay = result.as_ref().ok().and_then(read_backoff);
     const MIN: Duration = Duration::from_millis(250);
     if let Some((fresh, delay)) = backup.zip(delay).filter(|(_, delay)| {
         deadline.saturating_duration_since(Instant::now()) > delay.saturating_add(MIN)

@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=objc/doudive_guide.m");
     println!("cargo:rerun-if-changed=objc/doudive_placement.h");
     println!("cargo:rerun-if-changed=objc/doudive_ui.m");
+    println!("cargo:rerun-if-changed=objc/doudive_answer.inc");
     println!("cargo:rerun-if-changed=objc/doudive_command.h");
     println!("cargo:rerun-if-changed=objc/doudive_style.h");
     println!("cargo:rerun-if-changed=objc/doudive_light.h");
@@ -65,6 +66,7 @@ fn main() {
         "AVFoundation",
         "AudioToolbox",
         "CoreAudio",
+        "Security",
         "VideoToolbox",
         "ScreenCaptureKit",
         "Carbon",

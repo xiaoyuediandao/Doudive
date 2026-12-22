@@ -7,6 +7,7 @@ pub enum PermissionKind {
     ScreenRecording,
     Accessibility,
     Microphone,
+    InputMonitoring,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -58,6 +59,9 @@ pub fn open_system_settings(kind: PermissionKind) {
         }
         PermissionKind::Microphone => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        }
+        PermissionKind::InputMonitoring => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
         }
     };
     let _ = Command::new("/usr/bin/open").arg(url).spawn();

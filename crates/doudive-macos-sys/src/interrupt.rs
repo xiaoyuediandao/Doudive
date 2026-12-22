@@ -9,6 +9,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+mod held;
+use held::{Held, ReleaseCheck, MODIFIERS};
+
+/// A coarse reason for yielding input. Never include a key code, a
+/// modifier combination or text from the focused application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputBlock {
+    Editor,
+    Key,
+    Modifier,
+    Button,
+    Motion,
+    RecentInput,
+    ContextChange,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterruptReason {
     DoubleEscape,
@@ -49,12 +65,20 @@ struct PhysicalInput {
     readback_lost: Option<Instant>,
     human: Option<Instant>,
     typed: Option<Instant>,
-    buttons: u32,
-    keys: u128,
-    modifiers: u64,
+    held: Held,
+    release: ReleaseCheck,
     editor: bool,
+    // No listener on launch is different from losing it mid-gesture.
+    listening: bool,
+    suspended: bool,
 }
 impl PhysicalInput {
+    fn lose_listener(&mut self) {
+        self.suspended = true;
+        self.listening = false;
+        self.invalidate(Instant::now(), 650, true);
+    }
+
     fn revoke(&mut self) {
         self.pointer.store(true, Ordering::Release);
         self.other.store(true, Ordering::Release);
@@ -76,6 +100,7 @@ impl PhysicalInput {
     }
     fn invalidate(&mut self, now: Instant, delay: u64, confirmed: bool) {
         self.revoke();
+        self.release.changed(now);
         self.changed = Some(now);
         if confirmed {
             self.readback_lost = Some(now);
@@ -83,13 +108,27 @@ impl PhysicalInput {
         let until = now + Duration::from_millis(delay);
         self.busy_until = Some(self.busy_until.map_or(until, |old| old.max(until)));
     }
+    fn blocker(&self, pointer: bool, now: Instant) -> Option<InputBlock> {
+        if self.suspended {
+            return Some(InputBlock::ContextChange);
+        }
+        if self.editor {
+            return Some(InputBlock::Editor);
+        }
+        if self.busy_until.is_some_and(|end| now < end) {
+            return Some(if self.changed == self.human {
+                InputBlock::RecentInput
+            } else {
+                InputBlock::ContextChange
+            });
+        }
+        if pointer && self.pointer_until.is_some_and(|end| now < end) {
+            return Some(InputBlock::Motion);
+        }
+        self.held.blocker()
+    }
     fn available(&self, pointer: bool, now: Instant) -> bool {
-        !self.editor
-            && self.buttons == 0
-            && self.keys == 0
-            && self.modifiers == 0
-            && self.busy_until.is_none_or(|end| now >= end)
-            && (!pointer || self.pointer_until.is_none_or(|end| now >= end))
+        self.blocker(pointer, now).is_none()
     }
     fn acquire(&mut self, pointer: bool, now: Instant) -> Option<Arc<AtomicBool>> {
         if !self.available(pointer, now) {
@@ -164,19 +203,27 @@ impl HumanInterruptMonitor {
 
                 let mut warned = false;
                 let port = loop {
-                    let p = CGEventTapCreate(
-                        kCGHIDEventTap,
-                        kCGHeadInsertEventTap,
-                        kCGEventTapOptionListenOnly,
-                        mask,
-                        event_tap_callback,
-                        ctx_ptr,
-                    );
-                    if !p.is_null() {
-                        break p;
+                    // A denied listen-only port can be non-null and emit a
+                    // disable notice on our first move. Do not subscribe or
+                    // ask for access unless the user has enabled monitoring.
+                    if CGPreflightListenEventAccess() {
+                        let p = CGEventTapCreate(
+                            kCGSessionEventTap,
+                            kCGHeadInsertEventTap,
+                            kCGEventTapOptionListenOnly,
+                            mask,
+                            event_tap_callback,
+                            ctx_ptr,
+                        );
+                        if !p.is_null() {
+                            if CGEventTapIsEnabled(p) {
+                                break p;
+                            }
+                            CFRelease(p as CFTypeRef);
+                        }
                     }
                     if !warned {
-                        warn!("CGEventTapCreate waiting for Accessibility permission (will hot-activate once granted)");
+                        warn!("Input Monitoring unavailable; use the stop button or the dedicated stop shortcut");
                         warned = true;
                     }
                     thread::sleep(Duration::from_secs(2));
@@ -188,9 +235,10 @@ impl HumanInterruptMonitor {
                 let src = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
                 let rl = CFRunLoopGetCurrent();
                 CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
-                CGEventTapEnable(port, true);
+                ctx_ref.physical.lock().listening = true;
                 info!("CGEventTap Human-Wins & Double-Esc kill switch active");
                 CFRunLoopRun();
+                ctx_ref.physical.lock().lose_listener();
             })
             .expect("spawn doudive-event-tap thread");
 
@@ -202,12 +250,21 @@ impl HumanInterruptMonitor {
         }
     }
 
+    pub fn monitoring(&self) -> bool {
+        self.physical.lock().listening
+    }
+
     /// Clears any prior interrupt flag before starting a brand-new user turn.
     pub fn reset(&self) {
         let mut flag = self.interrupted.lock();
         // A spawn_blocking task may outlive its parent. Never clear its token.
         flag.store(true, Ordering::Release);
-        self.physical.lock().revoke();
+        {
+            let mut state = self.physical.lock();
+            state.revoke();
+            // Keep a real hold across tasks, never an earlier probe result.
+            state.release.changed(Instant::now());
+        }
         *flag = Arc::new(AtomicBool::new(false));
         self.agent_executing.store(false, Ordering::Release);
         *self.last_reason.lock() = None;
@@ -234,7 +291,12 @@ impl HumanInterruptMonitor {
         let mut state = self.physical.lock();
         state.editor = editing;
         if editing {
-            state.yield_input(InterruptReason::HumanKeyPress, Instant::now());
+            // Editor focus itself revokes the previous observation. The
+            // editor bit blocks input until dismissal. Preserve any real
+            // hardware cooldown without synthesizing a 1200ms key delay.
+            let now = Instant::now();
+            state.human = Some(now);
+            state.invalidate(now, 0, true);
         }
     }
 
@@ -269,7 +331,45 @@ impl HumanInterruptMonitor {
     }
 
     pub fn input_idle(&self, pointer: bool) -> bool {
-        self.physical.lock().available(pointer, Instant::now())
+        self.input_block(pointer).is_none()
+    }
+
+    pub fn input_block(&self, pointer: bool) -> Option<InputBlock> {
+        self.check_release(pointer, Instant::now, Held::released)
+    }
+
+    fn check_release(
+        &self,
+        pointer: bool,
+        clock: impl Fn() -> Instant,
+        released: impl FnOnce(Held) -> bool,
+    ) -> Option<InputBlock> {
+        let (held, revision) = {
+            let state = self.physical.lock();
+            let now = clock();
+            let reason = state.blocker(pointer, now)?;
+            if !matches!(
+                reason,
+                InputBlock::Key | InputBlock::Button | InputBlock::Modifier
+            ) {
+                return Some(reason);
+            }
+            let Some(revision) = state.release.due(now) else {
+                return Some(reason);
+            };
+            (state.held, revision)
+        };
+        // Quartz may call into the window server. Do not delay an incoming
+        // key, drag, or emergency stop by holding the event tap's mutex.
+        let up = released(held);
+        let mut state = self.physical.lock();
+        let now = clock();
+        if state.release.confirm(revision, up, now) {
+            state.held = Held::default();
+            state.revoke();
+            info!("Reconciled a missed input release with Quartz");
+        }
+        state.blocker(pointer, now)
     }
 
     /// Check the task generation and issue the input flag under the same lock
@@ -307,7 +407,7 @@ extern "C" fn event_tap_callback(
     event: CGEventRef,
     user_info: *mut c_void,
 ) -> CGEventRef {
-    if user_info.is_null() || event.is_null() {
+    if user_info.is_null() {
         return event;
     }
     unsafe {
@@ -317,9 +417,23 @@ extern "C" fn event_tap_callback(
         if event_type == kCGEventTapDisabledByTimeout
             || event_type == kCGEventTapDisabledByUserInput
         {
+            // This notification can have a null event. Invalidate pending
+            // input through the observation gap before re-enabling the tap.
+            ctx.physical.lock().lose_listener();
             if let Some(port_addr) = *ctx.tap_port.lock() {
-                CGEventTapEnable(port_addr as CFMachPortRef, true);
+                let port = port_addr as CFMachPortRef;
+                if CGPreflightListenEventAccess() {
+                    CGEventTapEnable(port, true);
+                    if CGEventTapIsEnabled(port) {
+                        let mut state = ctx.physical.lock();
+                        state.listening = true;
+                        state.suspended = false;
+                    }
+                }
             }
+            return event;
+        }
+        if event.is_null() {
             return event;
         }
 
@@ -358,13 +472,21 @@ extern "C" fn event_tap_callback(
         let active = ctx.agent_executing.load(Ordering::Acquire);
         if event_type != kCGEventMouseMoved {
             let mut state = ctx.physical.lock();
+            state.release.changed(Instant::now());
             match event_type {
-                kCGEventLeftMouseDown | kCGEventLeftMouseDragged => state.buttons |= 1,
-                kCGEventRightMouseDown | kCGEventRightMouseDragged => state.buttons |= 2,
-                kCGEventOtherMouseDown | kCGEventOtherMouseDragged => state.buttons |= 4,
-                kCGEventLeftMouseUp => state.buttons &= !1,
-                kCGEventRightMouseUp => state.buttons &= !2,
-                kCGEventOtherMouseUp => state.buttons &= !4,
+                kCGEventLeftMouseDown | kCGEventLeftMouseDragged => state.held.buttons |= 1,
+                kCGEventRightMouseDown | kCGEventRightMouseDragged => state.held.buttons |= 2,
+                kCGEventLeftMouseUp => state.held.buttons &= !1,
+                kCGEventRightMouseUp => state.held.buttons &= !2,
+                kCGEventOtherMouseDown | kCGEventOtherMouseDragged | kCGEventOtherMouseUp => {
+                    let number = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
+                    let bit = 1u32 << number.clamp(2, 31);
+                    if event_type == kCGEventOtherMouseUp {
+                        state.held.buttons &= !bit;
+                    } else {
+                        state.held.buttons |= bit;
+                    }
+                }
                 kCGEventKeyDown | kCGEventKeyUp => {
                     let key = CGEventGetIntegerValueField(event, 9) as u32;
                     let bit = 1u128.checked_shl(key).unwrap_or(0);
@@ -380,17 +502,13 @@ extern "C" fn event_tap_callback(
                         state.typed = Some(Instant::now());
                     }
                     if event_type == kCGEventKeyDown {
-                        state.keys |= bit;
+                        state.held.keys |= bit;
                     } else {
-                        state.keys &= !bit;
+                        state.held.keys &= !bit;
                     }
                 }
                 kCGEventFlagsChanged => {
-                    state.modifiers = CGEventGetFlags(event)
-                        & (kCGEventFlagMaskCommand
-                            | kCGEventFlagMaskShift
-                            | kCGEventFlagMaskAlternate
-                            | kCGEventFlagMaskControl);
+                    state.held.modifiers = CGEventGetFlags(event) & MODIFIERS;
                 }
                 _ => {}
             }
@@ -467,6 +585,238 @@ fn trip_interrupt(ctx: &TapContext, reason: InterruptReason) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn monitor() -> HumanInterruptMonitor {
+        HumanInterruptMonitor {
+            physical: Arc::default(),
+            agent_executing: Arc::default(),
+            interrupted: Arc::default(),
+            last_reason: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn losing_an_active_listener_revokes_input_until_restored() {
+        let m = monitor();
+        let old = m.input_flag(&m.abort_flag(), true).unwrap();
+        let mut state = m.physical.lock();
+        state.listening = true;
+        state.lose_listener();
+        assert!(old.load(Ordering::Acquire));
+        let later = Instant::now() + Duration::from_secs(10);
+        assert_eq!(state.blocker(true, later), Some(InputBlock::ContextChange));
+        assert!(state.acquire(false, later).is_none());
+        state.listening = true;
+        state.suspended = false;
+        let fresh = state.acquire(true, later).unwrap();
+        assert!(!fresh.load(Ordering::Acquire));
+        assert!(old.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn editor_focus_dismissal_has_zero_synthetic_cooldown() {
+        let m = monitor();
+        let owner = m.abort_flag();
+        m.editor_focus(true);
+        assert_eq!(m.input_block(true), Some(InputBlock::Editor));
+        assert!(m.input_flag(&owner, true).is_none());
+        m.editor_focus(false);
+        assert_eq!(m.input_block(true), None);
+        assert!(m.input_flag(&owner, true).is_some());
+    }
+
+    #[test]
+    #[ignore = "requires an idle macOS login session and a live WindowServer"]
+    fn quartz_reconciles_an_orphaned_press_without_posting_any_event() {
+        let m = monitor();
+        m.physical.lock().held = Held {
+            keys: 1 << 36,
+            modifiers: kCGEventFlagMaskCommand,
+            buttons: 1,
+        };
+        m.reset();
+        let start = Instant::now();
+        assert!(!m.input_idle(false));
+        while !m.input_idle(false) {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(55));
+        }
+        assert!(start.elapsed() >= Duration::from_millis(270));
+        assert!(m.input_flag(&m.abort_flag(), true).is_some());
+    }
+
+    #[test]
+    fn lost_releases_are_rechecked_for_every_input_class_and_across_tasks() {
+        for (held, reason) in [
+            (
+                Held {
+                    keys: 1 << 36,
+                    ..Held::default()
+                },
+                InputBlock::Key,
+            ),
+            (
+                Held {
+                    modifiers: kCGEventFlagMaskCommand,
+                    ..Held::default()
+                },
+                InputBlock::Modifier,
+            ),
+            (
+                Held {
+                    buttons: 1,
+                    ..Held::default()
+                },
+                InputBlock::Button,
+            ),
+            (
+                Held {
+                    buttons: 1 << 4,
+                    ..Held::default()
+                },
+                InputBlock::Button,
+            ),
+            (
+                Held {
+                    keys: 1 << 127,
+                    buttons: 3,
+                    modifiers: MODIFIERS,
+                },
+                InputBlock::Button,
+            ),
+        ] {
+            let m = monitor();
+            let old = m.abort_flag();
+            let permit = m.input_flag(&old, false).unwrap();
+            m.physical.lock().held = held;
+            m.reset();
+            let owner = m.abort_flag();
+            let now = Instant::now();
+            let at = |ms| now + Duration::from_millis(ms);
+            assert_eq!(
+                m.check_release(false, || at(0), |_| unreachable!()),
+                Some(reason)
+            );
+            for ms in [250, 500, 16_000, 300_000] {
+                assert_eq!(m.check_release(false, || at(ms), |_| false), Some(reason));
+                assert!(m.input_flag(&owner, false).is_none());
+                assert!(m.input_flag(&owner, true).is_none());
+            }
+            let poll = |ms, up| {
+                m.check_release(
+                    false,
+                    || at(ms),
+                    |h| {
+                        assert!(h == held);
+                        up
+                    },
+                )
+            };
+            assert_eq!(poll(300_100, true), Some(reason));
+            assert_eq!(poll(300_101, true), Some(reason));
+            assert_eq!(poll(300_200, false), Some(reason));
+            assert_eq!(poll(300_300, true), Some(reason));
+            assert_eq!(poll(300_400, true), None);
+            assert!(m.input_flag(&owner, true).is_some());
+            assert!(old.load(Ordering::Acquire) && permit.load(Ordering::Acquire));
+            assert!(m.input_flag(&old, false).is_none());
+            assert_eq!(
+                m.check_release(false, || at(300_500), |_| unreachable!()),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn input_or_a_task_change_racing_the_second_probe_invalidates_its_result() {
+        for change in 0..4 {
+            let m = monitor();
+            m.physical.lock().held.keys = 1;
+            m.reset();
+            let owner = m.abort_flag();
+            let now = Instant::now() + Duration::from_secs(1);
+            let later = now + Duration::from_millis(120);
+            assert_eq!(
+                m.check_release(false, || now, |_| true),
+                Some(InputBlock::Key)
+            );
+            let reason = m.check_release(
+                false,
+                || later,
+                |_| {
+                    match change {
+                        0 => m.physical.lock().release.changed(later),
+                        1 => m.editor_focus(true),
+                        2 => m.reset(),
+                        _ => m.window_unavailable(),
+                    }
+                    true
+                },
+            );
+            assert!(reason.is_some());
+            assert!(m.input_flag(&owner, false).is_none());
+            assert_ne!(m.physical.lock().held.keys, 0);
+        }
+    }
+
+    #[test]
+    fn release_checks_cannot_end_a_pause_stop_cooldown_or_pointer_takeover() {
+        let m = monitor();
+        let owner = m.abort_flag();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let poll = |ms| m.check_release(true, || at(ms), |_| unreachable!());
+        m.physical
+            .lock()
+            .yield_input(InterruptReason::HumanMouseMove, now);
+        assert_eq!(poll(100), Some(InputBlock::Motion));
+        assert!(m.input_idle(false));
+        m.physical
+            .lock()
+            .yield_input(InterruptReason::HumanGesture, now);
+        assert_eq!(poll(200), Some(InputBlock::RecentInput));
+        m.window_unavailable();
+        assert_eq!(poll(300), Some(InputBlock::ContextChange));
+        m.editor_focus(true);
+        assert_eq!(poll(30_000), Some(InputBlock::Editor));
+        m.editor_focus(false);
+        m.physical.lock().held.buttons = 1;
+        m.trigger_manual_stop();
+        for ms in [31_000, 31_100] {
+            m.check_release(true, || at(ms), |_| true);
+        }
+        assert!(owner.load(Ordering::Acquire));
+        assert!(m.input_flag(&owner, false).is_none());
+    }
+
+    #[test]
+    fn a_null_tap_notification_revokes_permits_without_forgetting_held_buttons() {
+        let m = monitor();
+        let ctx = TapContext {
+            physical: m.physical.clone(),
+            agent_executing: m.agent_executing.clone(),
+            interrupted: m.interrupted.clone(),
+            last_reason: m.last_reason.clone(),
+            last_esc_at: Mutex::default(),
+            last_mouse_pos: Mutex::default(),
+            tap_port: Mutex::default(),
+            on_interrupt: None,
+        };
+        let owner = m.abort_flag();
+        let old = m.input_flag(&owner, true).unwrap();
+        m.physical.lock().held.buttons = 1;
+        for event in [kCGEventTapDisabledByTimeout, kCGEventTapDisabledByUserInput] {
+            event_tap_callback(
+                std::ptr::null_mut(),
+                event,
+                std::ptr::null_mut(),
+                (&ctx as *const TapContext).cast_mut().cast(),
+            );
+            assert!(old.load(Ordering::Acquire));
+            assert_eq!(m.physical.lock().held.buttons, 1);
+            assert_eq!(m.input_block(false), Some(InputBlock::ContextChange));
+        }
+    }
 
     #[test]
     fn local_events_yield_without_stopping_until_a_real_double_escape() {
@@ -591,7 +941,7 @@ mod tests {
         state.yield_input(InterruptReason::HumanGesture, later);
         assert!(other.load(Ordering::Acquire));
         assert_eq!(state.changed, Some(later));
-        state.buttons = 1;
+        state.held.buttons = 1;
         assert!(state
             .acquire(false, later + Duration::from_secs(30))
             .is_none());

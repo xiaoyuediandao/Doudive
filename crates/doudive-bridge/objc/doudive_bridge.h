@@ -34,7 +34,7 @@ typedef struct {
     void (*on_settings_json)(const char *json_utf8);
     void (*on_save_api_key)(const char *api_key_utf8);
     void (*on_save_realtime_key)(const char *api_key_utf8);
-    void (*on_open_permission)(int32_t kind); // 0=Screen, 1=Accessibility, 2=Mic
+    void (*on_open_permission)(int32_t kind); // 0=Screen, 1=Accessibility, 2=Mic, 3=Input Monitoring
     void (*on_refresh_permissions)(void);
     void (*on_capture_stopped)(void);
     void (*on_voice_report)(bool include_media);
@@ -105,8 +105,9 @@ void doudive_ui_set_model_label(const char *model_id);
 void doudive_ui_set_waveform(const float *bars16);
 void doudive_ui_set_telemetry(const char *telemetry_line);
 void doudive_ui_append_log(const char *line);
+void doudive_ui_answer(const char *text);
 void doudive_ui_sync_settings_json(const char *settings_json);
-void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok);
+void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok, bool monitor);
 void doudive_ui_show_confirm(const char *title, const char *detail, double risk_pct, int32_t countdown_secs);
 void doudive_ui_hide_confirm(void);
 

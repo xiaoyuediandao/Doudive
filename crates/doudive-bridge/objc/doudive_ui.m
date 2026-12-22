@@ -73,9 +73,26 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 }
 
 @interface DoudiveFloatingPanel : NSPanel
+@property(nonatomic) BOOL yieldingKeyboard;
 @end
 @implementation DoudiveFloatingPanel
-- (BOOL)canBecomeKeyWindow { return YES; }
+// Giving the target app the keyboard is a state, not a one-run-loop
+// delay. Reordering a floating panel after Return must not restore
+// its editor. The Dock, shortcut, VoiceOver or a new click can take it.
+- (BOOL)canBecomeKeyWindow {
+    if (!self.yieldingKeyboard) return YES;
+    NSEvent *event=NSApp.currentEvent;
+    return event.window==self && event.type==NSEventTypeLeftMouseDown;
+}
+- (void)makeKeyAndOrderFront:(id)sender {
+    self.yieldingKeyboard=NO;
+    [super makeKeyAndOrderFront:sender];
+}
+- (void)sendEvent:(NSEvent *)event {
+    // A new click always wins, even during a handoff.
+    if (event.type==NSEventTypeLeftMouseDown) self.yieldingKeyboard=NO;
+    [super sendEvent:event];
+}
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
@@ -92,7 +109,6 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @interface DoudiveUIController : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
 #endif
 @property (nonatomic, strong) NSStatusItem *statusItem;
-@property (nonatomic, strong) NSRunningApplication *lastExternalApp;
 @property (nonatomic, strong) NSSecureTextField *realtimeKeyField;
 @property (nonatomic, strong) NSTextField *realtimeLabel;
 
@@ -103,6 +119,9 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic) BOOL initialPermissionsReceived;
 @property (nonatomic,strong) NSMenuItem *modeMenu;
 @property (nonatomic,strong) NSMenuItem *modelMenu;
+@property (nonatomic, strong) DoudiveFloatingPanel *answerPanel;
+@property (nonatomic, copy) NSString *lastAnswer;
+@property (nonatomic) NSUInteger answerVersion;
 @property (nonatomic, strong) DoudiveFloatingPanel *confirmPanel;
 @property (nonatomic, strong) NSTextField *confirmLabel;
 @property (nonatomic, strong) NSTimer *confirmTimer;
@@ -155,6 +174,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic,assign) BOOL haveVoice;
 @property (nonatomic,assign) BOOL canSee;
 @property (nonatomic,assign) BOOL canAct;
+@property (nonatomic,assign) BOOL canMonitor;
 @property (nonatomic,assign) BOOL canHear;
 @property (nonatomic, strong) DDToggle *axCheck;
 @property (nonatomic, strong) DDToggle *realtimeCheck;
@@ -165,6 +185,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) NSTextField *permScreenLabel;
 @property (nonatomic, strong) NSTextField *permAxLabel;
 @property (nonatomic, strong) NSTextField *permMicLabel;
+@property (nonatomic, strong) NSTextField *permMonitorLabel, *stopKeyLeft, *stopKeyRight;
 
 @property (nonatomic, assign) BOOL voiceMode;
 @property (nonatomic, assign) BOOL diagnosing,diagnosticMedia;
@@ -176,6 +197,8 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 
 
 - (void)onToggleVoiceClicked:(id)sender;
+- (void)onStopClicked:(id)sender;
+- (void)syncStopShortcut;
 @end
 
 static DoudiveUIController *gUI = nil;
@@ -186,20 +209,33 @@ typedef struct {
     UInt32 identifier;
 } DDShortcutSlot;
 static DDShortcutSlot gBindings[2]={0};
+static DDShortcutSlot gStopKey={0};
 static UInt32 gNextKeyID=0;
 static BOOL gShortcutSupport=NO;
 static NSString *DDPreference(BOOL voice) {
     return voice?@"DoudiveVoiceShortcut":@"DoudivePanelShortcut";
 }
 static void DDPublishShortcuts(void) {
-    atomic_store(&gActiveShortcuts, ((uint64_t)gBindings[0].flags<<32) | gBindings[1].flags);
+    uint64_t stop=gStopKey.identifier?UINT64_C(1)<<63:0;
+    atomic_store(&gActiveShortcuts, stop | ((uint64_t)gBindings[0].flags<<32) | gBindings[1].flags);
 }
 static OSStatus hotKeyHandler(EventHandlerCallRef nextHandler,EventRef event,void *userData) {
     (void)nextHandler;(void)userData;
     EventHotKeyID hk={0};
     if(GetEventParameter(event,kEventParamDirectObject,typeEventHotKeyID,NULL,sizeof(hk),NULL,&hk)!=noErr ||
         hk.signature!='DOUD' || !hk.id) return eventNotHandledErr;
-    if(hk.id==gBindings[0].identifier)doudive_ui_toggle_pill();
+    if(hk.id==gStopKey.identifier){
+        if(gUI.bar.active)[gUI onStopClicked:nil];
+    }
+    else if(hk.id==gBindings[0].identifier){
+        // While running the target normally holds the keyboard. A single
+        // shortcut should bring it back for a correction, not hide the bar.
+        if(gUI.bar.active && !gUI.bar.ring.focused && gUI.floatingPanel.visible){
+            [gUI.floatingPanel makeKeyAndOrderFront:nil];
+            [gUI.floatingPanel makeFirstResponder:gUI.bar.editor];
+            [gUI.bar syncActivity];
+        }else doudive_ui_toggle_pill();
+    }
     else if(hk.id==gBindings[1].identifier) {
         dispatch_async(dispatch_get_main_queue(),^{
             if(gUI && hk.id==gBindings[1].identifier)[gUI onToggleVoiceClicked:nil];
@@ -269,6 +305,17 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     [self setupFloatingPanel];
     [self setupConfirmPillPanel];
     [self setupSettingsWindow];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification
+        object:self.settingsWindow queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            // The red close button does not pass through menuCloseSettings:.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!weak.settingsWindow.visible && !weak.floatingPanel.keyWindow &&
+                    !weak.bar.editor.string.length && NSApp.active &&
+                    !weak.bar.editor.hasMarkedText && !NSApp.modalWindow)
+                    [weak returnKeyboardToTarget];
+            });
+        }];
 #ifndef DOUDIVE_DESKTOP_CHECK
     if([NSBundle.mainBundle.bundleURL.pathExtension isEqualToString:@"app"]) {
         self.flight=[[DDDockFlight alloc]initWithBar:self.bar];
@@ -287,8 +334,32 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 }
 
 - (void)rememberTarget:(NSRunningApplication *)app {
-    if (app && app.processIdentifier != NSProcessInfo.processInfo.processIdentifier &&
-        app.activationPolicy == NSApplicationActivationPolicyRegular) self.lastExternalApp = app;
+    (void)app;
+}
+
+// Launch Services can make Doudive active before we receive the first
+// workspace notification. In that case deactivate alone can leave our own
+// PID frontmost indefinitely. Consult only the visible normal window layer
+// for an activation request. Never use this list as an input destination.
+static NSRunningApplication *DDVisibleOwner(void) {
+    NSArray *windows=CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *info in windows) {
+        pid_t pid=[info[(id)kCGWindowOwnerPID] intValue];
+        if (pid<=0 || pid==getpid() || [info[(id)kCGWindowLayer] intValue]!=0 ||
+            [info[(id)kCGWindowAlpha] doubleValue]<=0) continue;
+        CGRect bounds;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &bounds)
+            || CGRectIsEmpty(bounds)) continue;
+        NSRunningApplication *app=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        // Never search past a different visible application for a more
+        // convenient owner. Do not unhide, relaunch or select a document.
+        if (!app || app.terminated || app.hidden || !app.finishedLaunching ||
+            app.activationPolicy!=NSApplicationActivationPolicyRegular ||
+            [app.bundleIdentifier isEqual:NSBundle.mainBundle.bundleIdentifier]) return nil;
+        return app;
+    }
+    return nil;
 }
 
 // A non-activating panel can still own the field editor. Merely hiding its
@@ -301,13 +372,18 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
         [self.floatingPanel orderOut:nil];
         [self.floatingPanel orderFrontRegardless];
     }
-    if (front.processIdentifier == NSProcessInfo.processInfo.processIdentifier) {
+    if (front.processIdentifier == getpid()) {
         if (self.settingsWindow.isVisible) [self.settingsWindow orderOut:nil];
-        if (self.lastExternalApp && !self.lastExternalApp.terminated) {
-            [self.lastExternalApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-        } else {
-            [NSApp deactivate];
-        }
+        // The app under the floating bar may have changed since the last
+        // workspace notification. Never activate a stale hidden destination.
+        // An application previously used on another Space is not a
+        // substitute for the desktop that is visible right now.
+        NSRunningApplication *target=DDVisibleOwner();
+        if (target.terminated || target.hidden) target=nil;
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=getpid()) return;
+        if (!target) return;
+        [NSApp yieldActivationToApplication:target];
+        [target activateFromApplication:NSRunningApplication.currentApplication options:0];
     }
 }
 
@@ -398,6 +474,8 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     self.modeMenu=menu.itemArray.lastObject;
     add(@"模型与连接…",@"cpu",@selector(showModelPage:),@"");
     self.modelMenu=menu.itemArray.lastObject;
+    add(@"查看上一条回答",@"text.bubble",@selector(reopenAnswer:),@"");
+    add(@"清除会话记忆",@"text.badge.xmark",@selector(onClearMemoryClicked:),@"");
     add(@"运行记录",@"chart.xyaxis.line",@selector(menuOpenLiveHud:),@"l");
     add(@"语音诊断…",@"waveform.badge.magnifyingglass",@selector(toggleVoiceReport:),@"");
     self.reportItem=menu.itemArray.lastObject;
@@ -428,7 +506,8 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     self.bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,264,60)];
     self.bar.menu=[self.statusItem.menu copy];
     __weak typeof(self) weakSelf=self;
-    self.bar.moved=^(NSRect f){[weakSelf repositionConfirmPanel:f];};
+    self.bar.moved=^(NSRect f){[weakSelf repositionConfirmPanel:f];[weakSelf positionAnswer:f];};
+    self.bar.taskActivityChanged=^{[weakSelf syncStopShortcut];};
     self.bar.editorFocus=^(BOOL editing) {
         DoudiveCallbacks c=doudive_get_callbacks();
         if(c.on_editor_focus)c.on_editor_focus(editing);
@@ -496,6 +575,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 }
 
 #include "doudive_settings.inc"
+#include "doudive_answer.inc"
 
 - (void)repositionConfirmPanel:(NSRect)pf {
     if (!self.confirmPanel) return;
@@ -510,6 +590,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 }
 
 - (void)configureConfirmation:(NSString *)title detail:(NSString *)detail remaining:(int)remaining {
+    [self dismissAnswer:nil];
     self.confirmTitle.stringValue=title;
     self.confirmLabel.stringValue=detail;
     self.confirmLabel.toolTip=detail;
@@ -550,11 +631,25 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     if(self.bar.editor.hasMarkedText)return;
     NSString *txt=[self.bar.editor.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if(!txt.length)return;
+    [self dismissAnswer:nil];
     self.bar.editor.string=@"";
     [self.bar.editor.undoManager removeAllActions];
+    // AppKit can restore the field editor during the Return key event when
+    // the settings window has just closed. Yield before reordering the
+    // panel. Do not clear a new edit or override another app's activation.
+    DoudiveFloatingPanel *panel=self.floatingPanel;
+    panel.yieldingKeyboard=YES;
     [self returnKeyboardToTarget];
     [self.bar setStatusCode:2];
     [self.bar render:YES];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (panel.yieldingKeyboard && !self.bar.editor.string.length &&
+            !self.bar.editor.hasMarkedText && !self.settingsWindow.visible) {
+            if (panel.keyWindow) [self returnKeyboardToTarget];
+            [panel makeFirstResponder:nil];
+            [self.bar updateFocus];
+        }
+    });
     DoudiveCallbacks c=doudive_get_callbacks();
     if(c.on_text_submit)c.on_text_submit(txt.UTF8String);
 }
@@ -573,6 +668,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
         [self returnKeyboardToTarget];
         [self.floatingPanel orderFrontRegardless];
     }
+    if (self.voiceMode!=voice) [self displayAnswer:nil];
     self.voiceMode=voice;
     self.bar.voice=voice;
     if(!voice){
@@ -587,6 +683,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 - (void)onCycleModeClicked:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_cycle_mode) c.on_cycle_mode(); }
 - (void)onStopClicked:(id)sender {
     (void)sender;
+    [self displayAnswer:nil];
     self.bar.held=NO;self.bar.code=0;
     [self applyVoiceModeUI:NO];
     DoudiveCallbacks c = doudive_get_callbacks();
@@ -636,20 +733,20 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 
     NSDictionary *dict = @{
         @"active_model": modelId,
-        @"adaptive_recovery": @(self.recoveryCheck.state==NSControlStateValueOn),
+        @"adaptive_recovery": self.recoveryCheck.settingValue,
         @"operating_mode": @[@"live",@"guide",@"background",@"dry_run"][MAX(0,self.modePicker.indexOfSelectedItem)],
         @"model_speed": mSpeeds[MAX(0, MIN(2, self.modelSpeedSeg.selectedSegment))],
         @"action_speed": aSpeeds[MAX(0, MIN(2, self.actionSpeedSeg.selectedSegment))],
         @"cursor_mode": cModes[MAX(0, MIN(1, self.cursorModeSeg.selectedSegment))],
         @"capture_strategy": capModes[MAX(0, MIN(2, self.captureModeSeg.selectedSegment))],
-        @"enable_system_one_probe": @(self.sysOneCheck.state == NSControlStateValueOn),
-        @"completion_tip":@(self.completionCheck.state==NSControlStateValueOn),
-        @"enable_document_edits": @(self.docCheck.state == NSControlStateValueOn),
-        @"enable_ax_tree": @(self.axCheck.state == NSControlStateValueOn),
-        @"require_wake_word": @(self.wakeCheck.state == NSControlStateValueOn),
-        @"pause_on_other_mic": @(self.sharedMicCheck.state == NSControlStateValueOn),
-        @"prefer_realtime": @(self.realtimeCheck.state == NSControlStateValueOn),
-        @"parallel_speech": @(self.parallelSpeechCheck.state == NSControlStateValueOn),
+        @"enable_system_one_probe": self.sysOneCheck.settingValue,
+        @"completion_tip": self.completionCheck.settingValue,
+        @"enable_document_edits": self.docCheck.settingValue,
+        @"enable_ax_tree": self.axCheck.settingValue,
+        @"require_wake_word": self.wakeCheck.settingValue,
+        @"pause_on_other_mic": self.sharedMicCheck.settingValue,
+        @"prefer_realtime": self.realtimeCheck.settingValue,
+        @"parallel_speech": self.parallelSpeechCheck.settingValue,
         @"custom_instructions": self.customPromptField.stringValue ?: @"",
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
@@ -695,6 +792,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 }
 - (void)onOpenScreenPerm:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_open_permission) c.on_open_permission(0); }
 - (void)onOpenAxPerm:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_open_permission) c.on_open_permission(1); }
+- (void)onOpenInputPerm:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_open_permission) c.on_open_permission(3); }
 - (void)onOpenMicPerm:(id)sender {
     (void)sender;
     if (doudive_mic_permission_status() == 0) doudive_mic_request_permission();
@@ -1045,6 +1143,7 @@ void doudive_ui_toggle_pill(void) {
         if (!gUI || !gUI.floatingPanel) return;
         if (gUI.floatingPanel.isVisible) {
             [gUI.floatingPanel makeFirstResponder:nil];
+            [gUI dismissAnswer:nil];
             [gUI.floatingPanel orderOut:nil];
         } else {
             [gUI.floatingPanel makeKeyAndOrderFront:nil];
@@ -1054,9 +1153,15 @@ void doudive_ui_toggle_pill(void) {
     });
 }
 
+void doudive_ui_answer(const char *text) {
+    NSString *reply=text && *text?[NSString stringWithUTF8String:text]:nil;
+    dispatch_async(dispatch_get_main_queue(), ^{ [gUI displayAnswer:reply]; });
+}
+
 void doudive_ui_set_task_caption(const char *caption) {
     NSString *value=caption?[NSString stringWithUTF8String:caption]:@"";
     dispatch_async(dispatch_get_main_queue(), ^{
+        if(value.length) [gUI dismissAnswer:nil];
         gUI.bar.taskCaption=value;
     });
 }
@@ -1267,10 +1372,12 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
     });
 }
 
-void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok) {
+void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok, bool monitor) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gUI) return;
         gUI.canSee=screen_ok;gUI.canAct=ax_ok;gUI.canHear=mic_ok;
+        gUI.canMonitor=monitor;
+        [gUI syncStopShortcut];
         gUI.flight.canLocate=ax_ok;
         [gUI updateSettingsLabels];
         [gUI receivePermissions];

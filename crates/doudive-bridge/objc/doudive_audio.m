@@ -5,6 +5,7 @@
 
 #include <stdatomic.h>
 #import <CoreAudio/CoreAudio.h>
+#import <Security/Security.h>
 #include <unistd.h>
 #include "doudive_mic_stats.inc"
 // Optional bandwidth reduction for an already completed utterance. This
@@ -31,7 +32,7 @@ static OSStatus reviewFeed(AudioConverterRef converter, UInt32 *packets,
 
 uint32_t doudive_encode_aac(const int16_t *samples, uint32_t count,
                            uint8_t *output, uint32_t capacity) {
-    if (!samples || !output || !count || count > 16000 * 21) return 0;
+    if (!samples || !output || !count || count > 16000 * 90) return 0;
     AudioStreamBasicDescription src = {
         .mSampleRate = 16000, .mFormatID = kAudioFormatLinearPCM,
         .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
@@ -81,7 +82,35 @@ finish:
     return result;
 }
 
-// Read only volatile Core Audio object IDs for other processes with active
+// A private playback tap can set IsRunningInput even during silent output.
+// Exempt only the signed system speech service, only while HAL explicitly
+// reports an empty input route. Do not exempt other clients with hidden
+// devices. Recheck the route every sample; the service can later use a mic.
+static bool speechPlaybackOnly(AudioObjectID object, pid_t pid) {
+    const AudioObjectPropertyAddress devices = {
+        kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain
+    };
+    UInt32 bytes=0;
+    if (!AudioObjectHasProperty(object,&devices) ||
+        AudioObjectGetPropertyDataSize(object,&devices,0,NULL,&bytes)!=noErr || bytes!=0) return false;
+
+    static SecRequirementRef speech;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SecRequirementCreateWithString(CFSTR("identifier \"com.apple.corespeechd\" and anchor apple"),
+                                       kSecCSDefaultFlags, &speech);
+    });
+    if (!speech) return false;
+    NSDictionary *attributes=@{(__bridge NSString *)kSecGuestAttributePid:@(pid)};
+    SecCodeRef guest=NULL;
+    if (SecCodeCopyGuestWithAttributes(NULL,(__bridge CFDictionaryRef)attributes,
+                                       kSecCSDefaultFlags,&guest)!=errSecSuccess || !guest) return false;
+    bool match=SecCodeCheckValidity(guest,kSecCSDefaultFlags,speech)==errSecSuccess;
+    CFRelease(guest);
+    return match;
+}
+
+// Return only volatile Core Audio object IDs for other processes with active
 // input streams. Never open an input, query process names, or tap audio.
 // Called off the audio callback. Return -1 on a partial/unavailable read.
 int32_t doudive_other_mic_inputs(uint32_t *active, uint32_t capacity) {
@@ -117,7 +146,7 @@ int32_t doudive_other_mic_inputs(uint32_t *active, uint32_t capacity) {
             size=sizeof(pid);
             if (AudioObjectGetPropertyData(objects[i],&identity,0,NULL,&size,&pid)!=noErr ||
                 size!=sizeof(pid)) return -1;
-            if (pid<=0 || pid==me) continue;
+            if (pid<=0 || pid==me || speechPlaybackOnly(objects[i],pid)) continue;
             if (count>=capacity) return -1;
             active[count++]=objects[i];
         }

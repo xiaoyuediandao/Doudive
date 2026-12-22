@@ -131,8 +131,11 @@ pub(crate) fn shortcuts() -> u64 {
 
 pub(crate) fn reserved(key: i64, flags: CGEventFlags, registered: u64) -> bool {
     let active = match key {
-        2 => registered & 0xffff_ffff, // D
-        49 => registered >> 32,        // Space
+        2 => registered & 0xffff_ffff,          // D
+        49 => (registered >> 32) & 0x7fff_ffff, // Space
+        47 if registered >> 63 != 0 => {
+            kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate
+        }
         _ => return false,
     };
     const MASK: CGEventFlags = kCGEventFlagMaskCommand

@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 mod checkpoint;
+mod preferences;
 pub use checkpoint::Checkpoint;
 
 pub const DEFAULT_ARK_BASE_URL: &str = "https://ark.cn-beijing.volces.com/api/v3";
 pub const DEFAULT_SYSTEM_ONE_URL: &str = "https://ark.cn-beijing.volces.com/api/v1/systemone";
+/// Matches the maximum duration of a locally bounded realtime utterance.
+pub const MAX_REVIEW_SECONDS: usize = 90;
 /// Primary operational model for screenshot + accessibility observations.
 pub const DEFAULT_ACTION_MODEL: &str = "deepseek-v4-1-flash-261214";
 /// Audio-capable model for raw WAV / video turns and light navigation plans.

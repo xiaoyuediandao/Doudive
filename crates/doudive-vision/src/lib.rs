@@ -69,7 +69,9 @@ pub struct RawFrame {
     /// Monotonic receipt time for input invalidation, independent of wall clock changes.
     pub received: Instant,
     /// Raw BGRA8888 pixel buffer from ScreenCaptureKit / CGDisplayCreateImage.
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
+    /// Sequence of the last actual pixel buffer, retained across OS idle notices.
+    pub pixel_seq: u64,
     /// Compact 160x100 downsampled luma signature for <20us diff & settle detection.
     pub luma_sig: Vec<u8>,
     // Jobs can share one encoded frame across the live and planning lanes.
@@ -81,7 +83,7 @@ pub struct RawFrame {
 struct Encoded {
     width: u32,
     quality: u8,
-    bytes: Arc<Vec<u8>>,
+    bytes: Arc<parking_lot::Mutex<Option<Arc<Vec<u8>>>>>,
 }
 
 impl RawFrame {
@@ -112,30 +114,42 @@ impl RawFrame {
             geometry,
             captured_at_ms,
             received,
-            bgra,
+            bgra: Arc::new(bgra),
+            pixel_seq: seq,
             luma_sig,
             encoded: Default::default(),
         }
     }
 
-    /// At most two variants (live and planner resolution) of one frame.
+    /// Independent live, transition and planner sizes can be encoded in
+    /// parallel. Subscribers to the same variant share the work and bytes.
     pub fn jpeg(&self, width: u32, quality: u8) -> Result<Arc<Vec<u8>>> {
-        let mut cache = self.encoded.lock();
-        if let Some(item) = cache
-            .iter()
-            .find(|e| e.width == width && e.quality == quality)
-        {
-            return Ok(item.bytes.clone());
+        let variant = {
+            let mut cache = self.encoded.lock();
+            if let Some(item) = cache
+                .iter()
+                .find(|e| e.width == width && e.quality == quality)
+            {
+                item.bytes.clone()
+            } else {
+                if cache.len() == 3 {
+                    cache.remove(0);
+                }
+                let bytes = Arc::new(parking_lot::Mutex::new(None));
+                cache.push(Encoded {
+                    width,
+                    quality,
+                    bytes: bytes.clone(),
+                });
+                bytes
+            }
+        };
+        let mut slot = variant.lock();
+        if let Some(bytes) = slot.as_ref() {
+            return Ok(bytes.clone());
         }
         let bytes = Arc::new(encode_frame_jpeg(self, width, quality)?);
-        if cache.len() == 2 {
-            cache.remove(0);
-        }
-        cache.push(Encoded {
-            width,
-            quality,
-            bytes: bytes.clone(),
-        });
+        *slot = Some(bytes.clone());
         Ok(bytes)
     }
 }
@@ -169,8 +183,9 @@ pub fn compute_luma_signature_bgra(
     sig
 }
 
-/// Fast auto-vectorizable frame change ratio in [0.0, 1.0].
-/// Runs in <20 microseconds on Apple Silicon.
+/// Frame change ratio in [0.0, 1.0]. Skip identical bands before counting:
+/// a static window or a small control update typically leaves most of the
+/// signature untouched. The last short band still contributes to the count.
 #[inline]
 pub fn luma_diff_ratio(a: &[u8], b: &[u8]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
@@ -178,9 +193,15 @@ pub fn luma_diff_ratio(a: &[u8], b: &[u8]) -> f32 {
     }
     const PIXEL_THRESHOLD: u8 = 10;
     let mut changed: u32 = 0;
-    for (&pa, &pb) in a.iter().zip(b.iter()) {
-        if pa.abs_diff(pb) > PIXEL_THRESHOLD {
-            changed += 1;
+    const BAND: usize = 1024;
+    for (left, right) in a.chunks(BAND).zip(b.chunks(BAND)) {
+        if left == right {
+            continue;
+        }
+        for (&pa, &pb) in left.iter().zip(right) {
+            if pa.abs_diff(pb) > PIXEL_THRESHOLD {
+                changed += 1;
+            }
         }
     }
     changed as f32 / a.len() as f32
@@ -350,6 +371,26 @@ impl FrameHub {
             drop(guard);
             self.changed.notify_waiters();
         }
+    }
+
+    /// ScreenCaptureKit can positively report no changes. Preserve pixel
+    /// provenance and share the same allocation and JPEG cache. No local
+    /// timer, missing callback or previous stream may renew a sample.
+    pub fn confirm_unchanged(&self) {
+        let mut guard = self.inner.write();
+        let Some(old) = guard.latest.as_ref() else {
+            return;
+        };
+        if old.seq != guard.next_seq || old.received.elapsed() > Duration::from_millis(500) {
+            return;
+        }
+        let mut frame = (**old).clone();
+        guard.next_seq += 1;
+        frame.seq = guard.next_seq;
+        frame.received = Instant::now();
+        guard.latest = Some(Arc::new(frame));
+        drop(guard);
+        self.changed.notify_waiters();
     }
 
     pub fn clear(&self) {
@@ -556,5 +597,50 @@ mod tests {
 
         let jpg = encode_frame_jpeg(&f2, 960, 75).unwrap();
         assert!(jpg.starts_with(&[0xFF, 0xD8]), "valid JPEG SOI header");
+    }
+
+    #[test]
+    fn banded_diff_includes_the_tail_and_preserves_the_pixel_threshold() {
+        assert_eq!(luma_diff_ratio(&[], &[]), 1.0);
+        assert_eq!(luma_diff_ratio(&[1], &[1, 1]), 1.0);
+        for len in [1, 1023, 1024, 1025, 2048, 16_000] {
+            let before = vec![30_u8; len];
+            let mut after = before.clone();
+            assert_eq!(luma_diff_ratio(&before, &after), 0.0);
+            for i in [0, 1023, 1024, 2047, 2048, len - 1] {
+                if i < len {
+                    after[i] = 40;
+                }
+            }
+            assert_eq!(luma_diff_ratio(&before, &after), 0.0);
+            after[len - 1] = 19;
+            assert_eq!(luma_diff_ratio(&before, &after), 1.0 / len as f32);
+            after.fill(41);
+            assert_eq!(luma_diff_ratio(&before, &after), 1.0);
+        }
+    }
+
+    #[test]
+    fn idle_callback_preserves_pixels_and_cannot_resurrect_revoked_capture() {
+        let hub = FrameHub::new();
+        hub.confirm_unchanged();
+        assert!(hub.latest().is_none());
+        hub.push_bgra(
+            320,
+            240,
+            1280,
+            DisplayGeometry::default(),
+            vec![3; 320 * 240 * 4],
+        );
+        let first = hub.latest().unwrap();
+        hub.confirm_unchanged();
+        let idle = hub.latest().unwrap();
+        assert!(idle.seq > first.seq);
+        assert_eq!(first.pixel_seq, idle.pixel_seq);
+        assert_eq!(first.captured_at_ms, idle.captured_at_ms);
+        assert!(Arc::ptr_eq(&first.bgra, &idle.bgra));
+        hub.clear();
+        hub.confirm_unchanged();
+        assert!(hub.latest().is_none());
     }
 }

@@ -70,11 +70,36 @@
     [NSUserDefaults.standardUserDefaults setInteger:sender.indexOfSelectedItem forKey:DDPreference(voice)];
     [self applyShortcut:voice];
 }
+// Carbon delivers only this chord. It does not need a keyboard listener.
+// Reserve nothing while idle and never replace another app's shortcut.
+- (void)syncStopShortcut {
+    BOOL want=self.bar.active && !self.canMonitor && gShortcutSupport;
+    if(!want && gStopKey.handle){
+        gStopKey.identifier=0;
+        UnregisterEventHotKey(gStopKey.handle);
+        gStopKey.handle=NULL;
+    } else if(want && !gStopKey.handle) {
+        EventHotKeyID hk={'DOUD',++gNextKeyID};
+        EventHotKeyRef ref=NULL;
+        if(RegisterEventHotKey(kVK_ANSI_Period,cmdKey|optionKey|controlKey,hk,
+                               GetApplicationEventTarget(),0,&ref)==noErr && ref){
+            gStopKey.identifier=hk.id;
+            gStopKey.handle=ref;
+        }
+    }
+    DDPublishShortcuts();
+    BOOL unavailable=!gShortcutSupport || (self.bar.active && !gStopKey.handle);
+    self.stopKeyLeft.stringValue=self.canMonitor?@"Esc":(unavailable?@"点":@"⌃⌥⌘");
+    self.stopKeyRight.stringValue=self.canMonitor?@"Esc":(unavailable?@"停止":@".");
+    self.bar.stop.toolTip=self.canMonitor?@"停止任务与收音（双击 Esc）":
+        (gStopKey.handle?@"停止任务与收音（⌃⌥⌘.）":@"停止任务与收音");
+}
 - (void)registerGlobalHotkeys {
     EventTypeSpec spec={kEventClassKeyboard,kEventHotKeyPressed};
     gShortcutSupport=InstallApplicationEventHandler(&hotKeyHandler,1,&spec,NULL,NULL)==noErr;
     [self applyShortcut:NO];
     [self applyShortcut:YES];
+    [self syncStopShortcut];
     // Settings remains an app-local command. Never intercept a disabled
     // or conflicting voice shortcut in an editor or settings field.
     __weak typeof(self) weakSelf=self;

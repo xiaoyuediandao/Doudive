@@ -2671,7 +2671,7 @@ impl DoudiveRuntime {
                                 self.tip("最终识别有变化，未采用先前的回答，请重说");
                             } else if !acted && !text.trim().is_empty() {
                                 if grounding::wants_reply(&caption) {
-                                    self.tip(&text);
+                                    self.reply(&text);
                                 }
                                 self.idle_if_free();
                             }

@@ -338,7 +338,12 @@ impl DoudiveRuntime {
     pub fn refresh_permissions(&self) {
         let p = check_permissions();
         let mic = bridge::mic_permission_granted();
-        bridge::set_permissions_ui(p.screen_recording, p.accessibility && p.post_events, mic);
+        bridge::set_permissions_ui(
+            p.screen_recording,
+            p.accessibility && p.post_events,
+            mic,
+            self.interrupt.monitoring(),
+        );
     }
 
     /// Central event dispatcher invoked by macOS Cocoa/ScreenCaptureKit/Audio callbacks.
@@ -475,6 +480,7 @@ impl DoudiveRuntime {
                         PermissionKind::ScreenRecording
                     }
                     1 => PermissionKind::Accessibility,
+                    3 => PermissionKind::InputMonitoring,
                     _ => PermissionKind::Microphone,
                 };
                 open_system_settings(pk);
@@ -489,84 +495,27 @@ impl DoudiveRuntime {
     }
 
     fn apply_settings_patch(&self, raw: &str) {
-        let Ok(v) = serde_json::from_str::<Value>(raw) else {
-            return;
-        };
-        let mut s = self.settings.write();
-        if let Some(mode) = v.get("operating_mode").and_then(Value::as_str) {
-            s.operating_mode = match mode {
-                "live" => OperatingMode::Live,
-                "background" => OperatingMode::Background,
-                "dry_run" => OperatingMode::DryRun,
-                "guide" => OperatingMode::Guide,
-                _ => s.operating_mode,
-            };
-        }
-        if let Some(m) = v.get("active_model").and_then(|x| x.as_str()) {
-            if !m.trim().is_empty() && s.active_model != m.trim() {
-                s.active_model = m.trim().to_string();
-                bridge::append_log(&format!("🧠 模型已切换为: {}", s.active_model));
+        let mut settings = self.settings.write();
+        match settings.with_ui_patch(raw) {
+            Ok(next) => {
+                let model_changed = next.active_model != settings.active_model;
+                // Keep the user's privacy choices in effect even when the
+                // config directory becomes unwritable. Report that separately.
+                *settings = next;
+                let saved = settings.save();
+                let model = model_changed.then(|| settings.active_model.clone());
+                drop(settings);
+                if let Some(name) = model {
+                    bridge::append_log(&format!("🧠 模型已切换为: {name}"));
+                }
+                if saved.is_err() {
+                    self.tip("设置仅本次生效，请检查配置目录权限");
+                }
             }
-        }
-        if let Some(ms) = v.get("model_speed").and_then(|x| x.as_str()) {
-            s.model_speed = match ms {
-                "default" => ModelSpeed::Default,
-                "deep" => ModelSpeed::Deep,
-                _ => ModelSpeed::Fastest,
-            };
-        }
-        if let Some(as_) = v.get("action_speed").and_then(|x| x.as_str()) {
-            s.action_speed = match as_ {
-                "deliberate" => ActionSpeed::Deliberate,
-                "fast" => ActionSpeed::Fast,
-                _ => ActionSpeed::Balanced,
-            };
-        }
-        if let Some(cm) = v.get("cursor_mode").and_then(|x| x.as_str()) {
-            s.cursor_mode = if cm == "secondary" {
-                CursorMode::Secondary
-            } else {
-                CursorMode::System
-            };
-        }
-        if let Some(cs) = v.get("capture_strategy").and_then(|x| x.as_str()) {
-            s.capture_strategy = match cs {
-                "image_and_audio" => CaptureStrategy::ImageAndAudio,
-                "image_only" => CaptureStrategy::ImageOnly,
-                _ => CaptureStrategy::AutoVideoAudio,
-            };
-        }
-        if let Some(b) = v.get("adaptive_recovery").and_then(Value::as_bool) {
-            s.adaptive_recovery = b;
-        }
-        if let Some(b) = v.get("completion_tip").and_then(Value::as_bool) {
-            s.completion_tip = b;
-        }
-        if let Some(b) = v.get("enable_system_one_probe").and_then(|x| x.as_bool()) {
-            s.enable_system_one_probe = b;
-        }
-        if let Some(b) = v.get("enable_ax_tree").and_then(|x| x.as_bool()) {
-            s.enable_ax_tree = b;
-        }
-        if let Some(b) = v.get("prefer_realtime").and_then(|x| x.as_bool()) {
-            s.prefer_realtime = b;
-        }
-        if let Some(b) = v.get("parallel_speech").and_then(|x| x.as_bool()) {
-            s.parallel_speech = b;
-        }
-        if let Some(b) = v.get("require_wake_word").and_then(Value::as_bool) {
-            s.require_wake_word = b;
-        }
-        if let Some(b) = v.get("pause_on_other_mic").and_then(Value::as_bool) {
-            s.pause_on_other_mic = b;
-        }
-        if let Some(cp) = v.get("custom_instructions").and_then(|x| x.as_str()) {
-            s.custom_instructions = cp.to_string();
-        }
-        let saved = s.save();
-        drop(s);
-        if saved.is_err() {
-            self.tip("设置未保存，请检查配置目录权限");
+            Err(_) => {
+                drop(settings);
+                self.tip("设置内容无效，已恢复原值");
+            }
         }
         self.sync_settings();
     }
@@ -616,6 +565,10 @@ impl DoudiveRuntime {
     #[cfg(feature = "desktop-check")]
     pub fn bind_navigation_fixture(&self, dir: std::path::PathBuf) {
         *self.fixture_navigation.lock() = Some(dir);
+    }
+    fn reply(&self, text: &str) {
+        *self.last_tip.lock() = Some(text.to_owned());
+        bridge::show_answer(text);
     }
     fn tip(&self, msg: &str) {
         *self.last_tip.lock() = Some(msg.chars().take(4096).collect());
@@ -926,6 +879,8 @@ impl DoudiveRuntime {
             session.take().is_some()
         };
         self.live.lock().take();
+        self.last_tip.lock().take();
+        bridge::show_answer("");
         self.fallback_active.store(false, Ordering::Release);
         self.backup.lock().take();
         self.audio.set_listening(false);
@@ -955,6 +910,7 @@ impl DoudiveRuntime {
         self.last_operation.lock().take();
         self.last_error.lock().take();
         self.last_tip.lock().take();
+        bridge::show_answer("");
         self.conversation.lock().take();
         self.nack_context.lock().take();
         self.idle();
@@ -5526,7 +5482,7 @@ impl Execution {
                 } else if grounding::wants_reply(&context)
                     || settings.operating_mode == OperatingMode::Guide
                 {
-                    self.tip(comp.full_text.trim());
+                    self.reply(comp.full_text.trim());
                 } else if review.unresolved() {
                     ensure!(review.retry(), "页面仍提示校验异常，请核对标记的字段");
                     links = "检查界面标记的问题，仅在有依据时更正原有输入。".into();
@@ -7221,7 +7177,7 @@ impl Execution {
                     && (grounding::wants_reply(user_context)
                         || settings.operating_mode == OperatingMode::Guide)
                 {
-                    self.tip(summary);
+                    self.reply(summary);
                 } else if settings.completion_tip {
                     self.tip("已完成");
                 }

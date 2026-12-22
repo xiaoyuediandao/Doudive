@@ -424,10 +424,10 @@ mod tests {
             pid: 11,
             bounds: [0, 0, 1000, 1000],
         };
-        now.bgra[0..32].fill(255);
+        Arc::make_mut(&mut now.bgra)[0..32].fill(255);
         assert!(!repainted(&base, &now, &scope, &s));
         for row in 0..45 {
-            now.bgra[row * 1280..row * 1280 + 300].fill(255);
+            Arc::make_mut(&mut now.bgra)[row * 1280..row * 1280 + 300].fill(255);
         }
         assert!(!repainted(&base, &now, &scope, &s));
         s.elements.clear();

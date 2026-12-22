@@ -86,8 +86,9 @@ extern "C" {
     fn doudive_ui_set_waveform(bars16: *const f32);
     fn doudive_ui_set_telemetry(telemetry_line: *const c_char);
     fn doudive_ui_append_log(line: *const c_char);
+    fn doudive_ui_answer(text: *const c_char);
     fn doudive_ui_sync_settings_json(settings_json: *const c_char);
-    fn doudive_ui_set_permissions(screen_ok: bool, ax_ok: bool, mic_ok: bool);
+    fn doudive_ui_set_permissions(screen_ok: bool, ax_ok: bool, mic_ok: bool, monitor: bool);
     fn doudive_ui_show_confirm(
         title: *const c_char,
         detail: *const c_char,
@@ -420,7 +421,7 @@ pub fn stop_screen_capture() {
 /// Encode one finished, bounded voice clip. Never used on the streaming path.
 /// Fail closed on unsupported codecs, incomplete PCM, or a larger payload.
 pub fn encode_aac_16k_mono(samples: &[i16]) -> Option<Vec<u8>> {
-    if !(16_000..=21 * 16_000).contains(&samples.len()) {
+    if !(16_000..=doudive_config::MAX_REVIEW_SECONDS * 16_000).contains(&samples.len()) {
         return None;
     }
     let mut out = vec![0; std::mem::size_of_val(samples)];
@@ -688,8 +689,15 @@ pub fn sync_settings_json(json: &str) {
     }
 }
 
-pub fn set_permissions_ui(screen_ok: bool, ax_ok: bool, mic_ok: bool) {
-    unsafe { doudive_ui_set_permissions(screen_ok, ax_ok, mic_ok) };
+pub fn set_permissions_ui(screen_ok: bool, ax_ok: bool, mic_ok: bool, monitor: bool) {
+    unsafe { doudive_ui_set_permissions(screen_ok, ax_ok, mic_ok, monitor) };
+}
+
+pub fn show_answer(text: &str) {
+    let clean = text.replace('\0', "");
+    if let Ok(c) = CString::new(clean) {
+        unsafe { doudive_ui_answer(c.as_ptr()) };
+    }
 }
 
 pub fn show_confirm_banner(title: &str, detail: &str, risk_pct: f64, countdown_secs: i32) {
@@ -858,7 +866,7 @@ mod review_tests {
 
     #[test]
     fn rejects_unbounded_audio_and_partial_encodings() {
-        for len in [0, 15999, 21 * 16_000 + 1] {
+        for len in [0, 15999, doudive_config::MAX_REVIEW_SECONDS * 16_000 + 1] {
             assert!(encode_aac_16k_mono(&vec![7; len]).is_none());
         }
         let samples = vec![1i16; 16001];

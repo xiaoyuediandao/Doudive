@@ -170,6 +170,7 @@ static const CGFloat DDParagraphInset=12;
 @property(nonatomic,strong) NSTimer *transition;
 @property(nonatomic,copy) void (^moved)(NSRect);
 @property(nonatomic,copy) void (^editorFocus)(BOOL);
+@property(nonatomic,copy) void (^taskActivityChanged)(void);
 @property(nonatomic,copy) void (^tapped)(NSInteger);
 @property(nonatomic) BOOL hovering,editing,voice,held,active,wrapped,immediate;
 @property(nonatomic) int32_t code;
@@ -503,7 +504,10 @@ static const CGFloat DDParagraphInset=12;
     self.placeholder.stringValue=(self.voice && self.voiceNotice)?self.voiceNotice:
         (state==5?@"等待确认":(self.waiting?: (self.held?@"已暂停，输入「继续」":(self.voice?listening:@"操作电脑"))));
     [self.editor setAccessibilityPlaceholderValue:self.placeholder.stringValue];
-    if(was!=self.active) [self render:YES];
+    if(was!=self.active) {
+        if(self.taskActivityChanged)self.taskActivityChanged();
+        [self render:YES];
+    }
     [self syncActivity];
 }
 - (void)textDidChange:(NSNotification *)note { [self render:YES]; }

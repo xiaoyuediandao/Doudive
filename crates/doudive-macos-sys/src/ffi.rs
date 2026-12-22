@@ -55,11 +55,15 @@ pub const kCGMouseButtonLeft: u32 = 0;
 pub const kCGMouseButtonRight: u32 = 1;
 
 pub const kCGEventSourceUserData: u32 = 42;
+pub const kCGEventSourceStateCombinedSessionState: i32 = 0;
+pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 pub const kCGMouseEventClickState: u32 = 1;
+pub const kCGMouseEventButtonNumber: u32 = 3;
 pub const kCGScrollEventUnitPixel: u32 = 0;
 pub const kCGScrollEventUnitLine: u32 = 1;
 
 pub const kCGHIDEventTap: u32 = 0;
+pub const kCGSessionEventTap: u32 = 1;
 pub const kCGHeadInsertEventTap: u32 = 0;
 pub const kCGEventTapOptionListenOnly: u32 = 1;
 
@@ -174,6 +178,7 @@ extern "C" {
     pub fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
     pub fn CGDisplayModeRelease(mode: CGDisplayModeRef);
     pub fn CGPreflightScreenCaptureAccess() -> bool;
+    pub fn CGPreflightListenEventAccess() -> bool;
     pub fn CGPreflightPostEventAccess() -> bool;
     pub fn CGRequestPostEventAccess() -> bool;
     pub fn CGRequestScreenCaptureAccess() -> bool;
@@ -187,6 +192,9 @@ extern "C" {
     pub fn CGImageRelease(image: CGImageRef);
 
     // CoreGraphics Events
+    pub fn CGEventSourceKeyState(state: i32, key: CGKeyCode) -> bool;
+    pub fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    pub fn CGEventSourceFlagsState(state: i32) -> CGEventFlags;
     pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     pub fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     pub fn CGEventCreateMouseEvent(
@@ -226,6 +234,7 @@ extern "C" {
         user_info: *mut c_void,
     ) -> CFMachPortRef;
     pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    pub fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
 
     // Accessibility (ApplicationServices)
     pub fn AXIsProcessTrusted() -> bool;

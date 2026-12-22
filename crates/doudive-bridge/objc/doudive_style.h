@@ -199,8 +199,14 @@ static void DDRow(NSView *p,CGFloat y,NSString *title,NSString *detail){
 // AppKit's NSSwitch always inherits the system accent. Use a two-state
 // button so action dispatch, keyboard access and VoiceOver stay native.
 @interface DDToggle : NSButton
+@property(nonatomic,readonly) NSNumber *settingValue;
 @end
 @implementation DDToggle
+- (NSNumber *)settingValue {
+    // In Objective-C, boxing a comparison directly produces JSON 0/1.
+    // The settings schema requires a JSON boolean on every architecture.
+    return self.state==NSControlStateValueOn ? @YES : @NO;
+}
 - (instancetype)initWithFrame:(NSRect)rect {
     if ((self=[super initWithFrame:rect])) {
         [self setButtonType:NSButtonTypeSwitch];

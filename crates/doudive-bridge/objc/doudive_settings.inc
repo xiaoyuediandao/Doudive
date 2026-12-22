@@ -140,7 +140,10 @@
             CGFloat width=key.length>1?42:30;
             DDPane *cap=DDPanel(keys,NSMakeRect(right-width,y+9,width,26),DDColor(DDControl),6);
             cap.stroke=DDColor(DDBorder);
-            DDText(cap,key,NSMakeRect(0,0,width,26),12,NSFontWeightMedium,DDColor(DDInk)).alignment=NSTextAlignmentCenter;
+            NSTextField *label=DDText(cap,key,NSMakeRect(0,0,width,26),12,NSFontWeightMedium,DDColor(DDInk));
+            label.alignment=NSTextAlignmentCenter;
+            if(right==552)self.stopKeyRight=label;
+            else self.stopKeyLeft=label;
             right-=width+5;
         }
     }
@@ -233,13 +236,13 @@
     [self button:@"权限引导" in:page frame:NSMakeRect(385,34.5,106,31) action:@selector(showPermissionIntro:)];
     [self button:@"刷新状态" in:page frame:NSMakeRect(498,34.5,106,31) action:@selector(onRefreshPermsClicked:)];
     DDPane *card=DDCard(page,104,196);
-    NSArray *labels=@[@"屏幕录制",@"辅助功能",@"麦克风"];
-    NSArray *notes=@[@"查看屏幕内容并定位控件",@"点击、输入和读取界面元素",@"在开启语音时接收指令"];
-    NSArray *symbols=@[@"display",@"cursorarrow.click",@"mic"];
-    NSArray *actions=@[@"onOpenScreenPerm:",@"onOpenAxPerm:",@"onOpenMicPerm:"];
+    NSArray *labels=@[@"屏幕录制",@"辅助功能",@"麦克风",@"输入监听（可选）"];
+    NSArray *notes=@[@"查看屏幕内容并定位控件",@"点击、输入和读取界面元素",@"在开启语音时接收指令",@"键鼠接管和全局双击 Esc 急停"];
+    NSArray *symbols=@[@"display",@"cursorarrow.click",@"mic",@"keyboard"];
+    NSArray *actions=@[@"onOpenScreenPerm:",@"onOpenAxPerm:",@"onOpenMicPerm:",@"onOpenInputPerm:"];
     NSMutableArray *buttons=[NSMutableArray array];
-    for(NSInteger i=0;i<3;i++){
-        CGFloat y=65*i-4;if(i)DDDivider(card,y+4);
+    for(NSInteger i=0;i<(NSInteger)labels.count;i++){
+        CGFloat y=49*i-12;if(i)DDDivider(card,y+12);
         DDPane *box=DDPanel(card,NSMakeRect(18,y+18.5,36,36),DDColor(DDWash),10);
         DDIcon(box,symbols[i],NSMakeRect(4,3,28,30),16,DDAccent());
         DDText(card,labels[i],NSMakeRect(67,y+16,206,21),13,NSFontWeightMedium,nil);
@@ -249,6 +252,7 @@
         if(i==0)self.permScreenLabel=state;
         if(i==1)self.permAxLabel=state;
         if(i==2)self.permMicLabel=state;
+        if(i==3)self.permMonitorLabel=state;
         NSButton *b=[self button:@"系统设置" in:card frame:NSMakeRect(444,y+21,112,31) action:NSSelectorFromString(actions[i])];
         [b setAccessibilityLabel:[@"管理" stringByAppendingString:labels[i]]];[buttons addObject:b];
     }
@@ -399,12 +403,12 @@
     if (real && !muted && self.parallelSpeechCheck.state==NSControlStateValueOn && self.wakeCheck.state!=NSControlStateValueOn) {
         self.speechStatus.stringValue=@"双路已开启。流式识别不可用时继续使用 Seed-Realtime。";
     }
-    NSArray *states=@[@(self.canSee),@(self.canAct),@(self.canHear)];
-    if (self.permMicLabel) {
-        NSArray *labels=@[self.permScreenLabel,self.permAxLabel,self.permMicLabel];
+    NSArray *states=@[@(self.canSee),@(self.canAct),@(self.canHear),@(self.canMonitor)];
+    if (self.permMonitorLabel) {
+        NSArray *labels=@[self.permScreenLabel,self.permAxLabel,self.permMicLabel,self.permMonitorLabel];
         for(NSInteger j=0;j<(NSInteger)labels.count;j++){
             BOOL ok=[states[j]boolValue];NSTextField *label=labels[j];
-            label.stringValue=ok?@"已允许":@"未允许";
+            label.stringValue=j==3?(ok?@"已启用":@"未启用"):(ok?@"已允许":@"未允许");
             label.textColor=ok?DDColor(DDSuccess):DDColor(DDWarning);
         }
     }
