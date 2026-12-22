@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 use str0m::change::SdpAnswer;
@@ -28,6 +28,20 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
+/// 20 ms at 16 kHz mono = 320 samples; 20 ms at 48 kHz Opus RTP clock = 960 ticks.
+const FRAME_SAMPLES_16K: usize = 320;
+const OPUS_RTP_STEP_48K: u64 = 960;
+
+/// Maximum time allowed for ICE/DTLS + `oai-events` DataChannel open after SDP answer.
+const WEBRTC_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Grace period for transient ICE `Disconnected` blips before tearing down & reconnecting.
+const ICE_DISCONNECT_GRACE: Duration = Duration::from_millis(2500);
+
+/// When UDP 3478 ICE handshakes time out (e.g. corporate firewall), skip WebRTC attempts briefly
+/// so online WebSocket streaming connects immediately without paying a 6s timeout on every open.
+const UDP_BLOCKED_COOLDOWN: Duration = Duration::from_secs(180);
+
 /// Process-lifetime self-signed ephemeral DTLS certificate cached once so every WebRTC session
 /// and instant reconnect starts in <1 ms instead of regenerating key material per call.
 static SHARED_DTLS_CERT: OnceLock<DtlsCert> = OnceLock::new();
@@ -35,9 +49,33 @@ static SHARED_DTLS_CERT: OnceLock<DtlsCert> = OnceLock::new();
 /// Pooled HTTP signaling client reusing keep-alive TLS connections to `/v1/realtime/calls`.
 static SIGNALING_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 
+/// Negative cache recording when UDP 3478 timed out so UDP-blocked networks jump straight to WS.
+static UDP_BLOCKED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
 /// Pre-generates the process-wide ephemeral DTLS certificate (call on a background blocking thread).
 pub fn prewarm_dtls_cert() {
     let _ = shared_dtls_cert();
+}
+
+/// True when a recent UDP 3478 ICE timeout flagged the current network as UDP-restricted.
+pub fn is_udp_temporarily_skipped() -> bool {
+    UDP_BLOCKED_UNTIL
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|until| Instant::now() < until)
+}
+
+fn mark_udp_blocked() {
+    if let Ok(mut g) = UDP_BLOCKED_UNTIL.lock() {
+        *g = Some(Instant::now() + UDP_BLOCKED_COOLDOWN);
+    }
+}
+
+fn clear_udp_blocked() {
+    if let Ok(mut g) = UDP_BLOCKED_UNTIL.lock() {
+        *g = None;
+    }
 }
 
 fn shared_dtls_cert() -> Result<DtlsCert> {
@@ -75,13 +113,6 @@ fn signaling_http() -> Result<&'static reqwest::Client> {
     let _ = SIGNALING_HTTP.set(client);
     Ok(SIGNALING_HTTP.get().expect("initialized signaling client"))
 }
-
-/// 20 ms at 16 kHz mono = 320 samples; 20 ms at 48 kHz Opus RTP clock = 960 ticks.
-const FRAME_SAMPLES_16K: usize = 320;
-const OPUS_RTP_STEP_48K: u64 = 960;
-
-/// Maximum time allowed for SDP exchange + ICE/DTLS + `oai-events` DataChannel open.
-const WEBRTC_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Builds the `/v1/realtime/calls` endpoint URL from an OpenAI base URL.
 pub fn realtime_calls_url(base_url: &str) -> String {
@@ -149,6 +180,79 @@ fn detect_local_ipv4() -> Result<IpAddr> {
     Ok(probe.local_addr()?.ip())
 }
 
+struct DriverState {
+    started: Instant,
+    ice_connected: bool,
+    ice_disconnected_at: Option<Instant>,
+    dc_open: bool,
+    ice_ms: u64,
+    ready_tx: Option<oneshot::Sender<Result<u64>>>,
+    close_reason: String,
+    rtt_driver: Arc<AtomicU64>,
+    ev_tx: mpsc::UnboundedSender<OpenAiRealtimeEvent>,
+}
+
+fn drain_rtc(
+    rtc: &mut Rtc,
+    st: &mut DriverState,
+    transmits: &mut Vec<(SocketAddr, Vec<u8>)>,
+) -> Option<Instant> {
+    loop {
+        match rtc.poll_output() {
+            Ok(Output::Timeout(t)) => return Some(t),
+            Ok(Output::Transmit(t)) => {
+                transmits.push((t.destination, t.contents.to_vec()));
+            }
+            Ok(Output::Event(ev)) => match ev {
+                Event::IceConnectionStateChange(state) => {
+                    debug!(?state, "WebRTC ICE state changed");
+                    match state {
+                        IceConnectionState::Connected | IceConnectionState::Completed => {
+                            if !st.ice_connected {
+                                st.ice_ms = st.started.elapsed().as_millis() as u64;
+                            }
+                            st.ice_connected = true;
+                            st.ice_disconnected_at = None;
+                        }
+                        IceConnectionState::Disconnected if st.ice_disconnected_at.is_none() => {
+                            // Allow brief transient UDP jitter recovery before tearing down.
+                            st.ice_disconnected_at = Some(Instant::now());
+                        }
+                        _ => {}
+                    }
+                }
+                Event::ChannelOpen(_, label) => {
+                    debug!(label = %label, "WebRTC data channel opened");
+                    st.dc_open = true;
+                    let dc_ms = st.started.elapsed().as_millis() as u64;
+                    let wire_rtt = dc_ms.saturating_sub(st.ice_ms).clamp(20, 600);
+                    st.rtt_driver.store(wire_rtt, Ordering::Relaxed);
+                    if let Some(tx) = st.ready_tx.take() {
+                        let _ = tx.send(Ok(dc_ms));
+                    }
+                    let _ = st.ev_tx.send(OpenAiRealtimeEvent::SessionReady);
+                }
+                Event::ChannelData(data) => {
+                    if let Ok(text) = std::str::from_utf8(&data.data) {
+                        for parsed in parse_server_event(text) {
+                            let _ = st.ev_tx.send(parsed);
+                        }
+                    }
+                }
+                Event::ChannelClose(_) => {
+                    st.close_reason = "WebRTC oai-events 数据通道关闭".to_owned();
+                    return None;
+                }
+                _ => {}
+            },
+            Err(err) => {
+                st.close_reason = format!("WebRTC 协议错误: {err}");
+                return None;
+            }
+        }
+    }
+}
+
 /// Opens a native WebRTC (`str0m` UDP Opus + `oai-events` SCTP DataChannel) live transcription
 /// session against OpenAI `/v1/realtime/calls`.
 ///
@@ -181,7 +285,9 @@ pub async fn connect_transcription_webrtc(
     rtc.add_local_candidate(local_cand);
 
     let mut changes = rtc.sdp_api();
-    let audio_mid: Mid = changes.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    // OpenAI's WebRTC SDP server negotiates `a=inactive` if offered `a=sendonly`; offer
+    // standard `Direction::SendRecv` so the server accepts our Opus RTP uplink as `a=sendrecv`.
+    let audio_mid: Mid = changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
     let _oai_cid: ChannelId = changes.add_channel("oai-events".to_owned());
     let (offer, pending) = changes
         .apply()
@@ -230,102 +336,34 @@ pub async fn connect_transcription_webrtc(
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<OpenAiRealtimeEvent>();
     let webrtc_audio = BoundedF32AudioQueue::new();
     let audio_reader = webrtc_audio.clone();
-    let rtt_ms = Arc::new(AtomicU64::new(started.elapsed().as_millis() as u64));
+    let rtt_ms = Arc::new(AtomicU64::new(sdp_ms.min(600)));
     let rtt_driver = rtt_ms.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let alive_driver = alive.clone();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<u64>>();
 
     tokio::spawn(async move {
-        let mut ready_tx = Some(ready_tx);
-        let mut udp_buf = vec![0u8; 2048];
-        let mut pcm_buf: VecDeque<f32> = VecDeque::with_capacity(FRAME_SAMPLES_16K * 16);
-        let mut rtp_samples: u64 = 0;
-        let mut ice_connected = false;
-        let mut dc_open = false;
-        let mut ice_ms: u64 = 0;
-        let mut close_reason = "WebRTC 会话已关闭".to_owned();
-
-        // Drain poll_output completely after every mutation (str0m single-mutation invariant).
-        let drain = |rtc: &mut Rtc,
-                     ice_connected: &mut bool,
-                     dc_open: &mut bool,
-                     ice_ms: &mut u64,
-                     ready_tx: &mut Option<oneshot::Sender<Result<u64>>>,
-                     close_reason: &mut String,
-                     transmits: &mut Vec<(SocketAddr, Vec<u8>)>|
-         -> Option<Instant> {
-            loop {
-                match rtc.poll_output() {
-                    Ok(Output::Timeout(t)) => return Some(t),
-                    Ok(Output::Transmit(t)) => {
-                        transmits.push((t.destination, t.contents.to_vec()));
-                    }
-                    Ok(Output::Event(ev)) => match ev {
-                        Event::IceConnectionStateChange(state) => {
-                            debug!(?state, "WebRTC ICE state changed");
-                            match state {
-                                IceConnectionState::Connected | IceConnectionState::Completed => {
-                                    if !*ice_connected {
-                                        *ice_ms = started.elapsed().as_millis() as u64;
-                                    }
-                                    *ice_connected = true;
-                                }
-                                IceConnectionState::Disconnected => {
-                                    *close_reason = "WebRTC ICE 连接断开".to_owned();
-                                    return None;
-                                }
-                                _ => {}
-                            }
-                        }
-                        Event::ChannelOpen(_, label) => {
-                            debug!(label = %label, "WebRTC data channel opened");
-                            *dc_open = true;
-                            let dc_ms = started.elapsed().as_millis() as u64;
-                            let wire_rtt = dc_ms.saturating_sub(*ice_ms).clamp(20, 600);
-                            rtt_driver.store(wire_rtt, Ordering::Relaxed);
-                            if let Some(tx) = ready_tx.take() {
-                                let _ = tx.send(Ok(dc_ms));
-                            }
-                            let _ = ev_tx.send(OpenAiRealtimeEvent::SessionReady);
-                        }
-                        Event::ChannelData(data) => {
-                            if !data.binary {
-                                if let Ok(text) = std::str::from_utf8(&data.data) {
-                                    for parsed in parse_server_event(text) {
-                                        let _ = ev_tx.send(parsed);
-                                    }
-                                }
-                            }
-                        }
-                        Event::ChannelClose(_) => {
-                            *close_reason = "WebRTC oai-events 数据通道关闭".to_owned();
-                            return None;
-                        }
-                        _ => {}
-                    },
-                    Err(err) => {
-                        *close_reason = format!("WebRTC 协议错误: {err}");
-                        return None;
-                    }
-                }
-            }
+        let mut st = DriverState {
+            started,
+            ice_connected: false,
+            ice_disconnected_at: None,
+            dc_open: false,
+            ice_ms: 0,
+            ready_tx: Some(ready_tx),
+            close_reason: "WebRTC 会话已关闭".to_owned(),
+            rtt_driver,
+            ev_tx,
         };
-
+        let mut udp_buf = vec![0u8; 2048];
+        let mut pcm_buf: VecDeque<f32> = VecDeque::with_capacity(FRAME_SAMPLES_16K * 32);
+        let mut rtp_samples: u64 = 0;
         let mut transmits: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(8);
-        let mut next_timeout = match drain(
-            &mut rtc,
-            &mut ice_connected,
-            &mut dc_open,
-            &mut ice_ms,
-            &mut ready_tx,
-            &mut close_reason,
-            &mut transmits,
-        ) {
+
+        let mut next_timeout = match drain_rtc(&mut rtc, &mut st, &mut transmits) {
             Some(t) => t,
             None => {
-                if let Some(tx) = ready_tx.take() {
-                    let _ = tx.send(Err(anyhow::anyhow!(close_reason.clone())));
+                if let Some(tx) = st.ready_tx.take() {
+                    let _ = tx.send(Err(anyhow::anyhow!(st.close_reason.clone())));
                 }
                 alive_driver.store(false, Ordering::Release);
                 return;
@@ -335,14 +373,26 @@ pub async fn connect_transcription_webrtc(
             let _ = socket.send_to(&payload, dst).await;
         }
 
+        // Smooth backlog drain interval (~10 ms = ~2x realtime catch-up without burst floods).
+        let mut pace_tick = tokio::time::interval(Duration::from_millis(10));
+        pace_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             if !rtc.is_alive() {
                 break;
+            }
+            if let Some(since) = st.ice_disconnected_at {
+                if since.elapsed() >= ICE_DISCONNECT_GRACE {
+                    st.close_reason = "WebRTC ICE 连接中断超时".to_owned();
+                    break;
+                }
             }
             let now = Instant::now();
             let sleep_dur = next_timeout
                 .saturating_duration_since(now)
                 .clamp(Duration::from_millis(1), Duration::from_millis(250));
+            let ready_for_audio = st.ice_connected && st.dc_open;
+            let has_buffered_frame = ready_for_audio && pcm_buf.len() >= FRAME_SAMPLES_16K;
 
             let mut mutated = false;
             tokio::select! {
@@ -351,7 +401,13 @@ pub async fn connect_transcription_webrtc(
                     match cmd {
                         Some(OutboundMsg::Close) | None => {
                             rtc.disconnect();
-                            close_reason = "本地主动关闭 WebRTC".to_owned();
+                            // Flush DTLS close_notify / SCTP shutdown datagrams before exit so
+                            // OpenAI frees the server-side session immediately.
+                            let _ = drain_rtc(&mut rtc, &mut st, &mut transmits);
+                            for (dst, payload) in transmits.drain(..) {
+                                let _ = socket.send_to(&payload, dst).await;
+                            }
+                            st.close_reason = "本地主动关闭 WebRTC".to_owned();
                             break;
                         }
                         _ => {}
@@ -371,7 +427,7 @@ pub async fn connect_transcription_webrtc(
                                     },
                                 );
                                 if let Err(err) = rtc.handle_input(input) {
-                                    close_reason = format!("WebRTC 接收包异常: {err}");
+                                    st.close_reason = format!("WebRTC 接收包异常: {err}");
                                     break;
                                 }
                                 mutated = true;
@@ -379,16 +435,15 @@ pub async fn connect_transcription_webrtc(
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            close_reason = format!("WebRTC UDP 接收失败: {err}");
+                            st.close_reason = format!("WebRTC UDP 接收失败: {err}");
                             break;
                         }
                     }
                 }
-                _ = audio_reader.wait_for_audio(), if ice_connected && dc_open => {
-                    audio_reader.drain_into(&mut pcm_buf, FRAME_SAMPLES_16K * 25);
-                    let mut frame = [0.0f32; FRAME_SAMPLES_16K];
-                    let mut sent_frames = 0usize;
-                    while pcm_buf.len() >= FRAME_SAMPLES_16K && sent_frames < 8 {
+                _ = audio_reader.wait_for_audio(), if ready_for_audio && pcm_buf.len() < FRAME_SAMPLES_16K * 4 => {
+                    audio_reader.drain_into(&mut pcm_buf, FRAME_SAMPLES_16K * 220);
+                    if pcm_buf.len() >= FRAME_SAMPLES_16K {
+                        let mut frame = [0.0f32; FRAME_SAMPLES_16K];
                         for slot in &mut frame {
                             *slot = pcm_buf.pop_front().unwrap_or(0.0);
                         }
@@ -403,33 +458,32 @@ pub async fn connect_transcription_webrtc(
                                     debug!(error = %err, "WebRTC Opus write skipped");
                                 }
                             }
-                            // Honor str0m single-mutation invariant after every write.
-                            let Some(t) = drain(
-                                &mut rtc,
-                                &mut ice_connected,
-                                &mut dc_open,
-                                &mut ice_ms,
-                                &mut ready_tx,
-                                &mut close_reason,
-                                &mut transmits,
-                            ) else {
-                                mutated = false;
-                                break;
-                            };
-                            next_timeout = t;
-                            for (dst, payload) in transmits.drain(..) {
-                                let _ = socket.send_to(&payload, dst).await;
-                            }
-                            sent_frames += 1;
+                            mutated = true;
                         }
                     }
-                    if !rtc.is_alive() {
-                        break;
+                }
+                _ = pace_tick.tick(), if has_buffered_frame => {
+                    audio_reader.drain_into(&mut pcm_buf, FRAME_SAMPLES_16K * 220);
+                    let mut frame = [0.0f32; FRAME_SAMPLES_16K];
+                    for slot in &mut frame {
+                        *slot = pcm_buf.pop_front().unwrap_or(0.0);
+                    }
+                    if let Some(opus_bytes) = encode_opus_20ms(&frame) {
+                        let media_time = MediaTime::new(rtp_samples, Frequency::FORTY_EIGHT_KHZ);
+                        rtp_samples = rtp_samples.wrapping_add(OPUS_RTP_STEP_48K);
+                        if let Some(writer) = rtc.writer(audio_mid) {
+                            if let Err(err) =
+                                writer.write(opus_pt, Instant::now(), media_time, opus_bytes)
+                            {
+                                debug!(error = %err, "WebRTC Opus paced write skipped");
+                            }
+                        }
+                        mutated = true;
                     }
                 }
                 _ = tokio::time::sleep(sleep_dur) => {
                     if let Err(err) = rtc.handle_input(Input::Timeout(Instant::now())) {
-                        close_reason = format!("WebRTC 定时器异常: {err}");
+                        st.close_reason = format!("WebRTC 定时器异常: {err}");
                         break;
                     }
                     mutated = true;
@@ -437,15 +491,7 @@ pub async fn connect_transcription_webrtc(
             }
 
             if mutated {
-                match drain(
-                    &mut rtc,
-                    &mut ice_connected,
-                    &mut dc_open,
-                    &mut ice_ms,
-                    &mut ready_tx,
-                    &mut close_reason,
-                    &mut transmits,
-                ) {
+                match drain_rtc(&mut rtc, &mut st, &mut transmits) {
                     Some(t) => next_timeout = t,
                     None => break,
                 }
@@ -455,21 +501,24 @@ pub async fn connect_transcription_webrtc(
             }
         }
 
-        if let Some(tx) = ready_tx.take() {
-            let _ = tx.send(Err(anyhow::anyhow!(close_reason.clone())));
+        if let Some(tx) = st.ready_tx.take() {
+            let _ = tx.send(Err(anyhow::anyhow!(st.close_reason.clone())));
         }
         alive_driver.store(false, Ordering::Release);
-        let _ = ev_tx.send(OpenAiRealtimeEvent::Closed(close_reason));
+        let _ = st.ev_tx.send(OpenAiRealtimeEvent::Closed(st.close_reason));
     });
 
     match tokio::time::timeout(WEBRTC_CONNECT_TIMEOUT, ready_rx).await {
-        Ok(Ok(Ok(_ms))) => Ok(OpenAiRealtimeSession::from_webrtc(
-            cmd_tx,
-            webrtc_audio,
-            rtt_ms,
-            ev_rx,
-            alive,
-        )),
+        Ok(Ok(Ok(_ms))) => {
+            clear_udp_blocked();
+            Ok(OpenAiRealtimeSession::from_webrtc(
+                cmd_tx,
+                webrtc_audio,
+                rtt_ms,
+                ev_rx,
+                alive,
+            ))
+        }
         Ok(Ok(Err(err))) => {
             let _ = cmd_tx.send(OutboundMsg::Close);
             Err(err)
@@ -479,6 +528,7 @@ pub async fn connect_transcription_webrtc(
             anyhow::bail!("WebRTC 握手任务意外终止")
         }
         Err(_) => {
+            mark_udp_blocked();
             let _ = cmd_tx.send(OutboundMsg::Close);
             anyhow::bail!(
                 "WebRTC ICE/DTLS 握手超时（{}s），网络可能拦截 UDP 3478",

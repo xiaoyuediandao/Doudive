@@ -1506,19 +1506,22 @@ async fn connect_ears(
     settings: &Settings,
 ) -> Result<(OpenAiRealtimeSession, bool)> {
     // Priority 1: Native WebRTC UDP Opus + DataChannel (lowest latency, ~24 kbps, jitter-tolerant).
-    if let Some(mut opus) = bridge::OpusStreamEncoder::new(24_000) {
-        match openai_webrtc::connect_transcription_webrtc(
-            api_key,
-            &settings.openai_base_url,
-            DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
-            move |frame_16k| opus.encode_16k_frame_20ms(frame_16k),
-        )
-        .await
-        {
-            Ok(s) => return Ok((s, true)),
-            Err(err) => bridge::append_log(&format!(
-                "[WARN] WebRTC UDP 语音建链未通（{err}），自动切至线上 WebSocket 实时听写"
-            )),
+    // Skip momentarily if a recent UDP 3478 timeout flagged a UDP-restricted corporate network.
+    if !openai_webrtc::is_udp_temporarily_skipped() {
+        if let Some(mut opus) = bridge::OpusStreamEncoder::new(24_000) {
+            match openai_webrtc::connect_transcription_webrtc(
+                api_key,
+                &settings.openai_base_url,
+                DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+                move |frame_16k| opus.encode_16k_frame_20ms(frame_16k),
+            )
+            .await
+            {
+                Ok(s) => return Ok((s, true)),
+                Err(err) => bridge::append_log(&format!(
+                    "[WARN] WebRTC UDP 语音建链未通（{err}），自动切至线上 WebSocket 实时听写"
+                )),
+            }
         }
     }
 
@@ -1748,7 +1751,9 @@ async fn run_streaming_ears_session(
             } else {
                 to_send
             };
-            for chunk in filtered.chunks(1600) {
+            // Push pre-connect speech in 400ms chunks (<=10 entries for 4s) so the 25-entry
+            // drop-oldest queue never evicts the opening syllable on cold connect.
+            for chunk in filtered.chunks(6400) {
                 let _ = transport.send_audio_f32_16k(chunk);
             }
         }
@@ -2807,5 +2812,70 @@ mod tests {
         dup.push_back("fill:搜索框:11,6".to_owned());
         dup.push_back("fill:搜索框:11,6".to_owned());
         assert!(is_action_oscillating(&dup));
+    }
+
+    #[tokio::test]
+    #[ignore = "live WebRTC audio transcription probe using /tmp/doudive_webrtc_probe.wav"]
+    async fn live_webrtc_transcribes_real_speech_audio() {
+        let wav = std::fs::read("/tmp/doudive_webrtc_probe.wav").expect("read wav");
+        // Find "data" chunk in RIFF/WAVE LEF32@16000
+        let pos = wav
+            .windows(4)
+            .position(|w| w == b"data")
+            .expect("data chunk");
+        let data_len = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let pcm_bytes = &wav[pos + 8..pos + 8 + data_len.min(wav.len() - pos - 8)];
+        let samples: Vec<f32> = pcm_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        eprintln!("WAV_SAMPLES={}", samples.len());
+
+        let key = SecretKey::new(
+            std::env::var("OPENAI_API_KEY").expect("set OPENAI_API_KEY for live probe"),
+        );
+        assert!(!key.is_empty());
+        let mut opus = bridge::OpusStreamEncoder::new(24_000).expect("opus encoder");
+        let mut session = openai_webrtc::connect_transcription_webrtc(
+            &key,
+            "https://api.openai.com/v1",
+            DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+            move |frame| opus.encode_16k_frame_20ms(frame),
+        )
+        .await
+        .expect("webrtc connect");
+        eprintln!("CONNECTED webrtc={}", session.transport.is_webrtc());
+
+        // Stream at real-time 20ms pace + 1.5s trailing silence
+        let mut full = samples;
+        full.extend(std::iter::repeat_n(0.0f32, 16_000 * 2));
+        let tx = session.transport.clone();
+        let feeder = tokio::spawn(async move {
+            for chunk in full.chunks(320) {
+                let _ = tx.send_audio_f32_16k(chunk);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let mut transcripts = String::new();
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(400), session.events.recv()).await {
+                Ok(Some(ev)) => {
+                    eprintln!("EV={ev:?}");
+                    if let OpenAiRealtimeEvent::InputTranscript { text, .. } = ev {
+                        transcripts.push_str(&text);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        let _ = feeder.await;
+        session.transport.close();
+        eprintln!("FINAL_TRANSCRIPT={transcripts:?}");
+        assert!(!transcripts.trim().is_empty(), "got empty transcript!");
     }
 }
