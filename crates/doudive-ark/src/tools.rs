@@ -367,9 +367,10 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
             "required": ["x1", "y1", "x2", "y2"]
         }
     }));
-    // Live actions cannot be completed by drawing on top of the
-    // application. Guide mode remains the dedicated teach-only surface.
-    if matches!(mode, OperatingMode::Live | OperatingMode::Background) {
+    // Background mode targets AX-only headless actions; Live and Guide modes both
+    // expose transparent overlay annotations so users can ask to circle/highlight/arrow
+    // anything on screen at any time without switching modes.
+    if mode == OperatingMode::Background {
         tools.retain(|tool| {
             let name = tool["name"].as_str().unwrap_or_default();
             !name.starts_with("annotate_")
@@ -431,7 +432,8 @@ pub(crate) fn scoped_system_prompt(mode: OperatingMode, custom: &str, program: b
 自然交互与键盘优先：根据桌面实时画面选择最自然高效的操作方式——能用方向键/WASD/空格/快捷键直接操控的场景（网页互动、画布、列表、终端、游戏等），优先用 gui_hotkey 或 gui_keys 连贯按键（若当前内容区未获焦点，先轻点内容区再按键）；坐标相对最新画面左上(0,0)至右下(1000,1000)，点控件优先对齐 [AX_TREE] 中心（target 填「id + 简短可见名」或可见名）。局部改写用 gui_edit，整框覆盖用 gui_fill，单下拉用 gui_select，看不清再 gui_zoom；开应用/网页用 gui_open_app / gui_open_url。
 实时纠偏：若动作后画面无变化，说明该方向受阻、未获焦点或坐标偏移——立即像人一样换方向、微调位置或换交互方式，除非用户明确要求，严禁点击重开、重置、清空或刷新！
 网页与结果：WEB_PAGE bounds 为网页内区域，站内搜索在页内（未要求勿点浏览器地址栏或 cmd l）。查资料须真开页面核实原文，禁编造。遇遮挡弹窗才处理；目标预览/回执/结果页须停留核实后 done。
-回答与结束：用户提问、要求解释/总结/分析或说「先别点/讲讲」时，必须在 done(summary=\"...\") 或直接回复中给出简明准确答案，严禁空 summary。纯操作任务完成时 summary 留空；清晰单步带 final=true 一步结束，多步核实最终界面再 done。用户偏好：{custom}")
+回答与结束：用户提问、要求解释/总结/分析或说「先别点/讲讲」时，必须在 done(summary=\"...\") 或直接回复中给出简明准确答案，严禁空 summary。纯操作任务完成时 summary 留空；清晰单步带 final=true 一步结束，多步核实最终界面再 done。
+屏幕标注：当用户让你标记、画圈、框出、高亮、用箭头指出或讲解页面关键内容时，直接调用 annotate_circle / annotate_box / annotate_arrow / annotate_spotlight / annotate_note 在透明覆盖层画出（可一次画多个），画完后用 done(summary) 简短说明，不要只靠纯文字反问；清屏时调用 clear_annotations。用户偏好：{custom}")
 }
 
 #[cfg(test)]
@@ -455,7 +457,7 @@ mod tests {
             );
             assert_eq!(
                 names.iter().any(|s| s.starts_with("annotate_")),
-                mode == OperatingMode::Guide
+                matches!(mode, OperatingMode::Live | OperatingMode::Guide)
             );
             if mode == OperatingMode::Live {
                 assert_eq!(
