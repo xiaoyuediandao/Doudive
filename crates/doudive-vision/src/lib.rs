@@ -412,6 +412,224 @@ pub fn encode_frame_crop_jpeg(
     Ok(out)
 }
 
+/// Crisp 5x7 pixel font for digits `0..=9` used to draw external global `[0..1000]` ruler ticks
+/// strictly outside cropped small-window images (zero overlap with application content).
+const DIGIT_5X7: [[u8; 7]; 10] = [
+    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E], // 0
+    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E], // 1
+    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F], // 2
+    [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E], // 3
+    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02], // 4
+    [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E], // 5
+    [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E], // 6
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08], // 7
+    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E], // 8
+    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C], // 9
+];
+
+fn set_rgb(buf: &mut [u8], w: usize, h: usize, x: usize, y: usize, color: [u8; 3]) {
+    if x < w && y < h {
+        let idx = (y * w + x) * 3;
+        buf[idx] = color[0];
+        buf[idx + 1] = color[1];
+        buf[idx + 2] = color[2];
+    }
+}
+
+fn draw_uint_scaled(
+    buf: &mut [u8],
+    dims: (usize, usize),
+    origin: (usize, usize),
+    value: u32,
+    scale: usize,
+    color: [u8; 3],
+) {
+    let (w, h) = dims;
+    let (mut x, y) = origin;
+    let text = value.to_string();
+    let advance = 6 * scale;
+    for b in text.bytes() {
+        let d = (b - b'0') as usize;
+        for (row, &bits) in DIGIT_5X7[d].iter().enumerate() {
+            for col in 0..5 {
+                if (bits >> (4 - col)) & 1 != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            set_rgb(buf, w, h, x + col * scale + sx, y + row * scale + sy, color);
+                        }
+                    }
+                }
+            }
+        }
+        x += advance;
+    }
+}
+
+fn choose_ruler_step(span_norm: f64, span_px: usize, min_px: f64) -> u32 {
+    const STEPS: [u32; 6] = [10, 20, 25, 50, 100, 200];
+    for step in STEPS {
+        let px_per_tick = (step as f64 / span_norm.max(1.0)) * span_px as f64;
+        if px_per_tick >= min_px {
+            return step;
+        }
+    }
+    200
+}
+
+/// Crops a normalized `[0..1000]` ROI from the native Retina BGRA frame, bilinearly fits it within
+/// `(max_w, max_h)`, and adds a clean **external** margin ruler showing exact global `[0..1000]`
+/// X/Y tick marks strictly outside the cropped window pixels. Enables sub-5pt visual coordinate
+/// accuracy on small zero-AX windows (e.g. iPhone Mirroring, emulators, floating games) without
+/// covering any UI pixels or changing tool coordinate conventions.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ruled_roi_crop_jpeg(
+    frame: &RawFrame,
+    nx1: f64,
+    ny1: f64,
+    nx2: f64,
+    ny2: f64,
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+) -> Result<Vec<u8>> {
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let stride = frame.bytes_per_row as usize;
+    if src_w == 0
+        || src_h == 0
+        || stride < src_w * 4
+        || frame.bgra.len() < stride.saturating_mul(src_h)
+        || [nx1, ny1, nx2, ny2].iter().any(|v| !v.is_finite())
+    {
+        anyhow::bail!("invalid frame dimensions {}x{}", src_w, src_h);
+    }
+    let rx1 = ((nx1.min(nx2).clamp(0.0, 999.0) * src_w as f64) / 1000.0).floor() as usize;
+    let ry1 = ((ny1.min(ny2).clamp(0.0, 999.0) * src_h as f64) / 1000.0).floor() as usize;
+    let rx1 = rx1.min(src_w.saturating_sub(16));
+    let ry1 = ry1.min(src_h.saturating_sub(16));
+    let rx2 = (((nx1.max(nx2).clamp(1.0, 1000.0) * src_w as f64) / 1000.0).ceil() as usize)
+        .clamp((rx1 + 16).min(src_w), src_w);
+    let ry2 = (((ny1.max(ny2).clamp(1.0, 1000.0) * src_h as f64) / 1000.0).ceil() as usize)
+        .clamp((ry1 + 16).min(src_h), src_h);
+    let cw = rx2 - rx1;
+    let ch = ry2 - ry1;
+
+    let ax1 = (rx1 as f64 / src_w as f64) * 1000.0;
+    let ax2 = (rx2 as f64 / src_w as f64) * 1000.0;
+    let ay1 = (ry1 as f64 / src_h as f64) * 1000.0;
+    let ay2 = (ry2 as f64 / src_h as f64) * 1000.0;
+
+    let scale_down = (max_w.max(64) as f64 / cw as f64)
+        .min(max_h.max(64) as f64 / ch as f64)
+        .min(1.0);
+    let dst_w = ((cw as f64 * scale_down).round() as usize).max(16);
+    let dst_h = ((ch as f64 * scale_down).round() as usize).max(16);
+
+    const PAD_L: usize = 48;
+    const PAD_T: usize = 28;
+    const PAD_R: usize = 20;
+    const PAD_B: usize = 14;
+    const BG: [u8; 3] = [243, 244, 246];
+    const BORDER: [u8; 3] = [71, 85, 105];
+    const INK: [u8; 3] = [15, 23, 42];
+
+    let out_w = PAD_L + dst_w + PAD_R;
+    let out_h = PAD_T + dst_h + PAD_B;
+    let mut rgb = vec![0u8; out_w * out_h * 3];
+    for px in rgb.as_chunks_mut::<3>().0 {
+        *px = BG;
+    }
+
+    // Centered bilinear crop -> [PAD_L..PAD_L+dst_w, PAD_T..PAD_T+dst_h]
+    let sx_ratio = cw as f64 / dst_w as f64;
+    let sy_ratio = ch as f64 / dst_h as f64;
+    let max_cx = cw - 1;
+    let max_cy = ch - 1;
+    let x_lut: Vec<(usize, usize, u32)> = (0..dst_w)
+        .map(|dx| {
+            let fx = ((dx as f64 + 0.5) * sx_ratio - 0.5).clamp(0.0, max_cx as f64);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(max_cx);
+            let wx = ((fx - x0 as f64) * 256.0).round() as u32;
+            ((rx1 + x0) * 4, (rx1 + x1) * 4, wx)
+        })
+        .collect();
+    for dy in 0..dst_h {
+        let fy = ((dy as f64 + 0.5) * sy_ratio - 0.5).clamp(0.0, max_cy as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(max_cy);
+        let wy = ((fy - y0 as f64) * 256.0).round() as u32;
+        let inv_wy = 256 - wy;
+        let row0 = &frame.bgra[(ry1 + y0) * stride..];
+        let row1 = &frame.bgra[(ry1 + y1) * stride..];
+        let dst_row = &mut rgb[((PAD_T + dy) * out_w + PAD_L) * 3..][..dst_w * 3];
+        for (dst_px, &(x0, x1, wx)) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(&x_lut) {
+            let inv_wx = 256 - wx;
+            let r0 = row0[x0 + 2] as u32 * inv_wx + row0[x1 + 2] as u32 * wx;
+            let r1 = row1[x0 + 2] as u32 * inv_wx + row1[x1 + 2] as u32 * wx;
+            let g0 = row0[x0 + 1] as u32 * inv_wx + row0[x1 + 1] as u32 * wx;
+            let g1 = row1[x0 + 1] as u32 * inv_wx + row1[x1 + 1] as u32 * wx;
+            let b0 = row0[x0] as u32 * inv_wx + row0[x1] as u32 * wx;
+            let b1 = row1[x0] as u32 * inv_wx + row1[x1] as u32 * wx;
+            dst_px[0] = ((r0 * inv_wy + r1 * wy + 32768) >> 16) as u8;
+            dst_px[1] = ((g0 * inv_wy + g1 * wy + 32768) >> 16) as u8;
+            dst_px[2] = ((b0 * inv_wy + b1 * wy + 32768) >> 16) as u8;
+        }
+    }
+
+    // 1px outer frame strictly outside content rect
+    for x in (PAD_L - 1)..=(PAD_L + dst_w) {
+        set_rgb(&mut rgb, out_w, out_h, x, PAD_T - 1, BORDER);
+        set_rgb(&mut rgb, out_w, out_h, x, PAD_T + dst_h, BORDER);
+    }
+    for y in (PAD_T - 1)..=(PAD_T + dst_h) {
+        set_rgb(&mut rgb, out_w, out_h, PAD_L - 1, y, BORDER);
+        set_rgb(&mut rgb, out_w, out_h, PAD_L + dst_w, y, BORDER);
+    }
+
+    // Global 0..1000 X ruler ticks along top external margin (2x scaled crisp digits)
+    let span_x = (ax2 - ax1).max(1.0);
+    let step_x = choose_ruler_step(span_x, dst_w, 54.0);
+    let first_x = ((ax1 / step_x as f64).ceil() as u32) * step_x;
+    let mut vx = first_x;
+    while (vx as f64) <= ax2 + 0.01 {
+        let px = PAD_L + (((vx as f64 - ax1) / span_x) * dst_w as f64).round() as usize;
+        for ty in (PAD_T - 6)..PAD_T {
+            set_rgb(&mut rgb, out_w, out_h, px, ty, INK);
+        }
+        let digits = vx.to_string().len();
+        let text_w = digits * 12 - 2;
+        let lx = px
+            .saturating_sub(text_w / 2)
+            .clamp(2, out_w.saturating_sub(text_w + 2));
+        draw_uint_scaled(&mut rgb, (out_w, out_h), (lx, 5), vx, 2, INK);
+        vx += step_x;
+    }
+
+    // Global 0..1000 Y ruler ticks along left external margin (2x scaled crisp digits)
+    let span_y = (ay2 - ay1).max(1.0);
+    let step_y = choose_ruler_step(span_y, dst_h, 38.0);
+    let first_y = ((ay1 / step_y as f64).ceil() as u32) * step_y;
+    let mut vy = first_y;
+    while (vy as f64) <= ay2 + 0.01 {
+        let py = PAD_T + (((vy as f64 - ay1) / span_y) * dst_h as f64).round() as usize;
+        for tx in (PAD_L - 6)..PAD_L {
+            set_rgb(&mut rgb, out_w, out_h, tx, py, INK);
+        }
+        let digits = vy.to_string().len();
+        let text_w = digits * 12 - 2;
+        let lx = (PAD_L - 9).saturating_sub(text_w);
+        let ly = py.saturating_sub(7).clamp(PAD_T, out_h.saturating_sub(16));
+        draw_uint_scaled(&mut rgb, (out_w, out_h), (lx, ly), vy, 2, INK);
+        vy += step_y;
+    }
+
+    let mut out = Vec::with_capacity(64 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
+    enc.encode(&rgb, out_w as u32, out_h as u32, ColorType::Rgb8.into())?;
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 pub struct SettleResult {
     pub frame: Arc<RawFrame>,
@@ -938,5 +1156,41 @@ mod tests {
 
         hub.clear();
         assert!(hub.keyframes_since(0, 4).is_empty());
+    }
+
+    #[test]
+    fn ruled_roi_crop_preserves_inner_pixels_and_adds_external_ruler() {
+        let (w, h) = (400usize, 300usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                // Distinct solid blue inside ROI [100..220, 30..240]
+                let in_roi = (100..220).contains(&x) && (30..240).contains(&y);
+                bgra[idx] = if in_roi { 220 } else { 30 }; // B
+                bgra[idx + 1] = if in_roi { 80 } else { 30 }; // G
+                bgra[idx + 2] = if in_roi { 40 } else { 30 }; // R
+                bgra[idx + 3] = 255;
+            }
+        }
+        let frame = RawFrame::from_bgra(
+            1,
+            w as u32,
+            h as u32,
+            (w * 4) as u32,
+            DisplayGeometry::default(),
+            bgra,
+        );
+        let jpeg =
+            encode_ruled_roi_crop_jpeg(&frame, 250.0, 100.0, 550.0, 800.0, 760, 1280, 90).unwrap();
+        let img = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        // Content is 120x210 plus margins (48+20=68 width, 28+14=42 height)
+        assert_eq!(img.dimensions(), (120 + 68, 210 + 42));
+        // Center of inner content preserves the blue ROI pixels cleanly
+        let center = img.get_pixel(48 + 60, 28 + 105);
+        assert!(center[2] > 180 && center[0] < 80, "inner pixel={center:?}");
+        // Top-left external margin stays light ruler background
+        let margin = img.get_pixel(2, 2);
+        assert!(margin[0] > 220 && margin[1] > 220 && margin[2] > 220);
     }
 }

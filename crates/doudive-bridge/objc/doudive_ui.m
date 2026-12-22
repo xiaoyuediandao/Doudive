@@ -9,6 +9,8 @@
 #import <time.h>
 #import <unistd.h>
 #import <errno.h>
+#import <fcntl.h>
+#import <sys/stat.h>
 #import "doudive_style.h"
 
 // Atomic UI visibility & geometry caches to keep hot worker threads off the AppKit main queue.
@@ -1858,9 +1860,47 @@ bool doudive_activate_window_at(double lx, double ly, bool *out_switched, char *
     }
 }
 
+// Returns the topmost normal (layer 0) visible window bounds in macOS global logical points
+// for the current frontmost non-self application. Used to auto-attach a high-res Retina crop
+// when a small zero-AX window (e.g. iPhone Mirroring, emulator, mini-game) occupies only a
+// fraction of the display.
+bool doudive_frontmost_window_rect(double *out_x, double *out_y, double *out_w, double *out_h) {
+    if (!out_x || !out_y || !out_w || !out_h) return false;
+    @autoreleasepool {
+        pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
+        pid_t frontPid = [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier;
+        if (frontPid <= 0 || frontPid == selfPid) return false;
+        CFArrayRef wins = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID);
+        if (!wins) return false;
+        bool found = false;
+        CFIndex count = CFArrayGetCount(wins);
+        for (CFIndex i = 0; i < count; i++) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wins, i);
+            NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
+            NSNumber *ownerPid = info[(__bridge NSString *)kCGWindowOwnerPID];
+            NSDictionary *boundsDict = info[(__bridge NSString *)kCGWindowBounds];
+            if (!layer || layer.intValue != 0 || !ownerPid || !boundsDict) continue;
+            if (ownerPid.intValue != frontPid) continue;
+            CGRect rect = CGRectZero;
+            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
+            if (rect.size.width < 80.0 || rect.size.height < 80.0) continue;
+            *out_x = rect.origin.x;
+            *out_y = rect.origin.y;
+            *out_w = rect.size.width;
+            *out_h = rect.size.height;
+            found = true;
+            break;
+        }
+        CFRelease(wins);
+        return found;
+    }
+}
+
 // Temporarily places UTF-8 text on the general pasteboard for a Cmd+V paste (enabling Chinese &
 // Unicode entry inside iPhone Mirroring / Universal Clipboard and remote canvases), restoring the
-// user's previous pasteboard items automatically 260ms later unless another copy intervened.
+// user's previous pasteboard items automatically 3.0s later unless another copy intervened.
 bool doudive_clipboard_stage_paste(const char *text_c) {
     if (!text_c || !*text_c) return false;
     NSString *text = [NSString stringWithUTF8String:text_c];
@@ -1882,9 +1922,9 @@ bool doudive_clipboard_stage_paste(const char *text_c) {
         ok = [pb setString:text forType:NSPasteboardTypeString];
         if (!ok) return;
         NSInteger stagedChangeCount = pb.changeCount;
-        // Continuity / Universal Clipboard takes 400-1000ms to sync to iPhone; wait 1.5s before
+        // Continuity / Universal Clipboard takes 400-1000ms to sync to iPhone; wait 3.0s before
         // restoring the user's original pasteboard (only if nothing else copied in the meantime).
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             NSPasteboard *cur = [NSPasteboard generalPasteboard];
             if (cur.changeCount != stagedChangeCount) return;
@@ -2254,6 +2294,41 @@ void doudive_ui_set_telemetry(const char *telemetry_line) {
     });
 }
 
+static void DDAppendRuntimeLogFile(NSString *entry) {
+    static dispatch_queue_t logIOQueue = nil;
+    static NSString *logFilePath = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        logIOQueue = dispatch_queue_create("com.doudive.runtime.logio", DISPATCH_QUEUE_SERIAL);
+        NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Doudive"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES
+                                                   attributes:@{NSFilePosixPermissions: @0700}
+                                                        error:nil];
+        logFilePath = [dir stringByAppendingPathComponent:@"runtime.log"];
+    });
+    if (!logFilePath.length || !entry.length) return;
+    NSString *copy = [entry copy];
+    dispatch_async(logIOQueue, ^{
+        @autoreleasepool {
+            const char *path = logFilePath.fileSystemRepresentation;
+            struct stat st;
+            int flags = O_WRONLY | O_CREAT | O_APPEND;
+            if (stat(path, &st) == 0 && st.st_size > 512 * 1024) {
+                flags = O_WRONLY | O_CREAT | O_TRUNC;
+            }
+            int fd = open(path, flags, 0600);
+            if (fd < 0) return;
+            const char *utf8 = copy.UTF8String;
+            if (utf8) {
+                size_t len = strlen(utf8);
+                (void)write(fd, utf8, len);
+            }
+            close(fd);
+        }
+    });
+}
+
 void doudive_ui_append_log(const char *line) {
     NSString *s = line ? [NSString stringWithUTF8String:line] : @"";
     // Connection test / API key save notices still update Settings status even if hidden.
@@ -2268,11 +2343,11 @@ void doudive_ui_append_log(const char *line) {
     if (localtime_r(&now, &tm_buf)) {
         snprintf(ts, sizeof(ts), "%02d:%02d:%02d\t", tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
     }
+    NSString *tsStr = ts[0] ? [NSString stringWithUTF8String:ts] : @"";
+    NSString *fullLine = [NSString stringWithFormat:@"%@%@\n", tsStr, s];
     os_unfair_lock_lock(&gLogLock);
     if (!gPendingLog) gPendingLog = [[NSMutableString alloc] initWithCapacity:4096];
-    if (ts[0]) [gPendingLog appendString:[NSString stringWithUTF8String:ts]];
-    [gPendingLog appendString:s];
-    [gPendingLog appendString:@"\n"];
+    [gPendingLog appendString:fullLine];
     if (gPendingLog.length > 48000) {
         NSRange cut = [gPendingLog rangeOfString:@"\n" options:0 range:NSMakeRange(12000, gPendingLog.length - 12000)];
         if (cut.location != NSNotFound) {
@@ -2280,6 +2355,7 @@ void doudive_ui_append_log(const char *line) {
         }
     }
     os_unfair_lock_unlock(&gLogLock);
+    DDAppendRuntimeLogFile(fullLine);
 
     // When Settings window is hidden, keep logs in the backing NSMutableString ONLY
     // (zero main-queue dispatch, zero NSTextView layout/scroll storm). Flush on open!

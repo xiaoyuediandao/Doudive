@@ -86,6 +86,12 @@ extern "C" {
         bundle_buf: *mut c_char,
         bundle_len: usize,
     ) -> bool;
+    fn doudive_frontmost_window_rect(
+        out_x: *mut f64,
+        out_y: *mut f64,
+        out_w: *mut f64,
+        out_h: *mut f64,
+    ) -> bool;
     fn doudive_clipboard_stage_paste(text: *const c_char) -> bool;
     fn doudive_trigger_menu_cmd(pid: i32, cmd_char: c_char) -> bool;
 
@@ -667,8 +673,20 @@ pub fn activate_window_at(lx: f64, ly: f64) -> Option<(bool, String)> {
     Some((switched, bundle))
 }
 
+/// Returns the topmost normal visible window bounds `(x, y, w, h)` in macOS global logical points
+/// for the current frontmost non-self application.
+pub fn frontmost_window_rect() -> Option<(f64, f64, f64, f64)> {
+    let (mut x, mut y, mut w, mut h) = (0.0, 0.0, 0.0, 0.0);
+    let ok = unsafe { doudive_frontmost_window_rect(&mut x, &mut y, &mut w, &mut h) };
+    if ok && w > 0.0 && h > 0.0 {
+        Some((x, y, w, h))
+    } else {
+        None
+    }
+}
+
 /// Temporarily stages UTF-8 text on the general pasteboard for a `Cmd+V` paste (e.g. iPhone
-/// Mirroring Universal Clipboard) and restores the previous pasteboard contents 1.5s later.
+/// Mirroring Universal Clipboard) and restores the previous pasteboard contents 3.0s later.
 pub fn stage_clipboard_for_paste(text: &str) -> bool {
     let Ok(c_text) = CString::new(text) else {
         return false;

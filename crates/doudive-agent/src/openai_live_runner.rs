@@ -23,12 +23,12 @@ use doudive_ark::{
 };
 use doudive_bridge::{self as bridge, PillStatusCode};
 use doudive_config::{
-    resolve_openai_api_key, ActionSpeed, OperatingMode, SecretKey, Settings,
+    resolve_openai_api_key, ActionSpeed, ModelSpeed, OperatingMode, SecretKey, Settings,
     DEFAULT_OPENAI_TRANSCRIBE_MODEL,
 };
 use doudive_macos_sys::{AxEngine, AxSnapshot};
 use doudive_vision::{
-    encode_frame_crop_jpeg, is_significant_change, luma_change_metrics, FrameHub,
+    encode_ruled_roi_crop_jpeg, is_significant_change, luma_change_metrics, FrameHub,
 };
 use std::collections::VecDeque;
 use std::sync::{
@@ -109,7 +109,7 @@ fn build_flagship_custom_instructions(user_custom: &str) -> String {
 1. 行动优先：你是 macOS 桌面操控执行器，不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控任意桌面 App 或游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。若用户提到的桌面应用当前不在画面中（例如在 `[运行中应用]` 的后台/其他空间或已安装），立即调用 `gui_open_app` 切到前台再操作，绝不要声称“看不到该应用”，也不要误操作同名的浏览器网页标签。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
 2. 持续自主推进：切勿做一两步就调用 `done` 等待催促，也不要用 `done` 复述当前画面或状态来代替行动。只要目标尚未达成，就持续依据最新画面与 `[AX_TREE]` 推进和纠错。\n\
 3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入，可能还没说完。若明显是旁人闲聊、视频声、口头禅或未对你说的话，直接忽略并继续当前任务（无活跃任务时静默 `done(summary=\"\")` 绝不弹窗）；若是补充、纠正、换任务或停止，立即服从；前半句已足以确定第一步（如先打开某应用）就立刻动手。\n\
-4. 精准定位（全桌面 App 与手机镜像通用）：点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）；若目标为 iPhone 镜像、游戏、Electron/自绘/终端等无 AX 控件的视觉画面，直接依据最新画面坐标点击、拖拽滑动（`gui_drag`）和输入（`gui_fill`/`gui_type`），绝不要因“缺少输入焦点”而放弃；小字看不清调用 `gui_zoom`。\n\
+4. 精准定位（全桌面 App 与手机镜像通用）：点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）；若目标为 iPhone 镜像、游戏、Electron/自绘/终端等无 AX 控件的视觉画面，直接依据最新画面坐标点击、拖拽滑动（`gui_drag`）和输入（`gui_fill`/`gui_type`），绝不要因“缺少输入焦点”而放弃；若附带了 `[聚焦小窗口原图特写]`，直接按其外框全局 0–1000 X/Y 刻度读取精确坐标，避免误触相邻小按钮（如清除/取消）；若上一步效果不符，立刻核对最新画面调整坐标，绝不反复来回点击。\n\
 5. 屏幕标注与回答排版：做屏幕标注时每次只精准框选/画圈 1–3 个具体小目标（绝不画巨框套住整块窗口或面板，旧标注会自动清除）；需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` ``），纯操作任务完成后 `summary` 留空。";
     if user_custom.trim().is_empty() {
         core.to_owned()
@@ -308,6 +308,72 @@ struct LiveSnapshot {
     jpeg: Arc<Vec<u8>>,
     ax_text: Option<String>,
     ax_snap: Option<Arc<AxSnapshot>>,
+    focus_crop: Option<(Arc<Vec<u8>>, String)>,
+    is_zero_ax_visual: bool,
+}
+
+/// Elevates `ModelSpeed::Fastest` (`reasoning: "none"` on `gpt-6*`) to `ModelSpeed::Default`
+/// (`reasoning: "low"`) when operating on zero-AX pure-vision surfaces (e.g. iPhone Mirroring,
+/// games, remote canvases), zoomed detail views, or repeated/oscillating steps so visual spatial
+/// grounding and self-correction stay sharp without slowing normal AX-grounded desktop clicks.
+fn effective_flagship_speed(
+    configured: ModelSpeed,
+    is_zero_ax_visual: bool,
+    has_focus_crop: bool,
+    has_manual_zoom: bool,
+    is_oscillating: bool,
+) -> ModelSpeed {
+    if configured == ModelSpeed::Fastest
+        && (is_zero_ax_visual || has_focus_crop || has_manual_zoom || is_oscillating)
+    {
+        ModelSpeed::Default
+    } else {
+        configured
+    }
+}
+
+/// Detects consecutive duplicate actions (`A, A`) or 2-step oscillation (`A, B, A, B`).
+fn is_action_oscillating(recent: &VecDeque<String>) -> bool {
+    let n = recent.len();
+    if n >= 2 && recent[n - 1] == recent[n - 2] {
+        return true;
+    }
+    n >= 4 && recent[n - 1] == recent[n - 3] && recent[n - 2] == recent[n - 4]
+}
+
+fn action_history_label(action: &AgentAction) -> String {
+    match action {
+        AgentAction::Click { x, y, target } => format!("点击 {target} @({x:.0},{y:.0})"),
+        AgentAction::DoubleClick { x, y, target } => format!("双击 {target} @({x:.0},{y:.0})"),
+        AgentAction::Fill {
+            x,
+            y,
+            target,
+            content,
+            ..
+        } => format!("输入「{}」到 {target} @({x:.0},{y:.0})", clip(content, 16)),
+        other => other.short_description(),
+    }
+}
+
+fn action_oscillation_key(action: &AgentAction) -> String {
+    match action {
+        AgentAction::Click { x, y, target } => format!(
+            "click:{}:{},{}",
+            clip(target.trim(), 16),
+            (*x / 20.0).round() as i32,
+            (*y / 20.0).round() as i32
+        ),
+        AgentAction::Fill { x, y, target, .. } => format!(
+            "fill:{}:{},{}",
+            clip(target.trim(), 16),
+            (*x / 20.0).round() as i32,
+            (*y / 20.0).round() as i32
+        ),
+        AgentAction::TypeText { content, .. } => format!("type:{}", clip(content, 16)),
+        AgentAction::Hotkey { keys, .. } => format!("key:{keys}"),
+        other => other.short_description(),
+    }
 }
 
 /// True when the screen differs significantly from the frame the model planned on.
@@ -347,58 +413,141 @@ async fn capture_live_desktop_snapshot(
         frame_for_jpeg.jpeg(profile.max_width, profile.quality)
     });
 
-    let ax_fut =
-        tokio::task::spawn_blocking(move || -> (Option<String>, Option<Arc<AxSnapshot>>) {
-            let own_pid = std::process::id() as i32;
-            let front = bridge::frontmost_app_info();
-            let apps_line = bridge::running_apps_summary();
-            let fallback_label = front
-                .as_ref()
-                .filter(|(pid, _)| *pid != own_pid)
-                .map(|(_, app)| format!("[当前前台应用: {app}]"));
+    #[derive(Default)]
+    struct AxCaptureMeta {
+        ax_text: Option<String>,
+        ax_snap: Option<Arc<AxSnapshot>>,
+        front_bundle: Option<String>,
+        front_name: Option<String>,
+        win_rect: Option<(f64, f64, f64, f64)>,
+    }
 
-            let combine = |body: Option<String>| -> Option<String> {
-                match (apps_line.as_deref(), body) {
-                    (Some(apps), Some(b)) if !b.trim().is_empty() => Some(format!("{apps}\n{b}")),
-                    (Some(apps), _) => Some(apps.to_owned()),
-                    (None, b) => b,
-                }
-            };
+    let ax_fut = tokio::task::spawn_blocking(move || -> AxCaptureMeta {
+        let own_pid = std::process::id() as i32;
+        let front = bridge::frontmost_app_info();
+        let front_bundle = bridge::frontmost_bundle_id();
+        let win_rect = bridge::frontmost_window_rect();
+        let front_name = front
+            .as_ref()
+            .filter(|(pid, _)| *pid != own_pid)
+            .map(|(_, app)| app.clone());
+        let apps_line = bridge::running_apps_summary();
+        let fallback_label = front_name
+            .as_deref()
+            .map(|app| format!("[当前前台应用: {app}]"));
 
-            if !enable_ax {
-                return (combine(fallback_label), None);
+        let combine = |body: Option<String>| -> Option<String> {
+            match (apps_line.as_deref(), body) {
+                (Some(apps), Some(b)) if !b.trim().is_empty() => Some(format!("{apps}\n{b}")),
+                (Some(apps), _) => Some(apps.to_owned()),
+                (None, b) => b,
             }
-            let Some((pid, app)) = front.filter(|(pid, _)| *pid != own_pid) else {
-                return (combine(fallback_label), None);
+        };
+
+        if !enable_ax {
+            return AxCaptureMeta {
+                ax_text: combine(fallback_label),
+                ax_snap: None,
+                front_bundle,
+                front_name,
+                win_rect,
             };
-            let snap = ax_engine.capture_frontmost_bounded(
-                Some(pid),
-                Some(&app),
-                geom,
-                64,
-                LIVE_AX_BUDGET_MS,
-            );
-            let mut text = snap.to_prompt_text(48);
-            if text.chars().count() > MAX_AX_CONTEXT_CHARS {
-                text = text.chars().take(MAX_AX_CONTEXT_CHARS).collect();
-            }
-            let ax_text = if text.trim().is_empty() {
-                combine(fallback_label)
-            } else {
-                combine(Some(text))
+        }
+        let Some((pid, app)) = front.filter(|(pid, _)| *pid != own_pid) else {
+            return AxCaptureMeta {
+                ax_text: combine(fallback_label),
+                ax_snap: None,
+                front_bundle,
+                front_name,
+                win_rect,
             };
-            (ax_text, Some(Arc::new(snap)))
-        });
+        };
+        let snap =
+            ax_engine.capture_frontmost_bounded(Some(pid), Some(&app), geom, 64, LIVE_AX_BUDGET_MS);
+        let mut text = snap.to_prompt_text(48);
+        if text.chars().count() > MAX_AX_CONTEXT_CHARS {
+            text = text.chars().take(MAX_AX_CONTEXT_CHARS).collect();
+        }
+        let ax_text = if text.trim().is_empty() {
+            combine(fallback_label)
+        } else {
+            combine(Some(text))
+        };
+        AxCaptureMeta {
+            ax_text,
+            ax_snap: Some(Arc::new(snap)),
+            front_bundle,
+            front_name,
+            win_rect,
+        }
+    });
 
     let (jpeg_res, ax_res) = tokio::join!(jpeg_fut, ax_fut);
     let jpeg = jpeg_res.ok()?.ok()?;
-    let (ax_text, ax_snap) = ax_res.unwrap_or((None, None));
+    let AxCaptureMeta {
+        ax_text,
+        ax_snap,
+        front_bundle,
+        front_name,
+        win_rect,
+    } = ax_res.unwrap_or_default();
+
+    let is_zero_ax_visual = front_bundle.as_deref() == Some("com.apple.ScreenContinuity")
+        || ax_snap.as_ref().is_none_or(|s| s.elements.len() <= 2);
+
+    // For compact zero-AX windows (e.g. iPhone Mirroring occupying ~15% of a Retina desktop,
+    // mobile emulators, floating games), automatically attach a crisp native-Retina close-up
+    // framed by external global [0..1000] ruler ticks so small controls are readable & clickable.
+    let focus_crop = if is_zero_ax_visual {
+        if let Some((wx, wy, ww, wh)) = win_rect {
+            let dx1 = geom.origin_x;
+            let dy1 = geom.origin_y;
+            let dx2 = geom.origin_x + geom.logical_width;
+            let dy2 = geom.origin_y + geom.logical_height;
+            let ix1 = wx.max(dx1);
+            let iy1 = wy.max(dy1);
+            let ix2 = (wx + ww).min(dx2);
+            let iy2 = (wy + wh).min(dy2);
+            if ix2 > ix1 + 60.0 && iy2 > iy1 + 60.0 {
+                let (nx1, ny1) = geom.logical_to_norm(ix1, iy1);
+                let (nx2, ny2) = geom.logical_to_norm(ix2, iy2);
+                let area_ratio = ((nx2 - nx1).max(0.0) * (ny2 - ny1).max(0.0)) / 1_000_000.0;
+                if (0.03..0.48).contains(&area_ratio) {
+                    let frame_crop = frame.clone();
+                    let crop_bytes = tokio::task::spawn_blocking(move || {
+                        encode_ruled_roi_crop_jpeg(&frame_crop, nx1, ny1, nx2, ny2, 760, 1280, 82)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    crop_bytes.map(|bytes| {
+                        let app_label = front_name.as_deref().unwrap_or("聚焦窗口");
+                        let note = format!(
+                            "[聚焦小窗口原图特写 · {app_label} · 外框刻度为全局 0–1000 坐标 ROI=({nx1:.0},{ny1:.0})-({nx2:.0},{ny2:.0})，请直接按外框 X/Y 刻度精确读取按钮与输入框坐标]"
+                        );
+                        (Arc::new(bytes), note)
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Some(LiveSnapshot {
         seq,
         luma_sig,
         jpeg,
         ax_text,
         ax_snap,
+        focus_crop,
+        is_zero_ax_visual,
     })
 }
 
@@ -736,7 +885,7 @@ fn spawn_tool_execution(
                 let seq = frame.seq;
                 let sig = frame.luma_sig.clone();
                 tokio::task::spawn_blocking(move || {
-                    encode_frame_crop_jpeg(&frame, x1, y1, x2, y2, 82)
+                    encode_ruled_roi_crop_jpeg(&frame, x1, y1, x2, y2, 960, 1280, 82)
                 })
                 .await
                 .ok()
@@ -746,9 +895,11 @@ fn spawn_tool_execution(
                     luma_sig: sig,
                     jpeg: Arc::new(bytes),
                     ax_text: Some(format!(
-                        "[局部放大 ROI=({x1:.0},{y1:.0})-({x2:.0},{y2:.0}) {reason}] 请据此看清文字或小按钮后直接执行。"
+                        "[局部放大 ROI=({x1:.0},{y1:.0})-({x2:.0},{y2:.0}) {reason}] 外框刻度即为全局 0–1000 坐标，请据此看清文字或小按钮后直接执行。"
                     )),
                     ax_snap,
+                    focus_crop: None,
+                    is_zero_ax_visual: true,
                 })
             } else {
                 None
@@ -1638,6 +1789,7 @@ pub(crate) async fn run_openai_flagship_loop(
     let mut pending_outputs: Vec<(String, String)> = Vec::new();
     let mut chain_steps: usize = 0;
     let mut action_history: Vec<String> = Vec::new();
+    let mut recent_osc_keys: VecDeque<String> = VecDeque::with_capacity(6);
     let mut pending_zoom_crop: Option<(Vec<u8>, String)> = None;
     let mut empty_text_nudges: usize = 0;
     let mut retries: usize = 0;
@@ -1715,10 +1867,11 @@ pub(crate) async fn run_openai_flagship_loop(
         )
         .await;
 
-        let mut parts: Vec<MultimodalPart> = Vec::with_capacity(4);
+        let mut parts: Vec<MultimodalPart> = Vec::with_capacity(5);
         // Always use high-detail vision so small buttons, dense settings, and phone-mirroring
-        // icons remain sharp (reasoning.effort = "none" on Fastest keeps TTFT snappy).
+        // icons remain sharp.
         let detail = "high";
+        let has_manual_zoom = pending_zoom_crop.is_some();
         if let Some((crop_bytes, crop_note)) = pending_zoom_crop.take() {
             parts.push(MultimodalPart::ImageJpeg {
                 bytes: crop_bytes,
@@ -1731,7 +1884,24 @@ pub(crate) async fn run_openai_flagship_loop(
                 bytes: (*s.jpeg).clone(),
                 detail: detail.into(),
             });
+            if !has_manual_zoom {
+                if let Some((focus_bytes, focus_note)) = &s.focus_crop {
+                    parts.push(MultimodalPart::ImageJpeg {
+                        bytes: (**focus_bytes).clone(),
+                        detail: "high".into(),
+                    });
+                    parts.push(MultimodalPart::Text(focus_note.clone()));
+                }
+            }
         }
+        let oscillating = is_action_oscillating(&recent_osc_keys);
+        let effective_speed = effective_flagship_speed(
+            settings.model_speed,
+            snap.as_ref().is_some_and(|s| s.is_zero_ax_visual),
+            snap.as_ref().is_some_and(|s| s.focus_crop.is_some()),
+            has_manual_zoom,
+            oscillating,
+        );
 
         let mut prompt = String::new();
         if prev_response_id.is_none() {
@@ -1767,6 +1937,11 @@ pub(crate) async fn run_openai_flagship_loop(
             ));
             user_updates.clear();
         }
+        if oscillating {
+            prompt.push_str(
+                "[自检提醒] 最近几步出现重复或往返操作。请先仔细核对最新特写画面与外框全局坐标刻度，确认输入框内容和正确按钮坐标后再操作，切勿重复点偏或反复退出重进。\n",
+            );
+        }
         if let Some(ax_text) = snap.as_ref().and_then(|s| s.ax_text.as_deref()) {
             prompt.push_str(ax_text);
         }
@@ -1775,7 +1950,7 @@ pub(crate) async fn run_openai_flagship_loop(
         let req = ResponsesTurnRequest {
             model: settings.openai_model.clone(),
             mode: settings.operating_mode,
-            speed: settings.model_speed,
+            speed: effective_speed,
             custom_instructions: custom_instructions.clone(),
             context_tools: vec![],
             read_only: false,
@@ -1879,13 +2054,15 @@ pub(crate) async fn run_openai_flagship_loop(
                 let reason = reason.clone();
                 if let Some(frame) = exec.frames.latest() {
                     if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || {
-                        encode_frame_crop_jpeg(&frame, x1, y1, x2, y2, 82)
+                        encode_ruled_roi_crop_jpeg(&frame, x1, y1, x2, y2, 960, 1280, 82)
                     })
                     .await
                     {
                         pending_zoom_crop = Some((
                             bytes,
-                            format!("[局部放大 ROI=({x1:.0},{y1:.0})-({x2:.0},{y2:.0}) {reason}]"),
+                            format!(
+                                "[局部放大 ROI=({x1:.0},{y1:.0})-({x2:.0},{y2:.0}) {reason} · 外框刻度即为全局 0–1000 坐标]"
+                            ),
                         ));
                         step_outputs
                             .push((inv.call_id, "Zoomed crop attached on next step.".into()));
@@ -1922,7 +2099,7 @@ pub(crate) async fn run_openai_flagship_loop(
             } else if inv.action.is_mutating_os_action() {
                 bridge::overlay_clear();
             }
-            let desc = inv.action.short_description();
+            let desc = action_history_label(&inv.action);
             bridge::set_status(PillStatusCode::Executing, &desc);
             bridge::append_log(&format!("[ACT] 第 {step} 步 · {desc}"));
             if let Some(f) = exec.frames.latest() {
@@ -1940,6 +2117,10 @@ pub(crate) async fn run_openai_flagship_loop(
             .await;
             if inv.action.is_mutating_os_action() {
                 executed += 1;
+                recent_osc_keys.push_back(action_oscillation_key(&inv.action));
+                while recent_osc_keys.len() > 6 {
+                    recent_osc_keys.pop_front();
+                }
             }
             match res {
                 Ok(msg) => {
@@ -2105,9 +2286,9 @@ pub(crate) async fn run_openai_flagship_loop(
                 .is_none_or(|s| s.elements.len() <= 2)
                 || bridge::frontmost_bundle_id().as_deref() == Some("com.apple.ScreenContinuity");
             if is_canvas_or_mirror {
-                // Phone mirroring / remote streams need ~300ms for a tap round-trip; exits early
-                // as soon as pixels update and settle.
-                let _ = exec.frames.wait_for_settle(&before_sig, 35, 70, 420).await;
+                // Phone mirroring / remote streams need ~350-500ms for a tap + iOS transition
+                // animation round-trip; exits early once pixels update and stay quiet for 110ms.
+                let _ = exec.frames.wait_for_settle(&before_sig, 60, 110, 560).await;
             } else {
                 let _ = exec.frames.wait_for_settle(&before_sig, 20, 40, 180).await;
             }
@@ -2423,5 +2604,47 @@ mod tests {
             Some("打开浏览器，进入2048")
         );
         assert_eq!(buf, "开");
+    }
+
+    #[test]
+    fn adaptive_speed_and_oscillation_guard_behave_cleanly() {
+        // Normal AX-grounded desktop keeps Fastest (effort "none")
+        assert_eq!(
+            effective_flagship_speed(ModelSpeed::Fastest, false, false, false, false),
+            ModelSpeed::Fastest
+        );
+        // Zero-AX visual surfaces, focus crops, manual zooms, or oscillation upgrade to Default ("low")
+        assert_eq!(
+            effective_flagship_speed(ModelSpeed::Fastest, true, false, false, false),
+            ModelSpeed::Default
+        );
+        assert_eq!(
+            effective_flagship_speed(ModelSpeed::Fastest, false, true, false, false),
+            ModelSpeed::Default
+        );
+        assert_eq!(
+            effective_flagship_speed(ModelSpeed::Fastest, false, false, false, true),
+            ModelSpeed::Default
+        );
+        // Deep mode is never downgraded
+        assert_eq!(
+            effective_flagship_speed(ModelSpeed::Deep, true, true, true, true),
+            ModelSpeed::Deep
+        );
+
+        let mut hist = VecDeque::new();
+        hist.push_back("click:搜索:14,6".to_owned());
+        assert!(!is_action_oscillating(&hist));
+        hist.push_back("click:取消:15,6".to_owned());
+        assert!(!is_action_oscillating(&hist));
+        hist.push_back("click:搜索:14,6".to_owned());
+        assert!(!is_action_oscillating(&hist));
+        hist.push_back("click:取消:15,6".to_owned());
+        assert!(is_action_oscillating(&hist));
+
+        let mut dup = VecDeque::new();
+        dup.push_back("fill:搜索框:11,6".to_owned());
+        dup.push_back("fill:搜索框:11,6".to_owned());
+        assert!(is_action_oscillating(&dup));
     }
 }

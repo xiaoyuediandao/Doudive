@@ -504,15 +504,22 @@ pub(crate) async fn dispatch_live_action_raw(
                 let hit_mirror = hit
                     .as_ref()
                     .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
+                let is_mirror =
+                    hit_mirror || bundle.as_deref() == Some("com.apple.ScreenContinuity");
+                // Pre-stage macOS pasteboard BEFORE clicking into iPhone Mirroring so Apple
+                // Universal Clipboard propagates to iOS in parallel with window focus & tap settle.
+                let mut staged_at = if is_mirror && bridge::stage_clipboard_for_paste(&content) {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 if hit.as_ref().is_some_and(|(switched, _)| *switched) {
                     std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
                 }
-                let is_mirror =
-                    hit_mirror || bundle.as_deref() == Some("com.apple.ScreenContinuity");
                 let is_canvas = is_mirror || snap_ref.is_none_or(|s| s.elements.len() <= 2);
                 if is_canvas {
                     ctl.click_canvas(lx, ly, speed)?;
-                    std::thread::sleep(Duration::from_millis(if is_mirror { 170 } else { 65 }));
+                    std::thread::sleep(Duration::from_millis(if is_mirror { 190 } else { 65 }));
                 } else {
                     ctl.click(lx, ly, speed)?;
                     std::thread::sleep(Duration::from_millis(35));
@@ -521,28 +528,40 @@ pub(crate) async fn dispatch_live_action_raw(
                 let cur_bundle = bridge::frontmost_bundle_id();
                 let mirror_now =
                     cur_bundle.as_deref() == Some("com.apple.ScreenContinuity") || is_mirror;
-                let effective_bundle = cur_bundle
-                    .as_deref()
-                    .or(if is_mirror {
-                        Some("com.apple.ScreenContinuity")
-                    } else {
-                        None
-                    });
-                if mirror_now && bridge::stage_clipboard_for_paste(&content) {
+                let effective_bundle = cur_bundle.as_deref().or(if is_mirror {
+                    Some("com.apple.ScreenContinuity")
+                } else {
+                    None
+                });
+                if mirror_now && staged_at.is_none() && bridge::stage_clipboard_for_paste(&content)
+                {
+                    staged_at = Some(Instant::now());
+                }
+                if let Some(t0) = staged_at {
                     let pid = front_pid.unwrap_or(0);
+                    // Ensure at least 550ms elapsed since NSPasteboard write so Universal Clipboard
+                    // finishes syncing to iPhone (most of which already overlapped the tap settle).
+                    let remain_ms = 550u64.saturating_sub(t0.elapsed().as_millis() as u64).max(80);
                     let via = ctl.paste_staged_clipboard(
                         replace,
                         false,
+                        remain_ms,
                         front_pid,
                         effective_bundle,
                         || pid > 0 && bridge::trigger_menu_cmd(pid, 'A'),
                         || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
                     )?;
-                    bridge::append_log(&format!("[ACT] iPhone 镜像输入: {via}"));
+                    bridge::append_log(&format!(
+                        "[ACT] iPhone 镜像填充 ({sx:.0},{sy:.0}) · sync={}ms · {via}",
+                        t0.elapsed().as_millis()
+                    ));
                 } else {
                     ctl.fill_text_live(&content, replace, false, front_pid)?;
                 }
-                Ok(format!("Filled {} chars", content.chars().count()))
+                Ok(format!(
+                    "Filled {} chars at ({sx:.0},{sy:.0})",
+                    content.chars().count()
+                ))
             }
             AgentAction::Select {
                 x,
@@ -568,12 +587,13 @@ pub(crate) async fn dispatch_live_action_raw(
                     let via = ctl.paste_staged_clipboard(
                         false,
                         submit,
+                        500,
                         front_pid,
                         Some("com.apple.ScreenContinuity"),
                         || false,
                         || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
                     )?;
-                    bridge::append_log(&format!("[ACT] iPhone 镜像输入: {via}"));
+                    bridge::append_log(&format!("[ACT] iPhone 镜像键入 · sync=500ms · {via}"));
                 } else {
                     ctl.fill_text_live(&content, false, submit, front_pid)?;
                 }

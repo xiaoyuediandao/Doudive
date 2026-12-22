@@ -1061,12 +1061,15 @@ impl InputController {
 
     /// Pastes text already staged on the system pasteboard via `Cmd+V` (used for iPhone Mirroring
     /// Universal Clipboard and remote canvases that drop synthetic `UnicodeString` keycode-0 events).
-    /// When `menu_triggered_paste` is true, native macOS Edit → Paste already fired via AXPress.
+    /// `sync_wait_ms` waits for Apple Universal Clipboard propagation before firing `Cmd+V` so the
+    /// remote device never pastes stale prior clipboard contents.
     /// Password fields and Doudive's own PID remain hard-blocked.
+    #[allow(clippy::too_many_arguments)]
     pub fn paste_staged_clipboard(
         &self,
         replace: bool,
         submit: bool,
+        sync_wait_ms: u64,
         frontmost_pid: Option<i32>,
         bundle: Option<&str>,
         menu_select_all: impl FnOnce() -> bool,
@@ -1083,19 +1086,30 @@ impl InputController {
             anyhow::ensure!(!field.secure, "已阻止向密码框输入");
             anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
         }
-        // Let NSPasteboard IPC settle before triggering Continuity paste.
-        thread::sleep(Duration::from_millis(80));
+        let wait_ms = sync_wait_ms.clamp(80, 900);
+        // Sleep in small slices so user abort remains responsive while Universal Clipboard syncs.
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(wait_ms) {
+            self.check_aborted()?;
+            let left = Duration::from_millis(wait_ms).saturating_sub(wait_start.elapsed());
+            thread::sleep(left.min(Duration::from_millis(40)));
+        }
         if replace {
             if !menu_select_all() {
                 self.press_hotkey("cmd a", bundle)?;
             }
             thread::sleep(Duration::from_millis(55));
+            self.check_aborted()?;
+            // Explicitly delete any selected text before pasting so custom iOS/mobile search bars
+            // never keep stale characters alongside the pasted string.
+            self.press_hotkey("backspace", bundle)?;
+            thread::sleep(Duration::from_millis(45));
         }
         let via_menu = menu_paste();
         if !via_menu {
             self.press_hotkey("cmd v", bundle)?;
         }
-        thread::sleep(Duration::from_millis(220));
+        thread::sleep(Duration::from_millis(260));
         if submit {
             self.check_aborted()?;
             self.press_hotkey("return", bundle)?;
