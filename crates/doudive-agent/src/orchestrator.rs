@@ -679,7 +679,7 @@ impl DoudiveRuntime {
             }
             BridgeEvent::ClearAnnotations => {
                 self.clear_marks();
-                bridge::append_log("✨ 已清空透明覆盖层标注");
+                bridge::append_log("[SYS] 已清空透明覆盖层标注");
             }
             BridgeEvent::TestConnection => {
                 let me = Arc::clone(self);
@@ -709,7 +709,7 @@ impl DoudiveRuntime {
                     bridge::append_log("方舟密钥已保存至钥匙串");
                 }
                 Err(e) => {
-                    bridge::append_log(&format!("❌ Keychain 保存失败: {e}"));
+                    bridge::append_log(&format!("[ERR] Keychain 保存失败: {e}"));
                 }
             },
             BridgeEvent::SaveOpenAiKey(sk) => match save_openai_api_key(sk.expose()) {
@@ -721,7 +721,7 @@ impl DoudiveRuntime {
                     bridge::append_log("OpenAI 密钥已保存至钥匙串");
                 }
                 Err(e) => {
-                    bridge::append_log(&format!("❌ OpenAI Keychain 保存失败: {e}"));
+                    bridge::append_log(&format!("[ERR] OpenAI Keychain 保存失败: {e}"));
                 }
             },
             BridgeEvent::SaveGeminiKey(sk) => match save_gemini_api_key(sk.expose()) {
@@ -732,7 +732,7 @@ impl DoudiveRuntime {
                     bridge::append_log("Gemini 密钥已保存至钥匙串");
                 }
                 Err(e) => {
-                    bridge::append_log(&format!("❌ Gemini Keychain 保存失败: {e}"));
+                    bridge::append_log(&format!("[ERR] Gemini Keychain 保存失败: {e}"));
                 }
             },
             BridgeEvent::SaveRealtimeKey(raw) => {
@@ -792,7 +792,7 @@ impl DoudiveRuntime {
                     self.sync_active_responses_client();
                 }
                 if let Some(name) = summary {
-                    bridge::append_log(&format!("🧠 模型已切换为: {name}"));
+                    bridge::append_log(&format!("[SYS] 模型已切换为: {name}"));
                 }
                 if saved.is_err() {
                     self.tip("设置仅本次生效，请检查配置目录权限");
@@ -916,7 +916,7 @@ impl DoudiveRuntime {
     pub(crate) fn deliver_user_utterance(self: &Arc<Self>, text: String) {
         if let Some((_, tx)) = self.agent_inbox.lock().as_ref() {
             if tx.send(text.clone()).is_ok() {
-                bridge::append_log(&format!("➕ [追加给正在执行的任务] {text}"));
+                bridge::append_log(&format!("[VOICE] [追加] {text}"));
                 return;
             }
         }
@@ -2013,7 +2013,7 @@ impl Execution {
                     if text.trim().is_empty() {
                         return Ok(());
                     }
-                    bridge::append_log(&format!("🗣️ [OpenAI 语音] {text}"));
+                    bridge::append_log(&format!("[VOICE] {text}"));
                     text
                 }
             };
@@ -3765,7 +3765,7 @@ impl Execution {
                 chain = None;
                 chain_steps = 0;
                 rebased = true;
-                bridge::append_log(&format!("🗜️ 第{step}步自动压缩上下文记忆，保持低延迟推理"));
+                bridge::append_log(&format!("[SYS] 第 {step} 步压缩上下文记忆以维持低延迟"));
             }
 
             if step == 1
@@ -5142,7 +5142,7 @@ impl Execution {
                         mutating = true;
                         pause_batch = true;
                         if detail.request(count, &frame, [*x1, *y1, *x2, *y2]) {
-                            bridge::append_log(&format!("🔍 放大局部查看 ({reason})"));
+                            bridge::append_log(&format!("[ACT] 放大局部查看 ({reason})"));
                             outputs.push((
                                 inv.call_id,
                                 "下一次观察将附带局部，坐标以最后一张全屏图为准。".into(),
@@ -5419,7 +5419,7 @@ impl Execution {
                                 )
                             {
                                 bridge::append_log(&format!(
-                                    "⚠️ 画面未变化，提醒模型换方向或策略: {signature}"
+                                    "[WARN] 画面未变化，提醒模型切换策略: {signature}"
                                 ));
                                 outputs.push((
                                     inv.call_id,
@@ -6435,7 +6435,7 @@ impl Execution {
             bridge::append_log("输入框已有相同值，未发送文字或回车，仍需核对实际结果");
         } else if outcome.is_ok() {
             bridge::append_log(&format!(
-                "⚡ [{:?}] {}",
+                "[ACT] {:?} · {}",
                 settings.operating_mode,
                 inv.operation_description()
             ));
@@ -7644,7 +7644,7 @@ impl Execution {
                 if let Ok(Ok(probe)) = assessment {
                     sys_one_ms = Some(probe.latency_ms);
                     bridge::append_log(&format!(
-                        "🛡️ [System One {:.0}ms] high_risk={:.1}% score={:.2}/2.0 mode={}",
+                        "[SYS] System One {:.0}ms · high_risk={:.1}% score={:.2}/2.0 mode={}",
                         probe.latency_ms,
                         probe.is_high_risk * 100.0,
                         probe.risk_score,
@@ -7660,7 +7660,7 @@ impl Execution {
                 } else {
                     // Non-hard-block action: probe timeout or transient unavailability
                     // should not block execution with an unnecessary confirmation popup.
-                    bridge::append_log("🛡️ System One 探针超时或不可用，非高危操作直接放行");
+                    bridge::append_log("[SYS] System One 探针超时，非高危操作直接放行");
                 }
             }
 

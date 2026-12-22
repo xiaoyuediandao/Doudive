@@ -3036,7 +3036,7 @@ impl Execution {
             Ok(_) => {
                 let elapsed = started.elapsed().as_millis();
                 bridge::append_log(&format!(
-                    "⚡ 本地 AX 精确直击「{title}」@({},{}) · {elapsed}ms",
+                    "[ACT] 本地 AX 精确直击「{title}」@({},{}) · {elapsed}ms",
                     el.cx, el.cy
                 ));
                 bridge::set_telemetry(&format!("本地 AX 直击 · {elapsed}ms"));

@@ -25,7 +25,7 @@ static DDOfflinePanel *offlinePanel(NSView *content) {
 }
 @end
 static void transitionChecks(void) {
-    DDCommandBar *bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,264,60)];
+    DDCommandBar *bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,312,60)];
     DDOfflinePanel *mock=offlinePanel(bar);
     NSView *badge=bar.indicator.contentView;
     bar.indicator.contentView=nil;
@@ -38,12 +38,12 @@ static void transitionChecks(void) {
     flight.socket.home=1;
     bar.activityChanged=^(BOOL show){[flight moveToTop:show];};
     bar.ring.focused=YES;[bar syncActivity];
-    require(flight.socket.home==0 && !flight.clock && !bar.mark.travelling && bar.indicator.visible,@"immediate focus");
+    require(flight.socket.home==0 && !flight.clock && !bar.mark.travelling && !bar.indicator.visible,@"immediate focus stays in single pill");
     bar.ring.focused=NO;
     bar.voice=YES;[bar refresh];
     require(flight.departed && flight.wantsTop && !flight.window,@"handoff from editor to microphone");
     bar.voice=NO;bar.code=3;bar.taskCaption=@"筛选并核对预览";[bar refresh];
-    require(bar.badge.superview && !bar.badge.hidden && flight.socket.home==0,@"caption handoff");
+    require(!bar.indicator.visible && flight.socket.home==0,@"task handoff stays in single pill");
     bar.taskCaption=@"";bar.code=0;[bar refresh];
     require(flight.socket.home==1 && !bar.indicator.visible && !flight.clock,@"idle home");
     bar.immediate=NO;
@@ -201,8 +201,7 @@ static void demoDesktop(DDCommandBar *bar,CGFloat t) {
         [bar sampleLight:elapsed];
     }
     [bar.mark setNeedsDisplay:YES];
-    NSPoint home=NSMakePoint(338,46),end=NSMakePoint(400,406);
-    NSPoint at=NSMakePoint(end.x+(task?-49:0),end.y);
+    NSPoint home=NSMakePoint(338,46),at=NSMakePoint(400-119,443);
     CGFloat zoom=DDSmooth((t-1.62)/1.03)*(1-DDSmooth((t-4.59)/.97));
     CGFloat scale=1+1.5*zoom;
     NSPoint focus=NSMakePoint(400,250+174*zoom);
@@ -214,9 +213,7 @@ static void demoDesktop(DDCommandBar *bar,CGFloat t) {
     demoDock(t,t<.8 || t>=6.32);
     NSInteger res=ceil(2*scale);
     drawSample(motionImage(bar,res),NSMakePoint(400,443),1);
-    if(active)drawSample(motionImage(bar.indicator.contentView,res),end,1);
-    if(!out)at.x-=49;
-    DDRoute route=out?(DDRoute){home,at,39.6,25,YES,NO}:(DDRoute){at,home,17,39.6,NO,NO};
+    DDRoute route=out?(DDRoute){home,at,39.6,22,YES,NO}:(DDRoute){at,home,22,39.6,NO,NO};
     DDDrawFlight(route,flight,DDBay,YES);
     CGContextRestoreGState(cg);
 }

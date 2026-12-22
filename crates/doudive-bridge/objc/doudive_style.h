@@ -124,7 +124,7 @@ static DDPane *DDCard(NSView *parent, CGFloat y,CGFloat h){
     return panel;
 }
 static void DDDivider(NSView *panel, CGFloat y) {
-    DDPanel(panel,NSMakeRect(18,y,panel.bounds.size.width-36,1),DDColor(DDSeparator),0);
+    DDPanel(panel,NSMakeRect(20,y,panel.bounds.size.width-40,1),DDColor(DDSeparator),0);
 }
 static NSTextField *DDText(NSView *p, NSString *text, NSRect r, CGFloat size, NSFontWeight weight, NSColor *color) {
     NSTextField *l=[NSTextField labelWithString:text?:@""];
@@ -158,8 +158,8 @@ static NSImageView *DDIcon(NSView *p,NSString *name, NSRect frame, CGFloat size,
     [p addSubview:v]; return v;
 }
 static void DDRow(NSView *p,CGFloat y,NSString *title,NSString *detail){
-    DDText(p,title,NSMakeRect(18,y+(detail?12:22),275,21),13,NSFontWeightMedium,nil);
-    if(detail) DDText(p,detail,NSMakeRect(18,y+33,420,18),11.5,NSFontWeightRegular,DDMuted());
+    DDText(p,title,NSMakeRect(20,y+(detail?11:21),274,21),13,NSFontWeightMedium,nil);
+    if(detail) DDText(p,detail,NSMakeRect(20,y+32,276,18),11.5,NSFontWeightRegular,DDMuted());
 }
 
 @interface DDNavButton : NSButton
@@ -192,7 +192,12 @@ static void DDRow(NSView *p,CGFloat y,NSString *title,NSString *detail){
     if(!self.selected && !self.hovering && !self.highlighted)return;
     NSColor *fill=self.selected?DDColor(DDSelection):[DDColor(DDInk) colorWithAlphaComponent:.052];
     [(self.highlighted?[DDAccent() colorWithAlphaComponent:.18]:fill) setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:10 yRadius:10] fill];
+    NSBezierPath *pill=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5) xRadius:10 yRadius:10];
+    [pill fill];
+    if(self.selected && !self.highlighted){
+        [[DDAccent() colorWithAlphaComponent:.24] setStroke];
+        pill.lineWidth=1; [pill stroke];
+    }
 }
 @end
 
@@ -247,16 +252,19 @@ static void DDRow(NSView *p,CGFloat y,NSString *title,NSString *detail){
 - (void)drawRect:(NSRect)dirty {
     NSInteger count=self.segmentCount;
     if (!count) return;
-    NSRect track=NSInsetRect(self.bounds,4,0);
+    NSRect track=NSInsetRect(self.bounds,.5,.5);
     NSBezierPath *base=[NSBezierPath bezierPathWithRoundedRect:track xRadius:8 yRadius:8];
     [DDColor(DDControl) setFill]; [base fill];
-    CGFloat width=NSWidth(track)/count;
+    [DDColor(DDBorder) setStroke]; base.lineWidth=1; [base stroke];
+    CGFloat innerX=NSMinX(track)+2, innerY=NSMinY(track)+2;
+    CGFloat innerW=NSWidth(track)-4, innerH=NSHeight(track)-4;
+    CGFloat width=innerW/count;
     for (NSInteger i=0; i<count; i++) {
-        NSRect item=NSMakeRect(NSMinX(track)+width*i,NSMinY(track),width,NSHeight(track));
+        NSRect item=NSMakeRect(innerX+width*i,innerY,width,innerH);
         BOOL on=[self isSelectedForSegment:i];
         if (on) {
             [DDColor(DDAccentFill) setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(item,2,2) xRadius:6 yRadius:6] fill];
+            [[NSBezierPath bezierPathWithRoundedRect:item xRadius:6 yRadius:6] fill];
         }
         NSString *text=[self labelForSegment:i];
         NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:self.font.pointSize

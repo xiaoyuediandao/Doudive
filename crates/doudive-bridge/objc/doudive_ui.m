@@ -16,6 +16,7 @@ static _Atomic(bool) gSettingsVisible = false;
 static _Atomic(bool) gLogFlushScheduled = false;
 static os_unfair_lock gLogLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableString *gPendingLog = nil;
+static NSMutableArray<NSString *> *gLogEntries = nil;
 
 static _Atomic(int32_t) gPassThroughUsers = 0;
 static _Atomic(bool) gPassThroughState = false;
@@ -188,8 +189,14 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) NSWindow *settingsWindow;
 @property (nonatomic, strong) NSTabView *tabs;
 @property (nonatomic, strong) NSTextField *telemetryLabel;
+@property (nonatomic, strong) NSSegmentedControl *logFilterSeg;
+@property (nonatomic, strong) NSTextField *logMetaLabel;
 @property (nonatomic, strong) NSTextView *logView;
 @property (nonatomic, strong) NSTextField *emptyLogLabel;
+@property (nonatomic, strong) NSView *answerProgressFill;
+@property (nonatomic, strong) NSTimer *answerProgressTimer;
+@property (nonatomic, assign) double answerAutoHideTotal;
+@property (nonatomic, assign) double answerAutoHideRemaining;
 @property (nonatomic, strong) NSSecureTextField *apiKeyField;
 @property (nonatomic, strong) NSSegmentedControl *backendSeg;
 @property (nonatomic, strong) NSPopUpButton *modelPopup;
@@ -590,7 +597,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
 - (void)setupFloatingPanel {
     NSScreen *screen=NSScreen.mainScreen ?: NSScreen.screens.firstObject;
     NSRect visible=screen?screen.visibleFrame:NSMakeRect(0,0,1440,900);
-    NSRect frame=NSMakeRect(round(NSMidX(visible)-132),NSMaxY(visible)-62,264,60);
+    NSRect frame=NSMakeRect(round(NSMidX(visible)-156),NSMaxY(visible)-62,312,60);
     DoudiveFloatingPanel *p=[[DoudiveFloatingPanel alloc]initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
@@ -603,7 +610,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
     p.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
     p.title=@"Doudive";
     self.floatingPanel=p;
-    self.bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,264,60)];
+    self.bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,312,60)];
     self.bar.menu=[self.statusItem.menu copy];
     __weak typeof(self) weakSelf=self;
     p.geometryDidChange=^{[weakSelf syncPillGeometryCache];};
@@ -718,7 +725,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
     NSScreen *screen=self.floatingPanel.screen ?: NSScreen.mainScreen;
     NSRect vf=NSInsetRect(screen.visibleFrame,10,10);
     cf.origin.x=MIN(MAX(NSMinX(vf),NSMidX(pf)-NSWidth(cf)/2),NSMaxX(vf)-NSWidth(cf));
-    CGFloat y=NSMinY(pf)-(self.bar.active?39:7)-NSHeight(cf);
+    CGFloat y=NSMinY(pf)-8-NSHeight(cf);
     if(y<NSMinY(vf)) y=NSMaxY(pf)+8;
     cf.origin.y=MIN(MAX(NSMinY(vf),y),NSMaxY(vf)-NSHeight(cf));
     [self.confirmPanel setFrameOrigin:cf.origin];
@@ -740,91 +747,205 @@ static NSRunningApplication *DDVisibleOwner(void) {
 
 #pragma mark - Actions
 
-static NSAttributedString *DDStyledLogBatch(NSString *batch) {
+// Parse a structured log line into (scope, body, filterBucket) with zero emojis.
+// Buckets: 0 = system/net/audio, 1 = voice/command, 2 = action/done, 3 = warn/error.
+static void DDParseLogLine(NSString *msg, NSString **outScope, NSString **outBody, NSInteger *outBucket) {
+    static NSArray<NSString *> *tags;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tags=@[@"[NET] ",@"[AUDIO] ",@"[VOICE] ",@"[ACT] ",@"[DONE] ",@"[SYS] ",@"[WARN] ",@"[ERR] "];
+    });
+    for (NSString *tag in tags) {
+        if ([msg hasPrefix:tag]) {
+            NSString *scope=[tag substringWithRange:NSMakeRange(1, tag.length - 3)];
+            *outScope=scope;
+            *outBody=[msg substringFromIndex:tag.length];
+            if ([scope isEqualToString:@"VOICE"]) *outBucket=1;
+            else if ([scope isEqualToString:@"ACT"] || [scope isEqualToString:@"DONE"]) *outBucket=2;
+            else if ([scope isEqualToString:@"WARN"] || [scope isEqualToString:@"ERR"]) *outBucket=3;
+            else *outBucket=0;
+            return;
+        }
+    }
+    *outBody=msg;
+    if ([msg containsString:@"失败"] || [msg containsString:@"错误"]) {
+        *outScope=@"ERR"; *outBucket=3;
+    } else if ([msg containsString:@"超时"] || [msg containsString:@"中断"] || [msg containsString:@"断开"] || [msg containsString:@"不可用"]) {
+        *outScope=@"WARN"; *outBucket=3;
+    } else if ([msg hasPrefix:@"已接收"] || [msg hasPrefix:@"[语音]"]) {
+        *outScope=@"VOICE"; *outBucket=1;
+    } else if ([msg hasPrefix:@"连接检测"]) {
+        *outScope=@"NET"; *outBucket=0;
+    } else {
+        *outScope=@"SYS"; *outBucket=0;
+    }
+}
+
+// Professional Apple Console / TVBoxOS-inspired monochrome log formatter:
+// 3 tabular columns (HH:mm:ss | micro-dot + SCOPE | neutral luminance body).
+static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSInteger filterMode, NSUInteger *outShown) {
     NSMutableParagraphStyle *para=[NSMutableParagraphStyle new];
-    para.lineSpacing=3.5;
-    para.paragraphSpacing=5.0;
+    para.lineSpacing=3.0;
+    para.paragraphSpacing=4.5;
     para.firstLineHeadIndent=0;
-    para.headIndent=64.0;
-    para.tabStops=@[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:64.0 options:@{}]];
+    para.headIndent=116.0;
+    para.tabStops=@[
+        [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:58.0 options:@{}],
+        [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:116.0 options:@{}]
+    ];
     para.lineBreakMode=NSLineBreakByWordWrapping;
 
-    NSFont *timeFont=[NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
-    NSFont *bodyReg=[NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
-    NSFont *bodyMed=[NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
-    NSFont *bodySemi=[NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
+    NSFont *timeFont=[NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    NSFont *scopeFont=[NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightSemibold];
+    NSFont *dotFont=[NSFont systemFontOfSize:10.5 weight:NSFontWeightBold];
+    NSFont *bodyReg=[NSFont systemFontOfSize:11.8 weight:NSFontWeightRegular];
+    NSFont *bodyMed=[NSFont systemFontOfSize:11.8 weight:NSFontWeightMedium];
     NSColor *muted=DDMuted();
     NSColor *ink=DDColor(DDInk);
+    NSColor *inkSoft=[ink colorWithAlphaComponent:0.84];
     NSColor *accent=DDAccent();
-    NSColor *ok=DDColor(DDSuccess);
     NSColor *warn=DDColor(DDWarning);
     NSColor *err=DDColor(DDDanger);
 
     NSMutableAttributedString *out=[[NSMutableAttributedString alloc] init];
-    NSArray<NSString *> *lines=[batch componentsSeparatedByString:@"\n"];
-    for (NSUInteger i=0; i<lines.count; i++) {
-        NSString *line=lines[i];
-        if (!line.length && i == lines.count - 1) continue;
-        NSString *ts=nil;
+    NSUInteger shown=0;
+    for (NSString *line in entries) {
+        if (!line.length) continue;
+        NSString *ts=@"";
         NSString *msg=line;
         NSRange tab=[line rangeOfString:@"\t"];
         if (tab.location != NSNotFound && tab.location <= 12) {
             ts=[line substringToIndex:tab.location];
             msg=[line substringFromIndex:NSMaxRange(tab)];
         }
-        if (ts.length) {
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:[ts stringByAppendingString:@"\t"] attributes:@{
-                NSFontAttributeName: timeFont,
-                NSForegroundColorAttributeName: muted,
-                NSParagraphStyleAttributeName: para
-            }]];
+        NSString *scope=@"SYS";
+        NSString *body=msg;
+        NSInteger bucket=0;
+        DDParseLogLine(msg, &scope, &body, &bucket);
+        if (filterMode > 0 && bucket != filterMode) continue;
+        shown++;
+
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:[ts stringByAppendingString:@"\t"] attributes:@{
+            NSFontAttributeName: timeFont,
+            NSForegroundColorAttributeName: muted,
+            NSParagraphStyleAttributeName: para
+        }]];
+
+        NSColor *dotColor=muted;
+        NSColor *scopeColor=muted;
+        NSFont *bodyFont=bodyReg;
+        NSColor *bodyColor=muted;
+        if ([scope isEqualToString:@"VOICE"]) {
+            dotColor=accent; scopeColor=ink; bodyFont=bodyMed; bodyColor=ink;
+        } else if ([scope isEqualToString:@"ERR"]) {
+            dotColor=err; scopeColor=ink; bodyFont=bodyMed; bodyColor=ink;
+        } else if ([scope isEqualToString:@"WARN"]) {
+            dotColor=warn; scopeColor=ink; bodyFont=bodyReg; bodyColor=inkSoft;
+        } else if ([scope isEqualToString:@"ACT"]) {
+            dotColor=inkSoft; scopeColor=muted; bodyFont=bodyReg; bodyColor=inkSoft;
+        } else if ([scope isEqualToString:@"DONE"]) {
+            dotColor=accent; scopeColor=muted; bodyFont=bodyReg; bodyColor=ink;
         }
-        NSFont *font=bodyReg;
-        NSColor *color=ink;
-        if ([msg hasPrefix:@"❌"] || [msg containsString:@"失败"] || [msg containsString:@"错误"]) {
-            font=bodySemi; color=err;
-        } else if ([msg hasPrefix:@"⚠️"] || [msg containsString:@"超时"] || [msg containsString:@"中断"] || [msg containsString:@"断开"] || [msg containsString:@"不可用"]) {
-            font=bodyMed; color=warn;
-        } else if ([msg hasPrefix:@"🗣️"] || [msg hasPrefix:@"➕"] || [msg hasPrefix:@"已接收"]) {
-            font=bodySemi; color=accent;
-        } else if ([msg hasPrefix:@"⚡"] || [msg hasPrefix:@"🔍"] || [msg hasPrefix:@"✅"]) {
-            font=bodyMed; color=ok;
-        } else if ([msg hasPrefix:@"💬"]) {
-            font=bodyMed; color=ink;
-        } else if (![msg hasPrefix:@"🌐"] && ![msg hasPrefix:@"🎙️"] && ![msg hasPrefix:@"连接检测"]) {
-            color=muted;
-        }
-        [out appendAttributedString:[[NSAttributedString alloc] initWithString:[msg stringByAppendingString:@"\n"] attributes:@{
-            NSFontAttributeName: font,
-            NSForegroundColorAttributeName: color,
+
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"• " attributes:@{
+            NSFontAttributeName: dotFont,
+            NSForegroundColorAttributeName: dotColor,
+            NSParagraphStyleAttributeName: para
+        }]];
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:[scope stringByAppendingString:@"\t"] attributes:@{
+            NSFontAttributeName: scopeFont,
+            NSForegroundColorAttributeName: scopeColor,
+            NSParagraphStyleAttributeName: para
+        }]];
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:[body stringByAppendingString:@"\n"] attributes:@{
+            NSFontAttributeName: bodyFont,
+            NSForegroundColorAttributeName: bodyColor,
             NSParagraphStyleAttributeName: para
         }]];
     }
+    if (outShown) *outShown=shown;
     return out;
+}
+
+- (void)rebuildFilteredLogs {
+    if (!self.logView) return;
+    NSArray<NSString *> *snapshot=nil;
+    os_unfair_lock_lock(&gLogLock);
+    if (gPendingLog.length > 0) {
+        if (!gLogEntries) gLogEntries=[[NSMutableArray alloc] initWithCapacity:256];
+        NSArray<NSString *> *lines=[gPendingLog componentsSeparatedByString:@"\n"];
+        for (NSString *l in lines) {
+            if (l.length) [gLogEntries addObject:l];
+        }
+        if (gLogEntries.count > 600) {
+            [gLogEntries removeObjectsInRange:NSMakeRange(0, gLogEntries.count - 500)];
+        }
+        [gPendingLog setString:@""];
+    }
+    snapshot=gLogEntries ? [gLogEntries copy] : @[];
+    os_unfair_lock_unlock(&gLogLock);
+
+    NSInteger filter=self.logFilterSeg ? MAX(0, self.logFilterSeg.selectedSegment) : 0;
+    NSUInteger shown=0;
+    NSAttributedString *as=DDStyledLogEntries(snapshot, filter, &shown);
+    [self.logView.textStorage setAttributedString:as];
+    self.emptyLogLabel.hidden=shown > 0;
+    if (self.logMetaLabel) {
+        self.logMetaLabel.stringValue=snapshot.count
+            ? [NSString stringWithFormat:@"%lu / %lu 条记录", (unsigned long)shown, (unsigned long)snapshot.count]
+            : @"0 条记录";
+    }
+    if (shown > 0) [self.logView scrollToEndOfDocument:nil];
+}
+
+- (void)onLogFilterChanged:(NSSegmentedControl *)sender {
+    (void)sender;
+    [self rebuildFilteredLogs];
 }
 
 - (void)flushPendingLogs {
     atomic_store_explicit(&gLogFlushScheduled, false, memory_order_release);
     if (!self.logView || !self.settingsWindow.isVisible) return;
-    NSString *batch = nil;
+    NSArray<NSString *> *added=nil;
+    NSUInteger total=0;
     os_unfair_lock_lock(&gLogLock);
     if (gPendingLog.length > 0) {
-        batch = [gPendingLog copy];
+        if (!gLogEntries) gLogEntries=[[NSMutableArray alloc] initWithCapacity:256];
+        NSMutableArray<NSString *> *batch=[NSMutableArray array];
+        for (NSString *l in [gPendingLog componentsSeparatedByString:@"\n"]) {
+            if (l.length) {
+                [gLogEntries addObject:l];
+                [batch addObject:l];
+            }
+        }
+        if (gLogEntries.count > 600) {
+            [gLogEntries removeObjectsInRange:NSMakeRange(0, gLogEntries.count - 500)];
+        }
         [gPendingLog setString:@""];
+        added=batch;
     }
+    total=gLogEntries.count;
     os_unfair_lock_unlock(&gLogLock);
-    if (!batch.length) return;
-    NSAttributedString *as = DDStyledLogBatch(batch);
-    NSTextStorage *storage = self.logView.textStorage;
-    if (storage.length + as.length > 48000) {
-        if (storage.length > 12000) {
-            NSRange cut = [storage.string rangeOfString:@"\n" options:0 range:NSMakeRange(12000, storage.length - 12000)];
+    if (!added.count) return;
+
+    NSInteger filter=self.logFilterSeg ? MAX(0, self.logFilterSeg.selectedSegment) : 0;
+    NSUInteger shownAdded=0;
+    NSAttributedString *as=DDStyledLogEntries(added, filter, &shownAdded);
+    NSTextStorage *storage=self.logView.textStorage;
+    if (as.length) {
+        if (storage.length + as.length > 48000 && storage.length > 12000) {
+            NSRange cut=[storage.string rangeOfString:@"\n" options:0 range:NSMakeRange(12000, storage.length - 12000)];
             if (cut.location != NSNotFound) [storage deleteCharactersInRange:NSMakeRange(0, NSMaxRange(cut))];
         }
+        [storage appendAttributedString:as];
+        [self.logView scrollToEndOfDocument:nil];
     }
-    [storage appendAttributedString:as];
-    self.emptyLogLabel.hidden = storage.length > 0;
-    [self.logView scrollToEndOfDocument:nil];
+    self.emptyLogLabel.hidden=storage.length > 0;
+    if (self.logMetaLabel) {
+        self.logMetaLabel.stringValue=filter == 0
+            ? [NSString stringWithFormat:@"%lu / %lu 条记录", (unsigned long)total, (unsigned long)total]
+            : [NSString stringWithFormat:@"共 %lu 条记录", (unsigned long)total];
+    }
 }
 
 - (void)menuTogglePill:(id)sender { (void)sender; doudive_ui_toggle_pill(); }

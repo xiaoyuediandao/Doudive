@@ -81,20 +81,19 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
             check(@"navigation symbol",row,22,25,24,NO);
             check(item.caption.stringValue,row,54,112,22,NO);
         }
-        check(@"display mode",144,234,100,24,NO);
+        check(@"display mode",140,240,100,24,NO);
         for (NSInteger i=0;i<DDModeCount;i++) {
-            check(@"mode choice",144,495+i*96,80,20,i==gUI.appearanceMode.selectedSegment);
+            check(@"mode choice",140,528+i*82,76,20,i==gUI.appearanceMode.selectedSegment);
         }
         for (DDPaletteButton *button in gUI.paletteButtons) {
             CGFloat left=188+NSMinX(button.frame);
-            check(@"palette label",319,left+10,82,24,NO);
-            if (!button.checkmark.hidden) check(@"selected palette",319,left+NSMinX(button.checkmark.frame),24,24,NO);
+            check(@"palette label",313,left+10,82,24,NO);
+            if (!button.checkmark.hidden) check(@"selected palette",313,left+NSMinX(button.checkmark.frame),24,24,NO);
         }
-        check(@"preview text",451,397,127,20,NO);
-        check(@"preview mic",451,564,24,22,NO);
-        check(@"preview stop",451,592,24,28,NO);
-        check(@"preview mark",493,446,22,22,NO);
-        check(@"preview task",493,471,92,20,NO);
+        check(@"preview mark",468,370,22,24,NO);
+        check(@"preview text",468,398,136,20,NO);
+        check(@"preview mic",468,585,24,22,NO);
+        check(@"preview stop",468,617,24,28,NO);
     }
     if([name hasPrefix:@"permission-"]){
         check(@"heading",54.5,18,420,30,NO);
@@ -107,54 +106,57 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
         }
     }
     if ([name isEqual:@"general"]) {
-        check(@"mode and description",143,238,260,47,NO);
-        check(@"mode picker",143,537,180,19,NO);
-        check(@"mode arrow",143,752,18,20,NO);
-        check(@"show shortcut",437,237,245,22,NO);
-        check(@"voice shortcut",481,237,245,22,NO);
-        check(@"stop shortcut",525,237,245,22,NO);
-        check(@"first Esc",525,688,30,20,NO);
-        check(@"second Esc",525,735,30,20,NO);
+        check(@"mode and description",140,240,256,47,NO);
+        check(@"mode picker",140,530,180,19,NO);
+        check(@"mode arrow",140,746,20,20,NO);
+        check(@"show shortcut",434,240,245,22,NO);
+        check(@"voice shortcut",478,240,245,22,NO);
+        check(@"stop shortcut",522,240,245,22,NO);
+        check(@"first Esc",522,688,30,20,NO);
+        check(@"second Esc",522,735,30,20,NO);
     }
     if ([name isEqual:@"models"]) {
         check(@"test symbol",50,693,25,20,NO);
         check(@"test connection",50,722,60,20,NO);
-        check(@"model and description",141,237,235,44,NO);
-        check(@"selected model",141,538,182,19,NO);
-        check(@"model arrow",141,752,18,20,NO);
-        check(@"key state",342,635,141,20,NO);
-        check(@"key input",387,247,198,26,NO);
-        check(@"save key",387,697,65,19,NO);
-        check(@"custom prompt",519.5,229,544,34,NO);
+        check(@"provider label",131,240,160,24,NO);
+        check(@"model and description",185,240,235,44,NO);
+        check(@"selected model",185,530,182,19,NO);
+        check(@"model arrow",185,746,20,20,NO);
+        check(@"key state",352,635,137,20,NO);
+        check(@"key input",423,247,198,26,NO);
+        check(@"save key",423,693,65,19,NO);
+        check(@"custom prompt",525,229,544,34,NO);
     }
     if ([name isEqual:@"voice"]) {
-        check(@"voice and description",145.5,237,246,47,NO);
-        check(@"parallel speech and cost",210.5,237,378,47,NO);
-        check(@"key and status",276,238,209,46,NO);
-        check(@"key input",276,474,171,25,NO);
-        check(@"save key",276,701,58,19,NO);
-        check(@"fallback and description",352.5,238,223,47,NO);
-        check(@"wake word",447.5,238,370,47,NO);
-        check(@"automatic mute",514.5,238,360,47,NO);
+        check(@"voice and description",141,240,246,47,NO);
+        check(@"parallel speech and cost",207,240,378,47,NO);
+        check(@"key and status",273,240,209,46,NO);
+        check(@"key input",273,468,171,25,NO);
+        check(@"save key",273,693,58,19,NO);
+        check(@"fallback and description",350,240,223,47,NO);
+        check(@"wake word",447,240,370,47,NO);
+        check(@"automatic mute",513,240,360,47,NO);
     }
     if ([name isEqual:@"logs"]) {
-        check(@"clear history",50,704,72,19,NO);
-        check(@"request symbol",136,235,24,23,NO);
-        check(@"request heading",136,263,136,22,NO);
-        check(@"empty history",345,433,147,23,NO);
-        check(@"clear marks",512.5,230,101,18,NO);
-        check(@"clear memory",512.5,365,107,18,NO);
+        check(@"copy history",50,584,88,19,NO);
+        check(@"clear history",50,696,88,19,NO);
+        check(@"request symbol",126,238,22,22,NO);
+        check(@"request heading",126,264,136,22,NO);
+        check(@"filter bar",204,228,248,24,NO);
+        check(@"empty history",373,433,147,23,NO);
+        check(@"clear marks",521.5,228,104,18,NO);
+        check(@"clear memory",521.5,356,104,18,NO);
     }
-    if ([name isEqual:@"mark"] || [name isEqual:@"waveform"]) {
+    if ([name isEqual:@"mark"]) {
         check(name,rep.size.height/2,0,rep.size.width,rep.size.height,NO);
     }
     if ([name isEqual:@"privacy"]) {
-        for (NSInteger i=0;i<3;i++) {
-            CGFloat row=136.5+65*i;
+        for (NSInteger i=0;i<4;i++) {
+            CGFloat row=131+54*i;
             check(@"permission icon",row,244,25,27,NO);
-            check(@"title and description",row,286,205,45,NO);
-            check(@"status",row,589,63,21,NO);
-            check(@"system settings",row,684,79,19,NO);
+            check(@"title and description",row,286,205,44,NO);
+            check(@"status",row,580,80,21,NO);
+            check(@"system settings",row,678,79,19,NO);
         }
     }
     if ([name isEqual:@"confirm"] || [name isEqual:@"approval"]) {
@@ -171,27 +173,23 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
         CGFloat label=inkCenter(rep,NSMakeRect(326,62,62,26),dark);
         require(fabs(field-75)<=1 && fabs(label-75)<=1,@"guide alignment");
     }
-    if ([name isEqual:@"task-label"]) {
-        CGFloat mark=inkCenter(rep,NSMakeRect(5,4,22,24),dark);
-        CGFloat text=inkCenter(rep,NSMakeRect(31,5,rep.size.width-42,22),dark);
-        require(fabs(mark-16)<=.5 && fabs(text-16)<=.5 && fabs(text-mark)<=.5,[NSString stringWithFormat:@"task label alignment %.2f / %.2f",mark,text]);
-        printf(" %.0fx label %.2f / %.2f",rep.pixelsWide/rep.size.width,mark,text);
-    }
     if ([name isEqual:@"multiline"] || [name isEqual:@"multiline-active"]) {
         BOOL active=[name isEqual:@"multiline-active"];
         CGFloat mid=rep.size.height/2;
-        check(@"paragraph",mid,25,340,52,NO);
-        check(@"mic",mid,active?377:407,26,26,NO);
-        if (active) check(@"stop",mid,409,27,26,NO);
+        check(@"logo",mid,20,22,24,NO);
+        check(@"paragraph",mid,48,340,52,NO);
+        check(@"mic",mid,active?403:433,26,26,NO);
+        if (active) check(@"stop",mid,435,27,26,NO);
     }
     if ([@[@"command",@"editing",@"working",@"listening",@"paused"] containsObject:name]) {
         BOOL active=![@[@"command",@"editing"] containsObject:name];
-        CGFloat text=inkCenter(rep,NSMakeRect(25,18,147,24),dark);
-        CGFloat mic=inkCenter(rep,NSMakeRect(active?189:219,18,26,24),dark);
-        require(fabs(text-mic)<=1 && fabs(mic-30)<=1 && fabs(text-30)<=1,
-            [NSString stringWithFormat:@"%@ alignment %.2f / %.2f",name,text,mic]);
+        CGFloat logo=inkCenter(rep,NSMakeRect(20,18,22,24),dark);
+        CGFloat text=inkCenter(rep,NSMakeRect(48,18,162,24),dark);
+        CGFloat mic=inkCenter(rep,NSMakeRect(active?236:266,18,26,24),dark);
+        require(fabs(logo-30)<=1 && fabs(text-mic)<=1 && fabs(mic-30)<=1 && fabs(text-30)<=1,
+            [NSString stringWithFormat:@"%@ alignment logo=%.2f text=%.2f mic=%.2f",name,logo,text,mic]);
         if (active) {
-            CGFloat stop=inkCenter(rep,NSMakeRect(220,17,27,26),dark);
+            CGFloat stop=inkCenter(rep,NSMakeRect(268,17,27,26),dark);
             require(fabs(mic-stop)<=1 && fabs(text-stop)<=1,@"stop alignment");
         }
     }
@@ -332,7 +330,7 @@ static void editorAlignment(DDCommandBar *bar) {
     [bar setStatusCode:0];
     editor.string=@"短指令";
     [bar render:NO];
-    require(NSEqualSizes(bar.glass.frame.size,NSMakeSize(240,36)),@"restore single line");
+    require(NSEqualSizes(bar.glass.frame.size,NSMakeSize(DDCommandMinWidth,36)),@"restore single line");
     bar.editing=NO;
 }
 
@@ -373,14 +371,11 @@ static void comparisonSheet(NSString *base) {
         DDOrb(NSMakeRect(20,163,25,25),i,d,NO,1,0);
         DDHintLine(DDPaletteName(i),53,175,15,DDPaletteColor(i,DDInk,d));
         DDHintLine(d?@"深色":@"浅色",289,175,12,DDPaletteColor(i,DDSecondary,d));
-        for(NSString *name in @[@"listening",@"task-label"]) {
-            NSImage *im=[[NSImage alloc]initWithContentsOfFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".png"]]];
-            require(im!=nil,@"native sample missing");
-            NSImageRep *rep=im.representations.firstObject;
-            CGFloat w=rep.pixelsWide/2.,h=rep.pixelsHigh/2.;
-            CGFloat center=[name isEqual:@"listening"]?110:70;
-            [im drawInRect:NSMakeRect(170-w*.5,center-h*.5,w,h)];
-        }
+        NSImage *im=[[NSImage alloc]initWithContentsOfFile:[dir stringByAppendingPathComponent:@"listening.png"]];
+        require(im!=nil,@"native sample missing");
+        NSImageRep *rep=im.representations.firstObject;
+        CGFloat w=rep.pixelsWide/2.,h=rep.pixelsHigh/2.;
+        [im drawInRect:NSMakeRect(170-w*.5,95-h*.5,w,h)];
         [[DDPaletteColor(i,DDBrandLight,d)colorWithAlphaComponent:.28]setStroke];
         shape.lineWidth=1.5;[shape stroke];
         [NSGraphicsContext restoreGraphicsState];
@@ -420,17 +415,16 @@ static void checkHalo(void) {
     }
 }
 static void whitePanel(DDCommandBar *bar,NSString *base) {
-    // Match the reported 620 x 244 capture, including hover and the
-    // detached activity mark. No capture of the desktop or other windows.
+    // Match the reported 620 x 244 capture with hover on the unified single pill.
     [bar positionActivity];
     bar.dismiss.hidden=NO;bar.ring.focused=YES;bar.ring.phase=.86;
     [bar.ring setNeedsDisplay:YES];
-    NSImage *capsule=motionImage(bar,2),*mark=motionImage(bar.indicator.contentView,2);
+    NSImage *capsule=motionImage(bar,2);
     NSBitmapImageRep *rep=bitmap(NSMakeSize(620,244),1);
     [NSGraphicsContext saveGraphicsState];
     NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
     [NSColor.whiteColor setFill];NSRectFill(NSMakeRect(0,0,620,244));
-    [capsule drawInRect:NSMakeRect(58,88,528,120)];[mark drawInRect:NSMakeRect(290,40,64,64)];
+    [capsule drawInRect:NSMakeRect(10,62,600,120)];
     [NSGraphicsContext restoreGraphicsState];
     NSString *saved=folder;folder=base;
     savePNG(inSRGB(rep),@"white-panel");folder=saved;
@@ -562,11 +556,8 @@ int main(int argc, char **argv) {
                 bar.taskCaption=@"筛选并核对预览";
                 bar.code=3; bar.voice=NO; bar.held=NO; bar.editor.string=@"";
                 [bar updateMic]; [bar refresh]; [bar render:NO]; [bar positionActivity];
-                shot(bar.indicator.contentView,@"task-label");
+                require(!bar.indicator.visible,@"single pill never displays hanging indicator");
                 shot(bar,@"working");
-                bar.taskCaption=@"核对项目名称和预算，按表格顺序逐行检查已经选中的项目";
-                [bar positionActivity];
-                require(NSWidth(bar.indicator.frame)<=NSWidth(bar.window.frame)-16,@"long label cap");
                 bar.taskCaption=@""; bar.code=0;
                 [bar refresh]; [bar render:NO];
                 shot(bar,@"command");
@@ -574,6 +565,7 @@ int main(int argc, char **argv) {
                 bar.voice=YES;
                 [bar updateMic]; [bar refresh]; [bar render:NO];
                 bar.mic.level=.54;bar.ring.energy=.54;[bar.mic setNeedsDisplay:YES];[bar.ring setNeedsDisplay:YES];
+                require(!bar.indicator.visible,@"listening stays unified inside single pill");
                 shot(bar,@"listening");
                 for (uint32_t stage=1;stage<=11;stage++) {
                     [bar setVoiceStage:stage];
@@ -583,7 +575,6 @@ int main(int argc, char **argv) {
                     require(width+4 <= NSWidth(bar.placeholder.frame),[NSString stringWithFormat:@"voice notice width %u",stage]);
                 }
                 [bar positionActivity];
-                shot(bar.indicator.contentView,@"waveform");
                 bar.voice=NO; bar.held=YES;
                 [bar updateMic]; [bar refresh]; [bar render:NO]; shot(bar,@"paused");
                 require(!bar.voiceNotice && !bar.voicePrompt,@"closing a session clears voice state");

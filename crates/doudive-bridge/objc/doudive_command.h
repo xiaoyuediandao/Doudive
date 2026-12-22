@@ -83,12 +83,14 @@
 - (void)drawRect:(NSRect)dirty {
     BOOL dark=DDDark(self.effectiveAppearance);
     BOOL paused=self.stateCode==6;
+    BOOL active=self.stateCode>0 && !paused;
     CGFloat x=NSMidX(self.bounds),y=NSMidY(self.bounds);
-    CGFloat pulse=paused?0:.5+.5*sin(self.phase*2*M_PI);
-    CGFloat size=25+(self.stateCode==1?self.energy*2.:0)+self.impact*2.6;
+    CGFloat pulse=active?(.5+.5*sin(self.phase*2*M_PI)):0;
+    CGFloat size=24+(self.stateCode==1?self.energy*2.:0)+self.impact*2.4;
     NSRect rect=NSMakeRect(x-size/2,y-size/2,size,size);
-    DDGlow(NSMakePoint(x,y),16,16,DDColor(DDBrandLight),.42+pulse*.26+self.impact*.44);
-    DDOrb(rect,DDCurrentPalette(),dark,self.isFlipped,!paused && !self.travelling,pulse*.32+self.impact*.64);
+    CGFloat glowAlpha=active?(.34+pulse*.24+self.impact*.42):(.14+self.impact*.36);
+    DDGlow(NSMakePoint(x,y),15,15,DDColor(DDBrandLight),glowAlpha);
+    DDOrb(rect,DDCurrentPalette(),dark,self.isFlipped,!paused && !self.travelling,pulse*.30+self.impact*.60);
     if(paused) {
         [DDColor(DDOnSignal) setFill];
         for(int j=-1;j<=1;j+=2) [DDRound(NSMakeRect(x+j*2.1-1,y-4.5,2,9),1) fill];
@@ -139,7 +141,8 @@ static const CGFloat DDGlassMargin=12;
               self.paused,self.paused?0:self.impact,self.landingX?:NSMidX(r));
 }
 @end
-static const CGFloat DDCommandLeading=14, DDCommandTrailing=39;
+static const CGFloat DDCommandLeading=36, DDCommandTrailing=39;
+static const CGFloat DDCommandMinWidth=288;
 static const CGFloat DDParagraphInset=12;
 
 @interface DDCommandBar : NSView <NSTextViewDelegate>
@@ -207,9 +210,14 @@ static const CGFloat DDParagraphInset=12;
 - (instancetype)initWithFrame:(NSRect)frame {
     if(!(self=[super initWithFrame:frame]))return nil;
     self.wantsLayer=YES;
-    _content=[[DDGlassSurface alloc]initWithFrame:NSMakeRect(0,0,240,36)];
-    _glass=makeLiquidGlassContainer(NSMakeRect(DDGlassMargin,DDGlassMargin,240,36),18.,NO,_content);
+    _content=[[DDGlassSurface alloc]initWithFrame:NSMakeRect(0,0,DDCommandMinWidth,36)];
+    _glass=makeLiquidGlassContainer(NSMakeRect(DDGlassMargin,DDGlassMargin,DDCommandMinWidth,36),18.,NO,_content);
     [self addSubview:_glass];
+
+    // Iconic 6-petal Doudive Logo embedded cleanly inside the left of the single command pill.
+    _mark=[[DDActivityMark alloc]initWithFrame:NSMakeRect(8,7,22,22)];
+    _mark.bounds=NSMakeRect(0,0,32,32);
+    [_content addSubview:_mark];
 
     _placeholder=[NSTextField labelWithString:@"操作电脑"];
     _placeholder.font=[NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular];
@@ -218,7 +226,7 @@ static const CGFloat DDParagraphInset=12;
     [_placeholder setAccessibilityElement:NO];
     [_content addSubview:_placeholder];
 
-    _scroll=[[NSScrollView alloc]initWithFrame:NSMakeRect(14,8,187,20)];
+    _scroll=[[NSScrollView alloc]initWithFrame:NSMakeRect(DDCommandLeading,8,DDCommandMinWidth-DDCommandLeading-DDCommandTrailing,20)];
     _scroll.drawsBackground=NO;_scroll.borderType=NSNoBorder;
     _scroll.automaticallyAdjustsContentInsets=NO;
     _scroll.verticalScrollElasticity=NSScrollElasticityNone;
@@ -238,7 +246,7 @@ static const CGFloat DDParagraphInset=12;
     _editor.textContainer.lineFragmentPadding=0;
     _editor.textContainer.widthTracksTextView=YES;
     _editor.textContainer.heightTracksTextView=NO;
-    _editor.textContainer.containerSize=NSMakeSize(187,CGFLOAT_MAX);
+    _editor.textContainer.containerSize=NSMakeSize(DDCommandMinWidth-DDCommandLeading-DDCommandTrailing,CGFLOAT_MAX);
     _editor.delegate=self;
     [_editor setAccessibilityLabel:@"Doudive 指令"];
     [_editor setAccessibilityHelp:@"回车执行，按住 Shift 回车换行。"];
@@ -252,11 +260,11 @@ static const CGFloat DDParagraphInset=12;
     _editor.submit=^{[weakSelf trigger:0];};
     _editor.escape=^{[weakSelf trigger:4];};
 
-    _mic=[[DDMicButton alloc]initWithFrame:NSMakeRect(205,2,32,32)];
+    _mic=[[DDMicButton alloc]initWithFrame:NSMakeRect(DDCommandMinWidth-35,2,32,32)];
     _mic.target=self;_mic.action=@selector(onButton:);_mic.tag=1;
     _mic.title=@"";_mic.bordered=NO;_mic.imagePosition=NSImageOnly;
     [_content addSubview:_mic];
-    _stop=[[DDCommandButton alloc]initWithFrame:NSMakeRect(208,3,30,30)];
+    _stop=[[DDCommandButton alloc]initWithFrame:NSMakeRect(DDCommandMinWidth-33,3,30,30)];
     _stop.title=@"";_stop.bordered=NO;_stop.hidden=YES;_stop.alphaValue=0.;
     _stop.target=self;_stop.action=@selector(onButton:);_stop.tag=2;
     _stop.toolTip=@"停止任务与收音（双击 Esc）";
@@ -271,6 +279,8 @@ static const CGFloat DDParagraphInset=12;
     _dismiss.target=self;_dismiss.action=@selector(onButton:);_dismiss.tag=3;
     [self addSubview:_dismiss];
 
+    // Keep indicator panel allocated offscreen for legacy API/geometry compatibility,
+    // never ordered on screen: all voice/execution states stay unified inside the main pill.
     _indicator=[[NSPanel alloc]initWithContentRect:NSMakeRect(0,0,32,32)
         styleMask:NSWindowStyleMaskNonactivatingPanel|NSWindowStyleMaskBorderless
         backing:NSBackingStoreBuffered defer:NO];
@@ -279,22 +289,10 @@ static const CGFloat DDParagraphInset=12;
     _indicator.hidesOnDeactivate=NO;_indicator.animationBehavior=NSWindowAnimationBehaviorNone;
     _indicator.level=NSFloatingWindowLevel+2;
     _indicator.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorIgnoresCycle;
-    _mark=[[DDActivityMark alloc]initWithFrame:NSMakeRect(0,0,32,32)];
-    NSView *canvas=[[NSView alloc]initWithFrame:NSMakeRect(0,0,32,32)];
-    _indicator.contentView=canvas;
-    NSView *paper=[[DDGlassSurface alloc]initWithFrame:canvas.bounds];
-    _badge=makeLiquidGlassContainer(NSMakeRect(0,1,32,30),15.,NO,paper);
-    _badge.hidden=YES;
+    _indicator.contentView=[[NSView alloc]initWithFrame:NSMakeRect(0,0,32,32)];
     _captionView=[NSTextField labelWithString:@""];
-    _captionView.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
-    _captionView.textColor=DDColor(DDInk);
-    _captionView.lineBreakMode=NSLineBreakByTruncatingTail;
-    _captionView.maximumNumberOfLines=1;
-    [_captionView setAccessibilityElement:NO];
-    [paper addSubview:_captionView];
-    [canvas addSubview:_mark];
     _taskCaption=@"";
-    _desired=NSMakeSize(240,36);
+    _desired=NSMakeSize(DDCommandMinWidth,36);
     [self updateMic];
     return self;
 }
@@ -358,45 +356,23 @@ static const CGFloat DDParagraphInset=12;
     CGFloat pos=(NSMidX(self.window.frame)-NSMinX(screen.visibleFrame))/NSWidth(screen.visibleFrame);
     self.alignment=pos<.34?-1:(pos>.66?1:0);[self position];
 }
-// This separate, non-activating window never changes the editor's
-// layout, key state, hit target, or the location of the stop button.
+// Unified single-pill mode: keep the embedded logo and rim landing point
+// aligned inside the main pill; never display a separate hanging indicator bar.
 - (void)positionActivity {
-    NSRect f=self.window.frame;
-    BOOL detail=self.taskCaption.length>0;
-    CGFloat width=detail?MIN(NSWidth(f)-16,ceil(self.captionView.intrinsicContentSize.width)+43):32;
-    NSRect frame=NSMakeRect(round(NSMidX(f)-width*.5),NSMinY(f)-33+DDGlassMargin-3,width,32);
-    BOOL changed=!NSEqualRects(self.indicator.frame,frame) || self.badge.hidden==detail;
-    if(!changed)return;
-    [CATransaction begin];[CATransaction setDisableActions:YES];
-    if(!NSEqualRects(self.indicator.frame,frame))[self.indicator setFrame:frame display:NO];
-    self.badge.hidden=!detail;
-    // Detach the material as well as hiding it. Otherwise AppKit's glass
-    // backing can leave a dark disk underneath the standalone glowing mark.
-    if(!detail)[self.badge removeFromSuperview];
-    if(detail){
-        if(!self.badge.superview)[self.indicator.contentView addSubview:self.badge positioned:NSWindowBelow relativeTo:self.mark];
-        self.badge.frame=NSMakeRect(0,1,width,30);
-        self.captionView.frame=DDCenteredLine(self.captionView,NSMakeRect(30,0,width-39,NSHeight(self.badge.frame)));
-    }
-    self.mark.frame=detail?NSMakeRect(5,5,22,22):NSMakeRect(0,0,32,32);
-    self.mark.bounds=NSMakeRect(0,0,32,32);
-    self.ring.landingX=NSMinX(frame)-NSMinX(f)+NSMidX(self.mark.frame);
-    [CATransaction commit];
-    DDUpdatePillGeometryCache(self.window,self.indicator,self.ring.focused);
+    self.ring.landingX=NSMinX(self.glass.frame)+NSMidX(self.mark.frame);
+    if (self.indicator.visible) [self.indicator orderOut:nil];
+    DDUpdatePillGeometryCache(self.window,nil,self.ring.focused);
 }
 - (void)syncActivity {
     BOOL show=(self.active || self.ring.focused) && self.window.visible;
-    if(show){
-        self.indicator.appearance=self.window.appearance;
-        [self positionActivity];
-        if(!self.indicator.visible)[self.indicator orderFrontRegardless];
-    }else if(self.indicator.visible) [self.indicator orderOut:nil];
-    DDUpdatePillGeometryCache(self.window,self.indicator,self.ring.focused);
+    if (self.indicator.visible) [self.indicator orderOut:nil];
+    [self positionActivity];
     if(self.activityChanged)self.activityChanged(show);
     self.ring.active=self.active;
     self.ring.hovering=self.hovering;
     self.ring.paused=self.held;
     [self.ring setNeedsDisplay:YES];
+    [self.mark setNeedsDisplay:YES];
     // Run the animation display link ONLY while a task or voice session is active (0Hz when idle!).
     BOOL animate=self.active && self.window.visible && !self.held && !DDReducedMotion();
     if(animate && !self.lights && !self.immediate){
@@ -409,6 +385,7 @@ static const CGFloat DDParagraphInset=12;
         [self.lights invalidate];self.lights=nil;
         self.ring.energy=0;self.energy=0;self.mic.level=0;
         self.mark.energy=0;self.ring.phase=.555;
+        [self.mark setNeedsDisplay:YES];
         [self.mic setNeedsDisplay:YES];
     }
 }
@@ -428,7 +405,7 @@ static const CGFloat DDParagraphInset=12;
     self.mark.phase=elapsed*.68;self.mark.energy=self.ring.energy;
     self.mic.level=self.ring.energy;self.mic.phase=elapsed*1.85;
     [self.ring setNeedsDisplay:YES];
-    if(self.indicator.visible)[self.mark setNeedsDisplay:YES];
+    [self.mark setNeedsDisplay:YES];
     if(self.voice)[self.mic setNeedsDisplay:YES];
 }
 - (void)position {
@@ -512,8 +489,9 @@ static const CGFloat DDParagraphInset=12;
     if(self.taskCaption.length)info=[NSString stringWithFormat:@"%@，%@",info,self.taskCaption];
     [self.mark setAccessibilityLabel:info];[self.mark setNeedsDisplay:YES];
     self.placeholder.textColor=self.held?DDColor(DDWarning):(self.active?DDColor(DDInk):DDMuted());
+    NSString *statusFallback=(state==3?@"正在操作":(state==4?@"正在标注":(state==2?@"正在处理":@"操作电脑")));
     self.placeholder.stringValue=(self.voice && self.voiceNotice)?self.voiceNotice:
-        (state==5?@"等待确认":(self.waiting?: (self.held?@"已暂停，输入「继续」":(self.voice?listening:@"操作电脑"))));
+        (state==5?@"等待确认":(self.waiting?:(self.held?@"已暂停，输入「继续」":(self.voice?listening:statusFallback))));
     [self.editor setAccessibilityPlaceholderValue:self.placeholder.stringValue];
     if(was!=self.active) {
         if(self.taskActivityChanged)self.taskActivityChanged();
@@ -535,9 +513,9 @@ static const CGFloat DDParagraphInset=12;
     NSDictionary *attrs=@{NSFontAttributeName:self.editor.font};
     BOOL paragraph=[text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location!=NSNotFound;
     if(text.length && !paragraph && text.length<128) measured=ceil([text sizeWithAttributes:attrs].width);
-    CGFloat cap=MIN(430,MAX(240,NSWidth((self.window.screen?:NSScreen.mainScreen).visibleFrame)-40));
+    CGFloat cap=MIN(456,MAX(DDCommandMinWidth,NSWidth((self.window.screen?:NSScreen.mainScreen).visibleFrame)-40));
     self.wrapped=paragraph || text.length>=128 || measured+insets>cap;
-    CGFloat width=self.wrapped?cap:MIN(cap,MAX(240,measured+insets+5));
+    CGFloat width=self.wrapped?cap:MIN(cap,MAX(DDCommandMinWidth,measured+insets+5));
     CGFloat height=36.;
     if(self.wrapped) {
         CGFloat lh=ceil([self.editor.layoutManager defaultLineHeightForFont:self.editor.font]);
@@ -589,8 +567,11 @@ static const CGFloat DDParagraphInset=12;
     self.content.frame=NSMakeRect(0,0,w,h);
     self.ring.frame=NSInsetRect(self.glass.frame,-DDGlassMargin,-DDGlassMargin);
     self.dismiss.frame=NSMakeRect(DDGlassMargin-10,h+DDGlassMargin-12,22,22);
+    self.mark.frame=NSMakeRect(8,round((h-22)/2),22,22);
+    self.mark.bounds=NSMakeRect(0,0,32,32);
+    self.ring.landingX=NSMinX(self.glass.frame)+NSMidX(self.mark.frame);
     CGFloat textWidth=MAX(1,w-DDCommandLeading-DDCommandTrailing-offset);
-    self.placeholder.frame=DDCenteredLine(self.placeholder,NSMakeRect(DDCommandLeading-2,0,textWidth,h));
+    self.placeholder.frame=DDCenteredLine(self.placeholder,NSMakeRect(DDCommandLeading-1,0,textWidth,h));
     self.stop.frame=NSMakeRect(w-33,h/2-15,30,30);
     self.stop.hidden=offset<.5;
     self.stop.enabled=self.active;

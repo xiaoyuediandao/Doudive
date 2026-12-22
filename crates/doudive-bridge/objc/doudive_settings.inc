@@ -76,20 +76,26 @@
 - (NSSegmentedControl *)segments:(NSArray *)choices label:(NSString*)label in:(NSView *)parent frame:(NSRect)frame {
     NSSegmentedControl *s=[DDSegments segmentedControlWithLabels:choices trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(onSettingsChanged:)];
     s.segmentStyle=NSSegmentStyleRounded;s.frame=frame;s.font=[NSFont systemFontOfSize:12];
-    for(NSInteger i=0;i<(NSInteger)choices.count;i++) [s setWidth:(frame.size.width-8)/choices.count forSegment:i];
+    for(NSInteger i=0;i<(NSInteger)choices.count;i++) [s setWidth:frame.size.width/choices.count forSegment:i];
     [s setAccessibilityLabel:label];s.selectedSegment=0;[parent addSubview:s];return s;
 }
 - (NSPopUpButton *)picker:(NSArray *)choices label:(NSString*)label in:(NSView *)parent y:(CGFloat)y {
-    NSPopUpButton *pop=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(311,y,245,30) pullsDown:NO];
+    // Compensate for AppKit NSPopUpButton's 2pt transparent bezel margin so its painted edge aligns flush at 304..552.
+    NSPopUpButton *pop=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(302,y,252,30) pullsDown:NO];
     [pop addItemsWithTitles:choices];pop.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
     [pop setAccessibilityLabel:label];pop.target=self;pop.action=@selector(onSettingsChanged:);
     [parent addSubview:pop];return pop;
 }
-- (DDToggle *)toggle:(NSString *)label detail:(NSString *)note in:(NSView *)parent y:(CGFloat)y {
-    DDRow(parent,y,label,note);
-    DDToggle *s=[[DDToggle alloc] initWithFrame:NSMakeRect(512,y+19.5,44,26)];
+- (DDToggle *)toggle:(NSString *)label detail:(NSString *)note in:(NSView *)parent y:(CGFloat)y rowHeight:(CGFloat)rowH {
+    CGFloat top=y+floor((rowH-(note.length?39:21))/2);
+    DDText(parent,label,NSMakeRect(20,top,476,21),13,NSFontWeightMedium,nil);
+    if(note.length) DDText(parent,note,NSMakeRect(20,top+21,476,18),11.5,NSFontWeightRegular,DDMuted());
+    DDToggle *s=[[DDToggle alloc] initWithFrame:NSMakeRect(512,y+round((rowH-26)/2),40,26)];
     s.target=self;s.action=@selector(onSettingsChanged:);[s setAccessibilityLabel:label];
     [parent addSubview:s];return s;
+}
+- (DDToggle *)toggle:(NSString *)label detail:(NSString *)note in:(NSView *)parent y:(CGFloat)y {
+    return [self toggle:label detail:note in:parent y:y rowHeight:64];
 }
 - (NSTextField *)entry:(NSString*)prompt label:(NSString *)label in:(NSView*)p frame:(NSRect)rect secret:(BOOL)secret {
     DDEntryPanel *border=[[DDEntryPanel alloc] initWithFrame:rect];
@@ -119,25 +125,27 @@
 
 - (void)buildGeneralPage {
     DDPane *page=[self addPage:@"通用" subtitle:@"选择 Doudive 如何操作桌面。更改会自动保存。"];
-    DDPane *card=DDCard(page,111,260);
-    DDText(card,@"工作模式",NSMakeRect(18,12,250,21),13,NSFontWeightMedium,nil);
+    DDPane *card=DDCard(page,108,256);
+    DDText(card,@"工作模式",NSMakeRect(20,12,270,21),13,NSFontWeightMedium,nil);
     self.modePicker=[self picker:@[@"直接执行",@"屏幕指引",@"优先使用辅助功能",@"预演"] label:@"工作模式" in:card y:17];
-    self.modeExplanation=DDText(card,@"",NSMakeRect(18,33,297,19),11.5,NSFontWeightRegular,DDMuted());
-    DDDivider(card,64);DDRow(card,65,@"操作速度",@"调整鼠标移动和连续操作的间隔");
-    self.actionSpeedSeg=[self segments:@[@"舒缓",@"均衡",@"快速"] label:@"操作速度" in:card frame:NSMakeRect(307,82.5,253,30)];
-    DDDivider(card,129);DDRow(card,130,@"光标显示",@"可在系统光标旁显示辅助指针");
-    self.cursorModeSeg=[self segments:@[@"系统光标",@"高亮指针"] label:@"光标显示" in:card frame:NSMakeRect(307,147.5,253,30)];
-    DDDivider(card,194);
-    self.completionCheck=[self toggle:@"完成时显示提示" detail:@"默认安静执行。提问、受阻和安全确认时仍有提示。" in:card y:195];
+    self.modeExplanation=DDText(card,@"",NSMakeRect(20,33,274,18),11.5,NSFontWeightRegular,DDMuted());
+    DDDivider(card,64);
+    DDRow(card,64,@"操作速度",@"调整鼠标移动和连续操作的间隔");
+    self.actionSpeedSeg=[self segments:@[@"舒缓",@"均衡",@"快速"] label:@"操作速度" in:card frame:NSMakeRect(304,81,248,30)];
+    DDDivider(card,128);
+    DDRow(card,128,@"光标显示",@"可在系统光标旁显示辅助指针");
+    self.cursorModeSeg=[self segments:@[@"系统光标",@"高亮指针"] label:@"光标显示" in:card frame:NSMakeRect(304,145,248,30)];
+    DDDivider(card,192);
+    self.completionCheck=[self toggle:@"完成时显示提示" detail:@"默认安静执行。提问、受阻和安全确认时仍有提示。" in:card y:192 rowHeight:64];
     self.completionCheck.toolTip=@"打开后，完成任务时在屏幕下方显示简短提示。";
-    DDText(page,@"快捷键",NSMakeRect(33,386,330,23),14,NSFontWeightSemibold,nil);
-    DDPane *keys=DDCard(page,415,133);
+    DDText(page,@"快捷键",NSMakeRect(32,382,330,22),14,NSFontWeightSemibold,nil);
+    DDPane *keys=DDCard(page,412,132);
     NSArray *labels=@[@"显示或隐藏悬浮条",@"开启或关闭语音",@"立即停止操作与收音"];
 
     for(NSInteger j=0;j<3;j++){
         CGFloat y=j*44;
         if(j) DDDivider(keys,y);
-        DDText(keys,labels[j],NSMakeRect(18,y,350,44),13,NSFontWeightMedium,nil);
+        DDText(keys,labels[j],NSMakeRect(20,y,350,44),13,NSFontWeightMedium,nil);
         if(j<2){[self shortcutPicker:j==1 in:keys y:y];continue;}
         CGFloat right=552;
         for(NSString *key in @[@"Esc",@"Esc"]){
@@ -217,113 +225,123 @@
     self.testConnectionButton=[self button:@"测试连接" in:page frame:NSMakeRect(496,34.5,108,31) action:@selector(onTestConnClicked:)];
     self.testConnectionButton.image=DDSymbol(@"bolt.horizontal",12,NSFontWeightMedium);
     self.testConnectionButton.imagePosition=NSImageLeft;
-    DDPane *model=DDCard(page,104,206);
-    DDText(model,@"服务提供商",NSMakeRect(18,15,180,22),13,NSFontWeightMedium,nil);
-    self.backendSeg=[self segments:@[@"火山方舟",@"OpenAI",@"Gemini Live"] label:@"服务提供商" in:model frame:NSMakeRect(268,11,292,30)];
-    DDDivider(model,52);
-    DDText(model,@"执行模型",NSMakeRect(18,60,230,22),13,NSFontWeightMedium,nil);
-    self.modelHelp=DDText(model,@"",NSMakeRect(18,81,292,19),11.5,NSFontWeightRegular,DDMuted());
-    self.modelPopup=[self picker:@[@"正在读取…"] label:@"执行模型" in:model y:65];
+    DDPane *model=DDCard(page,104,216);
+    DDText(model,@"服务提供商",NSMakeRect(20,16,270,22),13,NSFontWeightMedium,nil);
+    self.backendSeg=[self segments:@[@"火山方舟",@"OpenAI",@"Gemini Live"] label:@"服务提供商" in:model frame:NSMakeRect(304,12,248,30)];
+    DDDivider(model,54);
+    DDText(model,@"执行模型",NSMakeRect(20,62,270,21),13,NSFontWeightMedium,nil);
+    self.modelHelp=DDText(model,@"",NSMakeRect(20,83,274,18),11.5,NSFontWeightRegular,DDMuted());
+    self.modelPopup=[self picker:@[@"正在读取…"] label:@"执行模型" in:model y:66];
     self.modelPopup.enabled=NO;
-    DDDivider(model,107);
-    DDRow(model,103,@"推理深度",@"更深入的推理需要更长时间");
-    self.modelSpeedSeg=[self segments:@[@"快速",@"标准",@"深入"] label:@"推理深度" in:model frame:NSMakeRect(307,118,253,30)];
-    DDDivider(model,154);
-    self.recoveryCheck=[self toggle:@"按需增加推理与复核" detail:@"" in:model y:149];
-    self.recoveryDetail=DDText(model,@"",NSMakeRect(18,181,486,19),11.5,NSFontWeightRegular,DDMuted());
-    DDPane *key=DDCard(page,318,124);
-    self.providerKeyTitle=DDText(key,@"方舟连接",NSMakeRect(18,10,240,22),13,NSFontWeightMedium,nil);
-    self.arkKeyLabel=DDText(key,@"未配置",NSMakeRect(262,10,292,22),12,NSFontWeightMedium,DDMuted());
+    DDDivider(model,108);
+    DDText(model,@"推理深度",NSMakeRect(20,116,270,21),13,NSFontWeightMedium,nil);
+    DDText(model,@"更深入的推理需要更长时间",NSMakeRect(20,137,274,18),11.5,NSFontWeightRegular,DDMuted());
+    self.modelSpeedSeg=[self segments:@[@"快速",@"标准",@"深入"] label:@"推理深度" in:model frame:NSMakeRect(304,120,248,30)];
+    DDDivider(model,162);
+    self.recoveryCheck=[self toggle:@"按需增加推理与复核" detail:@"" in:model y:162 rowHeight:54];
+    self.recoveryDetail=DDText(model,@"",NSMakeRect(20,191,476,18),11.5,NSFontWeightRegular,DDMuted());
+    // Re-position recovery title slightly up to balance its live description line cleanly inside 54pt row.
+    for (NSView *sub in model.subviews) {
+        if ([sub isKindOfClass:NSTextField.class] && [((NSTextField *)sub).stringValue isEqualToString:@"按需增加推理与复核"]) {
+            sub.frame=DDCenteredLine((NSTextField *)sub, NSMakeRect(20,170,476,21));
+            break;
+        }
+    }
+    DDPane *key=DDCard(page,330,116);
+    self.providerKeyTitle=DDText(key,@"方舟连接",NSMakeRect(20,11,240,22),13,NSFontWeightMedium,nil);
+    self.arkKeyLabel=DDText(key,@"未配置",NSMakeRect(260,11,292,22),12,NSFontWeightMedium,DDMuted());
     self.arkKeyLabel.alignment=NSTextAlignmentRight;
-    self.openaiBaseUrlLabel=DDText(key,@"Base URL",NSMakeRect(18,43,72,22),12,NSFontWeightMedium,DDMuted());
-    self.openaiBaseUrlField=[self entry:@"https://api.openai.com/v1" label:@"OpenAI Base URL" in:key frame:NSMakeRect(92,38,465,30) secret:NO];
+    self.openaiBaseUrlLabel=DDText(key,@"Base URL",NSMakeRect(20,46,76,22),12,NSFontWeightMedium,DDMuted());
+    self.openaiBaseUrlField=[self entry:@"https://api.openai.com/v1" label:@"OpenAI Base URL" in:key frame:NSMakeRect(104,42,448,30) secret:NO];
     self.openaiBaseUrlField.action=@selector(onSettingsChanged:);
-    self.apiKeyField=(NSSecureTextField*)[self entry:@"输入新的方舟 API Key" label:@"模型密钥" in:key frame:NSMakeRect(18,78,434,34) secret:YES];
+    self.apiKeyField=(NSSecureTextField*)[self entry:@"输入新的方舟 API Key" label:@"模型密钥" in:key frame:NSMakeRect(20,78,438,30) secret:YES];
     self.apiKeyField.action=@selector(onSaveKeyClicked:);
-    [self button:@"保存" in:key frame:NSMakeRect(465,79,92,32) action:@selector(onSaveKeyClicked:)];
-    self.connectionStatus=DDText(page,@"新密钥保存在本机钥匙串中。留空会沿用现有配置。",NSMakeRect(34,449,568,20),12,NSFontWeightRegular,DDMuted());
+    [self button:@"保存" in:key frame:NSMakeRect(466,78,86,30) action:@selector(onSaveKeyClicked:)];
+    self.connectionStatus=DDText(page,@"新密钥保存在本机钥匙串中。留空会沿用现有配置。",NSMakeRect(32,452,572,20),12,NSFontWeightRegular,DDMuted());
     self.connectionStatus.selectable=YES;
-    DDText(page,@"自定义指令",NSMakeRect(34,473,406,22),14,NSFontWeightSemibold,nil);
-    self.customPromptField=[self entry:@"例如，优先使用当前窗口，回答尽量简洁。" label:@"自定义指令" in:page frame:NSMakeRect(32,498,572,54) secret:NO];
+    DDText(page,@"自定义指令",NSMakeRect(32,476,406,20),13.5,NSFontWeightSemibold,nil);
+    self.customPromptField=[self entry:@"例如，优先使用当前窗口，回答尽量简洁。" label:@"自定义指令" in:page frame:NSMakeRect(32,500,572,50) secret:NO];
     self.customPromptField.usesSingleLineMode=NO;self.customPromptField.cell.scrollable=NO;
     self.customPromptField.cell.wraps=YES;self.customPromptField.maximumNumberOfLines=2;
     self.customPromptField.lineBreakMode=NSLineBreakByWordWrapping;
     [(DDEntryPanel *)self.customPromptField.superview layoutField];
-    self.modelStatus=DDWrap(page,@"",NSMakeRect(32,72,568,22),12.5);
+    self.modelStatus=DDWrap(page,@"",NSMakeRect(32,72,572,22),12.5);
 }
 
 - (void)buildVoicePage {
     DDPane *page=[self addPage:@"语音与画面" subtitle:@"关闭麦克风后任务继续。连按两次 Esc 可停止任务并关闭麦克风。"];
-    DDPane *input=DDCard(page,111,199);
-    self.realtimeCheck=[self toggle:@"优先使用 Seed-Realtime" detail:@"同时传入麦克风原声和屏幕画面" in:input y:2];
+    DDPane *input=DDCard(page,108,198);
+    self.realtimeCheck=[self toggle:@"优先使用 Seed-Realtime" detail:@"同时传入麦克风原声和屏幕画面" in:input y:0 rowHeight:66];
     DDDivider(input,66);
-    self.parallelSpeechCheck=[self toggle:@"双路实时输入" detail:@"有人声时同时发给豆包流式识别 2.0，另按语音时长计费" in:input y:67];
+    self.parallelSpeechCheck=[self toggle:@"双路实时输入" detail:@"有人声时同时发给豆包流式识别 2.0，另按语音时长计费" in:input y:66 rowHeight:66];
     self.parallelSpeechCheck.toolTip=@"使用同一语音密钥。第二路只传原声，不传画面。关闭后仅使用实时音视频。";
-    DDDivider(input,131);
-    DDText(input,@"豆包语音 API Key",NSMakeRect(18,143,230,23),13,NSFontWeightMedium,nil);
-    self.realtimeLabel=DDText(input,@"未配置",NSMakeRect(18,165,228,20),11.5,NSFontWeightRegular,DDMuted());
-    self.realtimeKeyField=(NSSecureTextField*)[self entry:@"输入新密钥" label:@"实时语音密钥" in:input frame:NSMakeRect(246,147,212,36) secret:YES];
+    DDDivider(input,132);
+    DDText(input,@"豆包语音 API Key",NSMakeRect(20,145,212,21),13,NSFontWeightMedium,nil);
+    self.realtimeLabel=DDText(input,@"未配置",NSMakeRect(20,166,212,18),11.5,NSFontWeightRegular,DDMuted());
+    self.realtimeKeyField=(NSSecureTextField*)[self entry:@"输入新密钥" label:@"实时语音密钥" in:input frame:NSMakeRect(240,150,218,30) secret:YES];
     self.realtimeKeyField.action=@selector(onSaveRealtime:);
-    [self button:@"保存" in:input frame:NSMakeRect(469,148.5,86,33) action:@selector(onSaveRealtime:)];
-    DDPane *fallback=DDCard(page,320,65);
+    [self button:@"保存" in:input frame:NSMakeRect(466,150,86,30) action:@selector(onSaveRealtime:)];
+    DDPane *fallback=DDCard(page,318,64);
     DDRow(fallback,0,@"方舟备用输入",@"实时连接不可用时使用");
-    self.captureModeSeg=[self segments:@[@"视频与原声",@"截图与原声",@"关闭语音"] label:@"备用输入" in:fallback frame:NSMakeRect(263,17.5,297,30)];
-    self.speechStatus=DDWrap(page,@"",NSMakeRect(34,389,562,21),11.5);
-    DDPane *quiet=DDCard(page,413,135);
-    self.wakeCheck=[self toggle:@"只响应「豆豆」开头的语音" detail:@"适合多人环境。仅限实时语音，停止操作无需唤醒。" in:quiet y:2];
+    self.captureModeSeg=[self segments:@[@"视频与原声",@"截图与原声",@"关闭语音"] label:@"备用输入" in:fallback frame:NSMakeRect(304,17,248,30)];
+    self.speechStatus=DDWrap(page,@"",NSMakeRect(32,388,572,20),11.5);
+    DDPane *quiet=DDCard(page,414,132);
+    self.wakeCheck=[self toggle:@"只响应「豆豆」开头的语音" detail:@"适合多人环境。仅限实时语音，停止操作无需唤醒。" in:quiet y:0 rowHeight:66];
     self.wakeCheck.toolTip=@"例如「豆豆，点一下搜索框」。仅校验称呼，不识别声纹。";
-    DDDivider(quiet,67);
-    self.sharedMicCheck=[self toggle:@"其他应用开始收音时自动静音" detail:@"保留当前任务。点悬浮条上的麦克风可恢复收音。" in:quiet y:69];
+    DDDivider(quiet,66);
+    self.sharedMicCheck=[self toggle:@"其他应用开始收音时自动静音" detail:@"保留当前任务。点悬浮条上的麦克风可恢复收音。" in:quiet y:66 rowHeight:66];
     self.sharedMicCheck.toolTip=@"macOS 14.2 及以上。检测新开启的音频输入，已在收音的应用不会触发。";
 }
 
 - (void)buildPermissionPage {
     DDPane *page=[self addPage:@"隐私与权限" subtitle:@"可随时在系统设置中更改授权。双击 Esc 停止任务并关闭麦克风。"];
-    [self button:@"权限引导" in:page frame:NSMakeRect(385,34.5,106,31) action:@selector(showPermissionIntro:)];
-    [self button:@"刷新状态" in:page frame:NSMakeRect(498,34.5,106,31) action:@selector(onRefreshPermsClicked:)];
-    DDPane *card=DDCard(page,104,196);
+    [self button:@"权限引导" in:page frame:NSMakeRect(388,34.5,104,31) action:@selector(showPermissionIntro:)];
+    [self button:@"刷新状态" in:page frame:NSMakeRect(500,34.5,104,31) action:@selector(onRefreshPermsClicked:)];
+    DDPane *card=DDCard(page,104,216);
     NSArray *labels=@[@"屏幕录制",@"辅助功能",@"麦克风",@"输入监听（可选）"];
     NSArray *notes=@[@"查看屏幕内容并定位控件",@"点击、输入和读取界面元素",@"在开启语音时接收指令",@"键鼠接管和全局双击 Esc 急停"];
     NSArray *symbols=@[@"display",@"cursorarrow.click",@"mic",@"keyboard"];
     NSArray *actions=@[@"onOpenScreenPerm:",@"onOpenAxPerm:",@"onOpenMicPerm:",@"onOpenInputPerm:"];
     NSMutableArray *buttons=[NSMutableArray array];
     for(NSInteger i=0;i<(NSInteger)labels.count;i++){
-        CGFloat y=49*i-12;if(i)DDDivider(card,y+12);
-        DDPane *box=DDPanel(card,NSMakeRect(18,y+18.5,36,36),DDColor(DDWash),10);
-        DDIcon(box,symbols[i],NSMakeRect(4,3,28,30),16,DDAccent());
-        DDText(card,labels[i],NSMakeRect(67,y+16,206,21),13,NSFontWeightMedium,nil);
-        DDText(card,notes[i],NSMakeRect(67,y+37,276,19),11.5,NSFontWeightRegular,DDMuted());
-        NSTextField *state=DDText(card,@"检查中",NSMakeRect(331,y+26,98,21),12,NSFontWeightMedium,DDMuted());
+        CGFloat y=54*i;
+        if(i) DDDivider(card,y);
+        DDPane *box=DDPanel(card,NSMakeRect(20,y+10,34,34),DDColor(DDWash),9);
+        DDIcon(box,symbols[i],NSMakeRect(4,3,26,28),15,DDAccent());
+        DDText(card,labels[i],NSMakeRect(66,y+8,256,20),13,NSFontWeightMedium,nil);
+        DDText(card,notes[i],NSMakeRect(66,y+28,270,18),11.5,NSFontWeightRegular,DDMuted());
+        NSTextField *state=DDText(card,@"检查中",NSMakeRect(344,y+17,96,20),12,NSFontWeightMedium,DDMuted());
         state.alignment=NSTextAlignmentRight;
         if(i==0)self.permScreenLabel=state;
         if(i==1)self.permAxLabel=state;
         if(i==2)self.permMicLabel=state;
         if(i==3)self.permMonitorLabel=state;
-        NSButton *b=[self button:@"系统设置" in:card frame:NSMakeRect(444,y+21,112,31) action:NSSelectorFromString(actions[i])];
+        NSButton *b=[self button:@"系统设置" in:card frame:NSMakeRect(450,y+12,102,30) action:NSSelectorFromString(actions[i])];
         [b setAccessibilityLabel:[@"管理" stringByAppendingString:labels[i]]];[buttons addObject:b];
     }
     self.permissionButtons=buttons;
-    DDPane *safety=DDCard(page,314,194);
-    self.axCheck=[self toggle:@"读取辅助功能信息" detail:@"结合文字标签和坐标区分相邻控件" in:safety y:1];DDDivider(safety,64);
-    self.sysOneCheck=[self toggle:@"额外的安全检查" detail:@"让方舟复核可疑操作，本地高风险拦截始终有效" in:safety y:65];
-    DDDivider(safety,128);
-    self.docCheck=[self toggle:@"编辑 Word 副本" detail:@"按指令将相关段落交给模型编辑，修订稿保存在原目录" in:safety y:129];
-    DDWrap(page,@"执行时发送画面和相关文字，开启语音还会发送原声。快速模式可在说话时将筛选要求和列名发给方舟。请避开敏感内容。",NSMakeRect(34,516,566,32),11.5);
+    DDPane *safety=DDCard(page,330,174);
+    self.axCheck=[self toggle:@"读取辅助功能信息" detail:@"结合文字标签和坐标区分相邻控件" in:safety y:0 rowHeight:58];
+    DDDivider(safety,58);
+    self.sysOneCheck=[self toggle:@"额外的安全检查" detail:@"让方舟复核可疑操作，本地高风险拦截始终有效" in:safety y:58 rowHeight:58];
+    DDDivider(safety,116);
+    self.docCheck=[self toggle:@"编辑 Word 副本" detail:@"按指令将相关段落交给模型编辑，修订稿保存在原目录" in:safety y:116 rowHeight:58];
+    DDWrap(page,@"执行时发送画面和相关文字，开启语音还会发送原声。快速模式可在说话时将筛选要求和列名发给方舟。请避开敏感内容。",NSMakeRect(32,512,572,34),11.5);
 }
 
 - (void)buildAppearancePage {
     DDPane *page=[self addPage:@"外观" subtitle:@"主题色会同步应用到 Dock 图标、悬浮条和屏幕标注。"];
-    DDPane *card=DDCard(page,111,66);
-    DDText(card,@"显示模式",NSMakeRect(18,1,214,64),13,NSFontWeightMedium,nil);
-    self.appearanceMode=[self segments:@[@"跟随系统",@"浅色",@"深色"] label:@"显示模式" in:card frame:NSMakeRect(263,18,297,30)];
+    DDPane *card=DDCard(page,108,64);
+    DDText(card,@"显示模式",NSMakeRect(20,0,260,64),13,NSFontWeightMedium,nil);
+    self.appearanceMode=[self segments:@[@"跟随系统",@"浅色",@"深色"] label:@"显示模式" in:card frame:NSMakeRect(304,17,248,30)];
     self.appearanceMode.action=@selector(changeMode:);
     self.appearanceMode.selectedSegment=DDCurrentMode();
 
-    DDText(page,@"主题色",NSMakeRect(32,195,200,21),14,NSFontWeightSemibold,nil);
+    DDText(page,@"主题色",NSMakeRect(32,190,200,21),14,NSFontWeightSemibold,nil);
     NSMutableArray *buttons=[NSMutableArray array];
     CGFloat gap=12, width=(572-gap*(DDPaletteCount-1))/DDPaletteCount;
     for (NSInteger i=0;i<DDPaletteCount;i++) {
-        DDPaletteButton *b=[[DDPaletteButton alloc] initWithFrame:NSMakeRect(32+i*(width+gap),226,width,114)];
+        DDPaletteButton *b=[[DDPaletteButton alloc] initWithFrame:NSMakeRect(32+i*(width+gap),220,width,114)];
         b.tag=i; b.target=self; b.action=@selector(changePalette:);
         b.title=@""; b.bordered=NO;
         [b setAccessibilityRole:NSAccessibilityRadioButtonRole];
@@ -335,10 +353,10 @@
     self.paletteButtons=buttons;
     [self syncPaletteButtons];
 
-    DDText(page,@"悬浮条预览",NSMakeRect(32,361,230,22),14,NSFontWeightSemibold,nil);
-    self.preview=[[DDPreviewBackdrop alloc] initWithFrame:NSMakeRect(32,394,572,154)];
+    DDText(page,@"悬浮条预览",NSMakeRect(32,356,230,22),14,NSFontWeightSemibold,nil);
+    self.preview=[[DDPreviewBackdrop alloc] initWithFrame:NSMakeRect(32,390,572,156)];
     [page addSubview:self.preview];
-    NSButton *play=[self button:@"播放动效" in:page frame:NSMakeRect(498,356.5,106,31) action:@selector(play:)];
+    NSButton *play=[self button:@"播放动效" in:page frame:NSMakeRect(500,351.5,104,31) action:@selector(play:)];
     play.target=self.preview;
     play.toolTip=@"仅演示动效，不会打开麦克风或执行任务";
     play.enabled=!DDReducedMotion();
@@ -371,6 +389,7 @@
     DDRedraw(self.bar);
     DDRedraw(self.bar.indicator.contentView);
     DDRedraw(self.confirmPanel.contentView);
+    [self rebuildFilteredLogs];
     [self.preview play:nil];
 }
 
@@ -378,13 +397,29 @@
     DDPane *page=[self addPage:@"运行记录" subtitle:@"日常记录仅保留在本次运行中。手动开始语音诊断后会生成本地文件。"];
     [self button:@"复制记录" in:page frame:NSMakeRect(388,34.5,104,31) action:@selector(copyActivity:)];
     [self button:@"清空记录" in:page frame:NSMakeRect(500,34.5,104,31) action:@selector(clearActivity:)];
-    DDPane *perf=DDCard(page,110,88);
-    DDIcon(perf,@"waveform.path.ecg",NSMakeRect(16,16,20,20),14,DDAccent());
-    DDText(perf,@"最近一次请求",NSMakeRect(43,15.5,240,21),13,NSFontWeightSemibold,nil);
-    self.telemetryLabel=DDWrap(perf,@"完成一次操作后，这里会显示响应时间。",NSMakeRect(18,37,538,43),12);
+    DDPane *perf=DDCard(page,104,76);
+    DDIcon(perf,@"waveform.path.ecg",NSMakeRect(20,13,18,18),13,DDAccent());
+    DDText(perf,@"最近一次请求",NSMakeRect(44,12,240,20),13,NSFontWeightSemibold,nil);
+    self.telemetryLabel=DDWrap(perf,@"完成一次操作后，这里会显示响应时间。",NSMakeRect(20,34,532,36),12);
     self.telemetryLabel.selectable=YES;
-    DDPane *card=DDCard(page,212,266);
-    NSScrollView *scroll=[[NSScrollView alloc]initWithFrame:NSMakeRect(12,10,548,246)];
+
+    self.logFilterSeg=[self segments:@[@"全部",@"指令",@"执行",@"异常"] label:@"筛选运行记录" in:page frame:NSMakeRect(32,190,264,28)];
+    self.logFilterSeg.action=@selector(onLogFilterChanged:);
+    self.logMetaLabel=DDText(page,@"0 条记录",NSMakeRect(312,190,292,28),11.5,NSFontWeightRegular,DDMuted());
+    self.logMetaLabel.alignment=NSTextAlignmentRight;
+
+    DDPane *card=DDCard(page,226,266);
+    card.tint=DDColor(DDInset);
+    NSFont *colFont=[NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightSemibold];
+    NSTextField *colTime=DDText(card,@"TIME",NSMakeRect(20,5,54,18),10,NSFontWeightSemibold,DDMuted());
+    colTime.font=colFont;
+    NSTextField *colScope=DDText(card,@"SCOPE",NSMakeRect(78,5,56,18),10,NSFontWeightSemibold,DDMuted());
+    colScope.font=colFont;
+    NSTextField *colEvent=DDText(card,@"EVENT",NSMakeRect(136,5,120,18),10,NSFontWeightSemibold,DDMuted());
+    colEvent.font=colFont;
+    DDDivider(card,27);
+
+    NSScrollView *scroll=[[NSScrollView alloc]initWithFrame:NSMakeRect(14,32,544,226)];
     scroll.drawsBackground=NO; scroll.hasVerticalScroller=YES; scroll.autohidesScrollers=YES;
     NSTextView *log=[[NSTextView alloc]initWithFrame:scroll.bounds];
     log.editable=NO;log.selectable=YES;log.richText=YES;log.drawsBackground=NO; log.verticallyResizable=YES;
@@ -392,13 +427,13 @@
     log.textContainerInset=NSMakeSize(6,6);
     [log setAccessibilityLabel:@"最近的操作和回答"];
     self.logView=log;scroll.documentView=log;[card addSubview:scroll];
-    self.emptyLogLabel=DDText(card,@"暂无运行记录",card.bounds,13,NSFontWeightRegular,DDMuted());
+    self.emptyLogLabel=DDText(card,@"暂无运行记录",NSMakeRect(0,28,572,238),13,NSFontWeightRegular,DDMuted());
     self.emptyLogLabel.alignment=NSTextAlignmentCenter;
-    [self button:@"清除屏幕标注" in:page frame:NSMakeRect(32,497,126,31) action:@selector(onClearAnnotationsClicked:)];
-    [self button:@"清除会话记忆" in:page frame:NSMakeRect(168,497,126,31) action:@selector(onClearMemoryClicked:)];
-    self.reportMeter=DDText(page,@"",NSMakeRect(302,497,154,31),12,NSFontWeightMedium,DDMuted());
+    [self button:@"清除屏幕标注" in:page frame:NSMakeRect(32,506,120,31) action:@selector(onClearAnnotationsClicked:)];
+    [self button:@"清除会话记忆" in:page frame:NSMakeRect(160,506,120,31) action:@selector(onClearMemoryClicked:)];
+    self.reportMeter=DDText(page,@"",NSMakeRect(288,506,180,31),12,NSFontWeightMedium,DDMuted());
     self.reportMeter.alignment=NSTextAlignmentRight;
-    self.reportButton=[self button:@"语音诊断…" in:page frame:NSMakeRect(464,497,140,31) action:@selector(toggleVoiceReport:)];
+    self.reportButton=[self button:@"语音诊断…" in:page frame:NSMakeRect(476,506,128,31) action:@selector(toggleVoiceReport:)];
 }
 - (void)copyActivity:(NSButton *)sender {
     [self flushPendingLogs];
@@ -417,8 +452,10 @@
     (void)sender;
     os_unfair_lock_lock(&gLogLock);
     [gPendingLog setString:@""];
+    [gLogEntries removeAllObjects];
     os_unfair_lock_unlock(&gLogLock);
     self.logView.string=@"";self.emptyLogLabel.hidden=NO;
+    if (self.logMetaLabel) self.logMetaLabel.stringValue=@"0 条记录";
     self.telemetryLabel.stringValue=@"完成一次操作后，这里会显示响应时间。";
     self.telemetryLabel.toolTip=nil;
 }

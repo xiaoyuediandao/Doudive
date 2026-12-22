@@ -6,7 +6,7 @@
           @(NSEventModifierFlagControl|NSEventModifierFlagOption),@0]:
         @[@(NSEventModifierFlagControl),@(NSEventModifierFlagControl|NSEventModifierFlagOption),
           @(NSEventModifierFlagShift|NSEventModifierFlagCommand),@0];
-    NSPopUpButton *picker=[[NSPopUpButton alloc]initWithFrame:NSMakeRect(405,y+8,151,28) pullsDown:NO];
+    NSPopUpButton *picker=[[NSPopUpButton alloc]initWithFrame:NSMakeRect(400,y+7,154,30) pullsDown:NO];
     for(NSNumber *mods in options){
         [picker addItemWithTitle:DDShortcutName(mods.unsignedLongLongValue,voice)];
         picker.lastItem.representedObject=mods;
@@ -18,7 +18,7 @@
     picker.toolTip=voice?@"⌘D 也用于 Safari 添加书签。可换键或关闭全局快捷键。":@"⌃空格 也用于切换输入法。可换键或关闭全局快捷键。";
     [picker setAccessibilityLabel:voice?@"语音输入快捷键":@"悬浮条快捷键"];
     [keys addSubview:picker];
-    NSTextField *status=DDText(keys,@"",NSMakeRect(246,y+12,144,20),12,NSFontWeightMedium,DDColor(DDWarning));
+    NSTextField *status=DDText(keys,@"",NSMakeRect(246,y+12,148,20),12,NSFontWeightMedium,DDColor(DDWarning));
     status.alignment=NSTextAlignmentRight;
     if(voice){self.voiceKey=picker;self.voiceKeyStatus=status;}
     else {self.panelKey=picker;self.panelKeyStatus=status;}

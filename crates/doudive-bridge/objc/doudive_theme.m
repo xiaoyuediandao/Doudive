@@ -54,32 +54,32 @@ static const DDPair shared[DDColorCount] = {
     [DDShadow]      = {0x1C143B, 0x020107}
 };
 static const DDPair schemes[DDPaletteCount][DDColorCount] = {
-    // Preserve the original Bay appearance. The Feishu 2026 guide-line
-    // ramp (#1456F0 > #3EC3F7 > #CEEAFE) lights the edge and live signal.
+    // TVBoxOS obsidian dark canvas + macOS clean light surfaces, paired with
+    // Doudive's iconic Bay Blue -> Sky Cyan (#1456F0 -> #3EC3F7 -> #CEEAFE) logo ramp.
     [DDBay] = {
-        [DDSurface]     = {0xFFFFFF, 0x202630},
-        [DDInset]       = {0xF7F9FC, 0x171C25},
-        [DDControl]     = {0xEFF2F7, 0x303845},
-        [DDBorder]      = {0xDDE3ED, 0x384251},
-        [DDSeparator]   = {0xE9EDF4, 0x323B48},
-        [DDInk]         = {0x182235, 0xF2F5FA},
-        [DDSecondary]   = {0x58667E, 0xB1BDCF},
-        [DDCanvas]     = {0xF7F9FD, 0x131923},
-        [DDSidebar]    = {0xEEF3FC, 0x192130},
-        [DDAccentInk]  = {0x144FCE, 0x9DBBFF},
-        [DDAccentFill] = {0x1456F0, 0x3262DA},
-        [DDSelection]  = {0xDCE9FF, 0x223A64},
-        [DDWash]       = {0xEBF3FF, 0x1F3250},
-        [DDBrandLight] = {0x3EC3F7, 0x60D4FF},
-        [DDBrandDeep]  = {0x1456F0, 0x517DFF},
+        [DDSurface]     = {0xFFFFFF, 0x151820},
+        [DDInset]       = {0xF7F8FB, 0x0C0E14},
+        [DDControl]     = {0xECEFF5, 0x222632},
+        [DDBorder]      = {0xDCE1EB, 0x2A2F3D},
+        [DDSeparator]   = {0xE7EBF2, 0x202530},
+        [DDInk]         = {0x18202C, 0xF4F6FA},
+        [DDSecondary]   = {0x5B6678, 0x9BA5B8},
+        [DDCanvas]     = {0xF5F6F9, 0x08090C},
+        [DDSidebar]    = {0xECEFF5, 0x101218},
+        [DDAccentInk]  = {0x144FCE, 0x8CB8FF},
+        [DDAccentFill] = {0x1456F0, 0x2563EB},
+        [DDSelection]  = {0xDFEBFD, 0x162542},
+        [DDWash]       = {0xEDF4FF, 0x131F36},
+        [DDBrandLight] = {0x3EC3F7, 0x5CD4FF},
+        [DDBrandDeep]  = {0x1456F0, 0x3B7BFF},
         [DDGlint]      = {0x80A3FF, 0xCEEAFE},
-        [DDSignal]     = {0x3EC3F7, 0x60D4FF},
-        [DDOnSignal]   = {0x072B62, 0x06295C},
-        [DDSuccess]    = {0x087552, 0x66DBAF},
-        [DDWarning]    = {0x995006, 0xFFC27A},
-        [DDWarningWash]= {0xFFF1D9, 0x49351F},
+        [DDSignal]     = {0x3EC3F7, 0x5CD4FF},
+        [DDOnSignal]   = {0x072B62, 0x062352},
+        [DDSuccess]    = {0x087552, 0x56DC9C},
+        [DDWarning]    = {0x995006, 0xF5B951},
+        [DDWarningWash]= {0xFFF1D9, 0x362614},
         [DDDanger]     = {0xC13345, 0xC9384B},
-        [DDShadow]     = {0x0B1E40, 0x030710}
+        [DDShadow]     = {0x0B1E40, 0x020409}
     },
     [DDJade] = {
         [DDCanvas]     = {0xF3F9F8, 0x080F12},

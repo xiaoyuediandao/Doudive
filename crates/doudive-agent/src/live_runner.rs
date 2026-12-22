@@ -31,7 +31,7 @@ pub(crate) async fn run_gemini_live_goal(
 
     bridge::set_status(PillStatusCode::Thinking, "连接实时视频流");
     bridge::append_log(&format!(
-        "🌐 启动原生全双工视频流后端 · {} ({})",
+        "[NET] 启动原生全双工视频流后端 · {} ({})",
         settings.gemini_live_model,
         source.label()
     ));
@@ -214,7 +214,7 @@ pub(crate) async fn run_gemini_live_goal(
 
                     let desc = call.action.short_description();
                     bridge::set_status(PillStatusCode::Executing, &desc);
-                    bridge::append_log(&format!("⚡ [Live] {desc}"));
+                    bridge::append_log(&format!("[ACT] Live · {desc}"));
                     let exec_res = dispatch_live_action(exec, &call.action, settings).await;
 
                     // Push the fresh post-action desktop frame immediately so the model sees
@@ -231,7 +231,7 @@ pub(crate) async fn run_gemini_live_goal(
                     let (output, scheduling) = match exec_res {
                         Ok(msg) => (msg, ToolScheduling::Silent),
                         Err(err) => {
-                            bridge::append_log(&format!("⚠️ [Live] 动作失败: {err}"));
+                            bridge::append_log(&format!("[WARN] Live 动作失败: {err}"));
                             (format!("ERROR: {err}"), ToolScheduling::Interrupt)
                         }
                     };

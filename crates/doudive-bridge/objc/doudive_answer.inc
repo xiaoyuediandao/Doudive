@@ -5,7 +5,7 @@
     if (!panel) return;
     NSRect safe=NSInsetRect((self.floatingPanel.screen ?: NSScreen.mainScreen).visibleFrame,12,12);
     CGFloat w=NSWidth(panel.frame),h=NSHeight(panel.frame);
-    CGFloat gap=self.bar.active?38:1;
+    CGFloat gap=4;
     CGFloat x=MIN(MAX(NSMinX(safe),round(NSMidX(bar)-w/2)),NSMaxX(safe)-w);
     CGFloat below=NSMinY(bar)-gap-h, above=NSMaxY(bar)+gap;
     CGFloat y=below;
@@ -16,31 +16,52 @@
 
 - (void)dismissAnswer:(id)sender {
     (void)sender;
+    [self.answerProgressTimer invalidate];
+    self.answerProgressTimer=nil;
+    self.answerProgressFill=nil;
     NSPanel *panel=self.answerPanel;
     self.answerPanel=nil;
     [panel orderOut:nil];
 }
 - (void)scheduleAnswerAutoHideForVersion:(NSUInteger)version delay:(double)seconds {
+    [self.answerProgressTimer invalidate];
+    self.answerProgressTimer=nil;
+    self.answerAutoHideTotal=MAX(1.0, seconds);
+    self.answerAutoHideRemaining=self.answerAutoHideTotal;
     __weak typeof(self) weak=self;
-    int64_t ns=(int64_t)(seconds * (double)NSEC_PER_SEC);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ns), dispatch_get_main_queue(), ^{
-        if (!weak || weak.answerVersion!=version || !weak.answerPanel) return;
-        // Pause auto-hide while the user's cursor is hovering over the answer card (reading/copying).
-        NSRect hot=NSInsetRect(weak.answerPanel.frame,-8,-8);
-        if (NSPointInRect(NSEvent.mouseLocation, hot)) {
-            [weak scheduleAnswerAutoHideForVersion:version delay:1.5];
+    self.answerProgressTimer=[NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
+        __strong typeof(self) s=weak;
+        if (!s || s.answerVersion!=version || !s.answerPanel) {
+            [timer invalidate];
             return;
         }
-        NSPanel *panel=weak.answerPanel;
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){
-            ctx.duration=0.24;
-            panel.animator.alphaValue=0.0;
-        } completionHandler:^{
-            if (weak && weak.answerVersion==version && weak.answerPanel==panel) {
-                [weak dismissAnswer:nil];
-            }
-        }];
-    });
+        NSRect hot=NSInsetRect(s.answerPanel.frame,-8,-8);
+        BOOL hovered=NSPointInRect(NSEvent.mouseLocation, hot);
+        if (!hovered) {
+            s.answerAutoHideRemaining=MAX(0.0, s.answerAutoHideRemaining - 0.2);
+        }
+        if (s.answerProgressFill && s.answerProgressFill.superview) {
+            CGFloat totalW=NSWidth(s.answerProgressFill.superview.bounds);
+            CGFloat ratio=s.answerAutoHideTotal > 0 ? (s.answerAutoHideRemaining / s.answerAutoHideTotal) : 0;
+            NSRect pf=s.answerProgressFill.frame;
+            pf.size.width=round(totalW * MIN(1.0, MAX(0.0, ratio)));
+            s.answerProgressFill.frame=pf;
+            s.answerProgressFill.alphaValue=hovered ? 1.0 : 0.68;
+        }
+        if (s.answerAutoHideRemaining <= 0.01) {
+            [timer invalidate];
+            s.answerProgressTimer=nil;
+            NSPanel *panel=s.answerPanel;
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){
+                ctx.duration=0.22;
+                panel.animator.alphaValue=0.0;
+            } completionHandler:^{
+                if (s && s.answerVersion==version && s.answerPanel==panel) {
+                    [s dismissAnswer:nil];
+                }
+            }];
+        }
+    }];
 }
 - (void)copyAnswer:(NSButton *)sender {
     if (!self.lastAnswer.length) return;
@@ -81,8 +102,8 @@ static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *
     };
     NSDictionary *codeAttrs=@{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:MAX(11.5, baseFont.pointSize - 1.0) weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: DDAccent(),
-        NSBackgroundColorAttributeName: DDColor(DDWash),
+        NSForegroundColorAttributeName: DDColor(DDInk),
+        NSBackgroundColorAttributeName: DDColor(DDControl),
         NSParagraphStyleAttributeName: para
     };
     NSFont *boldFont=[NSFont systemFontOfSize:baseFont.pointSize weight:NSFontWeightSemibold];
@@ -274,7 +295,6 @@ static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *
     // Length-adaptive reading duration: short replies fade quickly (~4-6s),
     // structured/longer answers stay readable up to 22s (always paused on hover).
     double autoHideSeconds=fmin(22.0, fmax(4.0, 3.2 + (double)text.length * 0.095));
-    [self scheduleAnswerAutoHideForVersion:version delay:autoHideSeconds];
     if (self.confirmPanel.visible || !self.floatingPanel.visible) return;
     NSScreen *screen=self.floatingPanel.screen ?: NSScreen.mainScreen;
     BOOL structured=[text containsString:@"\n"] || text.length > 75;
@@ -285,8 +305,8 @@ static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *
         options:NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingUsesFontLeading];
     CGFloat textHeight=MAX(28, ceil(NSHeight(ink)) + 20);
     CGFloat viewport=MIN(textHeight, MIN(420, floor(NSHeight(screen.visibleFrame) * 0.48)));
-    CGFloat headerH=39;
-    NSRect frame=NSMakeRect(0, 0, width, headerH + viewport + 14);
+    CGFloat headerH=40;
+    NSRect frame=NSMakeRect(0, 0, width, headerH + viewport + 16);
     DoudiveFloatingPanel *panel=[[DoudiveFloatingPanel alloc]initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
@@ -298,14 +318,14 @@ static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *
     panel.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
     DDPane *body=[[DDPane alloc]initWithFrame:frame];
     body.radius=18;body.tint=DDColor(DDSurface);body.stroke=DDColor(DDBorder);
-    DDIcon(body,@"text.bubble.fill",NSMakeRect(18,11,17,17),13,DDAccent());
+    [body addSubview:[[DDLogoView alloc] initWithFrame:NSMakeRect(16,10,20,20)]];
     NSString *headerTitle=text.length > 45 ? @"Doudive  ·  悬停暂停收起" : @"Doudive";
-    DDText(body,headerTitle,NSMakeRect(42,8,width-124,23),12,NSFontWeightSemibold,DDMuted());
+    DDText(body,headerTitle,NSMakeRect(43,9,width-126,22),12.5,NSFontWeightSemibold,DDColor(DDInk));
     for (NSInteger i=0;i<2;i++) {
         NSString *label=i?@"收起回答":@"复制回答";
         NSButton *button=[NSButton buttonWithImage:DDSymbol(i?@"xmark":@"doc.on.doc",13,NSFontWeightMedium)
             target:self action:i?@selector(dismissAnswer:):@selector(copyAnswer:)];
-        button.frame=NSMakeRect(width-(i?38:68),6,28,27);
+        button.frame=NSMakeRect(width-(i?38:68),6.5,28,27);
         button.bordered=NO;button.contentTintColor=DDMuted();button.toolTip=label;
         [button setAccessibilityLabel:label];[body addSubview:button];
     }
@@ -324,8 +344,13 @@ static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *
     [value setAccessibilityLabel:@"回答内容"];
     scroll.documentView=value;
     [body addSubview:scroll];
+    DDPane *progressTrack=DDPanel(body,NSMakeRect(18,NSHeight(frame)-4,width-36,2),DDColor(DDSeparator),1);
+    DDPane *progressFill=DDPanel(progressTrack,progressTrack.bounds,DDColor(DDBrandLight),1);
+    progressFill.alphaValue=0.68;
+    self.answerProgressFill=progressFill;
     panel.contentView=body;
     self.answerPanel=panel;
     [self positionAnswer:self.floatingPanel.frame];
     [panel orderFrontRegardless];
+    [self scheduleAnswerAutoHideForVersion:version delay:autoHideSeconds];
 }

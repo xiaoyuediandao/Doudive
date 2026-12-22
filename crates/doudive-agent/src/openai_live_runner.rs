@@ -654,7 +654,7 @@ fn spawn_tool_execution(
 
         let desc = call.action.short_description();
         bridge::set_status(PillStatusCode::Executing, &desc);
-        bridge::append_log(&format!("⚡ [OpenAI 实时] {desc}"));
+        bridge::append_log(&format!("[ACT] OpenAI 实时 · {desc}"));
 
         let before_sig = frames
             .latest()
@@ -686,7 +686,7 @@ fn spawn_tool_execution(
         let output = match res {
             Ok(msg) => msg,
             Err(err) => {
-                bridge::append_log(&format!("⚠️ [OpenAI 实时] 动作失败: {err}"));
+                bridge::append_log(&format!("[WARN] OpenAI 实时动作失败: {err}"));
                 format!(
                     "ERROR: {err}. Inspect the updated desktop frame and AX_TREE to self-correct."
                 )
@@ -931,7 +931,7 @@ async fn run_persistent_voice_session(
 
     bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 全双工");
     bridge::append_log(&format!(
-        "🌐 正在连接 OpenAI 全双工实时会话 · {} ({})",
+        "[NET] 连接 OpenAI 全双工实时会话 · {} ({})",
         settings.openai_model, settings.openai_base_url
     ));
 
@@ -954,7 +954,7 @@ async fn run_persistent_voice_session(
         Err(err) => {
             if alive.load(Ordering::Acquire) {
                 let msg = format!("OpenAI 实时连接失败: {err}");
-                bridge::append_log(&format!("❌ {msg}"));
+                bridge::append_log(&format!("[ERR] {msg}"));
                 rt.on_openai_live_closed(Some(&msg));
             }
             return;
@@ -969,7 +969,7 @@ async fn run_persistent_voice_session(
     let transport = session.transport.clone();
     bridge::set_status(PillStatusCode::Listening, "OpenAI 全双工 · 聆听中");
     bridge::append_log(&format!(
-        "🎙️ OpenAI 全双工语音+实时桌面流已就绪 · {} (wire RTT ~{}ms, 15-30fps, tool_choice=required)",
+        "[AUDIO] OpenAI 全双工语音与桌面流就绪 · {} (RTT ~{}ms, 15-30fps)",
         settings.openai_model,
         transport.rtt_ms()
     ));
@@ -1023,7 +1023,7 @@ async fn run_persistent_voice_session(
                         bridge::show_answer("");
                         pending_text.clear();
                         bridge::set_status(PillStatusCode::Thinking, "理解并观察桌面");
-                        bridge::append_log(&format!("💬 [OpenAI 实时] {text}"));
+                        bridge::append_log(&format!("[DONE] OpenAI 实时 · {text}"));
 
                         // Capture off the select! loop so audio and inbound events never stall.
                         let frames = rt.frames.clone();
@@ -1159,7 +1159,7 @@ async fn run_persistent_voice_session(
                     }
                     OpenAiRealtimeEvent::InputTranscript { text, is_final } => {
                         if is_final {
-                            bridge::append_log(&format!("🗣️ [语音] {text}"));
+                            bridge::append_log(&format!("[VOICE] {text}"));
                         }
                     }
                     OpenAiRealtimeEvent::TextDelta(delta) => {
@@ -1180,7 +1180,7 @@ async fn run_persistent_voice_session(
                     }
                     OpenAiRealtimeEvent::Error(err) => {
                         driver.on_error(&err);
-                        bridge::append_log(&format!("⚠️ [OpenAI 实时] {err}"));
+                        bridge::append_log(&format!("[WARN] OpenAI 实时 · {err}"));
                     }
                     OpenAiRealtimeEvent::Closed(reason) => {
                         disconnect_reason = Some(format!("OpenAI 实时连接已关闭: {reason}"));
@@ -1199,7 +1199,7 @@ async fn run_persistent_voice_session(
 
     if alive.load(Ordering::Acquire) {
         if let Some(reason) = disconnect_reason {
-            bridge::append_log(&format!("⚠️ {reason}"));
+            bridge::append_log(&format!("[WARN] {reason}"));
             rt.on_openai_live_closed(Some(&reason));
         } else {
             rt.on_openai_live_closed(None);
@@ -1220,7 +1220,9 @@ async fn connect_ears(
     .await
     {
         Ok(s) => return Ok((s, true)),
-        Err(err) => bridge::append_log(&format!("⚠️ 逐字实时听写不可用（{err}），改用分句转写")),
+        Err(err) => {
+            bridge::append_log(&format!("[WARN] 逐字实时听写不可用（{err}），改用分句转写"))
+        }
     }
     let cfg = OpenAiRealtimeConfig {
         base_url: settings.openai_base_url.clone(),
@@ -1250,7 +1252,7 @@ async fn run_streaming_ears_session(
         Err(err) => {
             if alive.load(Ordering::Acquire) {
                 bridge::append_log(&format!(
-                    "⚠️ OpenAI 流式语音连接不可用（{err}），自动切回本地分段 + gpt-4o-mini-transcribe"
+                    "[WARN] OpenAI 流式语音连接不可用（{err}），切回本地分段转写"
                 ));
                 rt.fallback_from_openai_ears();
             }
@@ -1291,7 +1293,7 @@ async fn run_streaming_ears_session(
     }
     bridge::set_status(PillStatusCode::Listening, "OpenAI 边说边做 · 聆听中");
     bridge::append_log(&format!(
-        "🎙️ OpenAI 语音已就绪（{}）→ {} · wire RTT ~{}ms",
+        "[AUDIO] OpenAI 语音就绪（{}）→ {} · RTT ~{}ms",
         if live {
             "逐字实时听写"
         } else {
@@ -1373,12 +1375,12 @@ async fn run_streaming_ears_session(
                         }
                     }
                     OpenAiRealtimeEvent::Error(err) => {
-                        bridge::append_log(&format!("⚠️ [OpenAI 语音] {err}"));
+                        bridge::append_log(&format!("[WARN] OpenAI 语音 · {err}"));
                     }
                     OpenAiRealtimeEvent::Closed(reason) => {
                         if alive.load(Ordering::Acquire) {
                             bridge::append_log(&format!(
-                                "⚠️ OpenAI 流式语音断开（{reason}），自动切回本地分段转写"
+                                "[WARN] OpenAI 流式语音断开（{reason}），切回本地分段转写"
                             ));
                             rt.fallback_from_openai_ears();
                         }
@@ -1397,7 +1399,7 @@ fn deliver_clause(rt: &Arc<DoudiveRuntime>, text: &str) {
     if text.is_empty() {
         return;
     }
-    bridge::append_log(&format!("🗣️ [语音] {text}"));
+    bridge::append_log(&format!("[VOICE] {text}"));
     rt.deliver_user_utterance(text.to_owned());
 }
 
@@ -1469,7 +1471,7 @@ pub(crate) async fn run_openai_flagship_loop(
 
     bridge::set_status(PillStatusCode::Thinking, "旗舰流式分析中");
     bridge::append_log(&format!(
-        "⚡ 启动旗舰流式执行 · {} · 可边说边做",
+        "[NET] 启动流式执行 · {} · 支持边说边做",
         settings.openai_model
     ));
     remember(exec, format!("用户：{goal}"));
@@ -1535,7 +1537,7 @@ pub(crate) async fn run_openai_flagship_loop(
                 }
                 Err(err) => {
                     bridge::append_log(&format!(
-                        "⚠️ Responses WS 不可用（{err}），自动回退 HTTP 流式"
+                        "[WARN] Responses WS 不可用（{err}），回退 HTTP 流式"
                     ));
                     ws_disabled = true;
                     if last_used_ws {
@@ -1692,7 +1694,7 @@ pub(crate) async fn run_openai_flagship_loop(
             let inv = match ev {
                 StreamEvent::ToolCallReady(inv) => inv,
                 StreamEvent::InvalidCall(call_id, issue) => {
-                    bridge::append_log(&format!("⚠️ 工具参数无效，已要求模型修正: {issue}"));
+                    bridge::append_log(&format!("[WARN] 工具参数无效，已要求模型修正: {issue}"));
                     step_outputs.push((
                         call_id,
                         format!(
@@ -1760,7 +1762,7 @@ pub(crate) async fn run_openai_flagship_loop(
             bridge::show_answer("");
             let desc = inv.action.short_description();
             bridge::set_status(PillStatusCode::Executing, &desc);
-            bridge::append_log(&format!("⚡ [第 {step} 步] {desc}"));
+            bridge::append_log(&format!("[ACT] 第 {step} 步 · {desc}"));
             if let Some(f) = exec.frames.latest() {
                 before_sig = f.luma_sig.clone();
             }
@@ -1783,7 +1785,7 @@ pub(crate) async fn run_openai_flagship_loop(
                     step_outputs.push((inv.call_id, msg));
                 }
                 Err(err) => {
-                    bridge::append_log(&format!("⚠️ 动作失败: {err}"));
+                    bridge::append_log(&format!("[WARN] 动作失败: {err}"));
                     step_outputs.push((
                         inv.call_id,
                         format!(
@@ -1828,7 +1830,7 @@ pub(crate) async fn run_openai_flagship_loop(
                     // Persistent WS failed twice; degrade cleanly to HTTP for remaining steps.
                     ws_disabled = true;
                 }
-                bridge::append_log(&format!("⚠️ 模型流中断（{err}），第 {retries} 次重连继续"));
+                bridge::append_log(&format!("[WARN] 模型流中断（{err}），第 {retries} 次重连"));
                 prev_response_id = None;
                 pending_outputs.clear();
                 chain_steps = 0;
@@ -1871,13 +1873,13 @@ pub(crate) async fn run_openai_flagship_loop(
                 if !reply.is_empty() {
                     bridge::show_answer(&reply);
                     let one_line = reply.replace('\n', " ");
-                    bridge::append_log(&format!("💬 [回答] {}", clip(&one_line, 120)));
+                    bridge::append_log(&format!("[DONE] 回答 · {}", clip(&one_line, 120)));
                     // Keep memory summary compact so long prose answers never turn future
                     // turns into a chat-only pattern.
                     remember(exec, format!("Doudive：{}", clip(&one_line, 80)));
                 } else if !action_history.is_empty() {
                     bridge::append_log(&format!(
-                        "✅ 任务完成（共执行 {} 步操作）",
+                        "[DONE] 任务完成 · 共执行 {} 步操作",
                         action_history.len()
                     ));
                 }
@@ -1985,7 +1987,7 @@ pub(crate) async fn run_openai_realtime_goal(
     } else {
         bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 全双工");
         bridge::append_log(&format!(
-            "🌐 启动 OpenAI 全双工桌面流 · {} ({})",
+            "[NET] 启动 OpenAI 全双工桌面流 · {} ({})",
             settings.openai_model,
             source.label()
         ));
