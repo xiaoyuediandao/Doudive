@@ -128,59 +128,6 @@
 | **文档、安全与分发** | `security-framework` (macOS Keychain) · `ring` · `zeroize` · `zip` + `roxmltree` · **Sparkle 2.11 (Ed25519)** | 密钥本机钥匙串隔离、内存自动清零、加密恢复点、`.docx` 无损副本修订与签名 OTA 更新 |
 | **CLI 与 Agent 生态** | `clap` · stdio **JSON-RPC 2.0 MCP Server** | 命令行运维、无头执行、多模型基准测试与外部 AI Agent 工具接入 |
 
-### 系统分层与全双工数据流架构
-
-```mermaid
-flowchart TB
-    subgraph UI["macOS 原生交互与采集层 (Objective-C / AppKit FFI · doudive-bridge)"]
-        SC["ScreenCaptureKit 桌面采集<br/>15/30 FPS · 按需升频"]
-        MIC["CoreAudio / VPIO 麦克风<br/>硬件 AEC · 16/24 kHz PCM"]
-        HUD["单胶囊液态玻璃 HUD · Markdown 回答卡<br/>120fps 透明标注层 · 6 页原生设置"]
-        WIN["运行中应用感知 · 跨空间激活<br/>菜单栏 AXPress · 通用剪贴板暂存"]
-    end
-
-    subgraph LOCAL["本机视觉、音频与系统操控层 (Rust Core)"]
-        VIS["doudive-vision<br/>FrameHub · 亮度差分 · RTT 自适应 JPEG / 局部放大"]
-        AUD["doudive-audio<br/>VAD · NearFieldGate 320ms 预录 / 950ms 拖尾"]
-        SYS["doudive-macos-sys<br/>AXEngine 控件树 · CGEvent / 硬件修饰键和弦 · 全局急停监控"]
-        DOC["doudive-documents<br/>Word .docx 内存解析与安全副本修订"]
-    end
-
-    subgraph CORE["编排、任务内核与安全门控层 (doudive-agent · doudive-kernel)"]
-        ORCH["DoudiveRuntime & Live Runners<br/>边说边做分句注入 · 跨任务滚动记忆 (40 条 / 6000 字)"]
-        KERN["doudive-kernel 状态内核<br/>快照版本绑定 · 防漂移校验 · 复读防重 · 断点恢复"]
-        SAFE["安全门控 (Safety Gate)<br/>高风险倒计时确认 · 密码框硬拦截 · 人工接管即让出"]
-    end
-
-    subgraph CLOUD["多引擎实时推理层 (doudive-ark · TCP_NODELAY / rustls)"]
-        ARK["火山方舟 + Seed-Realtime<br/>Seed 2.1 Lite Ultra Vision · KV 缓存 · 可选双路 ASR 2.0"]
-        OAI["OpenAI 双架构<br/>GPT-Realtime 2.1 全双工 / GPT-6 + Responses WS 0-Token 预热池"]
-        GEM["Gemini Live (v1beta)<br/>gemini-4-live · proactiveVideo · NON_BLOCKING 工具调用"]
-    end
-
-    subgraph INFRA["凭证、分发与外部接口 (doudive-config · doudive-app)"]
-        CFG["macOS Keychain · Zeroizing SecretKey · config.toml"]
-        OTA["Sparkle 2.11 Ed25519 签名 OTA · CLI & stdio MCP Server"]
-    end
-
-    SC --> VIS
-    MIC --> AUD
-    HUD <--> ORCH
-    VIS --> ORCH
-    AUD --> ORCH
-    WIN <--> SYS
-    ORCH <--> KERN
-    ORCH <--> ARK
-    ORCH <--> OAI
-    ORCH <--> GEM
-    KERN --> SAFE
-    SAFE --> SYS
-    SAFE --> DOC
-    SAFE --> HUD
-    CFG -. "本机隔离读取" .-> CLOUD
-    INFRA -. "CLI / MCP 复用运行时" .-> CORE
-```
-
 ### Workspace Crate 模块分层
 
 整个项目采用 10 个职责解耦的 Rust Workspace Crate 组织（零循环依赖，核心逻辑与 macOS 系统调用严格隔离）：
