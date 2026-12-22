@@ -1,0 +1,567 @@
+//! Native Rust WebRTC client for OpenAI Realtime live transcription (`POST /v1/realtime/calls`).
+//!
+//! Uses `str0m` (Sans-IO ICE + DTLS + SRTP + SCTP DataChannel backed by native Apple Crypto)
+//! with 20 ms 48 kHz Opus RTP uplink over UDP (~24 kbps vs ~512 kbps base64 PCM16 over TCP)
+//! and JSON event streaming over the `oai-events` DataChannel.
+
+use crate::openai_realtime::{
+    parse_server_event, BoundedF32AudioQueue, OpenAiRealtimeEvent, OpenAiRealtimeSession,
+    OutboundMsg, TRANSCRIBE_SIMPLIFIED_PROMPT,
+};
+use anyhow::{Context, Result};
+use doudive_config::SecretKey;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, OnceLock,
+};
+use std::time::{Duration, Instant};
+use str0m::change::SdpAnswer;
+use str0m::channel::ChannelId;
+use str0m::config::DtlsCert;
+use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+use tracing::debug;
+
+/// Process-lifetime self-signed ephemeral DTLS certificate cached once so every WebRTC session
+/// and instant reconnect starts in <1 ms instead of regenerating key material per call.
+static SHARED_DTLS_CERT: OnceLock<DtlsCert> = OnceLock::new();
+
+/// Pooled HTTP signaling client reusing keep-alive TLS connections to `/v1/realtime/calls`.
+static SIGNALING_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// Pre-generates the process-wide ephemeral DTLS certificate (call on a background blocking thread).
+pub fn prewarm_dtls_cert() {
+    let _ = shared_dtls_cert();
+}
+
+fn shared_dtls_cert() -> Result<DtlsCert> {
+    if let Some(c) = SHARED_DTLS_CERT.get() {
+        return Ok(c.clone());
+    }
+    let provider = str0m::crypto::from_feature_flags();
+    let cert = provider
+        .dtls_provider
+        .generate_certificate()
+        .ok_or_else(|| anyhow::anyhow!("生成 WebRTC DTLS 证书失败"))?;
+    let _ = SHARED_DTLS_CERT.set(cert.clone());
+    Ok(cert)
+}
+
+fn signaling_http() -> Result<&'static reqwest::Client> {
+    if let Some(c) = SIGNALING_HTTP.get() {
+        return Ok(c);
+    }
+    let has_env_proxy = std::env::var_os("HTTPS_PROXY").is_some()
+        || std::env::var_os("https_proxy").is_some()
+        || std::env::var_os("ALL_PROXY").is_some()
+        || std::env::var_os("all_proxy").is_some();
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(8))
+        .pool_idle_timeout(Duration::from_secs(60));
+    if !has_env_proxy {
+        // Avoid macOS dual-stack Fake-IP IPv6 stalls (cuts SDP signaling from ~6s to ~0.7s).
+        builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    let client = builder
+        .build()
+        .context("build WebRTC signaling HTTP client")?;
+    let _ = SIGNALING_HTTP.set(client);
+    Ok(SIGNALING_HTTP.get().expect("initialized signaling client"))
+}
+
+/// 20 ms at 16 kHz mono = 320 samples; 20 ms at 48 kHz Opus RTP clock = 960 ticks.
+const FRAME_SAMPLES_16K: usize = 320;
+const OPUS_RTP_STEP_48K: u64 = 960;
+
+/// Maximum time allowed for SDP exchange + ICE/DTLS + `oai-events` DataChannel open.
+const WEBRTC_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Builds the `/v1/realtime/calls` endpoint URL from an OpenAI base URL.
+pub fn realtime_calls_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    format!("{trimmed}/realtime/calls")
+}
+
+/// Builds the GA `session` JSON object posted alongside the WebRTC SDP Offer for
+/// continuous live transcription (`gpt-live-transcribe`, `near_field`, `turn_detection: null`).
+pub fn build_webrtc_transcription_session_json(transcribe_model: &str) -> Value {
+    let is_live = transcribe_model
+        .to_ascii_lowercase()
+        .contains("live-transcribe");
+    let turn_detection = if is_live {
+        Value::Null
+    } else {
+        json!({
+            "type": "server_vad",
+            "threshold": 0.58,
+            "prefix_padding_ms": 200,
+            "silence_duration_ms": 280
+        })
+    };
+    json!({
+        "type": "transcription",
+        "audio": {
+            "input": {
+                "noise_reduction": {
+                    "type": "near_field"
+                },
+                "transcription": {
+                    "model": transcribe_model,
+                    "prompt": TRANSCRIBE_SIMPLIFIED_PROMPT
+                },
+                "turn_detection": turn_detection
+            }
+        }
+    })
+}
+
+/// Builds a standards-compliant `multipart/form-data` payload containing `sdp` and `session`.
+fn build_multipart_sdp_body(boundary: &str, sdp_offer: &str, session_json: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(sdp_offer.len() + session_json.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"sdp\"\r\n\r\n\
+             {sdp_offer}\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"session\"\r\n\r\n\
+             {session_json}\r\n\
+             --{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    body
+}
+
+/// Determines the host's primary outbound IPv4 address via kernel routing lookup (zero packets).
+fn detect_local_ipv4() -> Result<IpAddr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").context("bind route probe socket")?;
+    probe
+        .connect("1.1.1.1:3478")
+        .context("probe default IPv4 route")?;
+    Ok(probe.local_addr()?.ip())
+}
+
+/// Opens a native WebRTC (`str0m` UDP Opus + `oai-events` SCTP DataChannel) live transcription
+/// session against OpenAI `/v1/realtime/calls`.
+///
+/// `encode_opus_20ms` encodes one 20 ms 16 kHz mono frame (`320` f32 samples) into a single
+/// RFC 6716 Opus packet (backed by macOS native `AudioToolbox` `kAudioFormatOpus`).
+pub async fn connect_transcription_webrtc(
+    api_key: &SecretKey,
+    base_url: &str,
+    transcribe_model: &str,
+    mut encode_opus_20ms: impl FnMut(&[f32]) -> Option<Vec<u8>> + Send + 'static,
+) -> Result<OpenAiRealtimeSession> {
+    let started = Instant::now();
+    let local_ip = detect_local_ipv4()?;
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .context("bind WebRTC UDP socket")?;
+    let bound_port = socket.local_addr()?.port();
+    let local_cand_addr = SocketAddr::new(local_ip, bound_port);
+
+    let dtls_cert = tokio::task::spawn_blocking(shared_dtls_cert)
+        .await
+        .context("join DTLS cert task")??;
+    let mut rtc = Rtc::builder()
+        .set_dtls_cert(dtls_cert)
+        .clear_codecs()
+        .enable_opus(true, false)
+        .build(Instant::now());
+    let local_cand = Candidate::host(local_cand_addr, "udp")
+        .map_err(|e| anyhow::anyhow!("create local ICE host candidate: {e}"))?;
+    rtc.add_local_candidate(local_cand);
+
+    let mut changes = rtc.sdp_api();
+    let audio_mid: Mid = changes.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+    let _oai_cid: ChannelId = changes.add_channel("oai-events".to_owned());
+    let (offer, pending) = changes
+        .apply()
+        .ok_or_else(|| anyhow::anyhow!("str0m produced empty SDP offer"))?;
+
+    let sdp_str = offer.to_sdp_string();
+    let session_str = build_webrtc_transcription_session_json(transcribe_model).to_string();
+    let boundary = format!("----doudiveWebRtc{}", uuid::Uuid::new_v4().simple());
+    let multipart = build_multipart_sdp_body(&boundary, &sdp_str, &session_str);
+
+    let url = realtime_calls_url(base_url);
+    let http = signaling_http()?;
+    let resp = http
+        .post(&url)
+        .bearer_auth(api_key.expose())
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart)
+        .send()
+        .await
+        .with_context(|| format!("POST {url} WebRTC SDP offer failed"))?;
+
+    let status = resp.status();
+    let answer_text = resp.text().await.unwrap_or_default();
+    let sdp_ms = started.elapsed().as_millis() as u64;
+    debug!(sdp_ms, %status, "WebRTC SDP signaling completed");
+    if !status.is_success() {
+        let preview: String = answer_text.chars().take(240).collect();
+        anyhow::bail!("OpenAI WebRTC 握手失败 ({status}): {preview}");
+    }
+
+    let answer = SdpAnswer::from_sdp_string(&answer_text)
+        .map_err(|e| anyhow::anyhow!("解析 OpenAI WebRTC SDP Answer 失败: {e}"))?;
+    rtc.sdp_api()
+        .accept_answer(pending, answer)
+        .map_err(|e| anyhow::anyhow!("应用 OpenAI WebRTC SDP Answer 失败: {e}"))?;
+
+    let opus_pt: Pt = rtc
+        .writer(audio_mid)
+        .and_then(|w| w.payload_params().next().map(|p| p.pt()))
+        .ok_or_else(|| anyhow::anyhow!("WebRTC 未协商出 Opus 载荷类型"))?;
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundMsg>();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<OpenAiRealtimeEvent>();
+    let webrtc_audio = BoundedF32AudioQueue::new();
+    let audio_reader = webrtc_audio.clone();
+    let rtt_ms = Arc::new(AtomicU64::new(started.elapsed().as_millis() as u64));
+    let rtt_driver = rtt_ms.clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_driver = alive.clone();
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<u64>>();
+
+    tokio::spawn(async move {
+        let mut ready_tx = Some(ready_tx);
+        let mut udp_buf = vec![0u8; 2048];
+        let mut pcm_buf: VecDeque<f32> = VecDeque::with_capacity(FRAME_SAMPLES_16K * 16);
+        let mut rtp_samples: u64 = 0;
+        let mut ice_connected = false;
+        let mut dc_open = false;
+        let mut ice_ms: u64 = 0;
+        let mut close_reason = "WebRTC 会话已关闭".to_owned();
+
+        // Drain poll_output completely after every mutation (str0m single-mutation invariant).
+        let drain = |rtc: &mut Rtc,
+                     ice_connected: &mut bool,
+                     dc_open: &mut bool,
+                     ice_ms: &mut u64,
+                     ready_tx: &mut Option<oneshot::Sender<Result<u64>>>,
+                     close_reason: &mut String,
+                     transmits: &mut Vec<(SocketAddr, Vec<u8>)>|
+         -> Option<Instant> {
+            loop {
+                match rtc.poll_output() {
+                    Ok(Output::Timeout(t)) => return Some(t),
+                    Ok(Output::Transmit(t)) => {
+                        transmits.push((t.destination, t.contents.to_vec()));
+                    }
+                    Ok(Output::Event(ev)) => match ev {
+                        Event::IceConnectionStateChange(state) => {
+                            debug!(?state, "WebRTC ICE state changed");
+                            match state {
+                                IceConnectionState::Connected | IceConnectionState::Completed => {
+                                    if !*ice_connected {
+                                        *ice_ms = started.elapsed().as_millis() as u64;
+                                    }
+                                    *ice_connected = true;
+                                }
+                                IceConnectionState::Disconnected => {
+                                    *close_reason = "WebRTC ICE 连接断开".to_owned();
+                                    return None;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Event::ChannelOpen(_, label) => {
+                            debug!(label = %label, "WebRTC data channel opened");
+                            *dc_open = true;
+                            let dc_ms = started.elapsed().as_millis() as u64;
+                            let wire_rtt = dc_ms.saturating_sub(*ice_ms).clamp(20, 600);
+                            rtt_driver.store(wire_rtt, Ordering::Relaxed);
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(Ok(dc_ms));
+                            }
+                            let _ = ev_tx.send(OpenAiRealtimeEvent::SessionReady);
+                        }
+                        Event::ChannelData(data) => {
+                            if !data.binary {
+                                if let Ok(text) = std::str::from_utf8(&data.data) {
+                                    for parsed in parse_server_event(text) {
+                                        let _ = ev_tx.send(parsed);
+                                    }
+                                }
+                            }
+                        }
+                        Event::ChannelClose(_) => {
+                            *close_reason = "WebRTC oai-events 数据通道关闭".to_owned();
+                            return None;
+                        }
+                        _ => {}
+                    },
+                    Err(err) => {
+                        *close_reason = format!("WebRTC 协议错误: {err}");
+                        return None;
+                    }
+                }
+            }
+        };
+
+        let mut transmits: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(8);
+        let mut next_timeout = match drain(
+            &mut rtc,
+            &mut ice_connected,
+            &mut dc_open,
+            &mut ice_ms,
+            &mut ready_tx,
+            &mut close_reason,
+            &mut transmits,
+        ) {
+            Some(t) => t,
+            None => {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(anyhow::anyhow!(close_reason.clone())));
+                }
+                alive_driver.store(false, Ordering::Release);
+                return;
+            }
+        };
+        for (dst, payload) in transmits.drain(..) {
+            let _ = socket.send_to(&payload, dst).await;
+        }
+
+        loop {
+            if !rtc.is_alive() {
+                break;
+            }
+            let now = Instant::now();
+            let sleep_dur = next_timeout
+                .saturating_duration_since(now)
+                .clamp(Duration::from_millis(1), Duration::from_millis(250));
+
+            let mut mutated = false;
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(OutboundMsg::Close) | None => {
+                            rtc.disconnect();
+                            close_reason = "本地主动关闭 WebRTC".to_owned();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                recv_res = socket.recv_from(&mut udp_buf) => {
+                    match recv_res {
+                        Ok((n, src)) if n > 0 => {
+                            if let Ok(contents) = udp_buf[..n].try_into() {
+                                let input = Input::Receive(
+                                    Instant::now(),
+                                    Receive {
+                                        proto: Protocol::Udp,
+                                        source: src,
+                                        destination: local_cand_addr,
+                                        contents,
+                                    },
+                                );
+                                if let Err(err) = rtc.handle_input(input) {
+                                    close_reason = format!("WebRTC 接收包异常: {err}");
+                                    break;
+                                }
+                                mutated = true;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            close_reason = format!("WebRTC UDP 接收失败: {err}");
+                            break;
+                        }
+                    }
+                }
+                _ = audio_reader.wait_for_audio(), if ice_connected && dc_open => {
+                    audio_reader.drain_into(&mut pcm_buf, FRAME_SAMPLES_16K * 25);
+                    let mut frame = [0.0f32; FRAME_SAMPLES_16K];
+                    let mut sent_frames = 0usize;
+                    while pcm_buf.len() >= FRAME_SAMPLES_16K && sent_frames < 8 {
+                        for slot in &mut frame {
+                            *slot = pcm_buf.pop_front().unwrap_or(0.0);
+                        }
+                        if let Some(opus_bytes) = encode_opus_20ms(&frame) {
+                            let media_time =
+                                MediaTime::new(rtp_samples, Frequency::FORTY_EIGHT_KHZ);
+                            rtp_samples = rtp_samples.wrapping_add(OPUS_RTP_STEP_48K);
+                            if let Some(writer) = rtc.writer(audio_mid) {
+                                if let Err(err) =
+                                    writer.write(opus_pt, Instant::now(), media_time, opus_bytes)
+                                {
+                                    debug!(error = %err, "WebRTC Opus write skipped");
+                                }
+                            }
+                            // Honor str0m single-mutation invariant after every write.
+                            let Some(t) = drain(
+                                &mut rtc,
+                                &mut ice_connected,
+                                &mut dc_open,
+                                &mut ice_ms,
+                                &mut ready_tx,
+                                &mut close_reason,
+                                &mut transmits,
+                            ) else {
+                                mutated = false;
+                                break;
+                            };
+                            next_timeout = t;
+                            for (dst, payload) in transmits.drain(..) {
+                                let _ = socket.send_to(&payload, dst).await;
+                            }
+                            sent_frames += 1;
+                        }
+                    }
+                    if !rtc.is_alive() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(sleep_dur) => {
+                    if let Err(err) = rtc.handle_input(Input::Timeout(Instant::now())) {
+                        close_reason = format!("WebRTC 定时器异常: {err}");
+                        break;
+                    }
+                    mutated = true;
+                }
+            }
+
+            if mutated {
+                match drain(
+                    &mut rtc,
+                    &mut ice_connected,
+                    &mut dc_open,
+                    &mut ice_ms,
+                    &mut ready_tx,
+                    &mut close_reason,
+                    &mut transmits,
+                ) {
+                    Some(t) => next_timeout = t,
+                    None => break,
+                }
+                for (dst, payload) in transmits.drain(..) {
+                    let _ = socket.send_to(&payload, dst).await;
+                }
+            }
+        }
+
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(Err(anyhow::anyhow!(close_reason.clone())));
+        }
+        alive_driver.store(false, Ordering::Release);
+        let _ = ev_tx.send(OpenAiRealtimeEvent::Closed(close_reason));
+    });
+
+    match tokio::time::timeout(WEBRTC_CONNECT_TIMEOUT, ready_rx).await {
+        Ok(Ok(Ok(_ms))) => Ok(OpenAiRealtimeSession::from_webrtc(
+            cmd_tx,
+            webrtc_audio,
+            rtt_ms,
+            ev_rx,
+            alive,
+        )),
+        Ok(Ok(Err(err))) => {
+            let _ = cmd_tx.send(OutboundMsg::Close);
+            Err(err)
+        }
+        Ok(Err(_)) => {
+            let _ = cmd_tx.send(OutboundMsg::Close);
+            anyhow::bail!("WebRTC 握手任务意外终止")
+        }
+        Err(_) => {
+            let _ = cmd_tx.send(OutboundMsg::Close);
+            anyhow::bail!(
+                "WebRTC ICE/DTLS 握手超时（{}s），网络可能拦截 UDP 3478",
+                WEBRTC_CONNECT_TIMEOUT.as_secs()
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webrtc_session_json_uses_live_transcribe_near_field_and_simplified_prompt() {
+        let s = build_webrtc_transcription_session_json("gpt-live-transcribe");
+        assert_eq!(s["type"], "transcription");
+        assert_eq!(s["audio"]["input"]["noise_reduction"]["type"], "near_field");
+        assert_eq!(
+            s["audio"]["input"]["transcription"]["model"],
+            "gpt-live-transcribe"
+        );
+        assert!(s["audio"]["input"]["transcription"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("简体中文"));
+        assert!(s["audio"]["input"]["turn_detection"].is_null());
+    }
+
+    #[test]
+    fn multipart_sdp_body_contains_both_fields() {
+        let body = build_multipart_sdp_body("bnd123", "v=0\r\n", "{\"type\":\"transcription\"}");
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("--bnd123\r\nContent-Disposition: form-data; name=\"sdp\""));
+        assert!(text.contains("--bnd123\r\nContent-Disposition: form-data; name=\"session\""));
+        assert!(text.ends_with("--bnd123--\r\n"));
+    }
+
+    #[test]
+    fn realtime_calls_url_normalizes_trailing_slash() {
+        assert_eq!(
+            realtime_calls_url("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/realtime/calls"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live network probe requiring local OpenAI API key in Keychain"]
+    async fn live_webrtc_handshake_opens_oai_events_channel() {
+        let out = std::process::Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "com.doudive.macos.openai",
+                "-a",
+                "openai_api_key",
+                "-w",
+            ])
+            .output()
+            .expect("security lookup");
+        let key = SecretKey::new(String::from_utf8(out.stdout).unwrap().trim());
+        assert!(!key.is_empty(), "missing OpenAI key in Keychain");
+
+        prewarm_dtls_cert();
+        let t0 = Instant::now();
+        let mut session = connect_transcription_webrtc(
+            &key,
+            "https://api.openai.com/v1",
+            "gpt-live-transcribe",
+            |_| None,
+        )
+        .await
+        .expect("WebRTC connect failed");
+        let elapsed = t0.elapsed().as_millis();
+        assert!(session.transport.is_webrtc());
+        assert!(session.is_alive());
+        let first_ev = tokio::time::timeout(Duration::from_secs(3), session.events.recv())
+            .await
+            .expect("timed out waiting for first WebRTC event");
+        eprintln!(
+            "WEBRTC_LIVE_OK elapsed_ms={elapsed} rtt_ms={} first_event={first_ev:?}",
+            session.transport.rtt_ms()
+        );
+        session.transport.close();
+    }
+}

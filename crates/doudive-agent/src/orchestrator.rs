@@ -999,17 +999,6 @@ impl DoudiveRuntime {
         );
     }
 
-    /// Gracefully degrades Dual-Brain Streaming Ears to local VAD + `/audio/transcriptions`
-    /// when a custom OpenAI-compatible proxy does not expose `/realtime`.
-    pub(crate) fn fallback_from_openai_ears(&self) {
-        self.openai_live.lock().take();
-        if self.voice_mode.lock().is_some() {
-            self.fallback_active.store(true, Ordering::Release);
-            self.audio.set_listening(true);
-            self.idle();
-        }
-    }
-
     #[cfg(feature = "desktop-check")]
     pub fn bind_fixture(&self, pid: i32) {
         *self.fixture_pid.lock() = Some(pid);

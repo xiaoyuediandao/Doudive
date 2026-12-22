@@ -74,6 +74,12 @@ void doudive_audio_stop(void);
 // In-memory, completed mono 16 kHz recording. Zero indicates no usable clip.
 uint32_t doudive_encode_aac(const int16_t *samples, uint32_t count,
                             uint8_t *output, uint32_t capacity);
+// Streaming 48kHz mono 20ms (960-sample) Opus encoder backed by macOS AudioToolbox
+// for WebRTC UDP voice uplink (zero external libopus dependency).
+void *doudive_opus_enc_create(uint32_t bitrate_bps);
+uint32_t doudive_opus_enc_encode(void *encoder, const float *pcm48k_960,
+                                 uint8_t *output, uint32_t capacity);
+void doudive_opus_enc_destroy(void *encoder);
 int32_t doudive_mic_permission_status(void); // 0=notDetermined, 1=denied, 2=authorized
 void doudive_mic_request_permission(void);
 
@@ -91,6 +97,7 @@ bool doudive_frontmost_bundle_id(char *buf, size_t buf_len);
 bool doudive_frontmost_app_info(int32_t *out_pid, char *name_buf, size_t name_len);
 bool doudive_running_apps_summary(char *buf, size_t buf_len);
 bool doudive_open_or_activate_app(const char *query, int32_t *out_pid, char *out_name, size_t out_name_len);
+bool doudive_suggest_similar_apps(const char *query, char *buf, size_t buf_len);
 bool doudive_activate_window_at(double lx, double ly, bool *out_switched, char *bundle_buf, size_t bundle_len);
 bool doudive_frontmost_window_rect(double *out_x, double *out_y, double *out_w, double *out_h);
 bool doudive_clipboard_stage_paste(const char *text);

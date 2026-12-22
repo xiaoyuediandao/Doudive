@@ -1,7 +1,7 @@
 mod text;
 use doudive_config::SecretKey;
 use doudive_vision::DisplayGeometry;
-use libc::c_char;
+use libc::{c_char, c_void};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -58,6 +58,14 @@ extern "C" {
     fn doudive_audio_start() -> bool;
     fn doudive_audio_stop();
     fn doudive_encode_aac(samples: *const i16, count: u32, output: *mut u8, capacity: u32) -> u32;
+    fn doudive_opus_enc_create(bitrate_bps: u32) -> *mut c_void;
+    fn doudive_opus_enc_encode(
+        encoder: *mut c_void,
+        pcm48k_960: *const f32,
+        output: *mut u8,
+        capacity: u32,
+    ) -> u32;
+    fn doudive_opus_enc_destroy(encoder: *mut c_void);
     fn doudive_mic_permission_status() -> i32;
     fn doudive_mic_request_permission();
     fn doudive_resume_browser(bundle: *const c_char) -> bool;
@@ -79,6 +87,8 @@ extern "C" {
         out_name: *mut c_char,
         out_name_len: usize,
     ) -> bool;
+    fn doudive_suggest_similar_apps(query: *const c_char, buf: *mut c_char, buf_len: usize)
+        -> bool;
     fn doudive_activate_window_at(
         lx: f64,
         ly: f64,
@@ -491,6 +501,71 @@ pub fn encode_aac_16k_mono(samples: &[i16]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Persistent streaming 16 kHz → 48 kHz mono 20 ms Opus encoder backed by macOS AudioToolbox
+/// (`kAudioFormatOpus`) for WebRTC UDP voice uplink. Zero external C/C++ codec dependencies.
+pub struct OpusStreamEncoder {
+    raw: *mut c_void,
+    last_sample: f32,
+    pcm48k: [f32; 960],
+    out_buf: [u8; 1500],
+}
+
+// SAFETY: `DDOpusEncoder` wraps an exclusive `AudioConverterRef` owned by a single task at a time.
+unsafe impl Send for OpusStreamEncoder {}
+
+impl OpusStreamEncoder {
+    pub fn new(bitrate_bps: u32) -> Option<Self> {
+        let raw = unsafe { doudive_opus_enc_create(bitrate_bps) };
+        if raw.is_null() {
+            return None;
+        }
+        Some(Self {
+            raw,
+            last_sample: 0.0,
+            pcm48k: [0.0; 960],
+            out_buf: [0u8; 1500],
+        })
+    }
+
+    /// Encodes one 20 ms 16 kHz mono frame (`320` f32 samples) into a single RFC 6716 Opus packet.
+    pub fn encode_16k_frame_20ms(&mut self, pcm16k_320: &[f32]) -> Option<Vec<u8>> {
+        if pcm16k_320.len() != 320 {
+            return None;
+        }
+        let mut prev = self.last_sample;
+        for (i, &cur) in pcm16k_320.iter().enumerate() {
+            let base = i * 3;
+            self.pcm48k[base] = prev + (cur - prev) * (1.0 / 3.0);
+            self.pcm48k[base + 1] = prev + (cur - prev) * (2.0 / 3.0);
+            self.pcm48k[base + 2] = cur;
+            prev = cur;
+        }
+        self.last_sample = prev;
+
+        let n = unsafe {
+            doudive_opus_enc_encode(
+                self.raw,
+                self.pcm48k.as_ptr(),
+                self.out_buf.as_mut_ptr(),
+                self.out_buf.len() as u32,
+            )
+        } as usize;
+        if n == 0 || n > self.out_buf.len() {
+            return None;
+        }
+        Some(self.out_buf[..n].to_vec())
+    }
+}
+
+impl Drop for OpusStreamEncoder {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { doudive_opus_enc_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
 pub fn start_video_audio_clip() -> bool {
     unsafe { doudive_clip_start() }
 }
@@ -648,6 +723,23 @@ pub fn open_or_activate_app(query: &str) -> Option<(i32, String)> {
         .to_string_lossy()
         .into_owned();
     Some((pid, name))
+}
+
+/// Suggests up to 5 closest installed macOS app names (by Pinyin / ASCII similarity) so the model
+/// can self-correct ASR typos when `open_app` cannot locate a literal match.
+pub fn suggest_similar_apps(query: &str) -> Option<String> {
+    let c_query = CString::new(query.trim()).ok()?;
+    let mut buf = [0u8; 512];
+    let ok = unsafe {
+        doudive_suggest_similar_apps(c_query.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len())
+    };
+    if !ok {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+        .to_string_lossy()
+        .into_owned();
+    (!s.is_empty()).then_some(s)
 }
 
 /// Identifies the topmost normal window under `(lx, ly)`, activates its owner application if it is
@@ -1075,6 +1167,30 @@ mod review_tests {
         }
         assert!((pcm.len().div_ceil(1024)..=pcm.len() / 1024 + 7).contains(&frames));
         assert!(bytes.len() < pcm.len());
+    }
+
+    #[test]
+    fn streams_consecutive_20ms_opus_packets_via_audiotoolbox() {
+        let Some(mut enc) = OpusStreamEncoder::new(24_000) else {
+            return;
+        };
+        let mut produced = 0usize;
+        for frame_idx in 0..10 {
+            let pcm: Vec<f32> = (0..320)
+                .map(|i| {
+                    let t = (frame_idx * 320 + i) as f32 / 16_000.0;
+                    (t * 2.0 * std::f32::consts::PI * 440.0).sin() * 0.25
+                })
+                .collect();
+            if let Some(pkt) = enc.encode_16k_frame_20ms(&pcm) {
+                assert!(!pkt.is_empty() && pkt.len() < 400);
+                produced += 1;
+            }
+        }
+        assert!(
+            produced >= 8,
+            "expected streaming Opus packets, got {produced}"
+        );
     }
 }
 

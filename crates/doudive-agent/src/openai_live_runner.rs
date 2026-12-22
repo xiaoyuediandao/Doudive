@@ -16,10 +16,10 @@ use crate::orchestrator::{DoudiveRuntime, Execution};
 use anyhow::Result;
 use doudive_ark::responses::InferenceOptions;
 use doudive_ark::{
-    build_system_prompt, openai_realtime, skydive_tools_schema, AdaptiveJpegProfile, AgentAction,
-    LiveToolCall, MultimodalPart, OpenAiRealtimeConfig, OpenAiRealtimeEvent, OpenAiRealtimeSession,
-    OpenAiRealtimeTransport, OpenAiResponsesWs, ResponsesTurnRequest, StreamEvent,
-    DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+    build_system_prompt, openai_realtime, openai_webrtc, skydive_tools_schema, AdaptiveJpegProfile,
+    AgentAction, LiveToolCall, MultimodalPart, OpenAiRealtimeConfig, OpenAiRealtimeEvent,
+    OpenAiRealtimeSession, OpenAiRealtimeTransport, OpenAiResponsesWs, ResponsesTurnRequest,
+    StreamEvent, DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
 };
 use doudive_bridge::{self as bridge, PillStatusCode};
 use doudive_config::{
@@ -662,6 +662,7 @@ pub(crate) async fn prewarm_openai_standby(
     {
         return;
     }
+    let _ = tokio::task::spawn_blocking(openai_webrtc::prewarm_dtls_cert).await;
     tokio::join!(
         ensure_warm_responses_ws(&rt, &api_key, &settings),
         ensure_warm_ears_ws(&rt, &api_key, &settings),
@@ -1494,11 +1495,34 @@ async fn run_persistent_voice_session(
     }
 }
 
-/// Opens live (word-by-word) transcription, falling back to server-VAD turn transcription.
+/// Opens 100% online streaming transcription:
+/// 1. Native WebRTC (`str0m` UDP Opus 48 kHz + `oai-events` DataChannel) — immune to TCP EOFs.
+/// 2. Online WebSocket `gpt-live-transcribe` (if the current network blocks UDP 3478).
+/// 3. Online WebSocket server-VAD turn transcription (custom proxies without `?intent=transcription`).
+///
+/// Never degrades to local/offline chunked fallback models.
 async fn connect_ears(
     api_key: &SecretKey,
     settings: &Settings,
 ) -> Result<(OpenAiRealtimeSession, bool)> {
+    // Priority 1: Native WebRTC UDP Opus + DataChannel (lowest latency, ~24 kbps, jitter-tolerant).
+    if let Some(mut opus) = bridge::OpusStreamEncoder::new(24_000) {
+        match openai_webrtc::connect_transcription_webrtc(
+            api_key,
+            &settings.openai_base_url,
+            DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+            move |frame_16k| opus.encode_16k_frame_20ms(frame_16k),
+        )
+        .await
+        {
+            Ok(s) => return Ok((s, true)),
+            Err(err) => bridge::append_log(&format!(
+                "[WARN] WebRTC UDP 语音建链未通（{err}），自动切至线上 WebSocket 实时听写"
+            )),
+        }
+    }
+
+    // Priority 2: Online WebSocket continuous live transcription (`gpt-live-transcribe`).
     match openai_realtime::connect_live_transcription(
         api_key,
         &settings.openai_base_url,
@@ -1507,10 +1531,12 @@ async fn connect_ears(
     .await
     {
         Ok(s) => return Ok((s, true)),
-        Err(err) => {
-            bridge::append_log(&format!("[WARN] 逐字实时听写不可用（{err}），改用分句转写"))
-        }
+        Err(err) => bridge::append_log(&format!(
+            "[WARN] 逐字实时听写不可用（{err}），改用线上分句转写"
+        )),
     }
+
+    // Priority 3: Online WebSocket server-VAD transcription for compatible proxies.
     let cfg = OpenAiRealtimeConfig {
         base_url: settings.openai_base_url.clone(),
         model: STREAMING_EARS_MODEL.to_owned(),
@@ -1524,6 +1550,76 @@ async fn connect_ears(
     Ok((openai_realtime::connect(api_key, cfg).await?, false))
 }
 
+/// Reconnect backoff schedule (ms) keeping voice 100% online without ever falling back locally.
+fn online_reconnect_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::ZERO,
+        1 => Duration::from_millis(150),
+        2 => Duration::from_millis(500),
+        3 => Duration::from_millis(1200),
+        _ => Duration::from_millis(2000),
+    }
+}
+
+/// Runs `connect_ears` while continuously buffering any incoming mic audio (bounded to
+/// `MAX_PRECONNECT_SAMPLES`) and immediately aborting if the user stops the microphone.
+async fn connect_ears_while_buffering(
+    api_key: &SecretKey,
+    settings: &Settings,
+    cmd_rx: &mut mpsc::UnboundedReceiver<LiveUserCmd>,
+    buffered_audio: &mut Vec<f32>,
+) -> Option<Result<(OpenAiRealtimeSession, bool)>> {
+    let connect_fut = connect_ears(api_key, settings);
+    tokio::pin!(connect_fut);
+    loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => match cmd {
+                Some(LiveUserCmd::Audio(samples)) => {
+                    buffered_audio.extend_from_slice(&samples);
+                    if buffered_audio.len() > PRECONNECT_AUDIO_SAMPLES {
+                        let drop_n = buffered_audio.len() - PRECONNECT_AUDIO_SAMPLES;
+                        buffered_audio.drain(..drop_n);
+                    }
+                }
+                Some(LiveUserCmd::Text(_)) => {}
+                Some(LiveUserCmd::Shutdown) | None => return None,
+            },
+            res = &mut connect_fut => return Some(res),
+        }
+    }
+}
+
+/// Sleeps for `dur` while buffering incoming mic audio and exiting early on `Shutdown`.
+async fn sleep_while_buffering(
+    dur: Duration,
+    cmd_rx: &mut mpsc::UnboundedReceiver<LiveUserCmd>,
+    buffered_audio: &mut Vec<f32>,
+) -> bool {
+    if dur.is_zero() {
+        return true;
+    }
+    let sleep = tokio::time::sleep(dur);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => match cmd {
+                Some(LiveUserCmd::Audio(samples)) => {
+                    buffered_audio.extend_from_slice(&samples);
+                    if buffered_audio.len() > PRECONNECT_AUDIO_SAMPLES {
+                        let drop_n = buffered_audio.len() - PRECONNECT_AUDIO_SAMPLES;
+                        buffered_audio.drain(..drop_n);
+                    }
+                }
+                Some(LiveUserCmd::Text(_)) => {}
+                Some(LiveUserCmd::Shutdown) | None => return false,
+            },
+            _ = &mut sleep => return true,
+        }
+    }
+}
+
 async fn run_streaming_ears_session(
     rt: Arc<DoudiveRuntime>,
     api_key: SecretKey,
@@ -1532,161 +1628,226 @@ async fn run_streaming_ears_session(
     alive: Arc<AtomicBool>,
 ) {
     let _interaction = bridge::InteractionRate::request();
-
-    // Fast path: claim a pre-warmed virgin standby transcription socket (0ms handshake!).
-    let cached = {
-        let mut guard = rt.warm_ears_ws.lock().await;
-        match guard.take() {
-            Some(w)
-                if w.base_url == settings.openai_base_url
-                    && w.last_used.elapsed() < WARM_SESSION_TTL
-                    && w.session.is_alive() =>
-            {
-                Some((w.session, w.live))
-            }
-            Some(stale) => {
-                stale.session.transport.close();
-                None
-            }
-            None => None,
-        }
-    };
-
-    let (mut session, live, from_cache) = if let Some((s, is_live)) = cached {
-        let warm_rt = rt.clone();
-        let warm_key = api_key.clone();
-        let warm_settings = settings.clone();
-        tokio::spawn(async move {
-            ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
-        });
-        (s, is_live, true)
-    } else {
-        bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 实时语音");
-        // Cache miss: open BOTH transcription WS and Responses WS in parallel (never serially!).
-        let (ears_res, _) = tokio::join!(
-            connect_ears(&api_key, &settings),
-            ensure_warm_responses_ws(&rt, &api_key, &settings),
-        );
-        match ears_res {
-            Ok((s, is_live)) => (s, is_live, false),
-            Err(err) => {
-                if alive.load(Ordering::Acquire) {
-                    bridge::append_log(&format!(
-                        "[WARN] OpenAI 流式语音连接不可用（{err}），切回本地分段转写"
-                    ));
-                    rt.fallback_from_openai_ears();
-                }
-                return;
-            }
-        }
-    };
-
-    if !alive.load(Ordering::Acquire) {
-        session.transport.close();
-        return;
-    }
-
-    let transport = session.transport.clone();
-    bridge::set_status(PillStatusCode::Listening, "OpenAI 边说边做 · 聆听中");
-    bridge::append_log(&format!(
-        "[AUDIO] OpenAI 语音就绪（{}{}）→ {} · RTT ~{}ms",
-        if from_cache { "预热秒连 · " } else { "" },
-        if live {
-            "逐字实时听写"
-        } else {
-            "分句转写"
-        },
-        settings.openai_model,
-        transport.rtt_ms()
-    ));
-
-    let Some((early_audio, _)) = drain_preconnect(&mut cmd_rx) else {
-        transport.close();
-        return;
-    };
     let mut near_gate = NearFieldGate::new();
-    if !early_audio.is_empty() {
-        let filtered = if live {
-            near_gate.filter_preconnect(&early_audio)
+    let mut pending_audio: Vec<f32> = Vec::new();
+    let mut reconnect_attempt: u32 = 0;
+
+    'online: while alive.load(Ordering::Acquire) {
+        // Fast path on initial turn: claim pre-warmed virgin WebRTC/WS standby session (~0ms!).
+        let cached = if reconnect_attempt == 0 {
+            let mut guard = rt.warm_ears_ws.lock().await;
+            match guard.take() {
+                Some(w)
+                    if w.base_url == settings.openai_base_url
+                        && w.last_used.elapsed() < WARM_SESSION_TTL
+                        && w.session.is_alive() =>
+                {
+                    Some((w.session, w.live))
+                }
+                Some(stale) => {
+                    stale.session.transport.close();
+                    None
+                }
+                None => None,
+            }
         } else {
-            early_audio
+            None
         };
-        // Stream pre-connect speech in 100ms chunks instead of one oversized WS burst.
-        for chunk in filtered.chunks(1600) {
-            let _ = transport.send_audio_f32_16k(chunk);
+
+        let (mut session, live, from_cache) = if let Some((s, is_live)) = cached {
+            let warm_rt = rt.clone();
+            let warm_key = api_key.clone();
+            let warm_settings = settings.clone();
+            tokio::spawn(async move {
+                ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+            });
+            (s, is_live, true)
+        } else {
+            let delay = online_reconnect_delay(reconnect_attempt);
+            if reconnect_attempt > 0 {
+                bridge::set_status(PillStatusCode::Thinking, "重连线上语音");
+                bridge::append_log(&format!(
+                    "[NET] 线上语音第 {reconnect_attempt} 次自动重连（WebRTC 优先）…"
+                ));
+            } else {
+                bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 线上语音");
+            }
+            if !sleep_while_buffering(delay, &mut cmd_rx, &mut pending_audio).await {
+                break 'online;
+            }
+            if !alive.load(Ordering::Acquire) {
+                break 'online;
+            }
+            let warm_rt = rt.clone();
+            let warm_key = api_key.clone();
+            let warm_settings = settings.clone();
+            tokio::spawn(async move {
+                ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+            });
+            match connect_ears_while_buffering(&api_key, &settings, &mut cmd_rx, &mut pending_audio)
+                .await
+            {
+                Some(Ok((s, is_live))) => (s, is_live, false),
+                Some(Err(err)) => {
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    bridge::append_log(&format!(
+                        "[WARN] 线上语音连接失败（{err}），继续自动重连（不降级本地模型）"
+                    ));
+                    continue 'online;
+                }
+                None => break 'online,
+            }
+        };
+
+        if !alive.load(Ordering::Acquire) {
+            session.transport.close();
+            break 'online;
         }
-    }
 
-    // Live transcription streams words with punctuation while the user talks. Each finished
-    // clause goes to the agent immediately; a trailing clause flushes after a short silence.
-    let mut clause = String::new();
-    let mut last_delta = Instant::now();
+        let transport = session.transport.clone();
+        let proto_tag = if transport.is_webrtc() {
+            "WebRTC UDP Opus"
+        } else {
+            "WebSocket"
+        };
+        bridge::set_status(
+            PillStatusCode::Listening,
+            if transport.is_webrtc() {
+                "WebRTC 边说边做 · 聆听中"
+            } else {
+                "OpenAI 边说边做 · 聆听中"
+            },
+        );
+        bridge::append_log(&format!(
+            "[AUDIO] OpenAI 线上语音就绪（{}{proto_tag} · {}）→ {} · RTT ~{}ms",
+            if from_cache { "预热秒连 · " } else { "" },
+            if live {
+                "逐字实时听写"
+            } else {
+                "分句转写"
+            },
+            settings.openai_model,
+            transport.rtt_ms()
+        ));
 
-    while alive.load(Ordering::Acquire) {
-        let flush_at = tokio::time::Instant::from_std(last_delta + CLAUSE_IDLE_FLUSH);
-        tokio::select! {
-            biased;
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(LiveUserCmd::Audio(samples)) => {
-                        if live {
-                            let gated = near_gate.process(&samples);
-                            let _ = transport.send_audio_f32_16k(&gated);
-                        } else {
-                            let _ = transport.send_audio_f32_16k(&samples);
-                        }
-                    }
-                    Some(LiveUserCmd::Text(_)) => {}
-                    Some(LiveUserCmd::Shutdown) | None => break,
-                }
+        let Some((early_audio, _)) = drain_preconnect(&mut cmd_rx) else {
+            transport.close();
+            break 'online;
+        };
+        if !early_audio.is_empty() {
+            pending_audio.extend_from_slice(&early_audio);
+            if pending_audio.len() > PRECONNECT_AUDIO_SAMPLES {
+                let drop_n = pending_audio.len() - PRECONNECT_AUDIO_SAMPLES;
+                pending_audio.drain(..drop_n);
             }
-            _ = tokio::time::sleep_until(flush_at), if !clause.trim().is_empty() => {
-                let text = std::mem::take(&mut clause);
-                let trimmed = text.trim();
-                if trimmed.chars().any(|c| c.is_alphanumeric()) {
-                    deliver_clause(&rt, trimmed);
-                }
+        }
+        if !pending_audio.is_empty() {
+            let to_send = std::mem::take(&mut pending_audio);
+            let filtered = if live {
+                near_gate.filter_preconnect(&to_send)
+            } else {
+                to_send
+            };
+            for chunk in filtered.chunks(1600) {
+                let _ = transport.send_audio_f32_16k(chunk);
             }
-            ev = session.events.recv() => {
-                let Some(ev) = ev else {
-                    break;
-                };
-                match ev {
-                    OpenAiRealtimeEvent::SpeechStarted => {
-                        bridge::show_answer("");
-                        bridge::set_status(PillStatusCode::Listening, "正在聆听");
-                    }
-                    OpenAiRealtimeEvent::InputTranscript { text, is_final } => {
-                        if live && !is_final {
-                            clause.push_str(&text);
-                            last_delta = Instant::now();
-                            while let Some(done) = take_clause(&mut clause) {
-                                deliver_clause(&rt, &done);
+        }
+
+        // Live transcription streams words with punctuation while the user talks. Each finished
+        // clause goes to the agent immediately; a trailing clause flushes after a short silence.
+        let mut clause = String::new();
+        let mut last_delta = Instant::now();
+        let mut connected_at = Instant::now();
+        let mut user_stopped = false;
+
+        while alive.load(Ordering::Acquire) {
+            let flush_at = tokio::time::Instant::from_std(last_delta + CLAUSE_IDLE_FLUSH);
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(LiveUserCmd::Audio(samples)) => {
+                            if live {
+                                let gated = near_gate.process(&samples);
+                                let _ = transport.send_audio_f32_16k(&gated);
+                            } else {
+                                let _ = transport.send_audio_f32_16k(&samples);
                             }
-                        } else if is_final && !live {
-                            deliver_clause(&rt, text.trim());
+                        }
+                        Some(LiveUserCmd::Text(_)) => {}
+                        Some(LiveUserCmd::Shutdown) | None => {
+                            user_stopped = true;
+                            break;
                         }
                     }
-                    OpenAiRealtimeEvent::Error(err) => {
-                        bridge::append_log(&format!("[WARN] OpenAI 语音 · {err}"));
+                }
+                _ = tokio::time::sleep_until(flush_at), if !clause.trim().is_empty() => {
+                    let text = std::mem::take(&mut clause);
+                    let trimmed = text.trim();
+                    if trimmed.chars().any(|c| c.is_alphanumeric()) {
+                        deliver_clause(&rt, trimmed);
                     }
-                    OpenAiRealtimeEvent::Closed(reason) => {
-                        if alive.load(Ordering::Acquire) {
-                            bridge::append_log(&format!(
-                                "[WARN] OpenAI 流式语音断开（{reason}），切回本地分段转写"
-                            ));
-                            rt.fallback_from_openai_ears();
-                        }
+                }
+                ev = session.events.recv() => {
+                    let Some(ev) = ev else {
+                        bridge::append_log("[WARN] 线上语音事件流结束，立即自动重连…");
                         break;
+                    };
+                    match ev {
+                        OpenAiRealtimeEvent::SessionReady => {
+                            connected_at = Instant::now();
+                        }
+                        OpenAiRealtimeEvent::SpeechStarted => {
+                            bridge::show_answer("");
+                            bridge::set_status(PillStatusCode::Listening, "正在聆听");
+                        }
+                        OpenAiRealtimeEvent::InputTranscript { text, is_final } => {
+                            if live && !is_final {
+                                clause.push_str(&text);
+                                last_delta = Instant::now();
+                                while let Some(done) = take_clause(&mut clause) {
+                                    deliver_clause(&rt, &done);
+                                }
+                            } else if is_final && !live {
+                                deliver_clause(&rt, text.trim());
+                            }
+                        }
+                        OpenAiRealtimeEvent::Error(err) => {
+                            bridge::append_log(&format!("[WARN] OpenAI 语音 · {err}"));
+                        }
+                        OpenAiRealtimeEvent::Closed(reason) => {
+                            if alive.load(Ordering::Acquire) {
+                                bridge::append_log(&format!(
+                                    "[WARN] OpenAI 线上语音断开（{reason}），立即自动重连…"
+                                ));
+                            }
+                            break;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
+
+        // Deliver any completed trailing words captured just before a disconnect.
+        let trailing = clause.trim();
+        if !user_stopped && trailing.chars().any(|c| c.is_alphanumeric()) {
+            deliver_clause(&rt, trailing);
+        }
+        transport.close();
+
+        if user_stopped || !alive.load(Ordering::Acquire) {
+            break 'online;
+        }
+        // Reset backoff if the previous session stayed healthy for >15 seconds.
+        if connected_at.elapsed() >= Duration::from_secs(15) {
+            reconnect_attempt = 1;
+        } else {
+            reconnect_attempt = reconnect_attempt.saturating_add(1).max(1);
+        }
     }
 
-    transport.close();
-    // Replenish a fresh virgin standby transcription socket silently in the background (0 tokens)
+    // Replenish a fresh virgin standby WebRTC/WS transcription session silently (0 tokens)
     // so the next microphone toggle connects instantaneously with zero trailing audio bleed.
     rt.prewarm_openai_connections();
 }

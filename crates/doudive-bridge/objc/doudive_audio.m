@@ -84,6 +84,117 @@ finish:
     return result;
 }
 
+// Persistent streaming 48 kHz mono 20 ms (960-sample) Opus encoder backed by macOS AudioToolbox.
+typedef struct {
+    AudioConverterRef converter;
+    UInt32 maxPacketSize;
+} DDOpusEncoder;
+
+typedef struct {
+    const float *pcm;
+    UInt32 framesLeft;
+} DDOpusFeedCtx;
+
+static const OSStatus kDDOpusNeedMoreData = 0x64646D64; // 'ddmd'
+
+static OSStatus opusFeedCallback(AudioConverterRef converter, UInt32 *ioPackets,
+                                 AudioBufferList *ioData,
+                                 AudioStreamPacketDescription **outDesc, void *userData) {
+    (void)converter;
+    DDOpusFeedCtx *ctx = (DDOpusFeedCtx *)userData;
+    if (outDesc) *outDesc = NULL;
+    if (ctx->framesLeft == 0) {
+        *ioPackets = 0;
+        return kDDOpusNeedMoreData;
+    }
+    UInt32 take = MIN(ctx->framesLeft, *ioPackets);
+    ioData->mNumberBuffers = 1;
+    ioData->mBuffers[0].mNumberChannels = 1;
+    ioData->mBuffers[0].mData = (void *)ctx->pcm;
+    ioData->mBuffers[0].mDataByteSize = take * sizeof(float);
+    *ioPackets = take;
+    ctx->pcm += take;
+    ctx->framesLeft -= take;
+    return noErr;
+}
+
+void *doudive_opus_enc_create(uint32_t bitrate_bps) {
+    AudioStreamBasicDescription src = {
+        .mSampleRate = 48000.0,
+        .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+        .mBytesPerPacket = sizeof(float),
+        .mFramesPerPacket = 1,
+        .mBytesPerFrame = sizeof(float),
+        .mChannelsPerFrame = 1,
+        .mBitsPerChannel = 32,
+        .mReserved = 0,
+    };
+    AudioStreamBasicDescription dst = {
+        .mSampleRate = 48000.0,
+        .mFormatID = kAudioFormatOpus,
+        .mFormatFlags = 0,
+        .mBytesPerPacket = 0,
+        .mFramesPerPacket = 960, // 20 ms at 48 kHz
+        .mBytesPerFrame = 0,
+        .mChannelsPerFrame = 1,
+        .mBitsPerChannel = 0,
+        .mReserved = 0,
+    };
+    AudioConverterRef conv = NULL;
+    if (AudioConverterNew(&src, &dst, &conv) != noErr || !conv) {
+        return NULL;
+    }
+    UInt32 br = (bitrate_bps >= 12000 && bitrate_bps <= 96000) ? bitrate_bps : 24000;
+    (void)AudioConverterSetProperty(conv, kAudioConverterEncodeBitRate, sizeof(br), &br);
+    UInt32 maxPkt = 0;
+    UInt32 sz = sizeof(maxPkt);
+    if (AudioConverterGetProperty(conv, kAudioConverterPropertyMaximumOutputPacketSize, &sz, &maxPkt) != noErr || maxPkt == 0) {
+        maxPkt = 1275;
+    }
+    DDOpusEncoder *enc = (DDOpusEncoder *)calloc(1, sizeof(DDOpusEncoder));
+    if (!enc) {
+        AudioConverterDispose(conv);
+        return NULL;
+    }
+    enc->converter = conv;
+    enc->maxPacketSize = maxPkt;
+    return enc;
+}
+
+uint32_t doudive_opus_enc_encode(void *encoder_ptr, const float *pcm48k_960,
+                                 uint8_t *output, uint32_t capacity) {
+    if (!encoder_ptr || !pcm48k_960 || !output || capacity < 64) return 0;
+    DDOpusEncoder *enc = (DDOpusEncoder *)encoder_ptr;
+    DDOpusFeedCtx ctx = { .pcm = pcm48k_960, .framesLeft = 960 };
+    AudioBufferList abl = {
+        .mNumberBuffers = 1,
+        .mBuffers = {{ .mNumberChannels = 1, .mDataByteSize = capacity, .mData = output }},
+    };
+    AudioStreamPacketDescription pktDesc = {0};
+    UInt32 outPackets = 1;
+    OSStatus st = AudioConverterFillComplexBuffer(
+        enc->converter, opusFeedCallback, &ctx, &outPackets, &abl, &pktDesc);
+    if ((st != noErr && st != kDDOpusNeedMoreData) || outPackets != 1) {
+        return 0;
+    }
+    UInt32 bytes = pktDesc.mDataByteSize;
+    if (bytes == 0 || bytes > capacity) return 0;
+    if (pktDesc.mStartOffset > 0 && pktDesc.mStartOffset + bytes <= capacity) {
+        memmove(output, output + pktDesc.mStartOffset, bytes);
+    }
+    return bytes;
+}
+
+void doudive_opus_enc_destroy(void *encoder_ptr) {
+    if (!encoder_ptr) return;
+    DDOpusEncoder *enc = (DDOpusEncoder *)encoder_ptr;
+    if (enc->converter) {
+        AudioConverterDispose(enc->converter);
+    }
+    free(enc);
+}
+
 // A private playback tap can set IsRunningInput even during silent output.
 // Exempt only the signed system speech service, only while HAL explicitly
 // reports an empty input route. Do not exempt other clients with hidden

@@ -618,7 +618,14 @@ pub(crate) async fn dispatch_live_action_raw(
                     } else {
                         let canonical = bridge::system_app_name(&app_name);
                         let target = canonical.as_deref().unwrap_or(&app_name);
-                        ctl.open_app(target)?;
+                        if let Err(err) = ctl.open_app(target) {
+                            if let Some(cands) = bridge::suggest_similar_apps(&app_name) {
+                                anyhow::bail!(
+                                    "未找到「{app_name}」；本机相近已安装应用：{cands}（请核对后直接用准确名称打开）"
+                                );
+                            }
+                            return Err(err);
+                        }
                         (None, target.to_owned())
                     };
                 // Wait for macOS app activation / Space-switch animation to bring the target

@@ -1508,6 +1508,69 @@ static NSString *DDStripAppSuffix(NSString *s) {
         ? s.stringByDeletingPathExtension : s;
 }
 
+static NSString *DDToPinyinCompact(NSString *text) {
+    if (!text.length) return @"";
+    NSMutableString *m = [text mutableCopy];
+    CFStringTransform((__bridge CFMutableStringRef)m, NULL, kCFStringTransformToLatin, false);
+    CFStringTransform((__bridge CFMutableStringRef)m, NULL, kCFStringTransformStripDiacritics, false);
+    NSString *lower = m.lowercaseString;
+    NSMutableString *out = [NSMutableString stringWithCapacity:lower.length];
+    for (NSUInteger i = 0; i < lower.length; i++) {
+        unichar c = [lower characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            [out appendFormat:@"%C", c];
+        }
+    }
+    return out;
+}
+
+// Minimum Levenshtein distance between `a` and any prefix of `b` whose length is within
+// `[len(a)-1, len(a)+1]` (bounded to 32 chars). Handles Mandarin ASR homophones cleanly
+// (e.g. "jianyin" vs "jianyingzhuanyeban" -> distance 1).
+static int DDPrefixEditDistance(NSString *a, NSString *b) {
+    NSUInteger m = MIN(a.length, (NSUInteger)32);
+    NSUInteger n = MIN(b.length, (NSUInteger)32);
+    if (m == 0 || n == 0) return 99;
+    NSUInteger maxN = MIN(n, m + 2);
+    int prev[35], curr[35];
+    for (NSUInteger j = 0; j <= maxN; j++) prev[j] = (int)j;
+    for (NSUInteger i = 1; i <= m; i++) {
+        unichar ca = [a characterAtIndex:i - 1];
+        curr[0] = (int)i;
+        for (NSUInteger j = 1; j <= maxN; j++) {
+            unichar cb = [b characterAtIndex:j - 1];
+            int cost = (ca == cb) ? 0 : 1;
+            int del = prev[j] + 1;
+            int ins = curr[j - 1] + 1;
+            int sub = prev[j - 1] + cost;
+            curr[j] = MIN(MIN(del, ins), sub);
+        }
+        memcpy(prev, curr, sizeof(int) * (maxN + 1));
+    }
+    int best = 99;
+    NSUInteger lo = (m > 1) ? (m - 1) : 1;
+    NSUInteger hi = MIN(maxN, m + 1);
+    for (NSUInteger j = lo; j <= hi; j++) {
+        if (prev[j] < best) best = prev[j];
+    }
+    return best;
+}
+
+// Phonetic score (0..=2) used ONLY when literal matching fails. Requires >= 4 Pinyin letters so
+// unrelated short names never collide.
+static int DDPinyinMatchScore(NSString *queryPy, NSString *candidate) {
+    if (queryPy.length < 4 || !candidate.length) return 0;
+    NSString *candPy = DDToPinyinCompact(DDStripAppSuffix(candidate));
+    if (candPy.length < 4) return 0;
+    if ([candPy isEqualToString:queryPy]) return 2;
+    if ([candPy hasPrefix:queryPy] || [queryPy hasPrefix:candPy]) return 2;
+    if (queryPy.length >= 5) {
+        int dist = DDPrefixEditDistance(queryPy, candPy);
+        if (dist <= 1) return 1;
+    }
+    return 0;
+}
+
 static int DDAppMatchScore(NSString *queryLower, NSString *queryCompact, NSString *candidate) {
     if (!queryLower.length || !candidate.length) return 0;
     NSString *cand = DDStripAppSuffix(candidate).lowercaseString;
@@ -1655,6 +1718,7 @@ bool doudive_open_or_activate_app(const char *query_c, int32_t *out_pid, char *o
         NSString *queryLower = raw.lowercaseString;
         NSString *queryCompact = [[queryLower componentsSeparatedByCharactersInSet:
             NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
+        NSString *queryPy = DDToPinyinCompact(raw);
         pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
 
         // Resolve default browser alias directly.
@@ -1738,9 +1802,60 @@ bool doudive_open_or_activate_app(const char *query_c, int32_t *out_pid, char *o
                     }
                 }
             }
-            if (bestScore >= 2 && bestURL) {
+            if (bestScore >= 1 && bestURL) {
                 targetURL = bestURL;
-            } else if (bestScore == 1 && bestURL) {
+            }
+        }
+
+        // Pass 3 (Phonetic Pinyin fallback when literal match fails): resolves Mandarin ASR
+        // homophones universally (e.g. "简印"/"剪影" -> "剪映专业版", "微兴" -> "微信").
+        if (!targetURL && queryPy.length >= 4) {
+            int bestPy = 0;
+            NSURL *bestURL = nil;
+            for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+                if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+                if (app.processIdentifier <= 0 || app.processIdentifier == selfPid) continue;
+                NSMutableArray<NSString *> *cands = [NSMutableArray array];
+                DDCollectBundleCandidates(app.bundleURL, app.localizedName, app.bundleIdentifier, cands);
+                int score = 0;
+                for (NSString *c in cands) {
+                    score = MAX(score, DDPinyinMatchScore(queryPy, c));
+                }
+                if (score > bestPy) {
+                    bestPy = score;
+                    matchedRunning = app;
+                    bestURL = app.bundleURL;
+                }
+            }
+            if (bestPy < 2) {
+                NSFileManager *fm = NSFileManager.defaultManager;
+                NSString *userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+                NSArray<NSString *> *dirs = @[
+                    @"/Applications",
+                    userApps,
+                    @"/System/Applications",
+                    @"/System/Applications/Utilities",
+                ];
+                for (NSString *dir in dirs) {
+                    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+                    for (NSString *entry in entries) {
+                        if (![entry.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+                        NSURL *url = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:entry]];
+                        NSMutableArray<NSString *> *cands = [NSMutableArray array];
+                        DDCollectBundleCandidates(url, nil, nil, cands);
+                        int score = 0;
+                        for (NSString *c in cands) {
+                            score = MAX(score, DDPinyinMatchScore(queryPy, c));
+                        }
+                        if (score > bestPy) {
+                            bestPy = score;
+                            matchedRunning = nil;
+                            bestURL = url;
+                        }
+                    }
+                }
+            }
+            if (bestPy >= 1 && bestURL) {
                 targetURL = bestURL;
             }
         }
@@ -1808,6 +1923,64 @@ bool doudive_open_or_activate_app(const char *query_c, int32_t *out_pid, char *o
                 out_name[0] = '\0';
             }
         }
+        return true;
+    }
+}
+
+// Suggests up to 5 closest installed macOS application names (by Pinyin or ASCII edit distance)
+// when `open_app` fails, enabling the model to self-correct ASR typos in one step.
+bool doudive_suggest_similar_apps(const char *query_c, char *buf, size_t buf_len) {
+    if (!query_c || !*query_c || !buf || buf_len == 0) return false;
+    buf[0] = '\0';
+    @autoreleasepool {
+        NSString *raw = [[NSString stringWithUTF8String:query_c]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *queryPy = DDToPinyinCompact(raw);
+        if (queryPy.length < 3) return false;
+
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+        NSArray<NSString *> *dirs = @[ @"/Applications", userApps, @"/System/Applications" ];
+        NSMutableArray<NSDictionary *> *scored = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+
+        for (NSString *dir in dirs) {
+            NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+            for (NSString *entry in entries) {
+                if (![entry.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+                NSString *fullPath = [dir stringByAppendingPathComponent:entry];
+                NSString *disp = DDStripAppSuffix([fm displayNameAtPath:fullPath]);
+                if (!disp.length || [seen containsObject:disp]) continue;
+                [seen addObject:disp];
+                NSURL *url = [NSURL fileURLWithPath:fullPath];
+                NSMutableArray<NSString *> *cands = [NSMutableArray array];
+                DDCollectBundleCandidates(url, disp, nil, cands);
+                int bestDist = 99;
+                for (NSString *c in cands) {
+                    NSString *cpy = DDToPinyinCompact(DDStripAppSuffix(c));
+                    if (cpy.length < 3) continue;
+                    int d = DDPrefixEditDistance(queryPy, cpy);
+                    if (d < bestDist) bestDist = d;
+                }
+                int maxDist = (queryPy.length >= 6) ? 3 : 2;
+                if (bestDist <= maxDist) {
+                    [scored addObject:@{@"name": disp, @"dist": @(bestDist)}];
+                }
+            }
+        }
+        if (scored.count == 0) return false;
+        [scored sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"dist"] compare:b[@"dist"]];
+        }];
+        NSMutableArray<NSString *> *top = [NSMutableArray array];
+        for (NSUInteger i = 0; i < MIN(scored.count, (NSUInteger)5); i++) {
+            [top addObject:scored[i][@"name"]];
+        }
+        NSString *joined = [top componentsJoinedByString:@"、"];
+        const char *utf8 = joined.UTF8String;
+        if (!utf8 || !*utf8) return false;
+        strncpy(buf, utf8, buf_len - 1);
+        buf[buf_len - 1] = '\0';
         return true;
     }
 }

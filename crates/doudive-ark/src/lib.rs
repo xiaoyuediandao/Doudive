@@ -2,6 +2,7 @@ pub mod gemini_live;
 pub mod live_backend;
 pub mod openai_realtime;
 pub mod openai_responses_ws;
+pub mod openai_webrtc;
 pub mod realtime;
 pub mod responses;
 pub mod system_one;

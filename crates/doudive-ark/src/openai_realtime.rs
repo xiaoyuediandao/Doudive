@@ -36,8 +36,12 @@ use tokio_tungstenite::{
 use tracing::warn;
 
 /// Default OpenAI true-streaming live transcription model (emits continuous incremental deltas
-/// mid-sentence with `turn_detection: null` over `wss://api.openai.com/v1/realtime?intent=transcription`).
+/// mid-sentence with `turn_detection: null` over WebRTC or `wss://.../realtime?intent=transcription`).
 pub const DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL: &str = "gpt-live-transcribe";
+
+/// Keeps mixed Chinese/English voice instructions in Simplified Chinese (avoiding Traditional drift)
+/// while preserving English app names and technical terms verbatim.
+pub const TRANSCRIBE_SIMPLIFIED_PROMPT: &str = "使用简体中文转写，保留英文应用名与技术术语原样。";
 
 /// Single live desktop snapshot retained in server conversation history.
 /// Replacing the prior snapshot on each turn guarantees 100% fresh visual grounding
@@ -114,7 +118,7 @@ pub enum OpenAiRealtimeEvent {
     Closed(String),
 }
 
-enum OutboundMsg {
+pub(crate) enum OutboundMsg {
     DesktopSnapshot {
         jpeg: Arc<Vec<u8>>,
         context: Option<String>,
@@ -132,6 +136,55 @@ enum OutboundMsg {
     TriggerResponse,
     CancelResponse,
     Close,
+}
+
+/// Bounded drop-oldest 16 kHz mono f32 audio queue for native WebRTC Opus encoding.
+pub(crate) struct BoundedF32AudioQueue {
+    queue: std::sync::Mutex<VecDeque<Vec<f32>>>,
+    notify: tokio::sync::Notify,
+}
+
+impl BoundedF32AudioQueue {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: std::sync::Mutex::new(VecDeque::with_capacity(MAX_QUEUED_AUDIO_FRAMES)),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub(crate) fn push(&self, chunk: Vec<f32>) {
+        if let Ok(mut q) = self.queue.lock() {
+            while q.len() >= MAX_QUEUED_AUDIO_FRAMES {
+                q.pop_front();
+            }
+            q.push_back(chunk);
+        }
+        self.notify.notify_one();
+    }
+
+    pub(crate) fn drain_into(&self, out: &mut VecDeque<f32>, max_samples: usize) -> bool {
+        let Ok(mut q) = self.queue.lock() else {
+            return false;
+        };
+        let mut pulled = false;
+        while let Some(front) = q.pop_front() {
+            out.extend(front);
+            pulled = true;
+            if out.len() >= max_samples {
+                break;
+            }
+        }
+        pulled
+    }
+
+    pub(crate) async fn wait_for_audio(&self) {
+        loop {
+            if self.queue.lock().map(|q| !q.is_empty()).unwrap_or(false) {
+                return;
+            }
+            self.notify.notified().await;
+        }
+    }
 }
 
 /// Bounded drop-oldest audio ring so mic PCM stays prioritized over images and never accumulates
@@ -184,17 +237,24 @@ impl BoundedAudioQueue {
     }
 }
 
-/// Cloneable full-duplex transport handle for OpenAI Realtime WebSocket sessions.
+/// Cloneable full-duplex transport handle for OpenAI Realtime WebRTC or WebSocket sessions.
 #[derive(Clone)]
 pub struct OpenAiRealtimeTransport {
     cmd_tx: mpsc::UnboundedSender<OutboundMsg>,
     audio: Arc<BoundedAudioQueue>,
+    webrtc_audio: Option<Arc<BoundedF32AudioQueue>>,
     video: Arc<LatestVideoSlot>,
     rtt_ms: Arc<AtomicU64>,
+    is_webrtc: bool,
 }
 
 impl OpenAiRealtimeTransport {
-    /// Latest measured RTT (handshake or WS Ping/Pong) in milliseconds for adaptive compression.
+    /// True when this session streams voice over native WebRTC UDP Opus + SCTP DataChannel.
+    pub fn is_webrtc(&self) -> bool {
+        self.is_webrtc
+    }
+
+    /// Latest measured RTT (handshake, ICE/DTLS, or WS Ping/Pong) in milliseconds.
     pub fn rtt_ms(&self) -> u64 {
         self.rtt_ms.load(Ordering::Relaxed)
     }
@@ -221,14 +281,18 @@ impl OpenAiRealtimeTransport {
             .map_err(|_| anyhow::anyhow!("OpenAI Realtime 通道已关闭"))
     }
 
-    /// Streams raw 16 kHz mono f32 microphone audio (resampled to 24 kHz PCM16 LE).
-    /// Drops oldest frames automatically if the link stalls so voice never lags behind live speech.
+    /// Streams raw 16 kHz mono f32 microphone audio (Opus 48 kHz over WebRTC UDP when active, or
+    /// resampled 24 kHz PCM16 LE over WebSocket). Drops oldest frames automatically if stalled.
     pub fn send_audio_f32_16k(&self, samples: &[f32]) -> Result<()> {
         if samples.is_empty() {
             return Ok(());
         }
         if self.cmd_tx.is_closed() {
             anyhow::bail!("OpenAI Realtime 通道已关闭");
+        }
+        if let Some(rtc_q) = &self.webrtc_audio {
+            rtc_q.push(samples.to_vec());
+            return Ok(());
         }
         let pcm24k = resample_16k_f32_to_24k_pcm16_le(samples);
         self.audio.push(pcm24k);
@@ -287,9 +351,30 @@ pub struct OpenAiRealtimeSession {
 }
 
 impl OpenAiRealtimeSession {
-    /// True while the background WebSocket reader loop is still connected.
+    /// True while the background WebRTC or WebSocket loop is still connected.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn from_webrtc(
+        cmd_tx: mpsc::UnboundedSender<OutboundMsg>,
+        webrtc_audio: Arc<BoundedF32AudioQueue>,
+        rtt_ms: Arc<AtomicU64>,
+        events: mpsc::UnboundedReceiver<OpenAiRealtimeEvent>,
+        alive: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            transport: OpenAiRealtimeTransport {
+                cmd_tx,
+                audio: BoundedAudioQueue::new(),
+                webrtc_audio: Some(webrtc_audio),
+                video: LatestVideoSlot::new(),
+                rtt_ms,
+                is_webrtc: true,
+            },
+            events,
+            alive,
+        }
     }
 }
 
@@ -362,7 +447,8 @@ pub fn build_transcription_session_update(transcribe_model: &str) -> Value {
                         "type": "near_field"
                     },
                     "transcription": {
-                        "model": transcribe_model
+                        "model": transcribe_model,
+                        "prompt": TRANSCRIBE_SIMPLIFIED_PROMPT
                     },
                     "turn_detection": turn_detection
                 }
@@ -848,8 +934,10 @@ async fn connect_with_payload(
         transport: OpenAiRealtimeTransport {
             cmd_tx,
             audio,
+            webrtc_audio: None,
             video,
             rtt_ms,
+            is_webrtc: false,
         },
         events: ev_rx,
         alive,
