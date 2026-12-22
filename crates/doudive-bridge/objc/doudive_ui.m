@@ -1882,7 +1882,9 @@ bool doudive_clipboard_stage_paste(const char *text_c) {
         ok = [pb setString:text forType:NSPasteboardTypeString];
         if (!ok) return;
         NSInteger stagedChangeCount = pb.changeCount;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)),
+        // Continuity / Universal Clipboard takes 400-1000ms to sync to iPhone; wait 1.5s before
+        // restoring the user's original pasteboard (only if nothing else copied in the meantime).
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             NSPasteboard *cur = [NSPasteboard generalPasteboard];
             if (cur.changeCount != stagedChangeCount) return;
@@ -1906,6 +1908,82 @@ bool doudive_clipboard_stage_paste(const char *text_c) {
         dispatch_sync(dispatch_get_main_queue(), stage);
     }
     return ok;
+}
+
+// Invokes an enabled top-level menu bar command (e.g. 'V' for Edit -> Paste, 'A' for Edit ->
+// Select All) directly via AXPress on `pid`. Avoids synthetic keystroke delivery entirely so
+// remote/mirrored apps (iPhone Mirroring / ScreenContinuity) never leak bare 'v'/'a' letters.
+static bool DDTriggerCmdInMenu(AXUIElementRef menu, NSString *wantChar, int depth) {
+    if (!menu || depth > 3) return false;
+    CFTypeRef kidsRef = NULL;
+    if (AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute, &kidsRef) != kAXErrorSuccess || !kidsRef) {
+        return false;
+    }
+    bool fired = false;
+    if (CFGetTypeID(kidsRef) == CFArrayGetTypeID()) {
+        CFArrayRef arr = (CFArrayRef)kidsRef;
+        CFIndex count = MIN(CFArrayGetCount(arr), (CFIndex)64);
+        for (CFIndex i = 0; i < count && !fired; i++) {
+            AXUIElementRef item = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+            if (!item) continue;
+            CFTypeRef cmdRef = NULL;
+            if (AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute, &cmdRef) == kAXErrorSuccess && cmdRef) {
+                BOOL charMatch = (CFGetTypeID(cmdRef) == CFStringGetTypeID()) &&
+                    [[(__bridge NSString *)cmdRef uppercaseString] isEqualToString:wantChar];
+                CFRelease(cmdRef);
+                if (charMatch) {
+                    // Ensure pure Command modifier (modifiers == 0 means plain Cmd+<char>, no Shift/Opt/Ctrl).
+                    int mods = 0;
+                    CFTypeRef modRef = NULL;
+                    if (AXUIElementCopyAttributeValue(item, kAXMenuItemCmdModifiersAttribute, &modRef) == kAXErrorSuccess && modRef) {
+                        if (CFGetTypeID(modRef) == CFNumberGetTypeID()) {
+                            CFNumberGetValue((CFNumberRef)modRef, kCFNumberIntType, &mods);
+                        }
+                        CFRelease(modRef);
+                    }
+                    BOOL enabled = YES;
+                    CFTypeRef enRef = NULL;
+                    if (AXUIElementCopyAttributeValue(item, kAXEnabledAttribute, &enRef) == kAXErrorSuccess && enRef) {
+                        if (CFGetTypeID(enRef) == CFBooleanGetTypeID()) {
+                            enabled = CFBooleanGetValue((CFBooleanRef)enRef);
+                        }
+                        CFRelease(enRef);
+                    }
+                    if (mods == 0 && enabled) {
+                        if (AXUIElementPerformAction(item, kAXPressAction) == kAXErrorSuccess) {
+                            fired = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Descend into submenus (menu bar item -> AXMenu).
+            fired = DDTriggerCmdInMenu(item, wantChar, depth + 1);
+        }
+    }
+    CFRelease(kidsRef);
+    return fired;
+}
+
+bool doudive_trigger_menu_cmd(int32_t pid, char cmd_char) {
+    if (pid <= 0 || !cmd_char) return false;
+    @autoreleasepool {
+        char up = (cmd_char >= 'a' && cmd_char <= 'z') ? (char)(cmd_char - 32) : cmd_char;
+        char upper[2] = { up, 0 };
+        NSString *want = [NSString stringWithUTF8String:upper];
+        if (!want.length) return false;
+        AXUIElementRef appEl = AXUIElementCreateApplication((pid_t)pid);
+        if (!appEl) return false;
+        AXUIElementSetMessagingTimeout(appEl, 0.25f);
+        CFTypeRef barRef = NULL;
+        bool ok = false;
+        if (AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute, &barRef) == kAXErrorSuccess && barRef) {
+            ok = DDTriggerCmdInMenu((AXUIElementRef)barRef, want, 0);
+            CFRelease(barRef);
+        }
+        CFRelease(appEl);
+        return ok;
+    }
 }
 
 // Called only when AX still hits Doudive despite temporary click-through.

@@ -234,6 +234,7 @@ extern "C" {
     ) -> CGEventRef;
     pub fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
     pub fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
+    pub fn CGEventSetType(event: CGEventRef, event_type: u32);
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     pub fn CGEventKeyboardSetUnicodeString(

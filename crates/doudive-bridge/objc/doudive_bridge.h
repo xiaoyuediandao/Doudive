@@ -93,6 +93,7 @@ bool doudive_running_apps_summary(char *buf, size_t buf_len);
 bool doudive_open_or_activate_app(const char *query, int32_t *out_pid, char *out_name, size_t out_name_len);
 bool doudive_activate_window_at(double lx, double ly, bool *out_switched, char *bundle_buf, size_t bundle_len);
 bool doudive_clipboard_stage_paste(const char *text);
+bool doudive_trigger_menu_cmd(int32_t pid, char cmd_char);
 
 // Pill Bar UI updates (thread-safe; dispatches to main queue)
 void doudive_ui_toggle_pill(void);

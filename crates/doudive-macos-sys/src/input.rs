@@ -1061,6 +1061,7 @@ impl InputController {
 
     /// Pastes text already staged on the system pasteboard via `Cmd+V` (used for iPhone Mirroring
     /// Universal Clipboard and remote canvases that drop synthetic `UnicodeString` keycode-0 events).
+    /// When `menu_triggered_paste` is true, native macOS Edit → Paste already fired via AXPress.
     /// Password fields and Doudive's own PID remain hard-blocked.
     pub fn paste_staged_clipboard(
         &self,
@@ -1068,6 +1069,8 @@ impl InputController {
         submit: bool,
         frontmost_pid: Option<i32>,
         bundle: Option<&str>,
+        menu_select_all: impl FnOnce() -> bool,
+        menu_paste: impl FnOnce() -> bool,
     ) -> Result<String> {
         self.ensure_input()?;
         self.check_aborted()?;
@@ -1080,17 +1083,28 @@ impl InputController {
             anyhow::ensure!(!field.secure, "已阻止向密码框输入");
             anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
         }
+        // Let NSPasteboard IPC settle before triggering Continuity paste.
+        thread::sleep(Duration::from_millis(80));
         if replace {
-            self.press_hotkey("cmd a", bundle)?;
-            thread::sleep(Duration::from_millis(30));
+            if !menu_select_all() {
+                self.press_hotkey("cmd a", bundle)?;
+            }
+            thread::sleep(Duration::from_millis(55));
         }
-        self.press_hotkey("cmd v", bundle)?;
+        let via_menu = menu_paste();
+        if !via_menu {
+            self.press_hotkey("cmd v", bundle)?;
+        }
+        thread::sleep(Duration::from_millis(220));
         if submit {
-            thread::sleep(Duration::from_millis(90));
             self.check_aborted()?;
             self.press_hotkey("return", bundle)?;
         }
-        Ok("Pasted via clipboard (inspect updated frame)".into())
+        Ok(if via_menu {
+            "Pasted via native Edit menu (inspect updated frame)".into()
+        } else {
+            "Pasted via hardware Cmd+V chord (inspect updated frame)".into()
+        })
     }
 
     /// A click and its text can be delivered by different model calls.
@@ -1842,6 +1856,125 @@ impl InputController {
         Ok(())
     }
 
+    /// Sends a full hardware-style modifier chord (`kCGEventFlagsChanged` modifier press →
+    /// primary key down/up → `kCGEventFlagsChanged` modifier release with RAII drop safety).
+    /// Includes macOS Left-side device-dependent modifier bits (`NX_DEVICEL*KEYMASK`) and
+    /// `NX_NONCOALESCEDMASK` on a single shared `CGEventSource` so remote/mirrored HID
+    /// consumers such as `iPhone Mirroring` (`ScreenContinuity`) forward Left GUI/Ctrl/Alt/Shift
+    /// accurately to iOS instead of dropping modifiers and typing bare letters.
+    fn key_pair_with_modifier_chord(&self, kc: CGKeyCode, flags: CGEventFlags) -> Result<()> {
+        const NX_DEVICELCTLKEYMASK: CGEventFlags = 0x0000_0001;
+        const NX_DEVICELSHIFTKEYMASK: CGEventFlags = 0x0000_0002;
+        const NX_DEVICELCMDKEYMASK: CGEventFlags = 0x0000_0008;
+        const NX_DEVICELALTKEYMASK: CGEventFlags = 0x0000_0020;
+        const NX_NONCOALESCEDMASK: CGEventFlags = 0x0000_0100;
+
+        anyhow::ensure!(
+            !reserved(i64::from(kc), flags, shortcuts()),
+            "当前按键是 Doudive 的快捷键，可在通用设置中更改"
+        );
+        let mut mods: Vec<(CGKeyCode, CGEventFlags)> = Vec::new();
+        if flags & kCGEventFlagMaskCommand != 0 {
+            mods.push((55, kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK)); // kVK_Command
+        }
+        if flags & kCGEventFlagMaskControl != 0 {
+            mods.push((59, kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK)); // kVK_Control
+        }
+        if flags & kCGEventFlagMaskAlternate != 0 {
+            mods.push((58, kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK)); // kVK_Option
+        }
+        if flags & kCGEventFlagMaskShift != 0 {
+            mods.push((56, kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK)); // kVK_Shift
+        }
+        if mods.is_empty() {
+            return self.key_pair(kc, 0, &[]);
+        }
+
+        let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
+        let post_mod = |mod_kc: CGKeyCode, down: bool, active_flags: CGEventFlags| unsafe {
+            let ev = CGEventCreateKeyboardEvent(src, mod_kc, down);
+            if !ev.is_null() {
+                CGEventSetType(ev, kCGEventFlagsChanged);
+                CGEventSetFlags(ev, active_flags | NX_NONCOALESCEDMASK);
+                CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+                CGEventPost(kCGHIDEventTap, ev);
+                CFRelease(ev as CFTypeRef);
+            }
+        };
+
+        struct ModRelease {
+            src: CGEventSourceRef,
+            pressed: Vec<(CGKeyCode, CGEventFlags)>,
+        }
+        impl Drop for ModRelease {
+            fn drop(&mut self) {
+                let mut remaining: CGEventFlags =
+                    self.pressed.iter().fold(0, |acc, (_, f)| acc | *f);
+                for &(mod_kc, flag) in self.pressed.iter().rev() {
+                    remaining &= !flag;
+                    unsafe {
+                        let ev = CGEventCreateKeyboardEvent(self.src, mod_kc, false);
+                        if !ev.is_null() {
+                            CGEventSetType(ev, kCGEventFlagsChanged);
+                            CGEventSetFlags(ev, remaining | NX_NONCOALESCEDMASK);
+                            CGEventSetIntegerValueField(
+                                ev,
+                                kCGEventSourceUserData,
+                                DOUDIVE_EVENT_MAGIC,
+                            );
+                            CGEventPost(kCGHIDEventTap, ev);
+                            CFRelease(ev as CFTypeRef);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(8));
+                }
+                if !self.src.is_null() {
+                    unsafe { CFRelease(self.src as CFTypeRef) };
+                }
+            }
+        }
+
+        let mut guard = ModRelease {
+            src,
+            pressed: Vec::with_capacity(mods.len()),
+        };
+        let mut active: CGEventFlags = 0;
+        self.posted.store(true, Ordering::Release);
+        for (mod_kc, flag) in mods {
+            active |= flag;
+            post_mod(mod_kc, true, active);
+            guard.pressed.push((mod_kc, flag));
+            thread::sleep(Duration::from_millis(24));
+        }
+
+        let key_flags = active | NX_NONCOALESCEDMASK;
+        unsafe {
+            let down = CGEventCreateKeyboardEvent(src, kc, true);
+            let up = CGEventCreateKeyboardEvent(src, kc, false);
+            if down.is_null() || up.is_null() {
+                if !down.is_null() {
+                    CFRelease(down);
+                }
+                if !up.is_null() {
+                    CFRelease(up);
+                }
+                anyhow::bail!("无法创建键盘事件");
+            }
+            for event in [down, up] {
+                CGEventSetFlags(event, key_flags);
+                CGEventSetIntegerValueField(event, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+            }
+            CGEventPost(kCGHIDEventTap, down);
+            thread::sleep(Duration::from_millis(36));
+            CGEventPost(kCGHIDEventTap, up);
+            CFRelease(down);
+            CFRelease(up);
+        }
+        thread::sleep(Duration::from_millis(24));
+        drop(guard);
+        Ok(())
+    }
+
     pub fn press_hotkey(&self, keys: &str, frontmost_bundle_id: Option<&str>) -> Result<()> {
         self.ensure_input()?;
         let normalized = normalize_macos_hotkey(keys, frontmost_bundle_id);
@@ -1864,6 +1997,9 @@ impl InputController {
         }
         let kc = primary.ok_or_else(|| anyhow::anyhow!("快捷键缺少主键"))?;
         self.check_aborted()?;
+        if flags != 0 && frontmost_bundle_id == Some("com.apple.ScreenContinuity") {
+            return self.key_pair_with_modifier_chord(kc, flags);
+        }
         self.key_pair(kc, flags, &[])
     }
 

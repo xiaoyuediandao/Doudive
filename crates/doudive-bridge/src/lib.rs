@@ -87,6 +87,7 @@ extern "C" {
         bundle_len: usize,
     ) -> bool;
     fn doudive_clipboard_stage_paste(text: *const c_char) -> bool;
+    fn doudive_trigger_menu_cmd(pid: i32, cmd_char: c_char) -> bool;
 
     fn doudive_ui_toggle_pill();
     fn doudive_pill_pass_through(enabled: bool);
@@ -667,12 +668,21 @@ pub fn activate_window_at(lx: f64, ly: f64) -> Option<(bool, String)> {
 }
 
 /// Temporarily stages UTF-8 text on the general pasteboard for a `Cmd+V` paste (e.g. iPhone
-/// Mirroring Universal Clipboard) and restores the previous pasteboard contents 260ms later.
+/// Mirroring Universal Clipboard) and restores the previous pasteboard contents 1.5s later.
 pub fn stage_clipboard_for_paste(text: &str) -> bool {
     let Ok(c_text) = CString::new(text) else {
         return false;
     };
     unsafe { doudive_clipboard_stage_paste(c_text.as_ptr()) }
+}
+
+/// Triggers an enabled native macOS menu bar `Cmd+<cmd_char>` action (e.g. `'V'` for Edit → Paste,
+/// `'A'` for Edit → Select All) directly via `AXPress`, avoiding synthetic keystroke leakage.
+pub fn trigger_menu_cmd(pid: i32, cmd_char: char) -> bool {
+    if pid <= 0 || !cmd_char.is_ascii_alphabetic() {
+        return false;
+    }
+    unsafe { doudive_trigger_menu_cmd(pid, cmd_char as c_char) }
 }
 
 /// Created only on the input worker. Even a cancelled operation must restore

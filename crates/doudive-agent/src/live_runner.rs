@@ -519,9 +519,26 @@ pub(crate) async fn dispatch_live_action_raw(
                 }
                 let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
                 let cur_bundle = bridge::frontmost_bundle_id();
-                let mirror_now = cur_bundle.as_deref() == Some("com.apple.ScreenContinuity") || is_mirror;
+                let mirror_now =
+                    cur_bundle.as_deref() == Some("com.apple.ScreenContinuity") || is_mirror;
+                let effective_bundle = cur_bundle
+                    .as_deref()
+                    .or(if is_mirror {
+                        Some("com.apple.ScreenContinuity")
+                    } else {
+                        None
+                    });
                 if mirror_now && bridge::stage_clipboard_for_paste(&content) {
-                    ctl.paste_staged_clipboard(replace, false, front_pid, cur_bundle.as_deref())?;
+                    let pid = front_pid.unwrap_or(0);
+                    let via = ctl.paste_staged_clipboard(
+                        replace,
+                        false,
+                        front_pid,
+                        effective_bundle,
+                        || pid > 0 && bridge::trigger_menu_cmd(pid, 'A'),
+                        || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
+                    )?;
+                    bridge::append_log(&format!("[ACT] iPhone 镜像输入: {via}"));
                 } else {
                     ctl.fill_text_live(&content, replace, false, front_pid)?;
                 }
@@ -547,20 +564,31 @@ pub(crate) async fn dispatch_live_action_raw(
                 if cur_bundle.as_deref() == Some("com.apple.ScreenContinuity")
                     && bridge::stage_clipboard_for_paste(&content)
                 {
-                    ctl.paste_staged_clipboard(false, submit, front_pid, cur_bundle.as_deref())?;
+                    let pid = front_pid.unwrap_or(0);
+                    let via = ctl.paste_staged_clipboard(
+                        false,
+                        submit,
+                        front_pid,
+                        Some("com.apple.ScreenContinuity"),
+                        || false,
+                        || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
+                    )?;
+                    bridge::append_log(&format!("[ACT] iPhone 镜像输入: {via}"));
                 } else {
                     ctl.fill_text_live(&content, false, submit, front_pid)?;
                 }
                 Ok(format!("Typed {} chars", content.chars().count()))
             }
             AgentAction::Hotkey { keys, .. } => {
-                ctl.press_hotkey(&keys, bundle.as_deref())?;
+                let cur_bundle = bridge::frontmost_bundle_id().or(bundle);
+                ctl.press_hotkey(&keys, cur_bundle.as_deref())?;
                 Ok(format!("Pressed {keys}"))
             }
             AgentAction::KeySequence {
                 keys, interval_ms, ..
             } => {
-                let count = ctl.press_key_sequence(&keys, interval_ms, bundle.as_deref())?;
+                let cur_bundle = bridge::frontmost_bundle_id().or(bundle);
+                let count = ctl.press_key_sequence(&keys, interval_ms, cur_bundle.as_deref())?;
                 Ok(format!("Pressed {count} keys ({})", keys.join("→")))
             }
             AgentAction::OpenApp { app_name } => {
