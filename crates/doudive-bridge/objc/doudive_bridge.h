@@ -74,10 +74,11 @@ void doudive_audio_stop(void);
 // In-memory, completed mono 16 kHz recording. Zero indicates no usable clip.
 uint32_t doudive_encode_aac(const int16_t *samples, uint32_t count,
                             uint8_t *output, uint32_t capacity);
-// Streaming 48kHz mono 20ms (960-sample) Opus encoder backed by macOS AudioToolbox
-// for WebRTC UDP voice uplink (zero external libopus dependency).
+// Streaming 20ms Opus encoder backed by macOS AudioToolbox for WebRTC UDP voice uplink
+// (zero external libopus dependency). Input: 320 mono float samples at 16 kHz per call;
+// AudioConverter resamples internally to Opus' 48 kHz.
 void *doudive_opus_enc_create(uint32_t bitrate_bps);
-uint32_t doudive_opus_enc_encode(void *encoder, const float *pcm48k_960,
+uint32_t doudive_opus_enc_encode(void *encoder, const float *pcm16k_320,
                                  uint8_t *output, uint32_t capacity);
 void doudive_opus_enc_destroy(void *encoder);
 int32_t doudive_mic_permission_status(void); // 0=notDetermined, 1=denied, 2=authorized

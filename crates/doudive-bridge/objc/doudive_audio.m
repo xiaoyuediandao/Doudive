@@ -118,9 +118,11 @@ static OSStatus opusFeedCallback(AudioConverterRef converter, UInt32 *ioPackets,
     return noErr;
 }
 
+// Accepts 16 kHz mono float PCM directly: AudioConverter's built-in band-limited sample-rate
+// converter upsamples to Opus' 48 kHz internally (no aliasing linear interpolation in Rust).
 void *doudive_opus_enc_create(uint32_t bitrate_bps) {
     AudioStreamBasicDescription src = {
-        .mSampleRate = 48000.0,
+        .mSampleRate = 16000.0,
         .mFormatID = kAudioFormatLinearPCM,
         .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
         .mBytesPerPacket = sizeof(float),
@@ -147,6 +149,8 @@ void *doudive_opus_enc_create(uint32_t bitrate_bps) {
     }
     UInt32 br = (bitrate_bps >= 12000 && bitrate_bps <= 96000) ? bitrate_bps : 24000;
     (void)AudioConverterSetProperty(conv, kAudioConverterEncodeBitRate, sizeof(br), &br);
+    UInt32 srcQuality = kAudioConverterQuality_High;
+    (void)AudioConverterSetProperty(conv, kAudioConverterSampleRateConverterQuality, sizeof(srcQuality), &srcQuality);
     UInt32 maxPkt = 0;
     UInt32 sz = sizeof(maxPkt);
     if (AudioConverterGetProperty(conv, kAudioConverterPropertyMaximumOutputPacketSize, &sz, &maxPkt) != noErr || maxPkt == 0) {
@@ -162,11 +166,11 @@ void *doudive_opus_enc_create(uint32_t bitrate_bps) {
     return enc;
 }
 
-uint32_t doudive_opus_enc_encode(void *encoder_ptr, const float *pcm48k_960,
+uint32_t doudive_opus_enc_encode(void *encoder_ptr, const float *pcm16k_320,
                                  uint8_t *output, uint32_t capacity) {
-    if (!encoder_ptr || !pcm48k_960 || !output || capacity < 64) return 0;
+    if (!encoder_ptr || !pcm16k_320 || !output || capacity < 64) return 0;
     DDOpusEncoder *enc = (DDOpusEncoder *)encoder_ptr;
-    DDOpusFeedCtx ctx = { .pcm = pcm48k_960, .framesLeft = 960 };
+    DDOpusFeedCtx ctx = { .pcm = pcm16k_320, .framesLeft = 320 };
     AudioBufferList abl = {
         .mNumberBuffers = 1,
         .mBuffers = {{ .mNumberChannels = 1, .mDataByteSize = capacity, .mData = output }},

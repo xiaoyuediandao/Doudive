@@ -77,6 +77,14 @@ const GATE_MIN_RMS: f32 = 0.011;
 const GATE_MAX_RMS: f32 = 0.055;
 const GATE_PREROLL_SAMPLES: usize = 16_000 * 320 / 1000;
 const GATE_HANGOVER_SAMPLES: usize = 16_000 * 950 / 1000;
+/// After the hangover ends, keep streaming this much clean silence so `gpt-live-transcribe`
+/// (`turn_detection: null`) still emits the trailing words and final punctuation (~1.6s total
+/// tail), then pause the uplink entirely: silence is billed audio time and wastes bandwidth.
+const GATE_TAIL_SILENCE_SAMPLES: usize = 16_000 * 650 / 1000;
+
+/// How long the native WebRTC attempt gets on its own before the online WebSocket connect is
+/// started in parallel (happy-eyeballs). Whichever transport becomes ready first wins.
+const WEBRTC_HEAD_START: Duration = Duration::from_millis(1200);
 
 const SKIP_USER_SPOKE: &str =
     "Not executed: the user spoke after this step was planned. Re-plan with the latest instruction.";
@@ -227,6 +235,8 @@ struct NearFieldGate {
     noise_floor: f32,
     hangover: usize,
     preroll: VecDeque<f32>,
+    /// Samples of clean silence emitted since the hangover ended (gate fully closed).
+    closed_samples: usize,
 }
 
 impl NearFieldGate {
@@ -235,6 +245,7 @@ impl NearFieldGate {
             noise_floor: 0.004,
             hangover: 0,
             preroll: VecDeque::with_capacity(GATE_PREROLL_SAMPLES + 512),
+            closed_samples: 0,
         }
     }
 
@@ -256,6 +267,7 @@ impl NearFieldGate {
         if rms >= threshold {
             let was_closed = self.hangover == 0;
             self.hangover = GATE_HANGOVER_SAMPLES;
+            self.closed_samples = 0;
             if was_closed && !self.preroll.is_empty() {
                 let mut out = Vec::with_capacity(self.preroll.len() + samples.len());
                 out.extend(self.preroll.drain(..));
@@ -274,12 +286,19 @@ impl NearFieldGate {
         }
 
         // Gate is closed: ring-buffer recent samples for pre-roll and feed clean silence.
+        self.closed_samples = self.closed_samples.saturating_add(samples.len());
         self.preroll.extend(samples.iter().copied());
         if self.preroll.len() > GATE_PREROLL_SAMPLES {
             let drop_n = self.preroll.len() - GATE_PREROLL_SAMPLES;
             self.preroll.drain(..drop_n);
         }
         vec![0.0f32; samples.len()]
+    }
+
+    /// False once the gate has stayed closed past the silence tail: the caller pauses the uplink
+    /// until speech resumes (the pre-roll is then released with the first speech chunk).
+    fn should_transmit(&self) -> bool {
+        self.closed_samples <= GATE_TAIL_SILENCE_SAMPLES
     }
 
     /// Processes buffered pre-connect audio in 20ms (320-sample) frames so leading silence during
@@ -1505,23 +1524,77 @@ async fn connect_ears(
     api_key: &SecretKey,
     settings: &Settings,
 ) -> Result<(OpenAiRealtimeSession, bool)> {
-    // Priority 1: Native WebRTC UDP Opus + DataChannel (lowest latency, ~24 kbps, jitter-tolerant).
-    // Skip momentarily if a recent UDP 3478 timeout flagged a UDP-restricted corporate network.
-    if !openai_webrtc::is_udp_temporarily_skipped() {
-        if let Some(mut opus) = bridge::OpusStreamEncoder::new(24_000) {
-            match openai_webrtc::connect_transcription_webrtc(
+    // Priority 1: Native WebRTC UDP Opus + DataChannel (lowest latency, ~24 kbps, jitter-tolerant),
+    // raced against online WebSocket (happy-eyeballs): if WebRTC is not ready within
+    // `WEBRTC_HEAD_START`, the WS live transcription connect starts in parallel and whichever
+    // becomes ready first wins. The losing WebRTC attempt is dropped and closes itself cleanly.
+    // Skip WebRTC entirely while a recent UDP 3478 timeout flagged a UDP-restricted network.
+    let opus = if openai_webrtc::is_udp_temporarily_skipped() {
+        None
+    } else {
+        bridge::OpusStreamEncoder::new(24_000)
+    };
+    if let Some(mut opus) = opus {
+        let rtc_fut = openai_webrtc::connect_transcription_webrtc(
+            api_key,
+            &settings.openai_base_url,
+            DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+            move |frame_16k| opus.encode_16k_frame_20ms(frame_16k),
+        );
+        tokio::pin!(rtc_fut);
+        let head_start = tokio::time::sleep(WEBRTC_HEAD_START);
+        tokio::pin!(head_start);
+        let mut rtc_failed = tokio::select! {
+            biased;
+            res = &mut rtc_fut => match res {
+                Ok(s) => return Ok((s, true)),
+                Err(err) => {
+                    bridge::append_log(&format!(
+                        "[WARN] WebRTC UDP 语音建链未通（{err}），自动切至线上 WebSocket 实时听写"
+                    ));
+                    true
+                }
+            },
+            _ = &mut head_start => false,
+        };
+        if !rtc_failed {
+            let ws_fut = openai_realtime::connect_live_transcription(
                 api_key,
                 &settings.openai_base_url,
                 DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
-                move |frame_16k| opus.encode_16k_frame_20ms(frame_16k),
-            )
-            .await
-            {
-                Ok(s) => return Ok((s, true)),
-                Err(err) => bridge::append_log(&format!(
-                    "[WARN] WebRTC UDP 语音建链未通（{err}），自动切至线上 WebSocket 实时听写"
-                )),
+            );
+            tokio::pin!(ws_fut);
+            let mut ws_failed = false;
+            while !(rtc_failed && ws_failed) {
+                tokio::select! {
+                    res = &mut rtc_fut, if !rtc_failed => match res {
+                        Ok(s) => return Ok((s, true)),
+                        Err(err) => {
+                            rtc_failed = true;
+                            bridge::append_log(&format!(
+                                "[WARN] WebRTC UDP 语音建链未通（{err}），等待线上 WebSocket"
+                            ));
+                        }
+                    },
+                    res = &mut ws_fut, if !ws_failed => match res {
+                        Ok(s) => {
+                            if !rtc_failed {
+                                bridge::append_log(
+                                    "[NET] WebSocket 先于 WebRTC 就绪，采用 WebSocket 实时听写",
+                                );
+                            }
+                            return Ok((s, true));
+                        }
+                        Err(err) => {
+                            ws_failed = true;
+                            bridge::append_log(&format!(
+                                "[WARN] 逐字实时听写（WebSocket）不可用（{err}）"
+                            ));
+                        }
+                    },
+                }
             }
+            return connect_vad_ears(api_key, settings).await;
         }
     }
 
@@ -1538,8 +1611,14 @@ async fn connect_ears(
             "[WARN] 逐字实时听写不可用（{err}），改用线上分句转写"
         )),
     }
+    connect_vad_ears(api_key, settings).await
+}
 
-    // Priority 3: Online WebSocket server-VAD transcription for compatible proxies.
+/// Priority 3: Online WebSocket server-VAD transcription for compatible proxies.
+async fn connect_vad_ears(
+    api_key: &SecretKey,
+    settings: &Settings,
+) -> Result<(OpenAiRealtimeSession, bool)> {
     let cfg = OpenAiRealtimeConfig {
         base_url: settings.openai_base_url.clone(),
         model: STREAMING_EARS_MODEL.to_owned(),
@@ -1774,7 +1853,9 @@ async fn run_streaming_ears_session(
                         Some(LiveUserCmd::Audio(samples)) => {
                             if live {
                                 let gated = near_gate.process(&samples);
-                                let _ = transport.send_audio_f32_16k(&gated);
+                                if near_gate.should_transmit() {
+                                    let _ = transport.send_audio_f32_16k(&gated);
+                                }
                             } else {
                                 let _ = transport.send_audio_f32_16k(&samples);
                             }
@@ -2760,6 +2841,35 @@ mod tests {
         let mut quiet_gate = NearFieldGate::new();
         let quiet = vec![0.001f32; 16_000];
         assert!(quiet_gate.filter_preconnect(&quiet).is_empty());
+    }
+
+    #[test]
+    fn gate_pauses_uplink_after_silence_tail_and_resumes_with_preroll() {
+        let mut gate = NearFieldGate::new();
+        let speech = vec![0.06f32; 160];
+        let quiet = vec![0.001f32; 160];
+        assert_eq!(gate.process(&speech).len(), 160);
+        assert!(gate.should_transmit());
+        // Hangover (950ms) + silence tail (650ms) keep streaming so trailing words finalize.
+        let mut streamed_ms = 0;
+        while gate.should_transmit() {
+            gate.process(&quiet);
+            streamed_ms += 10;
+            assert!(streamed_ms <= 2_000, "uplink never paused");
+        }
+        assert!(
+            (1_550..=1_700).contains(&streamed_ms),
+            "tail was {streamed_ms}ms"
+        );
+        // Long silence keeps the uplink paused.
+        for _ in 0..300 {
+            gate.process(&quiet);
+            assert!(!gate.should_transmit());
+        }
+        // Speech resumes the uplink immediately and releases the 320ms pre-roll first.
+        let resumed = gate.process(&speech);
+        assert!(gate.should_transmit());
+        assert_eq!(resumed.len(), GATE_PREROLL_SAMPLES + speech.len());
     }
 
     #[test]

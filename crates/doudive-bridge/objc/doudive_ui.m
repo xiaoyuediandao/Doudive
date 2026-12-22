@@ -2467,9 +2467,33 @@ void doudive_ui_set_telemetry(const char *telemetry_line) {
     });
 }
 
+// The persisted runtime log is for diagnosing timing and failures, not for keeping what the user
+// said or what the model answered. Replace dictated text and answer bodies with a length marker
+// before the line reaches disk (the in-app activity log still shows the full text).
+static NSString *DDRedactForDisk(NSString *line) {
+    static NSArray<NSString *> *privateScopes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        privateScopes = @[@"[VOICE] ", @"[DONE] 回答 · ", @"[DONE] OpenAI 实时 · "];
+    });
+    NSRange tab = [line rangeOfString:@"\t"];
+    NSUInteger bodyStart = (tab.location != NSNotFound && tab.location <= 12) ? NSMaxRange(tab) : 0;
+    for (NSString *scope in privateScopes) {
+        NSRange hit = [line rangeOfString:scope options:NSAnchoredSearch
+                                    range:NSMakeRange(bodyStart, line.length - bodyStart)];
+        if (hit.location == NSNotFound) continue;
+        NSString *body = [[line substringFromIndex:NSMaxRange(hit)]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        return [NSString stringWithFormat:@"%@%@<已隐藏 %lu 字>\n",
+                [line substringToIndex:bodyStart], scope, (unsigned long)body.length];
+    }
+    return [line copy];
+}
+
 static void DDAppendRuntimeLogFile(NSString *entry) {
     static dispatch_queue_t logIOQueue = nil;
     static NSString *logFilePath = nil;
+    static NSString *rotatedFilePath = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         logIOQueue = dispatch_queue_create("com.doudive.runtime.logio", DISPATCH_QUEUE_SERIAL);
@@ -2479,18 +2503,19 @@ static void DDAppendRuntimeLogFile(NSString *entry) {
                                                    attributes:@{NSFilePosixPermissions: @0700}
                                                         error:nil];
         logFilePath = [dir stringByAppendingPathComponent:@"runtime.log"];
+        rotatedFilePath = [dir stringByAppendingPathComponent:@"runtime.log.1"];
     });
     if (!logFilePath.length || !entry.length) return;
-    NSString *copy = [entry copy];
+    NSString *copy = DDRedactForDisk(entry);
     dispatch_async(logIOQueue, ^{
         @autoreleasepool {
             const char *path = logFilePath.fileSystemRepresentation;
             struct stat st;
-            int flags = O_WRONLY | O_CREAT | O_APPEND;
             if (stat(path, &st) == 0 && st.st_size > 512 * 1024) {
-                flags = O_WRONLY | O_CREAT | O_TRUNC;
+                // Keep one previous generation instead of wiping the incident context.
+                (void)rename(path, rotatedFilePath.fileSystemRepresentation);
             }
-            int fd = open(path, flags, 0600);
+            int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
             if (fd < 0) return;
             const char *utf8 = copy.UTF8String;
             if (utf8) {

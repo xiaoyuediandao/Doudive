@@ -61,7 +61,7 @@ extern "C" {
     fn doudive_opus_enc_create(bitrate_bps: u32) -> *mut c_void;
     fn doudive_opus_enc_encode(
         encoder: *mut c_void,
-        pcm48k_960: *const f32,
+        pcm16k_320: *const f32,
         output: *mut u8,
         capacity: u32,
     ) -> u32;
@@ -501,12 +501,11 @@ pub fn encode_aac_16k_mono(samples: &[i16]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Persistent streaming 16 kHz → 48 kHz mono 20 ms Opus encoder backed by macOS AudioToolbox
-/// (`kAudioFormatOpus`) for WebRTC UDP voice uplink. Zero external C/C++ codec dependencies.
+/// Persistent streaming 16 kHz mono 20 ms Opus encoder backed by macOS AudioToolbox
+/// (`kAudioFormatOpus`) for WebRTC UDP voice uplink. AudioConverter's band-limited resampler
+/// lifts 16 kHz input to Opus' 48 kHz internally. Zero external C/C++ codec dependencies.
 pub struct OpusStreamEncoder {
     raw: *mut c_void,
-    last_sample: f32,
-    pcm48k: [f32; 960],
     out_buf: [u8; 1500],
 }
 
@@ -521,31 +520,20 @@ impl OpusStreamEncoder {
         }
         Some(Self {
             raw,
-            last_sample: 0.0,
-            pcm48k: [0.0; 960],
             out_buf: [0u8; 1500],
         })
     }
 
     /// Encodes one 20 ms 16 kHz mono frame (`320` f32 samples) into a single RFC 6716 Opus packet.
+    /// The first call may return `None` while the internal resampler primes.
     pub fn encode_16k_frame_20ms(&mut self, pcm16k_320: &[f32]) -> Option<Vec<u8>> {
         if pcm16k_320.len() != 320 {
             return None;
         }
-        let mut prev = self.last_sample;
-        for (i, &cur) in pcm16k_320.iter().enumerate() {
-            let base = i * 3;
-            self.pcm48k[base] = prev + (cur - prev) * (1.0 / 3.0);
-            self.pcm48k[base + 1] = prev + (cur - prev) * (2.0 / 3.0);
-            self.pcm48k[base + 2] = cur;
-            prev = cur;
-        }
-        self.last_sample = prev;
-
         let n = unsafe {
             doudive_opus_enc_encode(
                 self.raw,
-                self.pcm48k.as_ptr(),
+                pcm16k_320.as_ptr(),
                 self.out_buf.as_mut_ptr(),
                 self.out_buf.len() as u32,
             )

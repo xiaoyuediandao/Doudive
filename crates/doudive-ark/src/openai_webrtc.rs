@@ -42,6 +42,15 @@ const ICE_DISCONNECT_GRACE: Duration = Duration::from_millis(2500);
 /// so online WebSocket streaming connects immediately without paying a 6s timeout on every open.
 const UDP_BLOCKED_COOLDOWN: Duration = Duration::from_secs(180);
 
+/// An uplink pause longer than this (silence suppression during long quiet periods) advances the
+/// RTP clock by the real wall-clock gap and marks the next packet as a new talkspurt, so the
+/// server jitter buffer never sees resumed speech as seconds-late packets.
+const RTP_IDLE_GAP: Duration = Duration::from_millis(250);
+
+/// Consecutive UDP receive errors tolerated (e.g. transient `ENOBUFS`/`EHOSTUNREACH` during a
+/// Wi-Fi roam) before the session is torn down; ICE consent still detects real path loss.
+const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 32;
+
 /// Process-lifetime self-signed ephemeral DTLS certificate cached once so every WebRTC session
 /// and instant reconnect starts in <1 ms instead of regenerating key material per call.
 static SHARED_DTLS_CERT: OnceLock<DtlsCert> = OnceLock::new();
@@ -253,6 +262,49 @@ fn drain_rtc(
     }
 }
 
+/// RTP clock advance for one 20 ms frame written at `now`: after a real uplink pause the clock
+/// jumps forward by the idle wall-clock time (minus the frame itself) and the packet starts a new
+/// talkspurt. Returns `(extra_ticks_to_skip, start_of_talkspurt)`.
+fn rtp_gap_skip(last_write: Option<Instant>, now: Instant) -> (u64, bool) {
+    let Some(last) = last_write else {
+        return (0, true);
+    };
+    let gap = now.saturating_duration_since(last);
+    if gap < RTP_IDLE_GAP {
+        return (0, false);
+    }
+    let ticks = gap.as_micros() as u64 * 48 / 1000;
+    (
+        (ticks / OPUS_RTP_STEP_48K).saturating_sub(1) * OPUS_RTP_STEP_48K,
+        true,
+    )
+}
+
+/// Writes one encoded 20 ms Opus packet with a gap-aware RTP timestamp.
+fn write_opus_frame(
+    rtc: &mut Rtc,
+    mid: Mid,
+    pt: Pt,
+    rtp_samples: &mut u64,
+    last_write: &mut Option<Instant>,
+    opus: Vec<u8>,
+) {
+    let now = Instant::now();
+    let (skip, talkspurt) = rtp_gap_skip(*last_write, now);
+    *rtp_samples = rtp_samples.wrapping_add(skip);
+    let media_time = MediaTime::new(*rtp_samples, Frequency::FORTY_EIGHT_KHZ);
+    *rtp_samples = rtp_samples.wrapping_add(OPUS_RTP_STEP_48K);
+    *last_write = Some(now);
+    if let Some(writer) = rtc.writer(mid) {
+        if let Err(err) = writer
+            .start_of_talkspurt(talkspurt)
+            .write(pt, now, media_time, opus)
+        {
+            debug!(error = %err, "WebRTC Opus write skipped");
+        }
+    }
+}
+
 /// Opens a native WebRTC (`str0m` UDP Opus + `oai-events` SCTP DataChannel) live transcription
 /// session against OpenAI `/v1/realtime/calls`.
 ///
@@ -357,6 +409,8 @@ pub async fn connect_transcription_webrtc(
         let mut udp_buf = vec![0u8; 2048];
         let mut pcm_buf: VecDeque<f32> = VecDeque::with_capacity(FRAME_SAMPLES_16K * 32);
         let mut rtp_samples: u64 = 0;
+        let mut last_write: Option<Instant> = None;
+        let mut recv_errors: u32 = 0;
         let mut transmits: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(8);
 
         let mut next_timeout = match drain_rtc(&mut rtc, &mut st, &mut transmits) {
@@ -416,6 +470,7 @@ pub async fn connect_transcription_webrtc(
                 recv_res = socket.recv_from(&mut udp_buf) => {
                     match recv_res {
                         Ok((n, src)) if n > 0 => {
+                            recv_errors = 0;
                             if let Ok(contents) = udp_buf[..n].try_into() {
                                 let input = Input::Receive(
                                     Instant::now(),
@@ -435,8 +490,14 @@ pub async fn connect_transcription_webrtc(
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            st.close_reason = format!("WebRTC UDP 接收失败: {err}");
-                            break;
+                            // Transient errors (ENOBUFS, EHOSTUNREACH during roaming) are tolerated;
+                            // ICE consent freshness still detects genuine path loss.
+                            recv_errors += 1;
+                            debug!(error = %err, recv_errors, "WebRTC UDP receive error");
+                            if recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                                st.close_reason = format!("WebRTC UDP 接收失败: {err}");
+                                break;
+                            }
                         }
                     }
                 }
@@ -448,16 +509,14 @@ pub async fn connect_transcription_webrtc(
                             *slot = pcm_buf.pop_front().unwrap_or(0.0);
                         }
                         if let Some(opus_bytes) = encode_opus_20ms(&frame) {
-                            let media_time =
-                                MediaTime::new(rtp_samples, Frequency::FORTY_EIGHT_KHZ);
-                            rtp_samples = rtp_samples.wrapping_add(OPUS_RTP_STEP_48K);
-                            if let Some(writer) = rtc.writer(audio_mid) {
-                                if let Err(err) =
-                                    writer.write(opus_pt, Instant::now(), media_time, opus_bytes)
-                                {
-                                    debug!(error = %err, "WebRTC Opus write skipped");
-                                }
-                            }
+                            write_opus_frame(
+                                &mut rtc,
+                                audio_mid,
+                                opus_pt,
+                                &mut rtp_samples,
+                                &mut last_write,
+                                opus_bytes,
+                            );
                             mutated = true;
                         }
                     }
@@ -469,15 +528,14 @@ pub async fn connect_transcription_webrtc(
                         *slot = pcm_buf.pop_front().unwrap_or(0.0);
                     }
                     if let Some(opus_bytes) = encode_opus_20ms(&frame) {
-                        let media_time = MediaTime::new(rtp_samples, Frequency::FORTY_EIGHT_KHZ);
-                        rtp_samples = rtp_samples.wrapping_add(OPUS_RTP_STEP_48K);
-                        if let Some(writer) = rtc.writer(audio_mid) {
-                            if let Err(err) =
-                                writer.write(opus_pt, Instant::now(), media_time, opus_bytes)
-                            {
-                                debug!(error = %err, "WebRTC Opus paced write skipped");
-                            }
-                        }
+                        write_opus_frame(
+                            &mut rtc,
+                            audio_mid,
+                            opus_pt,
+                            &mut rtp_samples,
+                            &mut last_write,
+                            opus_bytes,
+                        );
                         mutated = true;
                     }
                 }
@@ -565,6 +623,27 @@ mod tests {
         assert!(text.contains("--bnd123\r\nContent-Disposition: form-data; name=\"sdp\""));
         assert!(text.contains("--bnd123\r\nContent-Disposition: form-data; name=\"session\""));
         assert!(text.ends_with("--bnd123--\r\n"));
+    }
+
+    #[test]
+    fn rtp_clock_jumps_across_idle_gaps_and_marks_talkspurts() {
+        let t0 = Instant::now();
+        // First packet of a session always starts a talkspurt without skipping.
+        assert_eq!(rtp_gap_skip(None, t0), (0, true));
+        // Normal 20 ms cadence and 10 ms paced catch-up keep a contiguous clock.
+        assert_eq!(
+            rtp_gap_skip(Some(t0), t0 + Duration::from_millis(20)),
+            (0, false)
+        );
+        assert_eq!(
+            rtp_gap_skip(Some(t0), t0 + Duration::from_millis(10)),
+            (0, false)
+        );
+        // A 2 s pause skips 99 frames (100 frames of wall time minus the frame being written).
+        let (skip, talkspurt) = rtp_gap_skip(Some(t0), t0 + Duration::from_secs(2));
+        assert!(talkspurt);
+        assert_eq!(skip, 99 * OPUS_RTP_STEP_48K);
+        assert_eq!(skip % OPUS_RTP_STEP_48K, 0);
     }
 
     #[test]
