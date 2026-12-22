@@ -11,7 +11,10 @@
 //!    a queued call is never resolved against a newer tree. Queued pointer calls are dropped when
 //!    the screen changed under them; keyboard calls continue.
 
-use crate::live_runner::{dispatch_live_action_raw, is_pointer_action};
+use crate::live_runner::{
+    callout_logical_rect, callout_style_code, collect_callout_obstacles, dispatch_live_action_raw,
+    is_pointer_action,
+};
 use crate::orchestrator::{DoudiveRuntime, Execution};
 use anyhow::Result;
 use doudive_ark::responses::InferenceOptions;
@@ -19,7 +22,7 @@ use doudive_ark::{
     build_system_prompt, openai_realtime, openai_webrtc, skydive_tools_schema, AdaptiveJpegProfile,
     AgentAction, LiveToolCall, MultimodalPart, OpenAiRealtimeConfig, OpenAiRealtimeEvent,
     OpenAiRealtimeSession, OpenAiRealtimeTransport, OpenAiResponsesWs, ResponsesTurnRequest,
-    StreamEvent, DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+    StreamEvent, DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL, DOUDIVE_IDENTITY_RULE,
 };
 use doudive_bridge::{self as bridge, PillStatusCode};
 use doudive_config::{
@@ -58,6 +61,9 @@ const FLAGSHIP_KV_REBASE_STEPS: usize = 8;
 
 /// Transient stream failures (timeouts, 5xx) are retried on a fresh chain before giving up.
 const FLAGSHIP_STREAM_RETRIES: usize = 2;
+
+/// Maximum wait duration for the user to complete one interactive step-by-step walkthrough step.
+const WALKTHROUGH_STEP_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Rolling cross-task memory so a follow-up like "超过最高分" keeps its context.
 const MEMORY_ENTRIES: usize = 40;
@@ -105,22 +111,24 @@ pub(crate) fn build_openai_realtime_prompt(
          - 【行动优先，严禁空口回复】凡是可以通过操作电脑完成的需求（打开应用/网页、搜索查资料、点击、输入、操控任意桌面软件或游戏、屏幕标注等），必须立刻调用 `gui_*` / `annotate_*` 实际执行，严禁仅凭记忆调用 `done(summary)` 口头敷衍！若用户提到的桌面 App 在 `[运行中应用]` 后台/其他空间或已安装但不在当前画面，直接调 `gui_open_app` 切到前台，绝不声称看不到或误操作同名浏览器标签；非标准/Electron 应用控件较少时直接凭画面坐标点击、输入与标注；仅当目标已全部完成、用户明确纯提问且无需操作桌面、或用户要求停下时，才调用 `done(summary)`。\n\
          - 【持续自主完成】除非目标已经完整达成或用户打断，不要做完一两步就调用 `done` 停下等待催促；持续观察最新画面并连续推进直到任务真正结束。\n\
          - 若刚才只是环境噪声、咳嗽或旁人无关说话，直接忽略并继续原任务（无任务时静默调用 `done(summary=\"\")`），不要弹出文字回复。\n\
-         - 点击和输入优先引用 `[AX_TREE]` 控件 id（如 `target=\"e12 提交\"`）以触发精确中心吸附；看不清细节立刻调 `gui_zoom(x1,y1,x2,y2)` 看原图局部放大。\n\
+         - 【指哪问哪 & Tips 箭头指引】上下文中的 `[用户鼠标位置]` 标明了用户当前鼠标所指坐标和悬停控件（说「这个/这里/我指的」直接用它）；需要给用户指路、标出页面按钮或做多点讲解时，首选 `annotate_callout`（自动避让 Tips 气泡 + 动态箭头，可设 `step_number=1,2,3`）；用户要求「教我一步步做 / 带我操作一遍」时用 `annotate_callout(..., wait_for_user=true)` 逐歩引导；点击和输入优先引用 `[AX_TREE]` 控件 id（如 `target=\"e12 提交\"`）；看不清细节立刻调 `gui_zoom(x1,y1,x2,y2)` 看原图局部放大。\n\
          - 需要用 `done(summary)` 回答时：结论先行、简短分点（每点一行，可用 `- ` 列表、`**重点**` 与 `` `代码` `` 标记），避免大段堆砌；纯操作完成时 `summary` 留空。"
     )
 }
 
 /// Builds the concise universal prompt for the thin flagship streaming executor.
 fn build_flagship_custom_instructions(user_custom: &str) -> String {
-    let core = "\
+    let core = format!(
+        "{DOUDIVE_IDENTITY_RULE}\n\
 【桌面执行器核心原则】\n\
-1. 行动优先：你是 macOS 桌面操控执行器，不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控任意桌面 App 或游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。若用户提到的桌面应用当前不在画面中（例如在 `[运行中应用]` 的后台/其他空间或已安装），立即调用 `gui_open_app` 切到前台再操作，绝不要声称“看不到该应用”，也不要误操作同名的浏览器网页标签。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
+1. 行动优先：你是 Doudive（macOS 桌面智能领航精灵与操控执行器），不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控任意桌面 App 或游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。若用户提到的桌面应用当前不在画面中（例如在 `[运行中应用]` 的后台/其他空间或已安装），立即调用 `gui_open_app` 切到前台再操作，绝不要声称“看不到该应用”，也不要误操作同名的浏览器网页标签。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
 2. 持续自主推进：切勿做一两步就调用 `done` 等待催促，也不要用 `done` 复述当前画面或状态来代替行动。只要目标尚未达成，就持续依据最新画面与 `[AX_TREE]` 推进和纠错。\n\
 3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入，可能还没说完。若明显是旁人闲聊、视频声、口头禅或未对你说的话，直接忽略并继续当前任务（无活跃任务时静默 `done(summary=\"\")` 绝不弹窗）；若是补充、纠正、换任务或停止，立即服从；前半句已足以确定第一步（如先打开某应用）就立刻动手。\n\
-4. 精准定位（全桌面 App 与手机镜像通用）：点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）；若目标为 iPhone 镜像、游戏、Electron/自绘/终端等无 AX 控件的视觉画面，直接依据最新画面坐标点击、拖拽滑动（`gui_drag`）和输入（`gui_fill`/`gui_type`），绝不要因“缺少输入焦点”而放弃；若附带了 `[聚焦小窗口原图特写]`，直接按其外框全局 0–1000 X/Y 刻度读取精确坐标，避免误触相邻小按钮（如清除/取消）；若上一步效果不符，立刻核对最新画面调整坐标，绝不反复来回点击。\n\
-5. 屏幕标注与回答排版：做屏幕标注时每次只精准框选/画圈 1–3 个具体小目标（绝不画巨框套住整块窗口或面板，旧标注会自动清除）；需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` ``），纯操作任务完成后 `summary` 留空。";
+4. 精准定位与指哪问哪（全桌面 App 与手机镜像通用）：上下文附带的 `[用户鼠标位置]` 记录了用户当前鼠标坐标及悬停控件，当用户说「这个是干嘛的」「帮我点这里」「翻译这行」时直接依据它定位；若用户说「点你刚才指的」，参考记忆中刚标注过的坐标直接点击。点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）；若目标为 iPhone 镜像、游戏、Electron/自绘/终端等无 AX 控件的视觉画面，直接依据最新画面坐标点击、拖拽滑动（`gui_drag`）和输入（`gui_fill`/`gui_type`），绝不要因“缺少输入焦点”而放弃；若附带了 `[聚焦小窗口原图特写]`，直接按其外框全局 0–1000 X/Y 刻度读取精确坐标，避免误触相邻小按钮（如清除/取消）；若上一步效果不符，立刻核对最新画面调整坐标，绝不反复来回点击。\n\
+5. Skydive 级 Tips+箭头标注、交互式分步领航与回答排版：需要指出位置、标记按钮或讲解界面时，首选 `annotate_callout`（悬浮 Tips 气泡 + 自动避让动态指示箭头，自动吸附 `target` 控件框；多点讲解可设 `step_number=1,2,3` 一次标 1–3 个具体小目标，绝不画巨框套住整块面板）；当用户让你「教我一步步做 / 带我操作一遍」时，使用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出当前步并等待用户亲自点击，待画面变化后自动推进到第 2、3 步直到完成！需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` ``），纯操作任务完成后 `summary` 留空。"
+    );
     if user_custom.trim().is_empty() {
-        core.to_owned()
+        core
     } else {
         format!("{core}\n用户偏好：{}", user_custom.trim())
     }
@@ -407,6 +415,65 @@ fn screen_moved(view: &LiveSnapshot, frames: &FrameHub) -> bool {
     is_significant_change(global, tile)
 }
 
+/// Formats the user's live mouse cursor position (normalized `[0..1000]`) plus the tightest
+/// hovered AX control (if any) so "Point & Ask" queries ("这个是干嘛的 / 帮我点这里") resolve cleanly.
+fn format_mouse_context(
+    geom: doudive_vision::DisplayGeometry,
+    mouse_logical: Option<(f64, f64)>,
+    ax_snap: Option<&AxSnapshot>,
+) -> Option<String> {
+    let (lx, ly) = mouse_logical?;
+    if lx < geom.origin_x
+        || ly < geom.origin_y
+        || lx > geom.origin_x + geom.logical_width
+        || ly > geom.origin_y + geom.logical_height
+    {
+        return None;
+    }
+    let (mx, my) = geom.logical_to_norm(lx, ly);
+    let hovered = ax_snap.and_then(|snap| {
+        let mut best: Option<(&doudive_macos_sys::ReadableElement, f64)> = None;
+        for el in snap.elements.iter().filter(|e| !e.occluded) {
+            if mx >= el.x1 as f64 && mx <= el.x2 as f64 && my >= el.y1 as f64 && my <= el.y2 as f64
+            {
+                let area = ((el.x2 - el.x1).max(1) as f64) * ((el.y2 - el.y1).max(1) as f64);
+                // Slightly prefer actionable controls over raw static text when nested.
+                let weighted = if el.role == "AXStaticText" {
+                    area * 1.6
+                } else {
+                    area
+                };
+                if best.is_none_or(|(_, best_w)| weighted < best_w) {
+                    best = Some((el, weighted));
+                }
+            }
+        }
+        best.map(|(el, _)| el)
+    });
+    if let Some(el) = hovered {
+        let label = if !el.title.trim().is_empty() {
+            clip(el.title.trim(), 40)
+        } else if !el.value.trim().is_empty() {
+            clip(el.value.trim(), 40)
+        } else {
+            String::new()
+        };
+        if label.is_empty() {
+            Some(format!(
+                "[用户鼠标位置: ({mx:.0},{my:.0}) · 悬停控件: {} {}]",
+                el.id, el.role
+            ))
+        } else {
+            Some(format!(
+                "[用户鼠标位置: ({mx:.0},{my:.0}) · 悬停控件: {} {} 「{label}」]",
+                el.id, el.role
+            ))
+        }
+    } else {
+        Some(format!("[用户鼠标位置: ({mx:.0},{my:.0})]"))
+    }
+}
+
 /// Captures ONE fresh RTT-adaptive desktop JPEG and bounded macOS foreground/AX tree in parallel.
 async fn capture_live_desktop_snapshot(
     frames: &FrameHub,
@@ -446,26 +513,38 @@ async fn capture_live_desktop_snapshot(
         let front = bridge::frontmost_app_info();
         let front_bundle = bridge::frontmost_bundle_id();
         let win_rect = bridge::frontmost_window_rect();
+        let mouse_pos = bridge::mouse_location();
         let front_name = front
             .as_ref()
             .filter(|(pid, _)| *pid != own_pid)
             .map(|(_, app)| app.clone());
         let apps_line = bridge::running_apps_summary();
         let fallback_label = front_name
-            .as_deref()
+            .as_ref()
             .map(|app| format!("[当前前台应用: {app}]"));
 
-        let combine = |body: Option<String>| -> Option<String> {
-            match (apps_line.as_deref(), body) {
-                (Some(apps), Some(b)) if !b.trim().is_empty() => Some(format!("{apps}\n{b}")),
-                (Some(apps), _) => Some(apps.to_owned()),
-                (None, b) => b,
+        let combine = |body: Option<String>, mouse_line: Option<String>| -> Option<String> {
+            let mut lines: Vec<String> = Vec::with_capacity(3);
+            if let Some(apps) = apps_line.as_deref() {
+                if !apps.trim().is_empty() {
+                    lines.push(apps.to_owned());
+                }
             }
+            if let Some(m) = mouse_line {
+                lines.push(m);
+            }
+            if let Some(b) = body {
+                if !b.trim().is_empty() {
+                    lines.push(b);
+                }
+            }
+            (!lines.is_empty()).then(|| lines.join("\n"))
         };
 
         if !enable_ax {
+            let mouse_line = format_mouse_context(geom, mouse_pos, None);
             return AxCaptureMeta {
-                ax_text: combine(fallback_label),
+                ax_text: combine(fallback_label, mouse_line),
                 ax_snap: None,
                 front_bundle,
                 front_name,
@@ -473,8 +552,9 @@ async fn capture_live_desktop_snapshot(
             };
         }
         let Some((pid, app)) = front.filter(|(pid, _)| *pid != own_pid) else {
+            let mouse_line = format_mouse_context(geom, mouse_pos, None);
             return AxCaptureMeta {
-                ax_text: combine(fallback_label),
+                ax_text: combine(fallback_label, mouse_line),
                 ax_snap: None,
                 front_bundle,
                 front_name,
@@ -483,14 +563,15 @@ async fn capture_live_desktop_snapshot(
         };
         let snap =
             ax_engine.capture_frontmost_bounded(Some(pid), Some(&app), geom, 64, LIVE_AX_BUDGET_MS);
+        let mouse_line = format_mouse_context(geom, mouse_pos, Some(&snap));
         let mut text = snap.to_prompt_text(48);
         if text.chars().count() > MAX_AX_CONTEXT_CHARS {
             text = text.chars().take(MAX_AX_CONTEXT_CHARS).collect();
         }
         let ax_text = if text.trim().is_empty() {
-            combine(fallback_label)
+            combine(fallback_label, mouse_line)
         } else {
-            combine(Some(text))
+            combine(Some(text), mouse_line)
         };
         AxCaptureMeta {
             ax_text,
@@ -1369,6 +1450,7 @@ async fn run_persistent_voice_session(
                         };
                         if !reply.is_empty() {
                             bridge::show_answer(&reply);
+                            rt.speak_reply_if_enabled(&reply);
                         }
                         pending_text.clear();
                         bridge::set_status(PillStatusCode::Listening, "OpenAI 全双工 · 聆听中");
@@ -1392,6 +1474,7 @@ async fn run_persistent_voice_session(
                         // Nothing is cancelled on the speech signal alone, so noise costs a short
                         // pause instead of the whole task.
                         driver.held = true;
+                        rt.stop_voice_reply();
                         bridge::show_answer("");
                         bridge::set_status(PillStatusCode::Listening, "正在聆听");
 
@@ -1480,6 +1563,7 @@ async fn run_persistent_voice_session(
                             let trimmed = pending_text.trim();
                             if !trimmed.is_empty() && status == "completed" {
                                 bridge::show_answer(trimmed);
+                                rt.speak_reply_if_enabled(trimmed);
                             }
                             pending_text.clear();
                             bridge::set_status(PillStatusCode::Listening, "OpenAI 全双工 · 聆听中");
@@ -1884,6 +1968,7 @@ async fn run_streaming_ears_session(
                             connected_at = Instant::now();
                         }
                         OpenAiRealtimeEvent::SpeechStarted => {
+                            rt.stop_voice_reply();
                             bridge::show_answer("");
                             bridge::set_status(PillStatusCode::Listening, "正在聆听");
                         }
@@ -1984,12 +2069,94 @@ impl Drop for InboxGuard<'_> {
 fn is_overlay_annotation(action: &AgentAction) -> bool {
     matches!(
         action,
-        AgentAction::AnnotateCircle { .. }
+        AgentAction::AnnotateCallout { .. }
+            | AgentAction::AnnotateCircle { .. }
             | AgentAction::AnnotateBox { .. }
             | AgentAction::AnnotateArrow { .. }
             | AgentAction::AnnotateSpotlight { .. }
             | AgentAction::AnnotateNote { .. }
     )
+}
+
+fn format_step_tip(step_number: Option<u8>, tip: &str) -> String {
+    const CIRCLED: [char; 9] = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'];
+    let trimmed = tip.trim();
+    match step_number {
+        Some(n) if (1..=9).contains(&n) => {
+            let badge = CIRCLED[(n - 1) as usize];
+            if trimmed.starts_with(badge)
+                || trimmed.starts_with(&format!("第{n}"))
+                || trimmed.starts_with(&format!("第 {n}"))
+            {
+                trimmed.to_owned()
+            } else {
+                format!("{badge} {trimmed}")
+            }
+        }
+        _ => trimmed.to_owned(),
+    }
+}
+
+enum WalkthroughWaitOutcome {
+    UserCompleted,
+    UserSpoke(String),
+    TimedOut,
+    Aborted,
+}
+
+/// Pauses cleanly during an interactive step-by-step walkthrough until the user acts on the
+/// arrow-indicated control (global click/key/app-switch dismisses `DDGuideView` OR screen pixels
+/// move significantly), speaks a new instruction, or aborts.
+async fn wait_for_walkthrough_step(
+    exec: &Execution,
+    epoch: u64,
+    before_sig: &[u8],
+    inbox: &mut mpsc::UnboundedReceiver<String>,
+    inbox_open: &mut bool,
+) -> WalkthroughWaitOutcome {
+    let deadline = Instant::now() + WALKTHROUGH_STEP_TIMEOUT;
+    let mut marker_armed = false;
+    let arm_by = Instant::now() + Duration::from_millis(450);
+
+    while Instant::now() < deadline {
+        if exec.token.load(Ordering::Acquire) {
+            bridge::overlay_clear();
+            return WalkthroughWaitOutcome::Aborted;
+        }
+        let now_marker = bridge::visible_marker();
+        if now_marker == epoch {
+            marker_armed = true;
+        } else if marker_armed || Instant::now() >= arm_by {
+            // Marker dismissed by user click / key / scroll / app switch!
+            if !before_sig.is_empty() {
+                let _ = exec.frames.wait_for_settle(before_sig, 45, 95, 480).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(280)).await;
+            }
+            return WalkthroughWaitOutcome::UserCompleted;
+        }
+        if !before_sig.is_empty() {
+            if let Some(latest) = exec.frames.latest() {
+                let (g, t) = luma_change_metrics(before_sig, &latest.luma_sig);
+                if is_significant_change(g, t) {
+                    bridge::overlay_clear();
+                    let _ = exec.frames.wait_for_settle(before_sig, 45, 95, 420).await;
+                    return WalkthroughWaitOutcome::UserCompleted;
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            msg = inbox.recv(), if *inbox_open => {
+                match msg {
+                    Some(m) => return WalkthroughWaitOutcome::UserSpoke(m),
+                    None => *inbox_open = false,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+        }
+    }
+    WalkthroughWaitOutcome::TimedOut
 }
 
 /// Thin streaming executor for flagship OpenAI Responses models (`gpt-6.1-terra` etc.).
@@ -2320,6 +2487,94 @@ pub(crate) async fn run_openai_flagship_loop(
                 continue;
             }
 
+            if let AgentAction::AnnotateCallout {
+                x,
+                y,
+                target,
+                tip,
+                style,
+                step_number,
+                wait_for_user: true,
+                ..
+            } = &inv.action
+            {
+                bridge::show_answer("");
+                bridge::overlay_clear();
+                cleared_overlay_for_annotations = true;
+                if let Some(frame) = exec.frames.latest() {
+                    let geom = frame.geometry;
+                    let (rect, (nx, ny)) =
+                        callout_logical_rect(geom, *x, *y, target, ax_snap_for_step.as_deref());
+                    let obstacles =
+                        collect_callout_obstacles(geom, rect, ax_snap_for_step.as_deref());
+                    let display_tip = format_step_tip(*step_number, tip);
+                    let epoch = exec.next_guide_epoch();
+                    bridge::overlay_point(
+                        epoch,
+                        rect,
+                        callout_style_code(style),
+                        &display_tip,
+                        &obstacles,
+                    );
+                    let status = match step_number {
+                        Some(n) => format!("第 {n} 步领航 · 请点击箭头所指位置"),
+                        None => "分步领航 · 请按箭头提示操作".into(),
+                    };
+                    bridge::set_status(PillStatusCode::Guiding, &status);
+                    let desc = action_history_label(&inv.action);
+                    bridge::append_log(&format!("[ACT] 第 {step} 步 · {desc}"));
+                    let target_lbl = if target.trim().is_empty() {
+                        tip.as_str()
+                    } else {
+                        target.as_str()
+                    };
+                    remember(
+                        exec,
+                        format!("已用箭头标注「{target_lbl}」位于 ({nx:.0},{ny:.0})：{tip}"),
+                    );
+                    exec.speak_reply_if_enabled(tip);
+                    action_history.push(desc);
+                    let sig_before = frame.luma_sig.clone();
+                    match wait_for_walkthrough_step(
+                        exec,
+                        epoch,
+                        &sig_before,
+                        &mut inbox,
+                        &mut inbox_open,
+                    )
+                    .await
+                    {
+                        WalkthroughWaitOutcome::UserCompleted => {
+                            step_outputs.push((
+                                inv.call_id,
+                                "User completed the guided step. Inspect the updated screen and call annotate_callout(..., wait_for_user=true) for the next step, or call done(summary) if the walkthrough is finished.".into(),
+                            ));
+                        }
+                        WalkthroughWaitOutcome::UserSpoke(m) => {
+                            remember(exec, format!("用户：{m}"));
+                            user_updates.push(m);
+                            replan = true;
+                            step_outputs.push((inv.call_id, SKIP_USER_SPOKE.into()));
+                            break;
+                        }
+                        WalkthroughWaitOutcome::TimedOut => {
+                            step_outputs.push((
+                                inv.call_id,
+                                "Timed out waiting for user click on this step (25s). Briefly check in or call done(summary).".into(),
+                            ));
+                        }
+                        WalkthroughWaitOutcome::Aborted => {
+                            stream_task.abort();
+                            remember_actions(exec, &action_history);
+                            anyhow::bail!("INTERRUPTED_BY_USER");
+                        }
+                    }
+                } else {
+                    step_outputs.push((inv.call_id, "ERROR: No screen geometry available.".into()));
+                }
+                continue;
+            }
+
             // The first action of a step reflects what the model heard so far, so it runs even if
             // the user kept talking. Later actions yield to new words or a changed screen.
             if executed > 0 && !user_updates.is_empty() {
@@ -2371,6 +2626,34 @@ pub(crate) async fn run_openai_flagship_loop(
             }
             match res {
                 Ok(msg) => {
+                    if let AgentAction::AnnotateCallout {
+                        x, y, target, tip, ..
+                    } = &inv.action
+                    {
+                        let (nx, ny) = exec
+                            .frames
+                            .latest()
+                            .map(|f| {
+                                callout_logical_rect(
+                                    f.geometry,
+                                    *x,
+                                    *y,
+                                    target,
+                                    ax_snap_for_step.as_deref(),
+                                )
+                                .1
+                            })
+                            .unwrap_or((*x, *y));
+                        let lbl = if target.trim().is_empty() {
+                            tip.as_str()
+                        } else {
+                            target.as_str()
+                        };
+                        remember(
+                            exec,
+                            format!("已用箭头标注「{lbl}」位于 ({nx:.0},{ny:.0})：{tip}"),
+                        );
+                    }
                     action_history.push(desc);
                     step_outputs.push((inv.call_id, msg));
                 }
@@ -2462,6 +2745,7 @@ pub(crate) async fn run_openai_flagship_loop(
             if user_updates.is_empty() {
                 if !reply.is_empty() {
                     bridge::show_answer(&reply);
+                    exec.speak_reply_if_enabled(&reply);
                     let one_line = reply.replace('\n', " ");
                     bridge::append_log(&format!("[DONE] 回答 · {}", clip(&one_line, 120)));
                     // Keep memory summary compact so long prose answers never turn future
@@ -2499,6 +2783,7 @@ pub(crate) async fn run_openai_flagship_loop(
             // returns plain text without tool calls.
             if !txt.is_empty() && empty_text_nudges >= 1 && user_updates.is_empty() {
                 bridge::show_answer(txt);
+                exec.speak_reply_if_enabled(txt);
                 remember(exec, format!("Doudive：{txt}"));
                 remember_actions(exec, &action_history);
                 if let Some(ws) = ws_conn.take() {
@@ -2680,6 +2965,7 @@ pub(crate) async fn run_openai_realtime_goal(
                         };
                         if !reply.is_empty() {
                             bridge::show_answer(&reply);
+                            exec.speak_reply_if_enabled(&reply);
                         }
                         break Ok(());
                     }
@@ -2721,6 +3007,7 @@ pub(crate) async fn run_openai_realtime_goal(
                             let trimmed = text_buf.trim();
                             if !trimmed.is_empty() && status == "completed" {
                                 bridge::show_answer(trimmed);
+                                exec.speak_reply_if_enabled(trimmed);
                             }
                             break Ok(());
                         }
@@ -2782,6 +3069,76 @@ mod tests {
         assert!(flag_prompt.contains("桌面执行器核心原则"));
         assert!(flag_prompt.contains("用户刚刚说"));
         assert!(flag_prompt.contains("保持简洁"));
+        assert!(flag_prompt.contains("Doudive"));
+        assert!(flag_prompt.contains("严禁透露任何底层模型名称"));
+        assert!(flag_prompt.contains("annotate_callout"));
+        assert!(rt_prompt.contains("Doudive"));
+        assert!(rt_prompt.contains("用户鼠标位置"));
+    }
+
+    #[test]
+    fn mouse_context_formats_coordinates_and_smallest_hovered_control() {
+        let geom = doudive_vision::DisplayGeometry {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1000.0,
+            logical_height: 1000.0,
+            scale_factor: 2.0,
+        };
+        let snap = AxSnapshot {
+            incomplete: false,
+            app_name: "Test".into(),
+            app_pid: 42,
+            elements: vec![
+                doudive_macos_sys::ReadableElement {
+                    id: "e1".into(),
+                    role: "AXGroup".into(),
+                    title: "面板".into(),
+                    value: String::new(),
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                    cx: 200,
+                    cy: 200,
+                    x1: 50,
+                    y1: 50,
+                    x2: 400,
+                    y2: 400,
+                },
+                doudive_macos_sys::ReadableElement {
+                    id: "e2".into(),
+                    role: "AXButton".into(),
+                    title: "导出 PDF".into(),
+                    value: String::new(),
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                    cx: 200,
+                    cy: 200,
+                    x1: 160,
+                    y1: 180,
+                    x2: 240,
+                    y2: 220,
+                },
+            ],
+            web: None,
+            document: None,
+            elapsed_ms: 1.0,
+        };
+        let hit = format_mouse_context(geom, Some((200.0, 200.0)), Some(&snap)).unwrap();
+        assert!(hit.contains("(200,200)"));
+        assert!(hit.contains("e2 AXButton 「导出 PDF」"));
+
+        let miss = format_mouse_context(geom, Some((900.0, 900.0)), Some(&snap)).unwrap();
+        assert_eq!(miss, "[用户鼠标位置: (900,900)]");
+        assert!(format_mouse_context(geom, Some((-10.0, 50.0)), Some(&snap)).is_none());
+
+        assert_eq!(format_step_tip(Some(1), "点这里"), "① 点这里");
+        assert_eq!(format_step_tip(Some(2), "② 已带编号"), "② 已带编号");
+        assert_eq!(format_step_tip(None, "搜索入口"), "搜索入口");
     }
 
     #[test]

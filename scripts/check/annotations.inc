@@ -152,7 +152,24 @@ static void annotationChecks(void) {
     doudive_overlay_clear();
     flushAnnotations();
     require(!root.sublayers.count, @"annotation reappeared after clear");
+    // Verify Skydive multi-callout placement: numbered Tips bubbles + leader arrows never cover targets or each other.
+    doudive_overlay_add_callout(140, 200, 220, 232, 3, 1, false, "第 1 步：点这里搜索");
+    doudive_overlay_add_callout(140, 246, 220, 278, 3, 2, true, "第 2 步：勾选这个开关");
+    flushAnnotations();
+    NSMutableArray<CALayer *> *calloutCards = [NSMutableArray array];
+    for (CALayer *l in root.sublayers) {
+        if ([l isKindOfClass:DDBubbleLayer.class]) [calloutCards addObject:l];
+    }
+    require(calloutCards.count == 2, @"missing callout cards");
+    require(NSContainsRect(bounds, calloutCards[0].frame) && NSContainsRect(bounds, calloutCards[1].frame),
+            @"offscreen callout card");
+    require(!NSIntersectsRect(NSMakeRect(140, 200, 80, 32), calloutCards[0].frame), @"callout 1 covers target");
+    require(!NSIntersectsRect(NSMakeRect(140, 246, 80, 32), calloutCards[1].frame), @"callout 2 covers target");
+    require(!NSIntersectsRect(calloutCards[0].frame, calloutCards[1].frame), @"callout cards overlap");
+    doudive_overlay_clear();
+    flushAnnotations();
+    require(!root.sublayers.count, @"callout reappeared after clear");
     gOverlayWin = nil;
     gOverlayView = nil;
-    puts("PASS 720 guide layouts, 45 overlay positions, screen orientation, tip replacement and clear");
+    puts("PASS 720 guide layouts, 45 overlay positions, multi-callout placement, screen orientation, tip replacement and clear");
 }

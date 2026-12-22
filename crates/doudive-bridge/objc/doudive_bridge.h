@@ -83,6 +83,8 @@ uint32_t doudive_opus_enc_encode(void *encoder, const float *pcm16k_320,
 void doudive_opus_enc_destroy(void *encoder);
 int32_t doudive_mic_permission_status(void); // 0=notDetermined, 1=denied, 2=authorized
 void doudive_mic_request_permission(void);
+bool doudive_tts_play_bytes(const uint8_t *bytes, size_t len);
+void doudive_tts_stop(void);
 
 // Internal hook for audio -> MP4 muxer (called from doudive_audio.m)
 void doudive_capture_append_audio_pcm16(const int16_t *samples, uint32_t count);
@@ -101,6 +103,7 @@ bool doudive_open_or_activate_app(const char *query, int32_t *out_pid, char *out
 bool doudive_suggest_similar_apps(const char *query, char *buf, size_t buf_len);
 bool doudive_activate_window_at(double lx, double ly, bool *out_switched, char *bundle_buf, size_t bundle_len);
 bool doudive_frontmost_window_rect(double *out_x, double *out_y, double *out_w, double *out_h);
+bool doudive_mouse_location(double *out_lx, double *out_ly);
 bool doudive_clipboard_stage_paste(const char *text);
 bool doudive_trigger_menu_cmd(int32_t pid, char cmd_char);
 
@@ -135,6 +138,7 @@ void doudive_overlay_click_ripple(double logical_x, double logical_y);
 void doudive_overlay_add_circle(double lx, double ly, double radius, const char *label);
 void doudive_overlay_add_box(double lx1, double ly1, double lx2, double ly2, const char *label, bool dashed_dry_run);
 void doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, const char *label);
+void doudive_overlay_add_callout(double lx1, double ly1, double lx2, double ly2, int32_t style, int32_t step_number, bool spotlight, const char *tip);
 void doudive_overlay_add_spotlight(double lx1, double ly1, double lx2, double ly2, const char *label);
 uint64_t doudive_visible_marker(void);
 void doudive_overlay_point(uint64_t epoch,double left,double top,double right,double bottom,int32_t style,const char *text,const double *rects,int32_t count);

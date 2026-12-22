@@ -229,6 +229,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) NSSegmentedControl *captureModeSeg;
 @property (nonatomic,strong) DDToggle *sysOneCheck;
 @property (nonatomic,strong) DDToggle *completionCheck;
+@property (nonatomic,strong) DDToggle *voiceReplyCheck;
 @property (nonatomic,strong) DDToggle *docCheck;
 @property (nonatomic,strong) NSArray<DDNavButton*> *navItems;
 @property (nonatomic,strong) NSSegmentedControl *appearanceMode;
@@ -1122,6 +1123,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
         @"capture_strategy": capModes[MAX(0, MIN(2, self.captureModeSeg.selectedSegment))],
         @"enable_system_one_probe": self.sysOneCheck.settingValue,
         @"completion_tip": self.completionCheck.settingValue,
+        @"enable_voice_reply": self.voiceReplyCheck.settingValue,
         @"enable_document_edits": self.docCheck.settingValue,
         @"enable_ax_tree": self.axCheck.settingValue,
         @"require_wake_word": self.wakeCheck.settingValue,
@@ -2071,6 +2073,17 @@ bool doudive_frontmost_window_rect(double *out_x, double *out_y, double *out_w, 
     }
 }
 
+bool doudive_mouse_location(double *out_lx, double *out_ly) {
+    if (!out_lx || !out_ly) return false;
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return false;
+    CGPoint pt = CGEventGetLocation(ev);
+    CFRelease(ev);
+    *out_lx = pt.x;
+    *out_ly = pt.y;
+    return true;
+}
+
 // Temporarily places UTF-8 text on the general pasteboard for a Cmd+V paste (enabling Chinese &
 // Unicode entry inside iPhone Mirroring / Universal Clipboard and remote canvases), restoring the
 // user's previous pasteboard items automatically 3.0s later unless another copy intervened.
@@ -2616,6 +2629,7 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
         else if ([cap isEqualToString:@"image_only"]) gUI.captureModeSeg.selectedSegment = 2;
         else if ([cap isEqualToString:@"image_and_audio"]) gUI.captureModeSeg.selectedSegment = 1;
         gUI.completionCheck.state = [d[@"completion_tip"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        gUI.voiceReplyCheck.state = [d[@"enable_voice_reply"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         gUI.sysOneCheck.state = [d[@"enable_system_one_probe"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         gUI.docCheck.state = [d[@"enable_document_edits"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         gUI.axCheck.state = [d[@"enable_ax_tree"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;

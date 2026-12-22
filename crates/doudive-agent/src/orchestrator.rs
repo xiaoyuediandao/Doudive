@@ -401,6 +401,7 @@ pub struct DoudiveRuntime {
     recovery_io: Arc<Mutex<()>>,
     guide_epoch: std::sync::atomic::AtomicU64,
     guide_anchor: Mutex<Option<Arc<guide::follow::Anchor>>>,
+    tts_epoch: Arc<std::sync::atomic::AtomicU64>,
     inspection: tokio::sync::Mutex<()>,
     fallback_stamp: Mutex<Option<focus::Stamp>>,
     backup: Mutex<Option<live::Backup>>,
@@ -500,6 +501,7 @@ impl DoudiveRuntime {
             recovery_io: Arc::new(Mutex::new(())),
             guide_epoch: std::sync::atomic::AtomicU64::new(1),
             guide_anchor: Mutex::default(),
+            tts_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             inspection: tokio::sync::Mutex::new(()),
             fallback_stamp: Mutex::default(),
             backup: Mutex::default(),
@@ -702,6 +704,7 @@ impl DoudiveRuntime {
                 }
             }
             BridgeEvent::TextSubmit(text) => {
+                self.stop_voice_reply();
                 let probe = self.diagnostic();
                 measure!(probe, "typed", chars = text.chars().count());
                 probe.text("typed", &text);
@@ -977,7 +980,51 @@ impl DoudiveRuntime {
     /// Delivers one user utterance to the running agent loop without stopping it. The model
     /// decides whether it adds to, corrects, replaces or stops the current work. Starts a new
     /// task only when no agent loop is accepting input.
+    pub(crate) fn next_guide_epoch(&self) -> u64 {
+        self.guide_epoch.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Immediately silences any in-flight or active optional TTS voice reply (barge-in).
+    pub(crate) fn stop_voice_reply(&self) {
+        self.tts_epoch.fetch_add(1, Ordering::AcqRel);
+        bridge::tts_stop();
+    }
+
+    /// When the user has opted into spoken replies (`enable_voice_reply`), synthesizes a crisp
+    /// natural online voice read-aloud via OpenAI TTS and plays it asynchronously without blocking.
+    /// Any speech barge-in or Stop action invalidates the monotonic epoch and silences playback.
+    pub(crate) fn speak_reply_if_enabled(&self, text: &str) {
+        if self.has_fixture() || cfg!(test) {
+            return;
+        }
+        let s = self.settings.read().clone();
+        if !s.enable_voice_reply || text.trim().is_empty() {
+            return;
+        }
+        let key = self.openai_key.read().0.clone();
+        if key.is_empty() {
+            return;
+        }
+        let epoch = self.tts_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let tts_epoch = Arc::clone(&self.tts_epoch);
+        let base_url = s.openai_base_url;
+        let reply = text.to_owned();
+        self.rt_handle.spawn(async move {
+            match doudive_ark::openai_tts::synthesize_speech_mp3(&key, &base_url, &reply).await {
+                Ok(bytes) => {
+                    if tts_epoch.load(Ordering::Acquire) == epoch {
+                        bridge::tts_play_bytes(&bytes);
+                    }
+                }
+                Err(err) => {
+                    bridge::append_log(&format!("[WARN] 线上语音播报失败: {err}"));
+                }
+            }
+        });
+    }
+
     pub(crate) fn deliver_user_utterance(self: &Arc<Self>, text: String) {
+        self.stop_voice_reply();
         if let Some((_, tx)) = self.agent_inbox.lock().as_ref() {
             if tx.send(text.clone()).is_ok() {
                 bridge::append_log(&format!("[VOICE] [追加] {text}"));
@@ -1306,6 +1353,7 @@ impl DoudiveRuntime {
     /// Muting closes the voice socket and stops the microphone immediately.
     /// A task that has already been accepted retains its own capture lease.
     fn mute(&self) {
+        self.stop_voice_reply();
         self.mute_session(None);
     }
 
@@ -1389,6 +1437,7 @@ impl DoudiveRuntime {
     }
 
     pub fn stop_active_task(&self) {
+        self.stop_voice_reply();
         self.mute();
         self.cancel_work();
         self.recent_document.lock().take();
@@ -7882,6 +7931,39 @@ impl Execution {
                 let (lx2, ly2) = geom.norm_to_logical(*x2, *y2);
                 bridge::overlay_add_box(lx1, ly1, lx2, ly2, label, false);
                 Ok(("Box annotation displayed".into(), false, false, sys_one_ms))
+            }
+            AgentAction::AnnotateCallout {
+                x,
+                y,
+                target,
+                tip,
+                style,
+                spotlight,
+                step_number,
+                ..
+            } => {
+                bridge::set_status(PillStatusCode::Guiding, &format!("指引标注: {tip}"));
+                let ax_snap = self.observation.lock().clone();
+                let (rect, _) = crate::live_runner::callout_logical_rect(
+                    geom,
+                    *x,
+                    *y,
+                    target,
+                    ax_snap.as_ref(),
+                );
+                bridge::overlay_add_callout(
+                    rect,
+                    crate::live_runner::callout_style_code(style),
+                    step_number.unwrap_or(0),
+                    *spotlight,
+                    tip,
+                );
+                Ok((
+                    "Callout annotation displayed".into(),
+                    false,
+                    false,
+                    sys_one_ms,
+                ))
             }
             AgentAction::AnnotateArrow {
                 from_x,

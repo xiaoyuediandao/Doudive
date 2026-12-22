@@ -342,6 +342,21 @@ pub enum AgentAction {
     },
 
     // --- On-Screen Annotation / Teaching actions ---
+    AnnotateCallout {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        target: String,
+        tip: String,
+        #[serde(default = "default_callout_style")]
+        style: String,
+        #[serde(default)]
+        spotlight: bool,
+        #[serde(default)]
+        step_number: Option<u8>,
+        #[serde(default)]
+        wait_for_user: bool,
+    },
     AnnotateCircle {
         x: f64,
         y: f64,
@@ -409,6 +424,10 @@ fn default_key_interval_ms() -> u64 {
     45
 }
 
+fn default_callout_style() -> String {
+    "both".to_owned()
+}
+
 impl AgentAction {
     pub fn is_mutating_os_action(&self) -> bool {
         matches!(
@@ -440,7 +459,8 @@ impl AgentAction {
     pub fn is_annotation_action(&self) -> bool {
         matches!(
             self,
-            Self::AnnotateCircle { .. }
+            Self::AnnotateCallout { .. }
+                | Self::AnnotateCircle { .. }
                 | Self::AnnotateBox { .. }
                 | Self::AnnotateArrow { .. }
                 | Self::AnnotateSpotlight { .. }
@@ -509,6 +529,20 @@ impl AgentAction {
             ),
             Self::ZoomRegion { reason, .. } => format!("放大局部查看 {}", reason),
             Self::Wait { ms } => format!("等待 {}ms", ms),
+            Self::AnnotateCallout {
+                tip,
+                step_number,
+                wait_for_user,
+                ..
+            } => {
+                let prefix = match (step_number, wait_for_user) {
+                    (Some(n), true) => format!("分步领航 #{n} "),
+                    (Some(n), false) => format!("箭头标注 #{n} "),
+                    (None, true) => "分步领航 ".to_owned(),
+                    (None, false) => "箭头标注 ".to_owned(),
+                };
+                format!("{prefix}{tip}")
+            }
             Self::AnnotateCircle { label, .. } => format!("标注圆圈 {}", label),
             Self::AnnotateBox { label, .. } => format!("标注高亮框 {}", label),
             Self::AnnotateArrow { label, .. } => format!("标注箭头 {}", label),
@@ -632,6 +666,25 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
     struct WaitArgs {
         #[serde(default)]
         ms: Option<FlexI64>,
+    }
+    #[derive(Deserialize)]
+    struct CalloutArgs {
+        x: FlexF64,
+        y: FlexF64,
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        tip: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        style: Option<String>,
+        #[serde(default)]
+        spotlight: bool,
+        #[serde(default)]
+        step_number: Option<FlexI64>,
+        #[serde(default)]
+        wait_for_user: bool,
     }
     #[derive(Deserialize)]
     struct CircleArgs {
@@ -945,6 +998,45 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
                 ms: a.ms.map(|v| v.0.clamp(100, 5000) as u64).unwrap_or(500),
             }
         }
+        "annotate_callout" => {
+            let a: CalloutArgs = serde_json::from_str(args_json)?;
+            let tip = if !a.tip.trim().is_empty() {
+                a.tip.trim().to_owned()
+            } else if !a.label.trim().is_empty() {
+                a.label.trim().to_owned()
+            } else {
+                a.target.trim().to_owned()
+            };
+            anyhow::ensure!(!tip.is_empty(), "标注提示文案不能为空");
+            let style = match a
+                .style
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("arrow") => "arrow",
+                Some("circle") => "circle",
+                Some("check") => "check",
+                Some("frame") => "frame",
+                _ => "both",
+            }
+            .to_owned();
+            let step_number = a
+                .step_number
+                .map(|v| v.0)
+                .filter(|&n| (1..=9).contains(&n))
+                .map(|n| n as u8);
+            AgentAction::AnnotateCallout {
+                x: a.x.0,
+                y: a.y.0,
+                target: a.target,
+                tip,
+                style,
+                spotlight: a.spotlight,
+                step_number,
+                wait_for_user: a.wait_for_user,
+            }
+        }
         "annotate_circle" => {
             let a: CircleArgs = serde_json::from_str(args_json)?;
             AgentAction::AnnotateCircle {
@@ -1158,5 +1250,46 @@ mod tests {
         );
 
         assert!(parse_tool_call("gui_keys", r#"{"keys": []}"#).is_err());
+    }
+
+    #[test]
+    fn parses_annotate_callout_with_defaults_and_step_options() {
+        let a = parse_tool_call(
+            "annotate_callout",
+            r#"{"x": "420", "y": 180, "target": "e12 设置", "tip": "点这里打开设置", "step_number": 1, "wait_for_user": true, "spotlight": true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            a,
+            AgentAction::AnnotateCallout {
+                x: 420.0,
+                y: 180.0,
+                target: "e12 设置".into(),
+                tip: "点这里打开设置".into(),
+                style: "both".into(),
+                spotlight: true,
+                step_number: Some(1),
+                wait_for_user: true,
+            }
+        );
+        assert!(a.is_annotation_action());
+        assert!(!a.is_mutating_os_action());
+
+        // Accepts `label` alias and normalizes unknown style cleanly.
+        let b = parse_tool_call(
+            "annotate_callout",
+            r#"{"x": 100, "y": 200, "label": "这里输入关键词", "style": "arrow"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            b,
+            AgentAction::AnnotateCallout {
+                ref tip,
+                ref style,
+                step_number: None,
+                wait_for_user: false,
+                ..
+            } if tip == "这里输入关键词" && style == "arrow"
+        ));
     }
 }

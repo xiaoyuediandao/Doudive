@@ -34,14 +34,21 @@ static const CGFloat DDBubbleInsetX = 18;
 @interface DDBubbleLayer : CALayer {
     CTFrameRef _layout;
     CGFloat _textCenter;
+    int32_t _stepBadge;
 }
 @property(nonatomic, strong) NSColor *ink;
+@property(nonatomic, strong) NSColor *badgeAccent;
 - (instancetype)initWithAnnotation:(NSAttributedString *)text;
+- (instancetype)initWithAnnotation:(NSAttributedString *)text stepBadge:(int32_t)stepBadge;
 @end
 
 @implementation DDBubbleLayer
 - (instancetype)initWithAnnotation:(NSAttributedString *)text {
+    return [self initWithAnnotation:text stepBadge:0];
+}
+- (instancetype)initWithAnnotation:(NSAttributedString *)text stepBadge:(int32_t)stepBadge {
     if ((self = [super init])) {
+        _stepBadge = (stepBadge >= 1 && stepBadge <= 9) ? stepBadge : 0;
         CTFramesetterRef setter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
         CGPathRef path = CGPathCreateWithRect(CGRectMake(0, 0, 340, 240), NULL);
         _layout = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), path, NULL);
@@ -62,7 +69,8 @@ static const CGFloat DDBubbleInsetX = 18;
         }
         if (CGRectIsNull(ink)) return nil;
         _textCenter = CGRectGetMidY(ink);
-        self.bounds = CGRectMake(0, 0, MAX(88, ceil(width) + 2 * DDBubbleInsetX),
+        CGFloat badgeSpace = _stepBadge > 0 ? 30.0 : 0.0;
+        self.bounds = CGRectMake(0, 0, MAX(88, ceil(width) + 2 * DDBubbleInsetX + badgeSpace),
                                  MAX(44, ceil(ink.size.height) + 30));
     }
     return self;
@@ -72,7 +80,9 @@ static const CGFloat DDBubbleInsetX = 18;
         DDBubbleLayer *original = layer;
         if (original->_layout) _layout = CFRetain(original->_layout);
         _textCenter = original->_textCenter;
+        _stepBadge = original->_stepBadge;
         _ink = original.ink;
+        _badgeAccent = original.badgeAccent;
     }
     return self;
 }
@@ -86,10 +96,34 @@ static const CGFloat DDBubbleInsetX = 18;
         CGContextTranslateCTM(ctx, 0, CGRectGetHeight(self.bounds));
         CGContextScaleCTM(ctx, 1, -1);
     }
+    CGFloat badgeSpace = 0.0;
+    if (_stepBadge > 0) {
+        CGFloat dia = 22.0;
+        CGFloat bx = DDBubbleInsetX - 3.0;
+        CGFloat by = round((CGRectGetMidY(self.bounds) - dia / 2.0) * self.contentsScale) / self.contentsScale;
+        NSColor *accent = self.badgeAccent ?: DDAccent();
+        CGContextSetFillColorWithColor(ctx, accent.CGColor);
+        CGContextFillEllipseInRect(ctx, CGRectMake(bx, by, dia, dia));
+        NSString *num = [NSString stringWithFormat:@"%d", _stepBadge];
+        NSDictionary *numAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightBold],
+            (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)NSColor.whiteColor.CGColor,
+        };
+        NSAttributedString *as = [[NSAttributedString alloc] initWithString:num attributes:numAttrs];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+        CGRect nb = CTLineGetImageBounds(line, ctx);
+        CGFloat nx = bx + (dia - CGRectGetWidth(nb)) / 2.0 - nb.origin.x;
+        CGFloat ny = by + (dia - CGRectGetHeight(nb)) / 2.0 - nb.origin.y;
+        CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+        CGContextSetTextPosition(ctx, nx, ny);
+        CTLineDraw(line, ctx);
+        CFRelease(line);
+        badgeSpace = 30.0;
+    }
     CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
     CGContextSetFillColorWithColor(ctx, self.ink.CGColor);
     CGFloat dy = CGRectGetMidY(self.bounds) - _textCenter;
-    CGContextTranslateCTM(ctx, DDBubbleInsetX, round(dy * self.contentsScale) / self.contentsScale);
+    CGContextTranslateCTM(ctx, DDBubbleInsetX + badgeSpace, round(dy * self.contentsScale) / self.contentsScale);
     CTFrameDraw(_layout, ctx);
     CGContextRestoreGState(ctx);
 }
@@ -220,10 +254,18 @@ static const CGFloat DDBubbleInsetX = 18;
 
 - (void)colorShape:(CAShapeLayer *)shape {
     if ([shape.name isEqual:@"spotlight"]) return;
+    if ([shape.name isEqual:@"callout_halo"]) {
+        shape.strokeColor = [self.themeBg colorWithAlphaComponent:0.96].CGColor;
+        shape.fillColor = NSColor.clearColor.CGColor;
+        return;
+    }
     NSColor *color = shape.lineDashPattern.count ? DDColor(DDWarning) : self.themeAccent;
     shape.strokeColor = color.CGColor;
     if ([shape.name isEqual:@"arrow"]) {
         shape.shadowColor = DDColor(DDShadow).CGColor;
+    } else if ([shape.name isEqual:@"callout_target"]) {
+        shape.fillColor = [color colorWithAlphaComponent:.06].CGColor;
+        shape.shadowColor = color.CGColor;
     } else {
         shape.fillColor = [color colorWithAlphaComponent:[shape.name isEqual:@"ripple"] ? .18 : .12].CGColor;
         if ([shape.name isEqual:@"circle"]) shape.shadowColor = color.CGColor;
@@ -235,10 +277,15 @@ static const CGFloat DDBubbleInsetX = 18;
     card.borderColor = DDColor(DDBorder).CGColor;
     card.shadowColor = DDColor(DDShadow).CGColor;
     card.ink = [self.themeText colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    card.badgeAccent = self.themeAccent;
     [card setNeedsDisplay];
 }
 
 - (CALayer *)makeSpeechBubble:(NSString *)text atPoint:(CGPoint)pt {
+    return [self makeSpeechBubble:text atPoint:pt stepBadge:0];
+}
+
+- (CALayer *)makeSpeechBubble:(NSString *)text atPoint:(CGPoint)pt stepBadge:(int32_t)stepBadge {
     if (!text || text.length == 0) return nil;
     NSFont *font = [NSFont systemFontOfSize:14.5 weight:NSFontWeightMedium];
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
@@ -246,7 +293,7 @@ static const CGFloat DDBubbleInsetX = 18;
     NSDictionary *attrs = @{ NSFontAttributeName: font, NSParagraphStyleAttributeName: para,
                              (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES };
     NSAttributedString *annotation = [[NSAttributedString alloc] initWithString:text attributes:attrs];
-    DDBubbleLayer *card = [[DDBubbleLayer alloc] initWithAnnotation:annotation];
+    DDBubbleLayer *card = [[DDBubbleLayer alloc] initWithAnnotation:annotation stepBadge:stepBadge];
     if (!card) return nil;
     CGFloat w = card.bounds.size.width, h = card.bounds.size.height;
     CGFloat x = MAX(20.0, MIN(pt.x, self.bounds.size.width - w - 20.0));
@@ -276,7 +323,7 @@ static const CGFloat DDBubbleInsetX = 18;
 - (NSArray<NSValue *> *)occupiedFrames {
     NSMutableArray *frames = [NSMutableArray array];
     for (CALayer *other in self.annotationsRoot.sublayers) {
-        if ([other.name isEqual:@"spotlight"] || [other.name isEqual:@"ripple"]) continue;
+        if ([other.name isEqual:@"spotlight"] || [other.name isEqual:@"ripple"] || [other.name isEqual:@"callout_halo"]) continue;
         CGRect avoid = [other.name isEqual:@"arrow"]
             ? CGPathGetPathBoundingBox(((CAShapeLayer *)other).path) : other.frame;
         [frames addObject:[NSValue valueWithRect:CGRectInset(avoid, -8, -8)]];
@@ -358,8 +405,56 @@ static NSWindow *gOverlayWin = nil;
 static DoudiveOverlayView *gOverlayView = nil;
 static _Atomic(bool) gOverlayCursorVisible = false;
 static uint64_t gAnnotationEpoch = 0;
+static id gCalloutClickMonitor = nil;
+static id gCalloutAppObserver = nil;
 
-// Schedules a clean 0.35s fade-out & removal 10 seconds after the last annotation in a batch so
+static void DDClearCalloutMonitors(void) {
+    if (gCalloutClickMonitor) {
+        [NSEvent removeMonitor:gCalloutClickMonitor];
+        gCalloutClickMonitor = nil;
+    }
+    if (gCalloutAppObserver) {
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:gCalloutAppObserver];
+        gCalloutAppObserver = nil;
+    }
+}
+
+static CGPoint DDCalloutEdge(CGRect r, CGPoint point) {
+    CGFloat dx = point.x - CGRectGetMidX(r), dy = point.y - CGRectGetMidY(r);
+    CGFloat w = MAX(1.0, CGRectGetWidth(r)), h = MAX(1.0, CGRectGetHeight(r));
+    CGFloat scale = MAX(fabs(dx) / w, fabs(dy) / h);
+    if (scale <= 0.5) return point;
+    return CGPointMake(CGRectGetMidX(r) + dx / (2.0 * scale),
+                       CGRectGetMidY(r) + dy / (2.0 * scale));
+}
+
+static void DDFadeOutAnnotations(uint64_t epoch) {
+    if (!gOverlayView || gAnnotationEpoch != epoch) return;
+    DDClearCalloutMonitors();
+    if (gOverlayView.annotationsRoot.sublayers.count == 0) return;
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @(1.0f);
+    fade.toValue = @(0.0f);
+    fade.duration = 0.30;
+    fade.fillMode = kCAFillModeForwards;
+    fade.removedOnCompletion = NO;
+    [gOverlayView.annotationsRoot addAnimation:fade forKey:@"dd_auto_fade"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.33 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!gOverlayView || gAnnotationEpoch != epoch) return;
+        NSArray<CALayer *> *subs = [gOverlayView.annotationsRoot.sublayers copy];
+        for (CALayer *l in subs) {
+            [l removeFromSuperlayer];
+        }
+        [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        gOverlayView.annotationsRoot.opacity = 1.0f;
+        [CATransaction commit];
+    });
+}
+
+// Schedules a clean fade-out & removal after the last annotation in a batch so
 // screen annotations never accumulate into permanent clutter across turns or app switches.
 static void DDScheduleAnnotationAutoFade(void) {
     if (!gOverlayView) return;
@@ -369,30 +464,31 @@ static void DDScheduleAnnotationAutoFade(void) {
     [CATransaction setDisableActions:YES];
     gOverlayView.annotationsRoot.opacity = 1.0f;
     [CATransaction commit];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        DDFadeOutAnnotations(epoch);
+    });
+}
+
+static void DDArmCalloutAutoDismiss(uint64_t epoch) {
+    DDClearCalloutMonitors();
+    // Brief grace window so a click right before the callout appears does not dismiss it immediately.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (!gOverlayView || gAnnotationEpoch != epoch) return;
-        if (gOverlayView.annotationsRoot.sublayers.count == 0) return;
-        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
-        fade.fromValue = @(1.0f);
-        fade.toValue = @(0.0f);
-        fade.duration = 0.35;
-        fade.fillMode = kCAFillModeForwards;
-        fade.removedOnCompletion = NO;
-        [gOverlayView.annotationsRoot addAnimation:fade forKey:@"dd_auto_fade"];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.38 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (!gOverlayView || gAnnotationEpoch != epoch) return;
-            NSArray<CALayer *> *subs = [gOverlayView.annotationsRoot.sublayers copy];
-            for (CALayer *l in subs) {
-                [l removeFromSuperlayer];
-            }
-            [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            gOverlayView.annotationsRoot.opacity = 1.0f;
-            [CATransaction commit];
-        });
+        gCalloutClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:
+            (NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown) handler:^(NSEvent *e) {
+                (void)e;
+                if (gAnnotationEpoch == epoch) DDFadeOutAnnotations(epoch);
+            }];
+        gCalloutAppObserver = [NSWorkspace.sharedWorkspace.notificationCenter
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *n) {
+                        (void)n;
+                        if (gAnnotationEpoch == epoch) DDFadeOutAnnotations(epoch);
+                    }];
     });
 }
 
@@ -573,10 +669,192 @@ void doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, c
         arrow.lineCap = kCALineCapRound;
         arrow.shadowOpacity = 0.35;
         arrow.shadowRadius = 6;
+        if (!DDReducedMotion()) {
+            CABasicAnimation *draw = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+            draw.fromValue = @(0.0);
+            draw.toValue = @(1.0);
+            draw.duration = 0.22;
+            draw.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            [arrow addAnimation:draw forKey:@"drawIn"];
+        }
         [gOverlayView.annotationsRoot addSublayer:arrow];
 
         [gOverlayView addCaption:lbl near:CGRectMake(lx2-18, ly2-18, 36, 36) preferBelow:ly1 < ly2];
         DDScheduleAnnotationAutoFade();
+    });
+}
+
+// Skydive-grade callout: optional spotlight cutout, white-outlined target frame/circle,
+// 8-direction collision-avoiding floating Tips pill (with optional 1-9 step badge),
+// and a crisp contrast-haloed animated leader arrow shooting from the Tips pill into the target.
+void doudive_overlay_add_callout(double lx1, double ly1, double lx2, double ly2, int32_t style, int32_t step_number, bool spotlight, const char *tip) {
+    NSString *lbl = tip ? [NSString stringWithUTF8String:tip] : @"";
+    if (!lbl.length) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gOverlayView) return;
+        CGRect rawTarget = DDOverlayBox(lx1, ly1, lx2, ly2, 28);
+        CGRect target = CGRectInset(rawTarget, -6, -6);
+        CGFloat sw = CGRectGetWidth(gOverlayView.bounds);
+        CGFloat sh = CGRectGetHeight(gOverlayView.bounds);
+
+        if (spotlight) {
+            CGRect cutout = CGRectInset(target, -4, -4);
+            CAShapeLayer *dim = [CAShapeLayer layer];
+            dim.frame = gOverlayView.bounds;
+            CGMutablePathRef sp = CGPathCreateMutable();
+            CGPathAddRect(sp, NULL, gOverlayView.bounds);
+            CGPathAddRoundedRect(sp, NULL, cutout, 12, 12);
+            dim.path = sp;
+            CGPathRelease(sp);
+            dim.name = @"spotlight";
+            dim.fillRule = kCAFillRuleEvenOdd;
+            dim.fillColor = [[NSColor blackColor] colorWithAlphaComponent:0.36].CGColor;
+            if (!DDReducedMotion()) {
+                CABasicAnimation *sf = [CABasicAnimation animationWithKeyPath:@"opacity"];
+                sf.fromValue = @(0.0);
+                sf.toValue = @(1.0);
+                sf.duration = 0.18;
+                [dim addAnimation:sf forKey:@"fadeIn"];
+            }
+            [gOverlayView.annotationsRoot addSublayer:dim];
+        }
+
+        // 1) Target frame or circle (style: 0=frame, 1=arrow-only, 2=circle, 3=both, 4=check)
+        if (style != 1) {
+            BOOL circle = (style == 2 || style == 3)
+                && CGRectGetWidth(target) < 1.65 * CGRectGetHeight(target)
+                && CGRectGetHeight(target) < 1.65 * CGRectGetWidth(target);
+            CGFloat corner = MIN(14.0, CGRectGetHeight(target) * 0.35);
+            CGRect outlineRect = circle ? CGRectInset(target, -4, -4) : target;
+            CGPathRef tp = circle
+                ? CGPathCreateWithEllipseInRect(CGRectMake(0, 0, outlineRect.size.width, outlineRect.size.height), NULL)
+                : CGPathCreateWithRoundedRect(CGRectMake(0, 0, outlineRect.size.width, outlineRect.size.height), corner, corner, NULL);
+
+            CAShapeLayer *tHalo = [CAShapeLayer layer];
+            tHalo.frame = outlineRect;
+            tHalo.path = tp;
+            tHalo.name = @"callout_halo";
+            tHalo.lineWidth = 5.4;
+            [gOverlayView colorShape:tHalo];
+            [gOverlayView.annotationsRoot addSublayer:tHalo];
+
+            CAShapeLayer *tBox = [CAShapeLayer layer];
+            tBox.frame = outlineRect;
+            tBox.path = tp;
+            CGPathRelease(tp);
+            tBox.name = @"callout_target";
+            tBox.lineWidth = 2.6;
+            tBox.shadowOpacity = 0.25;
+            tBox.shadowRadius = 8.0;
+            [gOverlayView colorShape:tBox];
+            [gOverlayView.annotationsRoot addSublayer:tBox];
+        }
+
+        // 2) Build Tips pill card and place it in open space using 8-direction collision avoidance
+        CALayer *card = [gOverlayView makeSpeechBubble:lbl atPoint:CGPointZero stepBadge:step_number];
+        if (!card) return;
+        card.cornerRadius = 18.0;
+        CGFloat cw = CGRectGetWidth(card.bounds);
+        CGFloat ch = CGRectGetHeight(card.bounds);
+        CGFloat tx = CGRectGetMidX(target), ty = CGRectGetMidY(target);
+        CGFloat gap = 52.0;
+        CGFloat padX = 20.0, topMin = 88.0, padBot = 24.0;
+        CGFloat sideY = MAX(topMin, MIN(ty - ch / 2.0, sh - ch - padBot));
+        CGFloat sideX = MAX(padX, MIN(tx - cw / 2.0, sw - cw - padX));
+
+        NSArray<NSValue *> *frames = [gOverlayView occupiedFrames];
+        CGRect targetPad = CGRectInset(target, -10, -10);
+        CGFloat best = CGFLOAT_MAX;
+        CGRect bestFrame = CGRectMake(sideX, topMin, cw, ch);
+        for (int i = 0; i < 8; i++) {
+            BOOL side = i < 2;
+            BOOL above = (i == 2 || i == 4 || i == 5);
+            CGFloat dx = i >= 4 ? ((i % 2 == 0 ? 1.0 : -1.0) * (cw * 0.5 + 26.0)) : 0.0;
+            CGFloat cx = side
+                ? (i == 0 ? CGRectGetMaxX(target) + gap : CGRectGetMinX(target) - gap - cw)
+                : MAX(padX, MIN(sideX + dx, sw - cw - padX));
+            CGFloat cy = side
+                ? sideY
+                : (above ? CGRectGetMinY(target) - gap - ch : CGRectGetMaxY(target) + gap);
+            CGRect cand = CGRectMake(round(cx), round(cy), cw, ch);
+            if (CGRectGetMinX(cand) < padX || CGRectGetMinY(cand) < topMin ||
+                CGRectGetMaxX(cand) > sw - padX || CGRectGetMaxY(cand) > sh - padBot) {
+                continue;
+            }
+            CGFloat cost = i * 2.0 + [gOverlayView coveredArea:cand by:frames];
+            CGRect ov = CGRectIntersection(cand, targetPad);
+            if (!CGRectIsEmpty(ov)) cost += cw * ch * 100.0 + CGRectGetWidth(ov) * CGRectGetHeight(ov);
+            if (cost < best) {
+                best = cost;
+                bestFrame = cand;
+                if (cost <= i * 2.0) break;
+            }
+        }
+        if (best >= 20.0) {
+            NSArray *avoid = [frames arrayByAddingObject:[NSValue valueWithRect:targetPad]];
+            NSRect usable = NSMakeRect(padX, topMin, sw - 2.0 * padX, sh - topMin - padBot);
+            NSRect desired = NSMakeRect(tx - cw / 2.0, ty - ch / 2.0, cw, ch);
+            NSRect free = DDNearestFreeRect(usable, desired, avoid);
+            if (!NSIsEmptyRect(free)) bestFrame = free;
+        }
+        card.frame = bestFrame;
+
+        // 3) Leader arrow shooting from Tips card edge straight to target edge
+        CGPoint cardCenter = CGPointMake(CGRectGetMidX(bestFrame), CGRectGetMidY(bestFrame));
+        CGPoint targetCenter = CGPointMake(tx, ty);
+        CGPoint from = DDCalloutEdge(CGRectInset(bestFrame, -4, -4), targetCenter);
+        CGPoint to = DDCalloutEdge(CGRectInset(target, -4, -4), cardCenter);
+
+        CGMutablePathRef ap = CGPathCreateMutable();
+        CGPathMoveToPoint(ap, NULL, from.x, from.y);
+        CGPathAddLineToPoint(ap, NULL, to.x, to.y);
+        double angle = atan2(from.y - to.y, from.x - to.x);
+        double headLen = 13.0;
+        CGPathMoveToPoint(ap, NULL, to.x, to.y);
+        CGPathAddLineToPoint(ap, NULL, to.x + cos(angle + 0.52) * headLen, to.y + sin(angle + 0.52) * headLen);
+        CGPathMoveToPoint(ap, NULL, to.x, to.y);
+        CGPathAddLineToPoint(ap, NULL, to.x + cos(angle - 0.52) * headLen, to.y + sin(angle - 0.52) * headLen);
+
+        CAShapeLayer *aHalo = [CAShapeLayer layer];
+        aHalo.frame = gOverlayView.bounds;
+        aHalo.path = ap;
+        aHalo.name = @"callout_halo";
+        aHalo.lineWidth = 5.8;
+        aHalo.lineCap = kCALineCapRound;
+        aHalo.lineJoin = kCALineJoinRound;
+        [gOverlayView colorShape:aHalo];
+
+        CAShapeLayer *arrow = [CAShapeLayer layer];
+        arrow.frame = gOverlayView.bounds;
+        arrow.path = ap;
+        CGPathRelease(ap);
+        arrow.name = @"arrow";
+        [gOverlayView colorShape:arrow];
+        arrow.fillColor = NSColor.clearColor.CGColor;
+        arrow.lineWidth = 2.8;
+        arrow.lineCap = kCALineCapRound;
+        arrow.lineJoin = kCALineJoinRound;
+        arrow.shadowOpacity = 0.28;
+        arrow.shadowRadius = 5.0;
+
+        if (!DDReducedMotion()) {
+            CABasicAnimation *draw = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+            draw.fromValue = @(0.0);
+            draw.toValue = @(1.0);
+            draw.duration = 0.24;
+            draw.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            [aHalo addAnimation:draw forKey:@"drawIn"];
+            [arrow addAnimation:draw forKey:@"drawIn"];
+        }
+
+        [gOverlayView.annotationsRoot addSublayer:aHalo];
+        [gOverlayView.annotationsRoot addSublayer:arrow];
+        [gOverlayView.annotationsRoot addSublayer:card];
+
+        // Subtle arrival pulse right where the leader arrow meets the target.
+        doudive_overlay_click_ripple(to.x, to.y);
+        DDScheduleAnnotationAutoFade();
+        DDArmCalloutAutoDismiss(gAnnotationEpoch);
     });
 }
 
@@ -661,6 +939,7 @@ void doudive_overlay_clear(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
         ++gAnnotationEpoch;
+        DDClearCalloutMonitors();
         [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];

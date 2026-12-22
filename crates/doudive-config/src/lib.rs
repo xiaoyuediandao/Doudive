@@ -495,6 +495,7 @@ pub struct Settings {
     pub adaptive_recovery: bool,
     pub enable_session_cache: bool,
     pub completion_tip: bool,
+    pub enable_voice_reply: bool,
     pub custom_instructions: String,
     pub overlay_theme: OverlayTheme,
     pub locked_display_id: Option<u32>,
@@ -532,6 +533,7 @@ impl Default for Settings {
             adaptive_recovery: true,
             enable_session_cache: true,
             completion_tip: false,
+            enable_voice_reply: false,
             custom_instructions: "在目标应用内完成操作，保留结果供检查。只在我提问时简短回答。"
                 .to_string(),
             overlay_theme: OverlayTheme::default(),

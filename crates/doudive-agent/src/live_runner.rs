@@ -305,20 +305,19 @@ fn labels_agree(label: &str, title: &str) -> bool {
     l.is_empty() || t.is_empty() || l.contains(&t) || t.contains(&l)
 }
 
-/// Snaps a model-proposed normalized `[0..1000]` point onto the exact verified AX element center
-/// when the model referenced an element ID (`e12 ...`) or exact enabled control title nearby.
-pub(crate) fn snap_to_ax_center(
+/// Resolves a model-proposed normalized `[0..1000]` point + target label to the exact verified
+/// AX element `[x1, y1, x2, y2]` bounds when the model referenced an element ID (`e12 ...`)
+/// or exact enabled control title nearby.
+pub(crate) fn resolve_ax_bounds(
     x: f64,
     y: f64,
     target: &str,
     ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> (f64, f64) {
-    let Some(snap) = ax_snap else {
-        return (x, y);
-    };
+) -> Option<(f64, f64, f64, f64)> {
+    let snap = ax_snap?;
     let trimmed = target.trim();
     if trimmed.is_empty() {
-        return (x, y);
+        return None;
     }
     let first_tok = trimmed.split_whitespace().next().unwrap_or("");
     let mut label = trimmed;
@@ -331,16 +330,16 @@ pub(crate) fn snap_to_ax_center(
         // wrote still matches, otherwise it may point at a different control.
         if let Some(el) = element_by_id(Some(snap), first_tok) {
             if labels_agree(label, &el.title) {
-                return (el.cx as f64, el.cy as f64);
+                return Some((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64));
             }
         }
         if label.is_empty() {
-            return (x, y);
+            return None;
         }
     }
     // Secondary match: unique enabled control with exact title within 45/1000 normalized radius
     // (~90 logical px) so nearby unrelated controls never hijack a visual click.
-    let mut best: Option<(f64, f64, f64)> = None;
+    let mut best: Option<((f64, f64, f64, f64), f64)> = None;
     for el in snap
         .elements
         .iter()
@@ -348,12 +347,99 @@ pub(crate) fn snap_to_ax_center(
     {
         if !el.title.is_empty() && el.title.eq_ignore_ascii_case(label) {
             let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
-            if d <= 45.0 && best.is_none_or(|b| d < b.2) {
-                best = Some((el.cx as f64, el.cy as f64, d));
+            if d <= 45.0 && best.is_none_or(|b| d < b.1) {
+                best = Some(((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64), d));
             }
         }
     }
-    best.map(|(bx, by, _)| (bx, by)).unwrap_or((x, y))
+    best.map(|(bounds, _)| bounds)
+}
+
+/// Snaps a model-proposed normalized `[0..1000]` point onto the exact verified AX element center
+/// when the model referenced an element ID (`e12 ...`) or exact enabled control title nearby.
+pub(crate) fn snap_to_ax_center(
+    x: f64,
+    y: f64,
+    target: &str,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> (f64, f64) {
+    resolve_ax_bounds(x, y, target, ax_snap)
+        .map(|(x1, y1, x2, y2)| ((x1 + x2) * 0.5, (y1 + y2) * 0.5))
+        .unwrap_or((x, y))
+}
+
+/// Maps `annotate_callout` style names onto the bridge `DDGuideStyle` enum values.
+pub(crate) fn callout_style_code(style: &str) -> i32 {
+    match style.trim().to_ascii_lowercase().as_str() {
+        "frame" => 0,
+        "arrow" => 1,
+        "circle" => 2,
+        "check" => 4,
+        _ => 3, // DDGuideBoth: target outline + animated leader arrow + Tips pill
+    }
+}
+
+/// Computes the logical `[left, top, right, bottom]` rect and snapped normalized center `(nx, ny)`
+/// for a callout target, preferring verified AX element bounds over a compact default rect.
+pub(crate) fn callout_logical_rect(
+    geom: doudive_vision::DisplayGeometry,
+    x: f64,
+    y: f64,
+    target: &str,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> ([f64; 4], (f64, f64)) {
+    if let Some((nx1, ny1, nx2, ny2)) = resolve_ax_bounds(x, y, target, ax_snap) {
+        let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
+        let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
+        let l = lx1.min(lx2);
+        let r = lx1.max(lx2);
+        let t = ly1.min(ly2);
+        let b = ly1.max(ly2);
+        if r - l >= 6.0 && b - t >= 6.0 {
+            return ([l, t, r, b], ((nx1 + nx2) * 0.5, (ny1 + ny2) * 0.5));
+        }
+    }
+    let (lx, ly) = geom.norm_to_logical(x, y);
+    ([lx - 19.0, ly - 15.0, lx + 19.0, ly + 15.0], (x, y))
+}
+
+/// Collects nearby visible AX element rects in logical coordinates (excluding the target itself)
+/// so `doudive_overlay_point` places the walkthrough Tips bubble in clear open space.
+pub(crate) fn collect_callout_obstacles(
+    geom: doudive_vision::DisplayGeometry,
+    target_rect: [f64; 4],
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> Vec<[f64; 4]> {
+    let Some(snap) = ax_snap else {
+        return Vec::new();
+    };
+    let [tl, tt, tr, tb] = target_rect;
+    let mut out = Vec::with_capacity(48);
+    for el in snap.elements.iter().filter(|e| !e.occluded) {
+        let (lx1, ly1) = geom.norm_to_logical(el.x1 as f64, el.y1 as f64);
+        let (lx2, ly2) = geom.norm_to_logical(el.x2 as f64, el.y2 as f64);
+        let (l, r, t, b) = (lx1.min(lx2), lx1.max(lx2), ly1.min(ly2), ly1.max(ly2));
+        if r - l < 4.0 || b - t < 4.0 {
+            continue;
+        }
+        // Skip the target element itself or huge container panels (>45% of display area).
+        let area = (r - l) * (b - t);
+        if area > geom.logical_width * geom.logical_height * 0.45 {
+            continue;
+        }
+        let same_as_target = (l - tl).abs() < 8.0
+            && (t - tt).abs() < 8.0
+            && (r - tr).abs() < 8.0
+            && (b - tb).abs() < 8.0;
+        if same_as_target {
+            continue;
+        }
+        out.push([l, t, r, b]);
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    out
 }
 
 fn prepare_pointer_pass_through(lx: f64, ly: f64) -> bridge::PillPassThrough {
@@ -391,7 +477,7 @@ pub(crate) async fn dispatch_live_action_raw(
         tokio::time::sleep(Duration::from_millis(ms.clamp(20, 3000))).await;
         return Ok(format!("Waited {ms}ms"));
     }
-    if let Some(out) = draw_overlay_action(&action, geom) {
+    if let Some(out) = draw_overlay_action(&action, geom, ax_snap.as_deref()) {
         return Ok(out);
     }
     match mode {
@@ -427,6 +513,7 @@ pub(crate) async fn dispatch_live_action_raw(
                 let is_canvas = hit_mirror
                     || bundle.as_deref() == Some("com.apple.ScreenContinuity")
                     || snap_ref.is_none_or(|s| s.elements.len() <= 2);
+                bridge::overlay_click_ripple(lx, ly);
                 if is_canvas {
                     ctl.click_canvas(lx, ly, speed)?;
                 } else {
@@ -438,6 +525,7 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
+                bridge::overlay_click_ripple(lx, ly);
                 ctl.double_click(lx, ly, speed)?;
                 Ok(format!("Double-clicked {target}"))
             }
@@ -445,6 +533,7 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
+                bridge::overlay_click_ripple(lx, ly);
                 ctl.right_click(lx, ly, speed)?;
                 Ok(format!("Right-clicked {target}"))
             }
@@ -517,6 +606,7 @@ pub(crate) async fn dispatch_live_action_raw(
                     std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
                 }
                 let is_canvas = is_mirror || snap_ref.is_none_or(|s| s.elements.len() <= 2);
+                bridge::overlay_click_ripple(lx, ly);
                 if is_canvas {
                     ctl.click_canvas(lx, ly, speed)?;
                     std::thread::sleep(Duration::from_millis(if is_mirror { 190 } else { 65 }));
@@ -572,6 +662,7 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
+                bridge::overlay_click_ripple(lx, ly);
                 ctl.click(lx, ly, speed)?;
                 Ok(format!(
                     "Opened selector {target} for option {option} at ({sx:.0},{sy:.0}); inspect updated frame and click the visible option"
@@ -667,6 +758,7 @@ pub(crate) async fn dispatch_live_action_raw(
                 };
                 let (lx, ly) = geom.norm_to_logical(nx, ny);
                 let _pass = prepare_pointer_pass_through(lx, ly);
+                bridge::overlay_click_ripple(lx, ly);
                 ctl.click(lx, ly, speed)?;
                 Ok(format!("Pressed {target}"))
             }
@@ -744,12 +836,33 @@ pub(crate) async fn dispatch_live_action_raw(
     Ok(res)
 }
 
-/// Overlay-only tools (Guide mode annotations) never touch the OS input stream.
+/// Overlay-only tools (Guide mode & Live callout annotations) never touch the OS input stream.
 fn draw_overlay_action(
     action: &AgentAction,
     geom: doudive_vision::DisplayGeometry,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
 ) -> Option<String> {
     let out = match action {
+        AgentAction::AnnotateCallout {
+            x,
+            y,
+            target,
+            tip,
+            style,
+            spotlight,
+            step_number,
+            ..
+        } => {
+            let (rect, (nx, ny)) = callout_logical_rect(geom, *x, *y, target, ax_snap);
+            bridge::overlay_add_callout(
+                rect,
+                callout_style_code(style),
+                step_number.unwrap_or(0),
+                *spotlight,
+                tip,
+            );
+            return Some(format!("Callout displayed at ({nx:.0},{ny:.0}): {tip}"));
+        }
         AgentAction::AnnotateCircle {
             x,
             y,

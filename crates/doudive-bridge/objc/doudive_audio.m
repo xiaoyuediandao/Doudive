@@ -838,3 +838,44 @@ void doudive_mic_request_permission(void) {
         if (cbs.on_refresh_permissions) cbs.on_refresh_permissions();
     }];
 }
+
+static AVAudioPlayer *gTtsPlayer = nil;
+
+bool doudive_tts_play_bytes(const uint8_t *bytes, size_t len) {
+#ifdef DOUDIVE_DESKTOP_CHECK
+    (void)bytes; (void)len;
+    return false;
+#else
+    if (!bytes || len == 0 || len > 8 * 1024 * 1024) return false;
+    if (getenv("DOUDIVE_DESKTOP_CHECK") != NULL) return false;
+    if (!NSApp || !NSApp.isRunning) return false;
+    NSData *audioData = [NSData dataWithBytes:bytes length:len];
+    if (!audioData.length) return false;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gTtsPlayer) {
+            [gTtsPlayer stop];
+            gTtsPlayer = nil;
+        }
+        NSError *err = nil;
+        AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithData:audioData error:&err];
+        if (!player || err) return;
+        player.volume = 0.92f;
+        [player prepareToPlay];
+        if ([player play]) {
+            gTtsPlayer = player;
+        }
+    });
+    return true;
+#endif
+}
+
+void doudive_tts_stop(void) {
+#ifndef DOUDIVE_DESKTOP_CHECK
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gTtsPlayer) {
+            [gTtsPlayer stop];
+            gTtsPlayer = nil;
+        }
+    });
+#endif
+}

@@ -68,6 +68,8 @@ extern "C" {
     fn doudive_opus_enc_destroy(encoder: *mut c_void);
     fn doudive_mic_permission_status() -> i32;
     fn doudive_mic_request_permission();
+    fn doudive_tts_play_bytes(bytes: *const u8, len: usize) -> bool;
+    fn doudive_tts_stop();
     fn doudive_resume_browser(bundle: *const c_char) -> bool;
     fn doudive_return_to_native(pid: i32, from: i32) -> bool;
     fn doudive_running_native_pid(name: *const c_char) -> i32;
@@ -102,6 +104,7 @@ extern "C" {
         out_w: *mut f64,
         out_h: *mut f64,
     ) -> bool;
+    fn doudive_mouse_location(out_lx: *mut f64, out_ly: *mut f64) -> bool;
     fn doudive_clipboard_stage_paste(text: *const c_char) -> bool;
     fn doudive_trigger_menu_cmd(pid: i32, cmd_char: c_char) -> bool;
 
@@ -145,6 +148,16 @@ extern "C" {
         dashed_dry_run: bool,
     );
     fn doudive_overlay_add_arrow(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: *const c_char);
+    fn doudive_overlay_add_callout(
+        lx1: f64,
+        ly1: f64,
+        lx2: f64,
+        ly2: f64,
+        style: i32,
+        step_number: i32,
+        spotlight: bool,
+        tip: *const c_char,
+    );
     fn doudive_overlay_add_spotlight(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: *const c_char);
     fn doudive_visible_marker() -> u64;
     fn doudive_overlay_point(
@@ -589,6 +602,19 @@ pub fn mic_permission_granted() -> bool {
     unsafe { doudive_mic_permission_status() == 2 }
 }
 
+/// Plays synthesized TTS audio bytes (MP3/AAC/WAV) asynchronously via `AVAudioPlayer`.
+pub fn tts_play_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    unsafe { doudive_tts_play_bytes(bytes.as_ptr(), bytes.len()) }
+}
+
+/// Immediately silences any active TTS reply playback (barge-in on speech or stop).
+pub fn tts_stop() {
+    unsafe { doudive_tts_stop() };
+}
+
 /// Activate a single already running browser without opening a URL.
 pub fn resume_browser(bundle: Option<&str>) -> bool {
     let Ok(id) = CString::new(bundle.unwrap_or_default()) else {
@@ -763,6 +789,13 @@ pub fn frontmost_window_rect() -> Option<(f64, f64, f64, f64)> {
     } else {
         None
     }
+}
+
+/// Returns the user's live mouse cursor position `(lx, ly)` in macOS global top-left logical points.
+pub fn mouse_location() -> Option<(f64, f64)> {
+    let (mut lx, mut ly) = (0.0, 0.0);
+    let ok = unsafe { doudive_mouse_location(&mut lx, &mut ly) };
+    ok.then_some((lx, ly))
 }
 
 /// Temporarily stages UTF-8 text on the general pasteboard for a `Cmd+V` paste (e.g. iPhone
@@ -981,6 +1014,33 @@ pub fn overlay_add_box(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str, dash
 pub fn overlay_add_arrow(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str) {
     if let Ok(c) = CString::new(label) {
         unsafe { doudive_overlay_add_arrow(lx1, ly1, lx2, ly2, c.as_ptr()) };
+    }
+}
+
+/// Renders a Skydive-style callout (collision-avoiding Tips pill + optional 1-9 step badge +
+/// contrast-outlined animated leader arrow + optional spotlight cutout) targeting logical rect
+/// `[left, top, right, bottom]`.
+pub fn overlay_add_callout(
+    rect: [f64; 4],
+    style: i32,
+    step_number: u8,
+    spotlight: bool,
+    tip: &str,
+) {
+    if let Ok(c) = CString::new(tip) {
+        let [l, t, r, b] = rect;
+        unsafe {
+            doudive_overlay_add_callout(
+                l,
+                t,
+                r,
+                b,
+                style,
+                step_number as i32,
+                spotlight,
+                c.as_ptr(),
+            )
+        };
     }
 }
 

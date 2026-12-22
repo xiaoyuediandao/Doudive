@@ -18,6 +18,7 @@ const EDITABLE: &[&str] = &[
     "custom_instructions",
     "adaptive_recovery",
     "completion_tip",
+    "enable_voice_reply",
     "enable_system_one_probe",
     "enable_ax_tree",
     "enable_document_edits",
@@ -76,7 +77,7 @@ mod tests {
             .copied()
             .filter(|field| initial[*field].is_boolean())
             .collect();
-        assert_eq!(switches.len(), 9);
+        assert_eq!(switches.len(), 10);
         for field in switches {
             let before = initial[field].as_bool().unwrap();
             for value in [!before, before] {

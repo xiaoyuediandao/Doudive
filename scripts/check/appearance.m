@@ -153,17 +153,18 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
             [NSString stringWithFormat:@"models control height mismatch seg=%.1f pop=%.1f inp=%.1f btn=%.1f",segH,popH,inpH,btnH]);
     }
     if ([name isEqual:@"voice"]) {
-        check(@"voice and description",141,240,246,47,NO);
-        check(@"parallel speech and cost",207,240,378,47,NO);
-        check(@"key and status",273,240,209,46,NO);
-        check(@"key input",273,468,171,25,NO);
-        check(@"save key",273,696,66,19,NO);
-        check(@"fallback and description",350,240,223,47,NO);
-        check(@"wake word",447,240,370,47,NO);
-        check(@"automatic mute",513,240,360,47,NO);
+        check(@"voice and description",131,240,246,45,NO);
+        check(@"parallel speech and cost",185,240,378,45,NO);
+        check(@"key and status",242,240,209,46,NO);
+        check(@"key input",242,468,171,25,NO);
+        check(@"save key",242,696,66,19,NO);
+        check(@"fallback and description",311,240,223,46,NO);
+        check(@"voice reply",403,240,370,46,NO);
+        check(@"wake word",461,240,370,46,NO);
+        check(@"automatic mute",519,240,360,46,NO);
         NSColor *cardBg=DDPaletteColor(DDCurrentPalette(),DDSurface,dark);
-        CGFloat inpH=paintedHeight(rep,NSMakeRect(458,254,222,38),cardBg);
-        CGFloat btnH=paintedHeight(rep,NSMakeRect(684,254,92,38),cardBg);
+        CGFloat inpH=paintedHeight(rep,NSMakeRect(458,223,222,38),cardBg);
+        CGFloat btnH=paintedHeight(rep,NSMakeRect(684,223,92,38),cardBg);
         require(fabs(inpH-30)<=1 && fabs(btnH-30)<=1 && fabs(inpH-btnH)<=.5,
             [NSString stringWithFormat:@"voice key/save height mismatch inp=%.1f btn=%.1f",inpH,btnH]);
     }

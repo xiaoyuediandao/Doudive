@@ -271,26 +271,29 @@
 
 - (void)buildVoicePage {
     DDPane *page=[self addPage:@"语音与画面" subtitle:@"关闭麦克风后任务继续。连按两次 Esc 可停止任务并关闭麦克风。"];
-    DDPane *input=DDCard(page,108,198);
-    self.realtimeCheck=[self toggle:@"优先使用 Seed-Realtime" detail:@"同时传入麦克风原声和屏幕画面" in:input y:0 rowHeight:66];
-    DDDivider(input,66);
-    self.parallelSpeechCheck=[self toggle:@"双路实时输入" detail:@"有人声时同时发给豆包流式识别 2.0，另按语音时长计费" in:input y:66 rowHeight:66];
+    DDPane *input=DDCard(page,104,168);
+    self.realtimeCheck=[self toggle:@"优先使用 Seed-Realtime" detail:@"同时传入麦克风原声和屏幕画面" in:input y:0 rowHeight:54];
+    DDDivider(input,54);
+    self.parallelSpeechCheck=[self toggle:@"双路实时输入" detail:@"有人声时同时发给豆包流式识别 2.0，另按语音时长计费" in:input y:54 rowHeight:54];
     self.parallelSpeechCheck.toolTip=@"使用同一语音密钥。第二路只传原声，不传画面。关闭后仅使用实时音视频。";
-    DDDivider(input,132);
-    DDText(input,@"豆包语音 API Key",NSMakeRect(20,145,212,21),13,NSFontWeightMedium,nil);
-    self.realtimeLabel=DDText(input,@"未配置",NSMakeRect(20,166,212,18),11.5,NSFontWeightRegular,DDMuted());
-    self.realtimeKeyField=(NSSecureTextField*)[self entry:@"输入新密钥" label:@"实时语音密钥" in:input frame:NSMakeRect(240,150,218,30) secret:YES];
+    DDDivider(input,108);
+    DDText(input,@"豆包语音 API Key",NSMakeRect(20,118,212,21),13,NSFontWeightMedium,nil);
+    self.realtimeLabel=DDText(input,@"未配置",NSMakeRect(20,139,212,18),11.5,NSFontWeightRegular,DDMuted());
+    self.realtimeKeyField=(NSSecureTextField*)[self entry:@"输入新密钥" label:@"实时语音密钥" in:input frame:NSMakeRect(240,123,218,30) secret:YES];
     self.realtimeKeyField.action=@selector(onSaveRealtime:);
-    [self button:@"保存" in:input frame:NSMakeRect(466,150,86,30) action:@selector(onSaveRealtime:)];
-    DDPane *fallback=DDCard(page,318,64);
+    [self button:@"保存" in:input frame:NSMakeRect(466,123,86,30) action:@selector(onSaveRealtime:)];
+    DDPane *fallback=DDCard(page,280,62);
     DDRow(fallback,0,@"方舟备用输入",@"实时连接不可用时使用");
-    self.captureModeSeg=[self segments:@[@"视频与原声",@"截图与原声",@"关闭语音"] label:@"备用输入" in:fallback frame:NSMakeRect(304,17,248,30)];
-    self.speechStatus=DDWrap(page,@"",NSMakeRect(32,388,572,20),11.5);
-    DDPane *quiet=DDCard(page,414,132);
-    self.wakeCheck=[self toggle:@"只响应「豆豆」开头的语音" detail:@"适合多人环境。仅限实时语音，停止操作无需唤醒。" in:quiet y:0 rowHeight:66];
+    self.captureModeSeg=[self segments:@[@"视频与原声",@"截图与原声",@"关闭语音"] label:@"备用输入" in:fallback frame:NSMakeRect(304,16,248,30)];
+    self.speechStatus=DDWrap(page,@"",NSMakeRect(32,348,572,20),11.5);
+    DDPane *quiet=DDCard(page,374,174);
+    self.voiceReplyCheck=[self toggle:@"语音播报回答" detail:@"问答与指引时用自然语音朗读摘要，开口说话即自动打断" in:quiet y:0 rowHeight:58];
+    self.voiceReplyCheck.toolTip=@"开启后，Doudive 在弹出文字回答时会同步语音播报。你一开口或点击停止，播报会立即静音。";
+    DDDivider(quiet,58);
+    self.wakeCheck=[self toggle:@"只响应「豆豆」开头的语音" detail:@"适合多人环境。仅限实时语音，停止操作无需唤醒。" in:quiet y:58 rowHeight:58];
     self.wakeCheck.toolTip=@"例如「豆豆，点一下搜索框」。仅校验称呼，不识别声纹。";
-    DDDivider(quiet,66);
-    self.sharedMicCheck=[self toggle:@"其他应用开始收音时自动静音" detail:@"保留当前任务。点悬浮条上的麦克风可恢复收音。" in:quiet y:66 rowHeight:66];
+    DDDivider(quiet,116);
+    self.sharedMicCheck=[self toggle:@"其他应用开始收音时自动静音" detail:@"保留当前任务。点悬浮条上的麦克风可恢复收音。" in:quiet y:116 rowHeight:58];
     self.sharedMicCheck.toolTip=@"macOS 14.2 及以上。检测新开启的音频输入，已在收音的应用不会触发。";
 }
 
