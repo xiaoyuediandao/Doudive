@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-agent"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-app"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-ark"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-audio"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "earshot",
  "parking_lot",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-bridge"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "anyhow",
  "cc",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-config"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "anyhow",
  "ring",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-documents"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-kernel"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "serde",
  "serde_json",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-macos-sys"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "anyhow",
  "doudive-config",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "doudive-vision"
-version = "2.0.18"
+version = "2.0.19"
 dependencies = [
  "anyhow",
  "image",

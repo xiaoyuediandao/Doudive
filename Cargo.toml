@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.18"
+version = "2.0.19"
 edition = "2021"
 authors = ["小月点刀（@xiaoyuediandao）"]
 repository = "https://github.com/xiaoyuediandao/Doudive"
