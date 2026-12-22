@@ -72,6 +72,13 @@ extern "C" {
         name_buf: *mut c_char,
         name_len: usize,
     ) -> bool;
+    fn doudive_running_apps_summary(buf: *mut c_char, buf_len: usize) -> bool;
+    fn doudive_open_or_activate_app(
+        query: *const c_char,
+        out_pid: *mut i32,
+        out_name: *mut c_char,
+        out_name_len: usize,
+    ) -> bool;
 
     fn doudive_ui_toggle_pill();
     fn doudive_pill_pass_through(enabled: bool);
@@ -588,6 +595,44 @@ pub fn frontmost_app_info() -> Option<(i32, String)> {
     } else {
         None
     }
+}
+
+/// Compact summary of regular running macOS applications (foreground / visible / background)
+/// so the vision model knows about apps on other Spaces or behind the active window.
+pub fn running_apps_summary() -> Option<String> {
+    let mut buf = [0u8; 2048];
+    let ok = unsafe { doudive_running_apps_summary(buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if !ok {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+        .to_string_lossy()
+        .into_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Resolves and opens/activates any running or installed macOS application by localized name,
+/// bundle name, or bundle identifier tail (e.g. "Codex" -> ChatGPT / `com.openai.codex`,
+/// "微信" -> WeChat, "豆包" -> Doubao), un-hiding and un-minimizing its window.
+pub fn open_or_activate_app(query: &str) -> Option<(i32, String)> {
+    let c_query = CString::new(query.trim()).ok()?;
+    let mut pid: i32 = 0;
+    let mut buf = [0u8; 256];
+    let ok = unsafe {
+        doudive_open_or_activate_app(
+            c_query.as_ptr(),
+            &mut pid,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+        .to_string_lossy()
+        .into_owned();
+    Some((pid, name))
 }
 
 /// Created only on the input worker. Even a cancelled operation must restore

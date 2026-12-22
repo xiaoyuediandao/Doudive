@@ -45,8 +45,9 @@ const STREAMING_EARS_MODEL: &str = "gpt-realtime-2.1-mini";
 const LIVE_AX_BUDGET_MS: u64 = 85;
 const MAX_AX_CONTEXT_CHARS: usize = 2400;
 
-/// Reuse warm typed Realtime sessions for up to 90s of inactivity to skip the 2–3s handshake.
-const WARM_SESSION_TTL: Duration = Duration::from_secs(90);
+/// Reuse warm typed Realtime sessions & standby WebSockets for up to 75s of inactivity
+/// to skip the 2–3s cross-border handshake on cold and warm starts alike.
+const WARM_SESSION_TTL: Duration = Duration::from_secs(75);
 
 /// Maximum continuous steps in one flagship streaming run.
 const FLAGSHIP_MIN_STEP_BUDGET: usize = 120;
@@ -91,8 +92,8 @@ pub(crate) fn build_openai_realtime_prompt(
     let base = build_system_prompt(mode, custom_instructions);
     format!(
         "{base}\n\n[OpenAI 全双工实时桌面规则]\n\
-         - 你是桌面操控执行器，不是纯聊天助手。每次推理前你都会收到当前唯一最新桌面截图及 `[AX_TREE]`（含前台应用、网页标题/URL 与 0–1000 归一化控件坐标）。\n\
-         - 【行动优先，严禁空口回复】凡是可以通过操作电脑完成的需求（打开应用/网页、搜索查资料、点击、输入、操控软件或游戏、屏幕标注等），必须立刻调用 `gui_*` / `annotate_*` 实际执行，严禁仅凭记忆调用 `done(summary)` 口头敷衍！仅当目标已全部完成、用户明确纯提问且无需操作桌面、或用户要求停下时，才调用 `done(summary)`。\n\
+         - 你是桌面操控执行器，不是纯聊天助手。每次推理前你都会收到当前唯一最新桌面截图、`[运行中应用]`（含前台/后台/其他桌面空间）及 `[AX_TREE]`（含前台应用、网页标题/URL 与 0–1000 归一化控件坐标）。\n\
+         - 【行动优先，严禁空口回复】凡是可以通过操作电脑完成的需求（打开应用/网页、搜索查资料、点击、输入、操控任意桌面软件或游戏、屏幕标注等），必须立刻调用 `gui_*` / `annotate_*` 实际执行，严禁仅凭记忆调用 `done(summary)` 口头敷衍！若用户提到的桌面 App 在 `[运行中应用]` 后台/其他空间或已安装但不在当前画面，直接调 `gui_open_app` 切到前台，绝不声称看不到或误操作同名浏览器标签；非标准/Electron 应用控件较少时直接凭画面坐标点击、输入与标注；仅当目标已全部完成、用户明确纯提问且无需操作桌面、或用户要求停下时，才调用 `done(summary)`。\n\
          - 【持续自主完成】除非目标已经完整达成或用户打断，不要做完一两步就调用 `done` 停下等待催促；持续观察最新画面并连续推进直到任务真正结束。\n\
          - 若刚才只是环境噪声、咳嗽或旁人无关说话，直接忽略并继续原任务（无任务时静默调用 `done(summary=\"\")`），不要弹出文字回复。\n\
          - 点击和输入优先引用 `[AX_TREE]` 控件 id（如 `target=\"e12 提交\"`）以触发精确中心吸附；看不清细节立刻调 `gui_zoom(x1,y1,x2,y2)` 看原图局部放大。\n\
@@ -104,10 +105,10 @@ pub(crate) fn build_openai_realtime_prompt(
 fn build_flagship_custom_instructions(user_custom: &str) -> String {
     let core = "\
 【桌面执行器核心原则】\n\
-1. 行动优先：你是 macOS 桌面操控执行器，不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控软件/游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
+1. 行动优先：你是 macOS 桌面操控执行器，不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控任意桌面 App 或游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。若用户提到的桌面应用当前不在画面中（例如在 `[运行中应用]` 的后台/其他空间或已安装），立即调用 `gui_open_app` 切到前台再操作，绝不要声称“看不到该应用”，也不要误操作同名的浏览器网页标签。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
 2. 持续自主推进：切勿做一两步就调用 `done` 等待催促，也不要用 `done` 复述当前画面或状态来代替行动。只要目标尚未达成，就持续依据最新画面与 `[AX_TREE]` 推进和纠错。\n\
 3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入，可能还没说完。若明显是旁人闲聊、视频声、口头禅或未对你说的话，直接忽略并继续当前任务（无活跃任务时静默 `done(summary=\"\")` 绝不弹窗）；若是补充、纠正、换任务或停止，立即服从；前半句已足以确定第一步（如先打开某应用）就立刻动手。\n\
-4. 精准定位：点击/输入控件时在 `target` 中带上 `[AX_TREE]` 的 `e编号` 和完整名称（如 `e14 搜索`），执行器会自动精确吸附控件中心；小字看不清调用 `gui_zoom`。\n\
+4. 精准定位（全桌面 App 适用）：点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）以精确吸附中心；若目标为 Electron/自绘/终端等非标准界面（`[AX_TREE]` 控件较少），直接依据最新画面坐标点击、输入与标注，无需等待 AX；小字看不清调用 `gui_zoom`。\n\
 5. 回答排版：只有真正需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` `` 增强可读性），绝不堆砌长段文字；纯操作任务完成后 `summary` 留空。";
     if user_custom.trim().is_empty() {
         core.to_owned()
@@ -279,6 +280,24 @@ impl NearFieldGate {
         }
         vec![0.0f32; samples.len()]
     }
+
+    /// Processes buffered pre-connect audio in 20ms (320-sample) frames so leading silence during
+    /// a cold WebSocket handshake never dilutes whole-buffer RMS and drops the user's first words.
+    fn filter_preconnect(&mut self, samples: &[f32]) -> Vec<f32> {
+        const FRAME_SAMPLES: usize = 320;
+        let mut out = Vec::with_capacity(samples.len());
+        let mut any_speech = false;
+        for chunk in samples.chunks(FRAME_SAMPLES) {
+            let gated = self.process(chunk);
+            if self.hangover > 0 {
+                any_speech = true;
+            }
+            if any_speech {
+                out.extend_from_slice(&gated);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone)]
@@ -331,16 +350,25 @@ async fn capture_live_desktop_snapshot(
         tokio::task::spawn_blocking(move || -> (Option<String>, Option<Arc<AxSnapshot>>) {
             let own_pid = std::process::id() as i32;
             let front = bridge::frontmost_app_info();
+            let apps_line = bridge::running_apps_summary();
             let fallback_label = front
                 .as_ref()
                 .filter(|(pid, _)| *pid != own_pid)
                 .map(|(_, app)| format!("[当前前台应用: {app}]"));
 
+            let combine = |body: Option<String>| -> Option<String> {
+                match (apps_line.as_deref(), body) {
+                    (Some(apps), Some(b)) if !b.trim().is_empty() => Some(format!("{apps}\n{b}")),
+                    (Some(apps), _) => Some(apps.to_owned()),
+                    (None, b) => b,
+                }
+            };
+
             if !enable_ax {
-                return (fallback_label, None);
+                return (combine(fallback_label), None);
             }
             let Some((pid, app)) = front.filter(|(pid, _)| *pid != own_pid) else {
-                return (fallback_label, None);
+                return (combine(fallback_label), None);
             };
             let snap = ax_engine.capture_frontmost_bounded(
                 Some(pid),
@@ -354,9 +382,9 @@ async fn capture_live_desktop_snapshot(
                 text = text.chars().take(MAX_AX_CONTEXT_CHARS).collect();
             }
             let ax_text = if text.trim().is_empty() {
-                fallback_label
+                combine(fallback_label)
             } else {
-                Some(text)
+                combine(Some(text))
             };
             (ax_text, Some(Arc::new(snap)))
         });
@@ -388,6 +416,113 @@ pub(crate) struct WarmResponsesWs {
     pub(crate) base_url: String,
     pub(crate) ws: OpenAiResponsesWs,
     pub(crate) last_used: Instant,
+}
+
+/// Pre-connected, virgin standby OpenAI live-transcription WebSocket (`gpt-live-transcribe`).
+/// Never receives audio until the user actually clicks the microphone, so cold starts connect
+/// in ~0ms with zero token spend and zero stale trailing transcript bleed.
+pub(crate) struct WarmEarsWs {
+    pub(crate) base_url: String,
+    pub(crate) live: bool,
+    pub(crate) session: OpenAiRealtimeSession,
+    pub(crate) last_used: Instant,
+}
+
+/// Connects and 0-token pre-warms `OpenAiResponsesWs` if no fresh warm socket is cached.
+async fn ensure_warm_responses_ws(
+    rt: &Arc<DoudiveRuntime>,
+    api_key: &SecretKey,
+    settings: &Settings,
+) {
+    let warm_url = settings.openai_base_url.clone();
+    let needs_connect = {
+        let guard = rt.warm_responses_ws.lock().await;
+        guard
+            .as_ref()
+            .is_none_or(|w| w.base_url != warm_url || w.last_used.elapsed() >= WARM_SESSION_TTL)
+    };
+    if !needs_connect {
+        return;
+    }
+    if let Ok(mut ws) = OpenAiResponsesWs::connect(api_key, &warm_url).await {
+        let custom = build_flagship_custom_instructions(&settings.custom_instructions);
+        let opts = InferenceOptions {
+            fast_tier: false,
+            disable_thinking: false,
+            require_tool_call: settings.operating_mode == OperatingMode::Live,
+            strip_final_flag: true,
+        };
+        // Best-effort 0-token pre-warm primes OpenAI's server-side instruction/tool context.
+        let _ = ws
+            .prewarm(
+                &settings.openai_model,
+                settings.operating_mode,
+                &custom,
+                settings.model_speed,
+                opts,
+            )
+            .await;
+        let mut guard = rt.warm_responses_ws.lock().await;
+        *guard = Some(WarmResponsesWs {
+            base_url: warm_url,
+            ws,
+            last_used: Instant::now(),
+        });
+    }
+}
+
+/// Connects a fresh virgin standby `gpt-live-transcribe` session in background (0 tokens, no audio).
+async fn ensure_warm_ears_ws(rt: &Arc<DoudiveRuntime>, api_key: &SecretKey, settings: &Settings) {
+    let warm_url = settings.openai_base_url.clone();
+    let needs_connect = {
+        let guard = rt.warm_ears_ws.lock().await;
+        guard.as_ref().is_none_or(|w| {
+            w.base_url != warm_url
+                || w.last_used.elapsed() >= WARM_SESSION_TTL
+                || !w.session.is_alive()
+        })
+    };
+    if !needs_connect {
+        return;
+    }
+    if let Ok((session, live)) = connect_ears(api_key, settings).await {
+        let mut guard = rt.warm_ears_ws.lock().await;
+        if let Some(old) = guard.replace(WarmEarsWs {
+            base_url: warm_url,
+            live,
+            session,
+            last_used: Instant::now(),
+        }) {
+            old.session.transport.close();
+        }
+    }
+}
+
+/// Pre-warms BOTH OpenAI WebSockets (`Responses WS` + virgin `gpt-live-transcribe`) in parallel
+/// at 0 tokens so the user's very first voice command starts with 0ms handshake wait.
+pub(crate) async fn prewarm_openai_standby(
+    rt: Arc<DoudiveRuntime>,
+    api_key: SecretKey,
+    settings: Settings,
+) {
+    let _reset = PrewarmGuard(&rt.prewarming_openai);
+    if api_key.is_empty()
+        || settings.live_backend != doudive_config::LiveBackendKind::OpenAi
+        || doudive_config::is_openai_realtime_model(&settings.openai_model)
+    {
+        return;
+    }
+    tokio::join!(
+        ensure_warm_responses_ws(&rt, &api_key, &settings),
+        ensure_warm_ears_ws(&rt, &api_key, &settings),
+    );
+}
+
+struct PrewarmGuard<'a>(&'a AtomicBool);
+impl Drop for PrewarmGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 enum LiveUserCmd {
@@ -1245,18 +1380,52 @@ async fn run_streaming_ears_session(
     alive: Arc<AtomicBool>,
 ) {
     let _interaction = bridge::InteractionRate::request();
-    bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 实时语音");
 
-    let (mut session, live) = match connect_ears(&api_key, &settings).await {
-        Ok(s) => s,
-        Err(err) => {
-            if alive.load(Ordering::Acquire) {
-                bridge::append_log(&format!(
-                    "[WARN] OpenAI 流式语音连接不可用（{err}），切回本地分段转写"
-                ));
-                rt.fallback_from_openai_ears();
+    // Fast path: claim a pre-warmed virgin standby transcription socket (0ms handshake!).
+    let cached = {
+        let mut guard = rt.warm_ears_ws.lock().await;
+        match guard.take() {
+            Some(w)
+                if w.base_url == settings.openai_base_url
+                    && w.last_used.elapsed() < WARM_SESSION_TTL
+                    && w.session.is_alive() =>
+            {
+                Some((w.session, w.live))
             }
-            return;
+            Some(stale) => {
+                stale.session.transport.close();
+                None
+            }
+            None => None,
+        }
+    };
+
+    let (mut session, live, from_cache) = if let Some((s, is_live)) = cached {
+        let warm_rt = rt.clone();
+        let warm_key = api_key.clone();
+        let warm_settings = settings.clone();
+        tokio::spawn(async move {
+            ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+        });
+        (s, is_live, true)
+    } else {
+        bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 实时语音");
+        // Cache miss: open BOTH transcription WS and Responses WS in parallel (never serially!).
+        let (ears_res, _) = tokio::join!(
+            connect_ears(&api_key, &settings),
+            ensure_warm_responses_ws(&rt, &api_key, &settings),
+        );
+        match ears_res {
+            Ok((s, is_live)) => (s, is_live, false),
+            Err(err) => {
+                if alive.load(Ordering::Acquire) {
+                    bridge::append_log(&format!(
+                        "[WARN] OpenAI 流式语音连接不可用（{err}），切回本地分段转写"
+                    ));
+                    rt.fallback_from_openai_ears();
+                }
+                return;
+            }
         }
     };
 
@@ -1266,34 +1435,10 @@ async fn run_streaming_ears_session(
     }
 
     let transport = session.transport.clone();
-    // Pre-connect persistent OpenAI Responses WebSocket in background (0 tokens) so the
-    // very first spoken clause executes with 0ms TCP/TLS handshake overhead.
-    {
-        let warm_rt = rt.clone();
-        let warm_key = api_key.clone();
-        let warm_url = settings.openai_base_url.clone();
-        tokio::spawn(async move {
-            let needs_connect = {
-                let guard = warm_rt.warm_responses_ws.lock().await;
-                guard.as_ref().is_none_or(|w| {
-                    w.base_url != warm_url || w.last_used.elapsed() >= WARM_SESSION_TTL
-                })
-            };
-            if needs_connect {
-                if let Ok(ws) = OpenAiResponsesWs::connect(&warm_key, &warm_url).await {
-                    let mut guard = warm_rt.warm_responses_ws.lock().await;
-                    *guard = Some(WarmResponsesWs {
-                        base_url: warm_url,
-                        ws,
-                        last_used: Instant::now(),
-                    });
-                }
-            }
-        });
-    }
     bridge::set_status(PillStatusCode::Listening, "OpenAI 边说边做 · 聆听中");
     bridge::append_log(&format!(
-        "[AUDIO] OpenAI 语音就绪（{}）→ {} · RTT ~{}ms",
+        "[AUDIO] OpenAI 语音就绪（{}{}）→ {} · RTT ~{}ms",
+        if from_cache { "预热秒连 · " } else { "" },
         if live {
             "逐字实时听写"
         } else {
@@ -1310,17 +1455,13 @@ async fn run_streaming_ears_session(
     let mut near_gate = NearFieldGate::new();
     if !early_audio.is_empty() {
         let filtered = if live {
-            if NearFieldGate::rms(&early_audio) >= GATE_MIN_RMS {
-                near_gate.hangover = GATE_HANGOVER_SAMPLES;
-                early_audio
-            } else {
-                Vec::new()
-            }
+            near_gate.filter_preconnect(&early_audio)
         } else {
             early_audio
         };
-        if !filtered.is_empty() {
-            let _ = transport.send_audio_f32_16k(&filtered);
+        // Stream pre-connect speech in 100ms chunks instead of one oversized WS burst.
+        for chunk in filtered.chunks(1600) {
+            let _ = transport.send_audio_f32_16k(chunk);
         }
     }
 
@@ -1393,6 +1534,9 @@ async fn run_streaming_ears_session(
     }
 
     transport.close();
+    // Replenish a fresh virgin standby transcription socket silently in the background (0 tokens)
+    // so the next microphone toggle connects instantaneously with zero trailing audio bleed.
+    rt.prewarm_openai_connections();
 }
 
 fn deliver_clause(rt: &Arc<DoudiveRuntime>, text: &str) {
@@ -2224,6 +2368,23 @@ mod tests {
         // Hangover keeps trailing quiet pause intact.
         let out_pause = gate.process(&ambient);
         assert_eq!(out_pause, ambient);
+    }
+
+    #[test]
+    fn preconnect_filter_preserves_speech_after_long_leading_silence() {
+        let mut gate = NearFieldGate::new();
+        // 2 seconds of silence + 0.5 seconds of clear speech: whole-buffer RMS would be diluted,
+        // but 20ms frame gating must preserve the speech and its pre-roll without dropping it.
+        let mut buf = vec![0.001f32; 16_000 * 2];
+        buf.extend(std::iter::repeat_n(0.06f32, 8_000));
+        let out = gate.filter_preconnect(&buf);
+        assert!(!out.is_empty());
+        assert!(out.iter().any(|&s| (s - 0.06).abs() < 1e-5));
+
+        // Pure ambient silence produces nothing.
+        let mut quiet_gate = NearFieldGate::new();
+        let quiet = vec![0.001f32; 16_000];
+        assert!(quiet_gate.filter_preconnect(&quiet).is_empty());
     }
 
     #[test]

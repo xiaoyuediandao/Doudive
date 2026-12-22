@@ -960,6 +960,70 @@ impl InputController {
             .map_err(|e| self.editor_error(e))
     }
 
+    /// Live-mode text input that prefers full AX-verified delivery and gracefully degrades to
+    /// direct Quartz `CGEventKeyboardSetUnicodeString` for non-standard/custom editors (Electron,
+    /// Chromium/Codex custom textboxes, terminals, canvases) when AX cannot confirm an editable
+    /// control. Password fields (`secure`) and self-focus (Doudive's own PID) remain hard-blocked.
+    pub fn fill_text_live(
+        &self,
+        content: &str,
+        replace: bool,
+        submit: bool,
+        frontmost_pid: Option<i32>,
+    ) -> Result<String> {
+        match self.fill_verified(content, replace, submit, None, None, None) {
+            Ok(msg) => Ok(msg),
+            Err(err) if err.downcast_ref::<InputBarrier>() == Some(&InputBarrier::Unfocused) => {
+                self.ensure_input()?;
+                self.check_aborted()?;
+                anyhow::ensure!(
+                    !content.is_empty() && !content.contains('\0'),
+                    "输入文本为空或无效"
+                );
+                let own_pid = std::process::id() as i32;
+                anyhow::ensure!(
+                    frontmost_pid != Some(own_pid),
+                    "焦点仍在 Doudive，已取消输入"
+                );
+                if let Some(field) = crate::ax::read_focused_text(false) {
+                    anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+                    anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+                }
+                if replace {
+                    self.press_hotkey("cmd a", None)?;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let mut chunk = Vec::with_capacity(MAX_UNICODE_CHUNK_UTF16);
+                for ch in content.chars() {
+                    if chunk.len() + ch.len_utf16() > MAX_UNICODE_CHUNK_UTF16 {
+                        self.check_aborted()?;
+                        if let Some(field) = crate::ax::read_focused_text(false) {
+                            anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+                            anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+                        }
+                        self.unicode_chunk(&chunk)?;
+                        chunk.clear();
+                        thread::sleep(Duration::from_millis(6));
+                    }
+                    chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+                }
+                if !chunk.is_empty() {
+                    self.check_aborted()?;
+                    self.unicode_chunk(&chunk)?;
+                }
+                if submit {
+                    self.check_aborted()?;
+                    self.press_hotkey("return", None)?;
+                }
+                Ok(
+                    "Typed directly via CGEvent (custom/Electron editor; inspect updated frame)"
+                        .into(),
+                )
+            }
+            Err(err) => Err(self.editor_error(err)),
+        }
+    }
+
     /// A click and its text can be delivered by different model calls.
     /// Preserve the original AX identity, exact value and insertion point.
     pub fn type_after_click(

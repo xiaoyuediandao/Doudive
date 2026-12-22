@@ -1,5 +1,6 @@
 #import "doudive_bridge.h"
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
@@ -1477,6 +1478,332 @@ bool doudive_frontmost_app_info(int32_t *out_pid, char *name_buf, size_t name_le
                 name_buf[name_len - 1] = '\0';
             } else {
                 name_buf[0] = '\0';
+            }
+        }
+        return true;
+    }
+}
+
+static NSString *DDBundleTailTag(NSString *bundleId, NSString *displayName) {
+    if (!bundleId.length) return nil;
+    NSArray<NSString *> *parts = [bundleId componentsSeparatedByString:@"."];
+    NSString *tail = parts.lastObject;
+    if (!tail.length || tail.length < 3 || tail.length > 24) return nil;
+    NSString *lower = tail.lowercaseString;
+    if ([lower isEqualToString:@"app"] || [lower isEqualToString:@"desktop"] ||
+        [lower isEqualToString:@"macos"] || [lower isEqualToString:@"client"] ||
+        [lower isEqualToString:@"helper"] || [lower isEqualToString:@"launcher"]) return nil;
+    if (displayName.length && [displayName.lowercaseString containsString:lower]) return nil;
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"];
+    if ([tail rangeOfCharacterFromSet:allowed.invertedSet].location != NSNotFound) return nil;
+    return tail;
+}
+
+static NSString *DDStripAppSuffix(NSString *s) {
+    if (!s.length) return @"";
+    return [s.pathExtension.lowercaseString isEqualToString:@"app"]
+        ? s.stringByDeletingPathExtension : s;
+}
+
+static int DDAppMatchScore(NSString *queryLower, NSString *queryCompact, NSString *candidate) {
+    if (!queryLower.length || !candidate.length) return 0;
+    NSString *cand = DDStripAppSuffix(candidate).lowercaseString;
+    if (!cand.length) return 0;
+    if ([cand isEqualToString:queryLower]) return 3;
+    NSString *candCompact = [[cand componentsSeparatedByCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
+    if (queryCompact.length >= 2 && [candCompact isEqualToString:queryCompact]) return 3;
+    if (queryLower.length >= 2 && ([cand hasPrefix:queryLower] || [queryLower hasPrefix:cand])) return 2;
+    if (queryLower.length >= 2 && [cand containsString:queryLower]) return 1;
+    return 0;
+}
+
+static void DDCollectBundleCandidates(NSURL *bundleURL, NSString *localizedName, NSString *bundleId,
+                                      NSMutableArray<NSString *> *out) {
+    if (localizedName.length) [out addObject:localizedName];
+    if (bundleURL.isFileURL) {
+        NSString *stem = DDStripAppSuffix(bundleURL.lastPathComponent);
+        if (stem.length) [out addObject:stem];
+        NSString *disp = DDStripAppSuffix([NSFileManager.defaultManager displayNameAtPath:bundleURL.path]);
+        if (disp.length) [out addObject:disp];
+        NSBundle *b = [NSBundle bundleWithURL:bundleURL];
+        if (b) {
+            for (NSDictionary *dict in @[b.localizedInfoDictionary ?: @{}, b.infoDictionary ?: @{}]) {
+                NSString *dn = dict[@"CFBundleDisplayName"];
+                NSString *bn = dict[@"CFBundleName"];
+                if ([dn isKindOfClass:NSString.class] && dn.length) [out addObject:dn];
+                if ([bn isKindOfClass:NSString.class] && bn.length) [out addObject:bn];
+            }
+            if (!bundleId.length && b.bundleIdentifier.length) bundleId = b.bundleIdentifier;
+        }
+    }
+    if (bundleId.length) {
+        [out addObject:bundleId];
+        NSString *tail = [bundleId componentsSeparatedByString:@"."].lastObject;
+        if (tail.length >= 2) [out addObject:tail];
+    }
+}
+
+static void DDUnminimizeAppWindows(pid_t pid) {
+    if (pid <= 0) return;
+    AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+    if (!appEl) return;
+    AXUIElementSetMessagingTimeout(appEl, 0.15f);
+    CFTypeRef winsRef = NULL;
+    if (AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+        if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+            CFArrayRef arr = (CFArrayRef)winsRef;
+            CFIndex count = MIN(CFArrayGetCount(arr), (CFIndex)12);
+            for (CFIndex i = 0; i < count; i++) {
+                AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+                if (!win) continue;
+                CFTypeRef minVal = NULL;
+                if (AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute, &minVal) == kAXErrorSuccess && minVal) {
+                    if (CFGetTypeID(minVal) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)minVal)) {
+                        AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, kCFBooleanFalse);
+                    }
+                    CFRelease(minVal);
+                }
+            }
+        }
+        CFRelease(winsRef);
+    }
+    CFRelease(appEl);
+}
+
+bool doudive_running_apps_summary(char *buf, size_t buf_len) {
+    if (!buf || buf_len == 0) return false;
+    @autoreleasepool {
+        pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
+        pid_t frontPid = [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier;
+        NSMutableSet<NSNumber *> *onScreenPids = [NSMutableSet set];
+        CFArrayRef wins = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID);
+        if (wins) {
+            CFIndex count = CFArrayGetCount(wins);
+            for (CFIndex i = 0; i < count; i++) {
+                NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wins, i);
+                NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
+                NSNumber *ownerPid = info[(__bridge NSString *)kCGWindowOwnerPID];
+                if (layer && layer.intValue == 0 && ownerPid) {
+                    [onScreenPids addObject:ownerPid];
+                }
+            }
+            CFRelease(wins);
+        }
+
+        NSMutableArray<NSString *> *frontList = [NSMutableArray array];
+        NSMutableArray<NSString *> *visibleList = [NSMutableArray array];
+        NSMutableArray<NSString *> *bgList = [NSMutableArray array];
+        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+            if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+            pid_t pid = app.processIdentifier;
+            if (pid <= 0 || pid == selfPid) continue;
+            NSString *name = app.localizedName;
+            if (!name.length && app.bundleURL.isFileURL) {
+                name = DDStripAppSuffix(app.bundleURL.lastPathComponent);
+            }
+            if (!name.length) continue;
+            NSString *tag = DDBundleTailTag(app.bundleIdentifier, name);
+            NSString *label = tag.length ? [NSString stringWithFormat:@"%@[%@]", name, tag] : name;
+            if (pid == frontPid) {
+                [frontList addObject:[NSString stringWithFormat:@"%@(前台)", label]];
+            } else if ([onScreenPids containsObject:@(pid)]) {
+                [visibleList addObject:[NSString stringWithFormat:@"%@(当前屏)", label]];
+            } else if (app.hidden) {
+                [bgList addObject:[NSString stringWithFormat:@"%@(已隐藏)", label]];
+            } else {
+                [bgList addObject:[NSString stringWithFormat:@"%@(后台/其他空间)", label]];
+            }
+        }
+
+        NSMutableArray<NSString *> *all = [NSMutableArray array];
+        [all addObjectsFromArray:frontList];
+        [all addObjectsFromArray:visibleList];
+        [all addObjectsFromArray:bgList];
+        if (all.count == 0) {
+            buf[0] = '\0';
+            return false;
+        }
+        if (all.count > 24) {
+            [all removeObjectsInRange:NSMakeRange(24, all.count - 24)];
+        }
+        NSString *summary = [NSString stringWithFormat:@"[运行中应用] %@", [all componentsJoinedByString:@", "]];
+        const char *utf8 = summary.UTF8String;
+        if (!utf8 || !*utf8) {
+            buf[0] = '\0';
+            return false;
+        }
+        strncpy(buf, utf8, buf_len - 1);
+        buf[buf_len - 1] = '\0';
+        return true;
+    }
+}
+
+bool doudive_open_or_activate_app(const char *query_c, int32_t *out_pid, char *out_name, size_t out_name_len) {
+    if (!query_c || !*query_c) return false;
+    @autoreleasepool {
+        NSString *raw = [[NSString stringWithUTF8String:query_c]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!raw.length || raw.length > 120 || [raw hasPrefix:@"-"] || [raw containsString:@"/"]) {
+            return false;
+        }
+        NSString *queryLower = raw.lowercaseString;
+        NSString *queryCompact = [[queryLower componentsSeparatedByCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
+        pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
+
+        // Resolve default browser alias directly.
+        NSURL *targetURL = nil;
+        NSRunningApplication *matchedRunning = nil;
+        if ([queryLower isEqualToString:@"浏览器"] || [queryLower isEqualToString:@"默认浏览器"] ||
+            [queryLower isEqualToString:@"browser"]) {
+            NSURL *handler = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:
+                [NSURL URLWithString:@"https://example.org/"]];
+            if (handler.isFileURL && [handler.pathExtension.lowercaseString isEqualToString:@"app"]) {
+                targetURL = handler;
+            }
+        }
+
+        // Map localized system alias if present (e.g. 系统设置 -> System Settings).
+        NSString *sysAlias = DDSystemAppNames()[queryLower];
+        NSString *aliasLower = sysAlias.length ? sysAlias.lowercaseString : nil;
+        NSString *aliasCompact = aliasLower.length
+            ? [[aliasLower componentsSeparatedByCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""]
+            : nil;
+
+        // Pass 1: Match already-running regular applications (supports localized names, bundle names,
+        // and bundle ID tails such as "Codex" -> ChatGPT.app / com.openai.codex, "微信" -> WeChat.app).
+        if (!targetURL) {
+            int bestScore = 0;
+            for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+                if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+                if (app.processIdentifier <= 0 || app.processIdentifier == selfPid) continue;
+                NSMutableArray<NSString *> *cands = [NSMutableArray array];
+                DDCollectBundleCandidates(app.bundleURL, app.localizedName, app.bundleIdentifier, cands);
+                int score = 0;
+                for (NSString *c in cands) {
+                    int s1 = DDAppMatchScore(queryLower, queryCompact, c);
+                    int s2 = aliasLower.length ? DDAppMatchScore(aliasLower, aliasCompact, c) : 0;
+                    score = MAX(score, MAX(s1, s2));
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    matchedRunning = app;
+                }
+            }
+            if (bestScore >= 2 && matchedRunning) {
+                targetURL = matchedRunning.bundleURL;
+            } else if (bestScore == 1 && matchedRunning) {
+                targetURL = matchedRunning.bundleURL;
+            } else {
+                matchedRunning = nil;
+            }
+        }
+
+        // Pass 2: Scan top-level .app bundles in standard macOS app directories (never Helpers sub-apps).
+        if (!targetURL) {
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSString *userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+            NSArray<NSString *> *dirs = @[
+                @"/Applications",
+                userApps,
+                @"/System/Applications",
+                @"/System/Applications/Utilities",
+                @"/System/Volumes/Preboot/Cryptexes/App/System/Applications",
+            ];
+            int bestScore = 0;
+            NSURL *bestURL = nil;
+            for (NSString *dir in dirs) {
+                NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+                for (NSString *entry in entries) {
+                    if (![entry.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+                    NSURL *url = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:entry]];
+                    NSMutableArray<NSString *> *cands = [NSMutableArray array];
+                    DDCollectBundleCandidates(url, nil, nil, cands);
+                    int score = 0;
+                    for (NSString *c in cands) {
+                        int s1 = DDAppMatchScore(queryLower, queryCompact, c);
+                        int s2 = aliasLower.length ? DDAppMatchScore(aliasLower, aliasCompact, c) : 0;
+                        score = MAX(score, MAX(s1, s2));
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestURL = url;
+                    }
+                }
+            }
+            if (bestScore >= 2 && bestURL) {
+                targetURL = bestURL;
+            } else if (bestScore == 1 && bestURL) {
+                targetURL = bestURL;
+            }
+        }
+
+        if (!targetURL) return false;
+
+        if (matchedRunning) {
+            if (matchedRunning.hidden) [matchedRunning unhide];
+            DDUnminimizeAppWindows(matchedRunning.processIdentifier);
+        }
+
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = YES;
+        cfg.createsNewApplicationInstance = NO;
+        cfg.promptsUserIfNeeded = NO;
+        cfg.addsToRecentItems = NO;
+
+        __block int32_t launchedPid = matchedRunning ? (int32_t)matchedRunning.processIdentifier : 0;
+        __block NSString *launchedName = matchedRunning.localizedName
+            ?: DDStripAppSuffix(targetURL.lastPathComponent);
+        __block BOOL openOk = NO;
+
+        if (NSThread.isMainThread) {
+            if (matchedRunning) {
+                if (NSApp.active) [NSApp yieldActivationToApplication:matchedRunning];
+                [matchedRunning activateWithOptions:0];
+            }
+            [NSWorkspace.sharedWorkspace openApplicationAtURL:targetURL
+                                                configuration:cfg
+                                            completionHandler:nil];
+            openOk = YES;
+        } else {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [NSWorkspace.sharedWorkspace openApplicationAtURL:targetURL
+                                                configuration:cfg
+                                            completionHandler:^(NSRunningApplication *app, NSError *err) {
+                if (app && !err) {
+                    launchedPid = (int32_t)app.processIdentifier;
+                    if (app.localizedName.length) launchedName = app.localizedName;
+                    openOk = YES;
+                }
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)));
+            if (launchedPid > 0) {
+                NSRunningApplication *liveApp =
+                    [NSRunningApplication runningApplicationWithProcessIdentifier:launchedPid];
+                if (liveApp) {
+                    if (liveApp.hidden) [liveApp unhide];
+                    DDUnminimizeAppWindows(launchedPid);
+                    [liveApp activateWithOptions:0];
+                }
+                openOk = YES;
+            }
+        }
+
+        if (!openOk) return false;
+        if (out_pid) *out_pid = launchedPid;
+        if (out_name && out_name_len > 0) {
+            const char *utf8 = launchedName.UTF8String;
+            if (utf8) {
+                strncpy(out_name, utf8, out_name_len - 1);
+                out_name[out_name_len - 1] = '\0';
+            } else {
+                out_name[0] = '\0';
             }
         }
         return true;

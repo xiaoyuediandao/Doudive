@@ -367,7 +367,8 @@ pub struct DoudiveRuntime {
     pub ark: Arc<RwLock<ResponsesClient>>,
     pub sys_one: Arc<RwLock<SystemOneClient>>,
     pub frames: FrameHub,
-    capturing: Mutex<bool>,
+    capturing: Arc<Mutex<bool>>,
+    capture_release_seq: Arc<std::sync::atomic::AtomicU64>,
     restarting_capture: AtomicBool,
     pub audio: AudioPipeline,
     realtime_key: RwLock<(SecretKey, KeySource)>,
@@ -378,6 +379,8 @@ pub struct DoudiveRuntime {
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmOpenAiRealtime>>,
     pub(crate) warm_responses_ws:
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmResponsesWs>>,
+    pub(crate) warm_ears_ws: tokio::sync::Mutex<Option<crate::openai_live_runner::WarmEarsWs>>,
+    pub(crate) prewarming_openai: AtomicBool,
     /// Inbox of the running streaming agent loop: (loop id, sender). New utterances are
     /// appended to the live task instead of cancelling it.
     pub(crate) agent_inbox: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
@@ -469,7 +472,8 @@ impl DoudiveRuntime {
             ark: Arc::new(RwLock::new(ark)),
             sys_one: Arc::new(RwLock::new(sys_one)),
             frames: FrameHub::new(),
-            capturing: Mutex::new(false),
+            capturing: Arc::new(Mutex::new(false)),
+            capture_release_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             restarting_capture: AtomicBool::new(false),
             audio: AudioPipeline::new(),
             realtime_key: RwLock::new(resolve_realtime_key()),
@@ -478,6 +482,8 @@ impl DoudiveRuntime {
             live_ax: Arc::new(AxEngine::new().with_native_container(bridge::native_container)),
             warm_openai_rt: tokio::sync::Mutex::new(None),
             warm_responses_ws: tokio::sync::Mutex::new(None),
+            warm_ears_ws: tokio::sync::Mutex::new(None),
+            prewarming_openai: AtomicBool::new(false),
             agent_inbox: Mutex::new(None),
             agent_memory: Mutex::new(std::collections::VecDeque::new()),
             interrupt,
@@ -535,6 +541,36 @@ impl DoudiveRuntime {
         if !check_permissions().screen_recording {
             bridge::append_log("请在「macOS 权限」中允许录屏和辅助功能");
         }
+        self.prewarm_openai_connections();
+    }
+
+    /// Background 0-token pre-warming of OpenAI Responses WS and virgin live-transcription WS
+    /// so cold start and repeated mic toggles connect instantaneously without audio/token spend.
+    pub(crate) fn prewarm_openai_connections(self: &Arc<Self>) {
+        if self.has_fixture() || cfg!(test) {
+            return;
+        }
+        let s = self.settings.read().clone();
+        if s.live_backend != LiveBackendKind::OpenAi
+            || doudive_config::is_openai_realtime_model(&s.openai_model)
+        {
+            return;
+        }
+        let key = self.openai_key.read().0.clone();
+        if key.is_empty() {
+            return;
+        }
+        if self
+            .prewarming_openai
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let rt = Arc::clone(self);
+        self.rt_handle.spawn(async move {
+            crate::openai_live_runner::prewarm_openai_standby(rt, key, s).await;
+        });
     }
 
     pub(crate) fn has_active_model_key(&self, settings: &Settings) -> bool {
@@ -558,6 +594,7 @@ impl DoudiveRuntime {
         if self.has_fixture() {
             return;
         }
+        self.capture_release_seq.fetch_add(1, Ordering::AcqRel);
         let mut active = self.capturing.lock();
         if !*active && doudive_macos_sys::check_screen_recording() {
             *active =
@@ -566,12 +603,37 @@ impl DoudiveRuntime {
     }
 
     fn release_capture(&self) {
+        self.capture_release_seq.fetch_add(1, Ordering::AcqRel);
         let mut active = self.capturing.lock();
         if *active {
             *active = false;
             bridge::stop_screen_capture();
             self.frames.clear();
         }
+    }
+
+    /// Keeps ScreenCaptureKit warm for 30s after an idle mute so rapid voice toggles skip the
+    /// 200-500ms capture cold-start, while still stopping cleanly when truly idle.
+    fn schedule_idle_capture_release(&self) {
+        if self.has_fixture() || cfg!(test) {
+            self.release_capture();
+            return;
+        }
+        let ticket = self.capture_release_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq = Arc::clone(&self.capture_release_seq);
+        let capturing = Arc::clone(&self.capturing);
+        let frames = self.frames.clone();
+        self.rt_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if seq.load(Ordering::Acquire) == ticket {
+                let mut active = capturing.lock();
+                if *active && seq.load(Ordering::Acquire) == ticket {
+                    *active = false;
+                    bridge::stop_screen_capture();
+                    frames.clear();
+                }
+            }
+        });
     }
 
     pub fn refresh_permissions(&self) {
@@ -695,6 +757,7 @@ impl DoudiveRuntime {
             BridgeEvent::SettingsPatchJson(raw) => {
                 self.clear_session();
                 self.apply_settings_patch(&raw);
+                self.prewarm_openai_connections();
             }
             BridgeEvent::SaveApiKey(sk) => match save_keychain_api_key(sk.expose()) {
                 Ok(()) => {
@@ -718,6 +781,7 @@ impl DoudiveRuntime {
                     *self.openai_key.write() = (sk, KeySource::Keychain);
                     self.sync_active_responses_client();
                     self.sync_settings();
+                    self.prewarm_openai_connections();
                     bridge::append_log("OpenAI 密钥已保存至钥匙串");
                 }
                 Err(e) => {
@@ -1299,7 +1363,7 @@ impl DoudiveRuntime {
         if work.stamp().occupied {
             bridge::set_status(PillStatusCode::Thinking, "执行中 · 麦克风已关");
         } else {
-            self.release_capture();
+            self.schedule_idle_capture_release();
             self.idle();
         }
         true
@@ -1326,6 +1390,11 @@ impl DoudiveRuntime {
         }
         if let Ok(mut warm_ws) = self.warm_responses_ws.try_lock() {
             warm_ws.take();
+        }
+        if let Ok(mut warm_ears) = self.warm_ears_ws.try_lock() {
+            if let Some(w) = warm_ears.take() {
+                w.session.transport.close();
+            }
         }
         self.idle();
     }

@@ -9,6 +9,7 @@
 //!   connection memory (`store: false`, Zero Data Retention compatible) while streaming the exact
 //!   same `StreamEvent::ToolCallReady` / `TextDelta` / `TurnCompletion` types as HTTP SSE.
 
+use crate::openai_realtime::connect_ws_fast;
 use crate::responses::{
     build_turn_body, error_code, extract_output_text, parse_usage, set_speed_for_url,
     InferenceOptions, ResponsesTurnRequest, ToolStream,
@@ -23,7 +24,6 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
-    connect_async_with_config,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
     MaybeTlsStream, WebSocketStream,
 };
@@ -101,13 +101,10 @@ impl OpenAiResponsesWs {
                 .context("invalid OpenAI Authorization header")?,
         );
         let t0 = Instant::now();
-        let (ws, _) = tokio::time::timeout(
-            Duration::from_secs(15),
-            connect_async_with_config(request, None, true),
-        )
-        .await
-        .context("OpenAI Responses WebSocket 连接超时")?
-        .context("OpenAI Responses WebSocket 连接失败")?;
+        let ws = tokio::time::timeout(Duration::from_secs(15), connect_ws_fast(request))
+            .await
+            .context("OpenAI Responses WebSocket 连接超时")?
+            .context("OpenAI Responses WebSocket 连接失败")?;
         let connect_rtt_ms = (t0.elapsed().as_millis() as u64 / 2).max(1);
         Ok(Self {
             base_url: base_url.trim().trim_end_matches('/').to_owned(),

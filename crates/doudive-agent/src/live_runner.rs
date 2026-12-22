@@ -376,6 +376,15 @@ pub(crate) async fn dispatch_live_action_raw(
         .context("无可用屏幕几何信息")?;
     let action = action.clone();
     let bundle = bridge::frontmost_bundle_id();
+    let prev_front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+    let before_open_sig = if matches!(action, AgentAction::OpenApp { .. }) {
+        frames
+            .latest()
+            .map(|f| f.luma_sig.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     if let AgentAction::Wait { ms } = action {
         tokio::time::sleep(Duration::from_millis(ms.clamp(20, 3000))).await;
@@ -398,7 +407,8 @@ pub(crate) async fn dispatch_live_action_raw(
         _ => {}
     }
 
-    tokio::task::spawn_blocking(move || -> Result<String> {
+    let abort_flag = token.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<String> {
         let ctl = InputController::new(token, None);
         let snap_ref = ax_snap.as_deref();
         match action {
@@ -466,7 +476,8 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.click(lx, ly, speed)?;
-                ctl.fill_text_at(&content, replace, false, None)?;
+                let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+                ctl.fill_text_live(&content, replace, false, front_pid)?;
                 Ok(format!("Filled {} chars", content.chars().count()))
             }
             AgentAction::Select {
@@ -484,7 +495,8 @@ pub(crate) async fn dispatch_live_action_raw(
                 ))
             }
             AgentAction::TypeText { content, submit } => {
-                ctl.type_text_at(&content, submit, None)?;
+                let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+                ctl.fill_text_live(&content, false, submit, front_pid)?;
                 Ok(format!("Typed {} chars", content.chars().count()))
             }
             AgentAction::Hotkey { keys, .. } => {
@@ -498,9 +510,34 @@ pub(crate) async fn dispatch_live_action_raw(
                 Ok(format!("Pressed {count} keys ({})", keys.join("→")))
             }
             AgentAction::OpenApp { app_name } => {
-                let canonical = bridge::system_app_name(&app_name);
-                ctl.open_app(canonical.as_deref().unwrap_or(&app_name))?;
-                Ok(format!("Opened app {app_name}"))
+                let (target_pid, resolved_name) =
+                    if let Some((pid, name)) = bridge::open_or_activate_app(&app_name) {
+                        (Some(pid), name)
+                    } else {
+                        let canonical = bridge::system_app_name(&app_name);
+                        let target = canonical.as_deref().unwrap_or(&app_name);
+                        ctl.open_app(target)?;
+                        (None, target.to_owned())
+                    };
+                // Wait for macOS app activation / Space-switch animation to bring the target
+                // window into foreground before the next step captures a screenshot.
+                let deadline = Instant::now() + Duration::from_millis(850);
+                while Instant::now() < deadline {
+                    if abort_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some((cur_pid, _)) = bridge::frontmost_app_info() {
+                        let switched = match target_pid {
+                            Some(pid) if pid > 0 => cur_pid == pid,
+                            _ => prev_front_pid.is_some_and(|old| cur_pid != old),
+                        };
+                        if switched {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+                Ok(format!("Opened and activated app {resolved_name}"))
             }
             AgentAction::OpenUrl { url, browser } => {
                 ctl.open_url(&url, browser.as_deref())?;
@@ -541,7 +578,8 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (lx, ly) = geom.norm_to_logical(nx, ny);
                 let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.click(lx, ly, speed)?;
-                ctl.fill_text_at(&value, true, false, None)?;
+                let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+                ctl.fill_text_live(&value, true, false, front_pid)?;
                 Ok(format!("Set {element_id} to {} chars", value.chars().count()))
             }
             AgentAction::Form { fields } => {
@@ -575,7 +613,8 @@ pub(crate) async fn dispatch_live_action_raw(
                         }
                         _ => {
                             ctl.click(lx, ly, speed)?;
-                            ctl.fill_text_at(&field.value, true, false, None)?;
+                            let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+                            ctl.fill_text_live(&field.value, true, false, front_pid)?;
                             report.push(format!("{}: filled", field.id));
                         }
                     }
@@ -589,7 +628,11 @@ pub(crate) async fn dispatch_live_action_raw(
         }
     })
     .await
-    .context("join live action worker")?
+    .context("join live action worker")??;
+    if !before_open_sig.is_empty() {
+        let _ = frames.wait_for_settle(&before_open_sig, 40, 70, 320).await;
+    }
+    Ok(res)
 }
 
 /// Overlay-only tools (Guide mode annotations) never touch the OS input stream.

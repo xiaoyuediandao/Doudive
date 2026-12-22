@@ -18,14 +18,20 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
+    client_async_tls_with_config,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::{HeaderValue, Request},
+        Message,
+    },
+    MaybeTlsStream, WebSocketStream,
 };
 use tracing::warn;
 
@@ -277,6 +283,14 @@ impl OpenAiRealtimeTransport {
 pub struct OpenAiRealtimeSession {
     pub transport: OpenAiRealtimeTransport,
     pub events: mpsc::UnboundedReceiver<OpenAiRealtimeEvent>,
+    alive: Arc<AtomicBool>,
+}
+
+impl OpenAiRealtimeSession {
+    /// True while the background WebSocket reader loop is still connected.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for OpenAiRealtimeSession {
@@ -510,6 +524,53 @@ pub async fn connect_live_transcription(
     connect_with_payload(api_key, &url, update_payload).await
 }
 
+/// Connects a `TCP_NODELAY` WebSocket prioritizing IPv4 addresses ahead of IPv6 so dual-stack
+/// proxy/Fake-IP setups (e.g. `198.18.x.x` + `::ffff:198.18.x.x`) avoid IPv6 connect stalls.
+pub(crate) async fn connect_ws_fast(
+    request: Request<()>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    let uri = request.uri();
+    let host = uri
+        .host()
+        .context("WebSocket URL 缺少主机名")?
+        .trim_matches(|c| c == '[' || c == ']');
+    let port = uri.port_u16().unwrap_or_else(|| {
+        if uri.scheme_str() == Some("ws") {
+            80
+        } else {
+            443
+        }
+    });
+    let mut addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .context("解析 WebSocket 主机名失败")?
+        .collect();
+    anyhow::ensure!(!addrs.is_empty(), "未解析到 WebSocket 目标地址");
+    addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
+
+    let mut last_err = None;
+    let mut tcp = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("WebSocket TCP 连接失败"))
+    })?;
+    let (ws, _) = client_async_tls_with_config(request, tcp, None, None)
+        .await
+        .context("WebSocket TLS 握手失败")?;
+    Ok(ws)
+}
+
 async fn connect_with_payload(
     api_key: &SecretKey,
     url: &str,
@@ -526,13 +587,10 @@ async fn connect_with_payload(
     );
 
     let connect_t0 = Instant::now();
-    let (ws, _) = tokio::time::timeout(
-        Duration::from_secs(15),
-        connect_async_with_config(request, None, true),
-    )
-    .await
-    .context("OpenAI Realtime WebSocket 连接超时")?
-    .context("OpenAI Realtime WebSocket 连接失败")?;
+    let ws = tokio::time::timeout(Duration::from_secs(15), connect_ws_fast(request))
+        .await
+        .context("OpenAI Realtime WebSocket 连接超时")?
+        .context("OpenAI Realtime WebSocket 连接失败")?;
     // Measure actual TCP+TLS+WS upgrade latency (typically ~140-350ms), NOT server session init
     // time (~2.2-2.8s), so frame #1 uses accurate RTT-adaptive JPEG quality instead of degrading.
     let initial_rtt_ms = (connect_t0.elapsed().as_millis() as u64 / 2).max(1);
@@ -736,6 +794,8 @@ async fn connect_with_payload(
     });
 
     // Inbound event reader with live Pong RTT measurement.
+    let alive = Arc::new(AtomicBool::new(true));
+    let reader_alive = alive.clone();
     let video_reader_close = video.clone();
     let reader_rtt = rtt_ms.clone();
     let reader_ping_sent = ping_sent_ms;
@@ -761,6 +821,7 @@ async fn connect_with_payload(
                     Ok(Some(text)) => {
                         for ev in parse_server_event(&text) {
                             if ev_tx.send(ev).is_err() {
+                                reader_alive.store(false, Ordering::Release);
                                 video_reader_close.close();
                                 return;
                             }
@@ -778,6 +839,7 @@ async fn connect_with_payload(
                 }
             }
         }
+        reader_alive.store(false, Ordering::Release);
         video_reader_close.close();
         let _ = ev_tx.send(OpenAiRealtimeEvent::Closed(close_reason));
     });
@@ -790,6 +852,7 @@ async fn connect_with_payload(
             rtt_ms,
         },
         events: ev_rx,
+        alive,
     })
 }
 

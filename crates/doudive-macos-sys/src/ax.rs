@@ -1175,7 +1175,7 @@ impl AxEngine {
                     let _ = AXUIElementSetAttributeValue(app_el, attr, kCFBooleanTrue as CFTypeRef);
                     CFRelease(attr as CFTypeRef);
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(55));
             }
 
             MISSED_READ.set(false);
@@ -1195,7 +1195,12 @@ impl AxEngine {
                 let y2 = (wy + wh).min(geom.origin_y + geom.logical_height) + 8.0;
                 (x1, y1, x2, y2)
             });
-            let budget_ms = budget_override_ms.unwrap_or(if retry { 500 } else { 180 });
+            let base_budget = budget_override_ms.unwrap_or(if retry { 500 } else { 180 });
+            let budget_ms = if is_first_wake {
+                base_budget.max(160)
+            } else {
+                base_budget
+            };
             let deadline = walk_t0 + Duration::from_millis(budget_ms);
 
             // Phase 0: Check app-level direct children for any open native AXMenu (context menu or
