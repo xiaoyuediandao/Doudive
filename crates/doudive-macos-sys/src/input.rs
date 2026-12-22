@@ -94,12 +94,25 @@ impl TextLedger {
 pub const DOUDIVE_EVENT_MAGIC: i64 = 0x444F_5544_4956_4501;
 
 const FILL_FOCUS_TIMEOUT_MS: u64 = 180;
+const FILL_AX_SELECT_TIMEOUT_MS: u64 = 24;
 const FILL_CLEAR_TIMEOUT_MS: u64 = 140;
 const FILL_VERIFY_TIMEOUT_MS: u64 = 120;
 const MAX_UNICODE_CHUNK_UTF16: usize = 20;
 const CHUNK_ECHO_TIMEOUT_MS: u64 = 45;
 const CHUNK_BLIND_SETTLE_MS: u64 = 8;
 const CHUNK_UNAVAILABLE_TIMEOUT_MS: u64 = 650;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectAllProbe {
+    /// Target editor confirmed the full existing text is selected.
+    Selected,
+    /// Same editor and value, selection not yet updated.
+    Pending,
+    /// Focus moved to another control or the field value changed.
+    Changed,
+    /// Transient AX unavailability.
+    Unavailable,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkFocus {
@@ -1107,43 +1120,34 @@ impl InputController {
                 .as_ref()
                 .map_or(0, |v| v.encode_utf16().count() as isize);
             if before.selection != Some((0, len)) || len == 0 {
-                self.press_hotkey("cmd a", None)?;
-                if before.value.is_none() {
-                    // Custom/Electron editors that don't expose AXValue: brief settle after Cmd+A.
-                    thread::sleep(Duration::from_millis(16));
-                    self.check_aborted()?;
-                } else {
-                    let mut tried_range = false;
-                    let started = Instant::now();
-                    while started.elapsed() < Duration::from_millis(FILL_CLEAR_TIMEOUT_MS) {
-                        thread::sleep(Duration::from_millis(6));
-                        self.check_aborted()?;
-                        if let Some(selected) = crate::ax::read_focused_text(false) {
-                            anyhow::ensure!(!selected.secure, "已阻止向密码框输入");
-                            if before.same_editor(&selected)
-                                && selected.value == before.value
-                                && (selected.selection == Some((0, len))
-                                    || (number
-                                        && (selected.selection.is_none()
-                                            || selected
-                                                .selection
-                                                .is_some_and(|(a, b)| a == 0 && b > 0))))
-                            {
-                                break;
-                            }
-                            if !tried_range
-                                && !number
-                                && before.same_editor(&selected)
-                                && selected.value == before.value
-                                && started.elapsed() >= Duration::from_millis(60)
-                            {
-                                tried_range = true;
-                                self.check_aborted()?;
-                                let _ = selected.select_exact_range(len);
-                            }
+                // Prefer synchronous AXSelectedTextRange FIRST so no async Cmd+A is ever
+                // queued into a lagging app's event stream (where a delayed Cmd+A could
+                // dequeue after chunk 1 and let chunk 2 overwrite chunk 1). Fall back to
+                // Cmd+A only if AX selection fails or is not confirmed on readback.
+                let _ = self.select_all_for_replace(
+                    !number && len > 0,
+                    before.value.is_none(),
+                    || before.select_exact_range(len),
+                    || self.press_hotkey("cmd a", None),
+                    || {
+                        let Some(selected) = crate::ax::read_focused_text(false) else {
+                            return Ok(SelectAllProbe::Unavailable);
+                        };
+                        anyhow::ensure!(!selected.secure, "已阻止向密码框输入");
+                        if !before.same_editor(&selected) || selected.value != before.value {
+                            return Ok(SelectAllProbe::Changed);
                         }
-                    }
-                }
+                        let confirmed = selected.selection == Some((0, len))
+                            || (number
+                                && (selected.selection.is_none()
+                                    || selected.selection.is_some_and(|(a, b)| a == 0 && b > 0)));
+                        Ok(if confirmed {
+                            SelectAllProbe::Selected
+                        } else {
+                            SelectAllProbe::Pending
+                        })
+                    },
+                )?;
             }
         }
 
@@ -1520,6 +1524,57 @@ impl InputController {
                 last_scan.visible_samples.join(", ")
             ))
         }
+    }
+
+    fn select_all_for_replace(
+        &self,
+        try_ax: bool,
+        unreadable_value: bool,
+        mut try_select_range: impl FnMut() -> bool,
+        mut send_cmd_a: impl FnMut() -> Result<()>,
+        mut probe: impl FnMut() -> Result<SelectAllProbe>,
+    ) -> Result<bool> {
+        if try_ax {
+            self.check_aborted()?;
+            if try_select_range() {
+                let started = Instant::now();
+                loop {
+                    self.check_aborted()?;
+                    match probe()? {
+                        SelectAllProbe::Selected => return Ok(true),
+                        SelectAllProbe::Changed => return Ok(false),
+                        SelectAllProbe::Pending | SelectAllProbe::Unavailable => {
+                            if started.elapsed() >= Duration::from_millis(FILL_AX_SELECT_TIMEOUT_MS)
+                            {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(6));
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: send Cmd+A once and wait cleanly without racing a second
+        // AXSelectedTextRange call while Cmd+A is in flight.
+        self.check_aborted()?;
+        send_cmd_a()?;
+        if unreadable_value {
+            // Custom/Electron editors that don't expose AXValue: brief settle after Cmd+A.
+            thread::sleep(Duration::from_millis(16));
+            self.check_aborted()?;
+            return Ok(false);
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(FILL_CLEAR_TIMEOUT_MS) {
+            thread::sleep(Duration::from_millis(6));
+            self.check_aborted()?;
+            match probe()? {
+                SelectAllProbe::Selected => return Ok(true),
+                SelectAllProbe::Changed => return Ok(false),
+                SelectAllProbe::Pending | SelectAllProbe::Unavailable => {}
+            }
+        }
+        Ok(false)
     }
 
     fn type_chunks_checked(
@@ -2143,6 +2198,121 @@ mod tests {
             check_post_delivery_focus(true, Some(true), true, "AXTextField", "AXTextField")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn select_all_prefers_ax_range_and_never_queues_cmd_a() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let mut ax_calls = 0usize;
+        let mut cmd_a_calls = 0usize;
+        let ok = ctl
+            .select_all_for_replace(
+                true,
+                false,
+                || {
+                    ax_calls += 1;
+                    true
+                },
+                || {
+                    cmd_a_calls += 1;
+                    Ok(())
+                },
+                || Ok(SelectAllProbe::Selected),
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(ax_calls, 1);
+        assert_eq!(
+            cmd_a_calls, 0,
+            "Cmd+A must never be queued when AXSelectedTextRange succeeds"
+        );
+    }
+
+    #[test]
+    fn select_all_falls_back_to_cmd_a_once_without_racing_ax_range() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let mut ax_calls = 0usize;
+        let mut cmd_a_calls = 0usize;
+        let mut probes = 0usize;
+        let ok = ctl
+            .select_all_for_replace(
+                true,
+                false,
+                || {
+                    ax_calls += 1;
+                    false
+                },
+                || {
+                    cmd_a_calls += 1;
+                    Ok(())
+                },
+                || {
+                    probes += 1;
+                    Ok(if probes >= 2 {
+                        SelectAllProbe::Selected
+                    } else {
+                        SelectAllProbe::Pending
+                    })
+                },
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(
+            ax_calls, 1,
+            "must never re-call AXSelectedTextRange while Cmd+A is in flight"
+        );
+        assert_eq!(cmd_a_calls, 1);
+    }
+
+    #[test]
+    fn select_all_falls_back_to_cmd_a_when_ax_range_does_not_stick() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let mut ax_calls = 0usize;
+        let cmd_a_calls = std::cell::Cell::new(0usize);
+        let ok = ctl
+            .select_all_for_replace(
+                true,
+                false,
+                || {
+                    ax_calls += 1;
+                    true
+                },
+                || {
+                    cmd_a_calls.set(cmd_a_calls.get() + 1);
+                    Ok(())
+                },
+                || {
+                    Ok(if cmd_a_calls.get() > 0 {
+                        SelectAllProbe::Selected
+                    } else {
+                        SelectAllProbe::Pending
+                    })
+                },
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(ax_calls, 1);
+        assert_eq!(cmd_a_calls.get(), 1);
+    }
+
+    #[test]
+    fn select_all_stops_without_cmd_a_when_focus_or_value_changes() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let mut cmd_a_calls = 0usize;
+        let ok = ctl
+            .select_all_for_replace(
+                true,
+                false,
+                || true,
+                || {
+                    cmd_a_calls += 1;
+                    Ok(())
+                },
+                || Ok(SelectAllProbe::Changed),
+            )
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(cmd_a_calls, 0);
     }
 }
 
