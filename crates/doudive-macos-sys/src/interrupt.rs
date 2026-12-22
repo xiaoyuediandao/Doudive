@@ -50,6 +50,14 @@ impl InterruptReason {
 
 pub type InterruptCallback = Arc<dyn Fn(InterruptReason) + Send + Sync>;
 
+const COOLDOWN_POINTER_MS: u64 = 140;
+const COOLDOWN_GESTURE_MS: u64 = 220;
+const COOLDOWN_CLICK_MS: u64 = 260;
+const COOLDOWN_KEY_MS: u64 = 400;
+const COOLDOWN_INVALIDATE_MS: u64 = 180;
+
+const SHORTCUT_FLAG_MASK: CGEventFlags = MODIFIERS | 0x0080_0000;
+
 // Each worker keeps a one-use cancellation flag. Never clear a revoked flag:
 // a delayed AX call or blocking pointer operation can outlive its async owner.
 // Pointer motion alone must leave unrelated keyboard/AX work intact.
@@ -68,6 +76,13 @@ struct PhysicalInput {
     held: Held,
     release: ReleaseCheck,
     editor: bool,
+    // Track our registered voice toggle shortcut (e.g. Cmd+D) across its full
+    // modifier-down -> key-down -> key-up -> modifier-up lifecycle (in either
+    // release order, and even if Carbon consumes KeyDown) so toggling the mic
+    // during a running task never triggers a HumanKeyPress cooldown lock.
+    mic_key_down: bool,
+    mic_modifiers_exempt: bool,
+    last_mic_mod_at: Option<Instant>,
     // No listener on launch is different from losing it mid-gesture.
     listening: bool,
     suspended: bool,
@@ -76,7 +91,7 @@ impl PhysicalInput {
     fn lose_listener(&mut self) {
         self.suspended = true;
         self.listening = false;
-        self.invalidate(Instant::now(), 650, true);
+        self.invalidate(Instant::now(), COOLDOWN_INVALIDATE_MS, true);
     }
 
     fn revoke(&mut self) {
@@ -86,14 +101,14 @@ impl PhysicalInput {
     fn yield_input(&mut self, reason: InterruptReason, now: Instant) -> bool {
         let first = !self.pointer.swap(true, Ordering::AcqRel);
         if reason == InterruptReason::HumanMouseMove {
-            self.pointer_until = Some(now + Duration::from_millis(350));
+            self.pointer_until = Some(now + Duration::from_millis(COOLDOWN_POINTER_MS));
             return first;
         }
         self.human = Some(now);
         let delay = match reason {
-            InterruptReason::HumanKeyPress => 1200,
-            InterruptReason::HumanGesture => 650,
-            _ => 800,
+            InterruptReason::HumanKeyPress => COOLDOWN_KEY_MS,
+            InterruptReason::HumanGesture => COOLDOWN_GESTURE_MS,
+            _ => COOLDOWN_CLICK_MS,
         };
         self.invalidate(now, delay, true);
         first
@@ -301,14 +316,18 @@ impl HumanInterruptMonitor {
     }
 
     pub fn invalidate_input(&self) {
-        self.physical.lock().invalidate(Instant::now(), 650, true);
+        self.physical
+            .lock()
+            .invalidate(Instant::now(), COOLDOWN_INVALIDATE_MS, true);
     }
 
     /// Loss of AX availability is enough to revoke all outstanding
     /// permits and all old proposals. Only a read-only recheck using the
     /// original window and complete contents may survive this gap.
     pub fn window_unavailable(&self) {
-        self.physical.lock().invalidate(Instant::now(), 650, false);
+        self.physical
+            .lock()
+            .invalidate(Instant::now(), COOLDOWN_INVALIDATE_MS, false);
     }
 
     pub fn readback_interrupted_since(&self, since: Instant) -> bool {
@@ -401,6 +420,10 @@ fn toggles_our_mic(key: i64, flags: CGEventFlags, held: u64) -> bool {
     key == 2 && crate::input::reserved(key, flags, held)
 }
 
+fn mic_shortcut_flags(registered: u64) -> CGEventFlags {
+    (registered & 0xffff_ffff) & MODIFIERS
+}
+
 extern "C" fn event_tap_callback(
     _proxy: CGEventTapProxy,
     event_type: u32,
@@ -412,151 +435,218 @@ extern "C" fn event_tap_callback(
     }
     unsafe {
         let ctx = &*(user_info as *const TapContext);
+        handle_tap_event(ctx, event_type, event, crate::input::shortcuts())
+    }
+}
 
-        // Re-enable tap if macOS temporarily disabled it on timeout.
-        if event_type == kCGEventTapDisabledByTimeout
-            || event_type == kCGEventTapDisabledByUserInput
-        {
-            // This notification can have a null event. Invalidate pending
-            // input through the observation gap before re-enabling the tap.
-            ctx.physical.lock().lose_listener();
-            if let Some(port_addr) = *ctx.tap_port.lock() {
-                let port = port_addr as CFMachPortRef;
-                if CGPreflightListenEventAccess() {
-                    CGEventTapEnable(port, true);
-                    if CGEventTapIsEnabled(port) {
-                        let mut state = ctx.physical.lock();
-                        state.listening = true;
-                        state.suspended = false;
-                    }
+unsafe fn handle_tap_event(
+    ctx: &TapContext,
+    event_type: u32,
+    event: CGEventRef,
+    registered: u64,
+) -> CGEventRef {
+    // Re-enable tap if macOS temporarily disabled it on timeout.
+    if event_type == kCGEventTapDisabledByTimeout || event_type == kCGEventTapDisabledByUserInput {
+        // This notification can have a null event. Invalidate pending
+        // input through the observation gap before re-enabling the tap.
+        ctx.physical.lock().lose_listener();
+        if let Some(port_addr) = *ctx.tap_port.lock() {
+            let port = port_addr as CFMachPortRef;
+            if CGPreflightListenEventAccess() {
+                CGEventTapEnable(port, true);
+                if CGEventTapIsEnabled(port) {
+                    let mut state = ctx.physical.lock();
+                    state.listening = true;
+                    state.suspended = false;
                 }
             }
-            return event;
         }
-        if event.is_null() {
-            return event;
-        }
+        return event;
+    }
+    if event.is_null() {
+        return event;
+    }
 
-        // Ignore synthetic Doudive events stamped with our magic tag.
-        let tag = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
-        if tag == DOUDIVE_EVENT_MAGIC {
-            if event_type == kCGEventMouseMoved {
-                let pt = CGEventGetLocation(event);
-                *ctx.last_mouse_pos.lock() = Some((pt.x, pt.y));
+    // Ignore synthetic Doudive events stamped with our magic tag.
+    let tag = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
+    if tag == DOUDIVE_EVENT_MAGIC {
+        if event_type == kCGEventMouseMoved {
+            let pt = CGEventGetLocation(event);
+            *ctx.last_mouse_pos.lock() = Some((pt.x, pt.y));
+        }
+        return event;
+    }
+
+    let mic_mods = mic_shortcut_flags(registered);
+
+    // Double-Escape within 1 second is ALWAYS an immediate global kill switch.
+    if event_type == kCGEventKeyDown {
+        let keycode = CGEventGetIntegerValueField(event, 9); // kCGKeyboardEventKeycode = 9
+        let flags = CGEventGetFlags(event);
+        if toggles_our_mic(keycode, flags, registered) {
+            let mut state = ctx.physical.lock();
+            state.mic_key_down = true;
+            state.mic_modifiers_exempt = true;
+            state.last_mic_mod_at = Some(Instant::now());
+            return event;
+        }
+        if keycode == 53 && CGEventGetIntegerValueField(event, 8) == 0 {
+            let mut last = ctx.last_esc_at.lock();
+            let now = Instant::now();
+            if let Some(prev) = *last {
+                if now.duration_since(prev) <= Duration::from_millis(1000) {
+                    *last = None;
+                    trip_interrupt(ctx, InterruptReason::DoubleEscape);
+                    return event;
+                }
             }
-            return event;
+            *last = Some(now);
         }
+    }
 
-        // Double-Escape within 1 second is ALWAYS an immediate global kill switch.
-        if event_type == kCGEventKeyDown {
-            let keycode = CGEventGetIntegerValueField(event, 9); // kCGKeyboardEventKeycode = 9
-            if toggles_our_mic(keycode, CGEventGetFlags(event), crate::input::shortcuts()) {
+    // Exempt KeyUp of our registered voice shortcut (including reverse release
+    // order where Cmd is released before D, or when Carbon consumed KeyDown).
+    if event_type == kCGEventKeyUp {
+        let keycode = CGEventGetIntegerValueField(event, 9);
+        let flags = CGEventGetFlags(event);
+        if keycode == 2 && mic_mods != 0 {
+            let mut state = ctx.physical.lock();
+            let d_held_normally = (state.held.keys & (1u128 << 2)) != 0;
+            let now = Instant::now();
+            let recent_mic_mod = state
+                .last_mic_mod_at
+                .is_some_and(|t| now.duration_since(t) <= Duration::from_secs(2));
+            if toggles_our_mic(keycode, flags, registered)
+                || state.mic_key_down
+                || (!d_held_normally && recent_mic_mod)
+            {
+                state.mic_key_down = false;
+                state.held.keys &= !(1u128 << 2);
+                state.release.changed(now);
                 return event;
             }
-            if keycode == 53 && CGEventGetIntegerValueField(event, 8) == 0 {
-                let mut last = ctx.last_esc_at.lock();
-                let now = Instant::now();
-                if let Some(prev) = *last {
-                    if now.duration_since(prev) <= Duration::from_millis(1000) {
-                        *last = None;
-                        trip_interrupt(ctx, InterruptReason::DoubleEscape);
-                        return event;
-                    }
-                }
-                *last = Some(now);
-            }
         }
+    }
 
-        // Track releases even when a confirmation is showing, or a task
-        // begins halfway through a real drag. Caps Lock is not a held modifier.
-        let active = ctx.agent_executing.load(Ordering::Acquire);
-        if event_type != kCGEventMouseMoved {
-            let mut state = ctx.physical.lock();
-            state.release.changed(Instant::now());
-            match event_type {
-                kCGEventLeftMouseDown | kCGEventLeftMouseDragged => state.held.buttons |= 1,
-                kCGEventRightMouseDown | kCGEventRightMouseDragged => state.held.buttons |= 2,
-                kCGEventLeftMouseUp => state.held.buttons &= !1,
-                kCGEventRightMouseUp => state.held.buttons &= !2,
-                kCGEventOtherMouseDown | kCGEventOtherMouseDragged | kCGEventOtherMouseUp => {
-                    let number = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
-                    let bit = 1u32 << number.clamp(2, 31);
-                    if event_type == kCGEventOtherMouseUp {
-                        state.held.buttons &= !bit;
-                    } else {
-                        state.held.buttons |= bit;
-                    }
-                }
-                kCGEventKeyDown | kCGEventKeyUp => {
-                    let key = CGEventGetIntegerValueField(event, 9) as u32;
-                    let bit = 1u128.checked_shl(key).unwrap_or(0);
-                    if active
-                        && !state.editor
-                        && event_type == kCGEventKeyDown
-                        && key != 53
-                        && (CGEventGetFlags(event)
-                            & (kCGEventFlagMaskControl | kCGEventFlagMaskCommand)
-                            == 0
-                            || matches!(key, 7 | 9))
-                    {
-                        state.typed = Some(Instant::now());
-                    }
-                    if event_type == kCGEventKeyDown {
-                        state.held.keys |= bit;
-                    } else {
-                        state.held.keys &= !bit;
-                    }
-                }
-                kCGEventFlagsChanged => {
-                    state.held.modifiers = CGEventGetFlags(event) & MODIFIERS;
-                }
-                _ => {}
-            }
-        }
-        // Track the idle pointer too. Starting a new task must not compare
-        // the next human movement against a synthetic position from hours ago.
-        if !active {
-            if event_type == kCGEventMouseMoved || event_type == kCGEventLeftMouseDown {
-                let pt = CGEventGetLocation(event);
-                *ctx.last_mouse_pos.lock() = Some((pt.x, pt.y));
-            }
-            return event;
-        }
-
+    // Track releases even when a confirmation is showing, or a task
+    // begins halfway through a real drag. Caps Lock is not a held modifier.
+    let active = ctx.agent_executing.load(Ordering::Acquire);
+    let mut exempt_flags_change = false;
+    if event_type != kCGEventMouseMoved {
+        let now = Instant::now();
+        let mut state = ctx.physical.lock();
+        state.release.changed(now);
         match event_type {
-            kCGEventMouseMoved => {
-                let pt = CGEventGetLocation(event);
-                let mut prev_guard = ctx.last_mouse_pos.lock();
-                if let Some((px, py)) = *prev_guard {
-                    let dist = ((pt.x - px).powi(2) + (pt.y - py).powi(2)).sqrt();
-                    if dist >= 14.0 {
-                        *prev_guard = Some((pt.x, pt.y));
-                        drop(prev_guard);
-                        trip_interrupt(ctx, InterruptReason::HumanMouseMove);
-                    }
+            kCGEventLeftMouseDown | kCGEventLeftMouseDragged => state.held.buttons |= 1,
+            kCGEventRightMouseDown | kCGEventRightMouseDragged => state.held.buttons |= 2,
+            kCGEventLeftMouseUp => state.held.buttons &= !1,
+            kCGEventRightMouseUp => state.held.buttons &= !2,
+            kCGEventOtherMouseDown | kCGEventOtherMouseDragged | kCGEventOtherMouseUp => {
+                let number = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
+                let bit = 1u32 << number.clamp(2, 31);
+                if event_type == kCGEventOtherMouseUp {
+                    state.held.buttons &= !bit;
                 } else {
-                    *prev_guard = Some((pt.x, pt.y));
+                    state.held.buttons |= bit;
                 }
             }
-            kCGEventScrollWheel
-            | kCGEventLeftMouseDragged
-            | kCGEventRightMouseDragged
-            | kCGEventOtherMouseDragged => {
-                trip_interrupt(ctx, InterruptReason::HumanGesture);
+            kCGEventKeyDown | kCGEventKeyUp => {
+                let key = CGEventGetIntegerValueField(event, 9) as u32;
+                let bit = 1u128.checked_shl(key).unwrap_or(0);
+                if event_type == kCGEventKeyDown {
+                    // A non-mic key press cancels any pending mic-shortcut exemption.
+                    state.mic_key_down = false;
+                    state.mic_modifiers_exempt = false;
+                    state.last_mic_mod_at = None;
+                }
+                if active
+                    && !state.editor
+                    && event_type == kCGEventKeyDown
+                    && key != 53
+                    && (CGEventGetFlags(event)
+                        & (kCGEventFlagMaskControl | kCGEventFlagMaskCommand)
+                        == 0
+                        || matches!(key, 7 | 9))
+                {
+                    state.typed = Some(now);
+                }
+                if event_type == kCGEventKeyDown {
+                    state.held.keys |= bit;
+                } else {
+                    state.held.keys &= !bit;
+                }
             }
-            kCGEventLeftMouseDown
-            | kCGEventRightMouseDown
-            | kCGEventOtherMouseDown
-            | kCGEventLeftMouseUp
-            | kCGEventRightMouseUp
-            | kCGEventOtherMouseUp => {
-                trip_interrupt(ctx, InterruptReason::HumanMouseClick);
-            }
-            kCGEventKeyDown | kCGEventKeyUp | kCGEventFlagsChanged => {
-                trip_interrupt(ctx, InterruptReason::HumanKeyPress);
+            kCGEventFlagsChanged => {
+                let flags = CGEventGetFlags(event);
+                let new_mods = flags & MODIFIERS;
+                let all_flags = flags & SHORTCUT_FLAG_MASK;
+                let prev_mods = state.held.modifiers;
+                state.held.modifiers = new_mods;
+                if mic_mods != 0 {
+                    let new_within_mic = (all_flags & !mic_mods) == 0;
+                    let prev_within_mic = (prev_mods & !mic_mods) == 0;
+                    if (new_mods != 0 && new_within_mic)
+                        || (new_within_mic && (state.mic_modifiers_exempt || prev_within_mic))
+                    {
+                        exempt_flags_change = true;
+                        if new_mods != 0 {
+                            state.last_mic_mod_at = Some(now);
+                        } else {
+                            state.mic_modifiers_exempt = false;
+                        }
+                    } else {
+                        state.mic_modifiers_exempt = false;
+                        state.last_mic_mod_at = None;
+                    }
+                }
             }
             _ => {}
         }
+    }
+    // Track the idle pointer too. Starting a new task must not compare
+    // the next human movement against a synthetic position from hours ago.
+    if !active {
+        if event_type == kCGEventMouseMoved || event_type == kCGEventLeftMouseDown {
+            let pt = CGEventGetLocation(event);
+            *ctx.last_mouse_pos.lock() = Some((pt.x, pt.y));
+        }
+        return event;
+    }
+
+    match event_type {
+        kCGEventMouseMoved => {
+            let pt = CGEventGetLocation(event);
+            let mut prev_guard = ctx.last_mouse_pos.lock();
+            if let Some((px, py)) = *prev_guard {
+                let dist = ((pt.x - px).powi(2) + (pt.y - py).powi(2)).sqrt();
+                if dist >= 14.0 {
+                    *prev_guard = Some((pt.x, pt.y));
+                    drop(prev_guard);
+                    trip_interrupt(ctx, InterruptReason::HumanMouseMove);
+                }
+            } else {
+                *prev_guard = Some((pt.x, pt.y));
+            }
+        }
+        kCGEventScrollWheel
+        | kCGEventLeftMouseDragged
+        | kCGEventRightMouseDragged
+        | kCGEventOtherMouseDragged => {
+            trip_interrupt(ctx, InterruptReason::HumanGesture);
+        }
+        kCGEventLeftMouseDown
+        | kCGEventRightMouseDown
+        | kCGEventOtherMouseDown
+        | kCGEventLeftMouseUp
+        | kCGEventRightMouseUp
+        | kCGEventOtherMouseUp => {
+            trip_interrupt(ctx, InterruptReason::HumanMouseClick);
+        }
+        kCGEventFlagsChanged if exempt_flags_change => {}
+        kCGEventKeyDown | kCGEventKeyUp | kCGEventFlagsChanged => {
+            trip_interrupt(ctx, InterruptReason::HumanKeyPress);
+        }
+        _ => {}
     }
     event
 }
@@ -776,7 +866,8 @@ mod tests {
             .yield_input(InterruptReason::HumanGesture, now);
         assert_eq!(poll(200), Some(InputBlock::RecentInput));
         m.window_unavailable();
-        assert_eq!(poll(300), Some(InputBlock::ContextChange));
+        assert_eq!(poll(150), Some(InputBlock::ContextChange));
+        assert_eq!(poll(260), None);
         m.editor_focus(true);
         assert_eq!(poll(30_000), Some(InputBlock::Editor));
         m.editor_focus(false);
@@ -1002,5 +1093,144 @@ mod tests {
         let flag = m.input_flag(&m.abort_flag(), false).unwrap();
         m.cancel();
         assert!(flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mic_shortcut_flags_and_keyup_never_trigger_human_key_lock() {
+        let cmd = kCGEventFlagMaskCommand;
+        let shift_cmd = kCGEventFlagMaskShift | kCGEventFlagMaskCommand;
+
+        let make_ctx = || {
+            let interrupts = Arc::new(Mutex::new(Vec::new()));
+            let log = interrupts.clone();
+            let ctx = TapContext {
+                physical: Arc::default(),
+                agent_executing: Arc::new(AtomicBool::new(true)),
+                interrupted: Arc::default(),
+                last_reason: Arc::default(),
+                last_esc_at: Mutex::default(),
+                last_mouse_pos: Mutex::default(),
+                tap_port: Mutex::default(),
+                on_interrupt: Some(Arc::new(move |r| log.lock().push(r))),
+            };
+            (ctx, interrupts)
+        };
+
+        let dispatch =
+            |ctx: &TapContext, kind: u32, key: CGKeyCode, flags: CGEventFlags, reg: u64| unsafe {
+                let ev =
+                    CGEventCreateKeyboardEvent(std::ptr::null_mut(), key, kind == kCGEventKeyDown);
+                assert!(!ev.is_null());
+                CGEventSetFlags(ev, flags);
+                let ret = handle_tap_event(ctx, kind, ev, reg);
+                assert_eq!(ret, ev);
+                CFRelease(ev.cast());
+            };
+
+        // 1. Standard Cmd+D lifecycle: FlagsChanged(Cmd) -> KeyDown(D) -> KeyUp(D) -> FlagsChanged(0)
+        let (ctx, interrupts) = make_ctx();
+        let permit = ctx.physical.lock().acquire(false, Instant::now()).unwrap();
+        dispatch(&ctx, kCGEventFlagsChanged, 55, cmd, cmd);
+        dispatch(&ctx, kCGEventKeyDown, 2, cmd, cmd);
+        dispatch(&ctx, kCGEventKeyUp, 2, cmd, cmd);
+        dispatch(&ctx, kCGEventFlagsChanged, 55, 0, cmd);
+        assert!(interrupts.lock().is_empty());
+        assert!(!permit.load(Ordering::Acquire));
+        assert_eq!(ctx.physical.lock().blocker(true, Instant::now()), None);
+        assert_eq!(ctx.physical.lock().blocker(false, Instant::now()), None);
+        assert_eq!(ctx.physical.lock().busy_until, None);
+
+        // 2. Reverse release order: FlagsChanged(Cmd) -> KeyDown(D) -> FlagsChanged(0) -> KeyUp(D, 0)
+        let (ctx, interrupts) = make_ctx();
+        dispatch(&ctx, kCGEventFlagsChanged, 55, cmd, cmd);
+        dispatch(&ctx, kCGEventKeyDown, 2, cmd, cmd);
+        dispatch(&ctx, kCGEventFlagsChanged, 55, 0, cmd);
+        dispatch(&ctx, kCGEventKeyUp, 2, 0, cmd);
+        assert!(interrupts.lock().is_empty());
+        assert_eq!(ctx.physical.lock().blocker(false, Instant::now()), None);
+        assert_eq!(ctx.physical.lock().busy_until, None);
+
+        // 3. Carbon consumed KeyDown: FlagsChanged(Shift|Cmd) -> KeyUp(D) -> FlagsChanged(0)
+        let (ctx, interrupts) = make_ctx();
+        dispatch(
+            &ctx,
+            kCGEventFlagsChanged,
+            56,
+            kCGEventFlagMaskShift,
+            shift_cmd,
+        );
+        dispatch(&ctx, kCGEventFlagsChanged, 55, shift_cmd, shift_cmd);
+        dispatch(&ctx, kCGEventKeyUp, 2, shift_cmd, shift_cmd);
+        dispatch(
+            &ctx,
+            kCGEventFlagsChanged,
+            55,
+            kCGEventFlagMaskShift,
+            shift_cmd,
+        );
+        dispatch(&ctx, kCGEventFlagsChanged, 56, 0, shift_cmd);
+        assert!(interrupts.lock().is_empty());
+        assert_eq!(ctx.physical.lock().blocker(false, Instant::now()), None);
+
+        // 4. Non-mic Cmd+C MUST still trigger HumanKeyPress takeover
+        let (ctx, interrupts) = make_ctx();
+        dispatch(&ctx, kCGEventFlagsChanged, 55, cmd, cmd);
+        dispatch(&ctx, kCGEventKeyDown, 8, cmd, cmd);
+        assert_eq!(*interrupts.lock(), vec![InterruptReason::HumanKeyPress]);
+        assert!(ctx.physical.lock().busy_until.is_some());
+
+        // 5. Disabled mic shortcut (registered = 0): Cmd+D MUST trigger HumanKeyPress takeover
+        let (ctx, interrupts) = make_ctx();
+        dispatch(&ctx, kCGEventFlagsChanged, 55, cmd, 0);
+        dispatch(&ctx, kCGEventKeyDown, 2, cmd, 0);
+        assert_eq!(*interrupts.lock(), vec![InterruptReason::HumanKeyPress]);
+    }
+
+    #[test]
+    fn interrupt_cooldown_bounds_are_tightened() {
+        let now = Instant::now();
+        let cases = [
+            (
+                InterruptReason::HumanMouseMove,
+                true,
+                COOLDOWN_POINTER_MS,
+                140,
+            ),
+            (
+                InterruptReason::HumanGesture,
+                false,
+                COOLDOWN_GESTURE_MS,
+                220,
+            ),
+            (
+                InterruptReason::HumanMouseClick,
+                false,
+                COOLDOWN_CLICK_MS,
+                260,
+            ),
+            (InterruptReason::HumanKeyPress, false, COOLDOWN_KEY_MS, 400),
+        ];
+        for (reason, pointer, expected_const, expected_ms) in cases {
+            assert_eq!(expected_const, expected_ms);
+            let mut state = PhysicalInput::default();
+            state.yield_input(reason, now);
+            assert!(state
+                .blocker(pointer, now + Duration::from_millis(expected_ms - 1))
+                .is_some());
+            assert_eq!(
+                state.blocker(pointer, now + Duration::from_millis(expected_ms)),
+                None
+            );
+        }
+
+        // invalidate_input / window_unavailable / lose_listener use 180ms
+        assert_eq!(COOLDOWN_INVALIDATE_MS, 180);
+        let mut state = PhysicalInput::default();
+        state.invalidate(now, COOLDOWN_INVALIDATE_MS, false);
+        assert_eq!(
+            state.blocker(false, now + Duration::from_millis(179)),
+            Some(InputBlock::ContextChange)
+        );
+        assert_eq!(state.blocker(false, now + Duration::from_millis(180)), None);
     }
 }

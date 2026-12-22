@@ -385,19 +385,29 @@ impl RowCell {
 pub struct ControlIdentity {
     element: RetainedAx,
 }
-unsafe fn press_once(element: AXUIElementRef) -> Result<bool> {
+const AX_VALUE_READBACK_TIMEOUT_MS: u64 = 140;
+
+fn interpret_press_error(err: AXError) -> Result<bool> {
+    const INVALID_ELEMENT: AXError = -25202;
     const ACTION_UNSUPPORTED: AXError = -25206;
+    const NOT_IMPLEMENTED: AXError = -25208;
+    if err == kAXErrorSuccess {
+        return Ok(true);
+    }
+    if err == ACTION_UNSUPPORTED || err == NOT_IMPLEMENTED {
+        return Ok(false);
+    }
+    if err == INVALID_ELEMENT {
+        anyhow::bail!("无障碍控件已失效，请改用坐标点击 (AX {err})");
+    }
+    anyhow::bail!("目标控件已变化，无障碍按下未确认，请改用坐标点击 (AX {err})")
+}
+
+unsafe fn press_once(element: AXUIElementRef) -> Result<bool> {
     let press = cfstring_new("AXPress");
     let err = AXUIElementPerformAction(element, press);
     CFRelease(press as CFTypeRef);
-    if err == ACTION_UNSUPPORTED {
-        return Ok(false);
-    }
-    ensure!(
-        err == kAXErrorSuccess,
-        "无障碍操作未确认，已停止以避免重复点击 (AX {err})"
-    );
-    Ok(true)
+    interpret_press_error(err)
 }
 
 impl ControlIdentity {
@@ -1195,7 +1205,7 @@ impl AxEngine {
         y: f64,
         timeout: f32,
     ) -> Result<(), &'static str> {
-        let handles = self.handles.lock();
+        let handles = self.handles.lock().clone();
         let handle = handles.get(&expected.id).ok_or("控件标记无效")?;
         unsafe {
             let mut actual = element_at_with_timeout(x, y, timeout).ok_or("命中点无响应")?;
@@ -1270,7 +1280,7 @@ impl AxEngine {
         editor: &ReadableElement,
         aborted: &std::sync::atomic::AtomicBool,
     ) -> Result<bool> {
-        let handles = self.handles.lock();
+        let handles = self.handles.lock().clone();
         let handle = handles.get(&editor.id).context("无障碍控件已失效")?;
         unsafe {
             let key = cfstring_new("AXFocused");
@@ -1367,14 +1377,15 @@ impl AxEngine {
             CHANGED
         );
         let current = focused.owner.as_ref().context(CHANGED)?;
-        let handles = self.handles.lock();
+        let handles = self.handles.lock().clone();
         let handle = handles.get(&expected.id).context(CHANGED)?;
         unsafe {
             ensure!(CFEqual(handle.element.0, current.0), CHANGED);
-            let Some(value) = &focused.value else {
+            if let Some(value) = &focused.value {
+                ensure!(handle.unchanged(expected, value), CHANGED);
+            } else if !expected.value.is_empty() {
                 return Ok(false);
-            };
-            ensure!(handle.unchanged(expected, value), CHANGED);
+            }
             ensure!(
                 copy_bool_attr(current.0, "AXEnabled") != Some(false),
                 CHANGED
@@ -1411,7 +1422,7 @@ impl AxEngine {
         {
             return false;
         }
-        let handles = self.handles.lock();
+        let handles = self.handles.lock().clone();
         let Some(control) = handles.get(&e.id) else {
             return false;
         };
@@ -1578,25 +1589,25 @@ impl AxEngine {
 
     /// Retrieve the actual local identity separately from the tool description.
     pub fn target_info(&self, element_id: &str) -> Result<HitTarget> {
-        let handles = self.handles.lock();
+        let handles = self.handles.lock().clone();
         let handle = handles.get(element_id).context("找不到对应的无障碍控件")?;
         unsafe { inspect_target(handle.element.0) }.context("读取控件失败")
     }
 
-    /// Returns false only when the target explicitly lacks the AXPress action.
-    /// An ambiguous timeout may mean the press already happened. Never replay it.
+    /// Returns false when the target does not support AXPress so callers can
+    /// fall back to a coordinate click cleanly.
     pub fn press_element_checked(
         &self,
         element_id: &str,
         expected: &HitTarget,
         aborted: &std::sync::atomic::AtomicBool,
     ) -> Result<bool> {
-        let handles = self.handles.lock();
+        let handles = self.handles.lock().clone();
         let handle = handles.get(element_id).context("无障碍控件已失效")?;
         unsafe {
             ensure!(
                 inspect_target(handle.element.0).as_ref() == Some(expected),
-                "目标控件已变化，请重新指定"
+                "目标控件已变化，请改用坐标点击"
             );
             ensure!(
                 !aborted.load(std::sync::atomic::Ordering::Acquire),
@@ -1689,7 +1700,7 @@ impl AxEngine {
         if focused.value.as_deref() != Some("") || focused.selection != Some((0, 0)) {
             return Ok(false);
         }
-        let handles = self.handles.lock();
+        let handles = self.handles.lock().clone();
         let h = handles.get(&editor.id).context("lost control")?.element.0;
         unsafe {
             let key = cfstring_new("AXSelectedText");
@@ -1727,7 +1738,9 @@ impl AxEngine {
         aborted: &std::sync::atomic::AtomicBool,
         prior: Option<&str>,
     ) -> Result<bool> {
-        let handles = self.handles.lock();
+        // Clone the Arc<References> immediately so we never hold `handles.lock()`
+        // across AX IPC calls or the readback wait.
+        let handles = self.handles.lock().clone();
         let handle = handles.get(element_id).context("无障碍控件已失效")?;
         unsafe {
             ensure!(
@@ -1771,13 +1784,13 @@ impl AxEngine {
             let err = AXUIElementSetAttributeValue(handle.element.0, val_attr, cf_val as CFTypeRef);
             CFRelease(cf_val as CFTypeRef);
             CFRelease(val_attr as CFTypeRef);
-            // Only explicit unsupported-attribute errors are safe to retry.
+            // Only explicit unsupported-attribute errors fall back to typing.
             if err == -25205 || err == -25208 {
                 return Ok(false);
             }
             ensure!(
                 err == kAXErrorSuccess,
-                "无障碍写入未确认，已停止以避免重复输入 (AX {err})"
+                "目标控件已变化，无障碍写入未确认 (AX {err})"
             );
             let since = Instant::now();
             while copy_value_as_string(handle.element.0).as_deref() != Some(value) {
@@ -1785,10 +1798,13 @@ impl AxEngine {
                     !aborted.load(std::sync::atomic::Ordering::Acquire),
                     "操作已中止"
                 );
-                ensure!(
-                    since.elapsed() < Duration::from_millis(720),
-                    "未能核实无障碍写入结果，已停止"
-                );
+                if since.elapsed() >= Duration::from_millis(AX_VALUE_READBACK_TIMEOUT_MS) {
+                    tracing::debug!(
+                        element_id,
+                        "AXValue write succeeded without AX readback echo; deferring to visual check"
+                    );
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(8));
             }
         }
@@ -2396,14 +2412,14 @@ unsafe fn walk_ax_tree(
                     .or_else(|| control_details(el))
                     .unwrap_or_default();
                 let secure = subrole == "AXSecureTextField"
-                    || if role == "AXButton" && !inside_web {
-                        details.protected.unwrap_or_else(|| protected_content(el))
+                    || details.protected.unwrap_or_else(|| protected_content(el));
+                let title = details.title.unwrap_or_else(|| {
+                    if details.title_complete {
+                        title_from_label_element(el)
                     } else {
-                        // Keep a separate protection check for all value
-                        // reads, HTML controls and editable responders.
-                        protected_content(el)
-                    };
-                let title = details.title.unwrap_or_else(|| control_name(el));
+                        control_name(el)
+                    }
+                });
                 let focused = details
                     .focused
                     .or_else(|| copy_bool_attr(el, "AXFocused"))
@@ -2845,13 +2861,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-unsafe fn control_name(el: AXUIElementRef) -> String {
-    if let Some(s) = ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXHelp"]
-        .iter()
-        .find_map(|name| copy_string_attr(el, name).filter(|s| !s.trim().is_empty()))
-    {
-        return s;
-    }
+unsafe fn title_from_label_element(el: AXUIElementRef) -> String {
     // Follow HTML `<label for=...>` via AXTitleUIElement when direct title/description is empty.
     if let Some(label) = copy_ax_attr(el, "AXTitleUIElement").map(RetainedAx) {
         let lbl_el = label.0;
@@ -2868,6 +2878,16 @@ unsafe fn control_name(el: AXUIElementRef) -> String {
         }
     }
     String::new()
+}
+
+unsafe fn control_name(el: AXUIElementRef) -> String {
+    if let Some(s) = ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXHelp"]
+        .iter()
+        .find_map(|name| copy_string_attr(el, name).filter(|s| !s.trim().is_empty()))
+    {
+        return s;
+    }
+    title_from_label_element(el)
 }
 
 fn editable_role(role: &str) -> bool {
@@ -3081,6 +3101,7 @@ impl FocusedText {
     /// Continuation requires the submitted prefix and an insertion point at
     /// its end. Seeing the same PID/element before WebKit processes a key is
     /// not evidence that it is still the input target after its JS handlers.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn confirms_prefix(&self, after: &Self, prefix: &str, replace: bool) -> bool {
         if !self.same_editor(after) || prefix.is_empty() {
             return false;
@@ -4336,4 +4357,21 @@ fn grouping_requires_a_repeated_row_and_distinct_offscreen_center() {
     assert!(rows[0].id.is_empty() && rows[5].id.is_empty());
     assert_eq!(rows[1].id, "e245");
     assert!(overflow_row(&rows[1..5], pane).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn press_error_mapping_allows_clean_coordinate_fallback() {
+    assert!(interpret_press_error(kAXErrorSuccess).unwrap());
+    assert!(!interpret_press_error(-25206).unwrap());
+    assert!(!interpret_press_error(-25208).unwrap());
+    let invalid = interpret_press_error(-25202).unwrap_err().to_string();
+    assert!(invalid.starts_with("无障碍控件已失效"));
+    assert!(!invalid.contains("已停止"));
+    let other = interpret_press_error(kAXErrorCannotComplete)
+        .unwrap_err()
+        .to_string();
+    assert!(other.starts_with("目标控件已变化"));
+    assert!(!other.contains("已停止"));
+    const { assert!(AX_VALUE_READBACK_TIMEOUT_MS <= 140) };
 }

@@ -65,43 +65,37 @@ static void DDDrawFlight(DDRoute route,CGFloat t,DDPalette palette,BOOL dark) {
     NSPoint c=DDFlightPoint(route,t);
     CGFloat lift=sin(t*M_PI);
     CGFloat opacity=DDFlightOpacity(route,t);
+    if(opacity<=0.01)return;
     NSColor *light=DDPaletteColor(palette,DDBrandLight,dark);
-    NSColor *deep=DDPaletteColor(palette,DDBrandDeep,dark);
     NSColor *glint=DDPaletteColor(palette,DDGlint,dark);
     [NSGraphicsContext saveGraphicsState];
     CGContextRef cg=NSGraphicsContext.currentContext.CGContext;
-    CGContextSetAlpha(cg,opacity);
-    CGContextBeginTransparencyLayer(cg,NULL);
-    // A tapered afterimage, short even on a large display.
+    // Draw directly without an offscreen transparency layer; multiply alpha by opacity.
     CGFloat distance=hypot(route.end.x-route.start.x,route.end.y-route.start.y);
     CGFloat length=MIN(.145,104./MAX(1.,distance));
     NSPoint tail=DDFlightPoint(route,t-length);
-    for(int i=1;i<=16;i++) {
-        CGFloat f=i/16.;
+    for(int i=1;i<=8;i++) {
+        CGFloat f=i/8.;
         NSPoint current=DDFlightPoint(route,t-length*(1-f));
         NSBezierPath *ray=[NSBezierPath bezierPath];
         [ray moveToPoint:tail];[ray lineToPoint:current];
         ray.lineCapStyle=NSLineCapStyleRound;
         NSColor *hue=DDMix(glint,light,f);
-        [[hue colorWithAlphaComponent:.09*f*lift]setStroke];ray.lineWidth=2+11*f;[ray stroke];
-        [[hue colorWithAlphaComponent:.78*f*f*lift]setStroke];ray.lineWidth=.4+2.8*f;[ray stroke];
-        [[NSColor.whiteColor colorWithAlphaComponent:.85*f*f*lift]setStroke];
-        ray.lineWidth=.24+1.1*f;[ray stroke];tail=current;
+        [[hue colorWithAlphaComponent:.58*f*f*lift*opacity]setStroke];ray.lineWidth=1.2+5.2*f;[ray stroke];
+        [[NSColor.whiteColor colorWithAlphaComponent:.80*f*f*lift*opacity]setStroke];
+        ray.lineWidth=.3+1.2*f;[ray stroke];tail=current;
     }
-    DDGlow(c,40,40,deep,.74*lift);
-    DDGlow(c,22,22,light,.92*lift);
-    DDGlow(c,14,14,NSColor.whiteColor,.62*lift);
+    DDGlow(c,26,26,light,.86*lift*opacity);
     CGContextTranslateCTM(cg,c.x,c.y);
     CGContextRotateCTM(cg,(route.outbound?-.43:1.60)*lift*lift);
     CGFloat scale=DDFlightSize(route,t)/18;
     CGContextScaleCTM(cg,scale,scale);
     NSBezierPath *arrow=DDPointer();
-    [[DDMix(light,NSColor.whiteColor,.48) colorWithAlphaComponent:lift] setStroke];
+    [[DDMix(light,NSColor.whiteColor,.48) colorWithAlphaComponent:lift*opacity] setStroke];
     arrow.lineWidth=2.1;[arrow stroke];
-    [DDPaletteColor(palette,DDOnSignal,dark) setFill];[arrow fill];
-    [[NSColor.whiteColor colorWithAlphaComponent:lift] setStroke];
+    [[DDPaletteColor(palette,DDOnSignal,dark) colorWithAlphaComponent:opacity] setFill];[arrow fill];
+    [[NSColor.whiteColor colorWithAlphaComponent:lift*opacity] setStroke];
     arrow.lineWidth=.62;[arrow stroke];
-    CGContextEndTransparencyLayer(cg);
     [NSGraphicsContext restoreGraphicsState];
 }
 
@@ -296,7 +290,7 @@ static NSPoint DDReturnEdge(NSRect frame, NSPoint target, NSString *orientation)
     self.begin=now;self.lastTileUpdate=0;
     [self.clock invalidate];
     self.clock=[screen displayLinkWithTarget:self selector:@selector(fly:)];
-    self.clock.preferredFrameRateRange=CAFrameRateRangeMake(30,120,120);
+    self.clock.preferredFrameRateRange=CAFrameRateRangeMake(24,30,30);
     if(!self.window) {
         // A small click-through window follows the comet. No screen-sized
         // backing store, event monitors or changes to the user's mouse.

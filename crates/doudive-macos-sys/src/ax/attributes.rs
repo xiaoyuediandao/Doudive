@@ -335,16 +335,23 @@ pub(super) unsafe fn button_layout(el: AXUIElementRef) -> Option<(Layout, Detail
 #[derive(Default)]
 pub(super) struct Details {
     pub title: Option<String>,
+    pub title_complete: bool,
     pub focused: Option<bool>,
     pub enabled: Option<bool>,
     pub protected: Option<bool>,
 }
 
 unsafe fn details(items: &[CFTypeRef]) -> Details {
-    Details {
-        title: items[..4]
+    let title = items[..4]
+        .iter()
+        .find_map(|v| cfstring_to_rust(*v).filter(|s| !s.trim().is_empty()));
+    let title_complete = title.is_some()
+        || items[..4]
             .iter()
-            .find_map(|v| cfstring_to_rust(*v).filter(|s| !s.trim().is_empty())),
+            .all(|v| (!v.is_null() && CFGetTypeID(*v) == CFStringGetTypeID()) || absent(*v));
+    Details {
+        title,
+        title_complete,
         focused: flag(items[4], false),
         enabled: flag(items[5], true),
         protected: flag(items[6], false),
@@ -385,6 +392,36 @@ mod tests {
             assert_eq!(flag(kCFBooleanTrue, false), Some(true));
             assert_eq!(flag(OwnedValue(cfstring_new("false")).0, false), None);
             assert_eq!(flag(std::ptr::null(), true), None);
+
+            let empty = OwnedValue(cfstring_new(""));
+            let missing = wrap(NO_VALUE);
+            let timeout = wrap(kAXErrorCannotComplete);
+            let full = details(&[
+                empty.0,
+                missing.0,
+                missing.0,
+                missing.0,
+                missing.0,
+                kCFBooleanTrue,
+                missing.0,
+            ]);
+            assert!(full.title.is_none());
+            assert!(full.title_complete);
+            assert_eq!(full.focused, Some(false));
+            assert_eq!(full.protected, Some(false));
+
+            let partial = details(&[
+                empty.0,
+                timeout.0,
+                missing.0,
+                missing.0,
+                missing.0,
+                kCFBooleanTrue,
+                timeout.0,
+            ]);
+            assert!(partial.title.is_none());
+            assert!(!partial.title_complete);
+            assert_eq!(partial.protected, None);
         }
     }
     #[test]

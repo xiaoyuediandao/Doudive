@@ -3,10 +3,50 @@
 #import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
+#import <os/lock.h>
 #import <stdatomic.h>
+#import <time.h>
 #import <unistd.h>
 #import <errno.h>
 #import "doudive_style.h"
+
+// Atomic UI visibility & geometry caches to keep hot worker threads off the AppKit main queue.
+static _Atomic(bool) gUIInitialized = false;
+static _Atomic(bool) gSettingsVisible = false;
+static _Atomic(bool) gLogFlushScheduled = false;
+static os_unfair_lock gLogLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableString *gPendingLog = nil;
+
+static _Atomic(int32_t) gPassThroughUsers = 0;
+static _Atomic(bool) gPassThroughState = false;
+
+typedef struct {
+    BOOL visible;
+    BOOL focused;
+    CGRect panelRect;
+    CGRect indicatorRect;
+} DDPillGeometryCache;
+static os_unfair_lock gPillBoundsLock = OS_UNFAIR_LOCK_INIT;
+static DDPillGeometryCache gPillCache = {0};
+
+static void DDUpdatePillGeometryCache(NSWindow *panel, NSWindow *indicator, BOOL focused) {
+    if (!panel) return;
+    NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+    CGFloat top = primary ? NSMaxY(primary.frame) : 0;
+    NSRect pf = panel.frame;
+    CGRect cgPanel = CGRectMake(NSMinX(pf), top - NSMaxY(pf), NSWidth(pf), NSHeight(pf));
+    CGRect cgInd = CGRectZero;
+    if (indicator && indicator.isVisible) {
+        NSRect inf = indicator.frame;
+        cgInd = CGRectMake(NSMinX(inf), top - NSMaxY(inf), NSWidth(inf), NSHeight(inf));
+    }
+    os_unfair_lock_lock(&gPillBoundsLock);
+    gPillCache.visible = panel.isVisible;
+    gPillCache.focused = focused || panel.isKeyWindow;
+    gPillCache.panelRect = cgPanel;
+    gPillCache.indicatorRect = cgInd;
+    os_unfair_lock_unlock(&gPillBoundsLock);
+}
 
 static DoudiveCallbacks gCallbacks = {0};
 // The event tap and the keyboard sender must see the actual registration,
@@ -199,6 +239,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 - (void)onToggleVoiceClicked:(id)sender;
 - (void)onStopClicked:(id)sender;
 - (void)syncStopShortcut;
+- (void)flushPendingLogs;
 @end
 
 static DoudiveUIController *gUI = nil;
@@ -308,6 +349,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification
         object:self.settingsWindow queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
             (void)n;
+            atomic_store_explicit(&gSettingsVisible, false, memory_order_release);
             // The red close button does not pass through menuCloseSettings:.
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!weak.settingsWindow.visible && !weak.floatingPanel.keyWindow &&
@@ -315,6 +357,23 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
                     !weak.bar.editor.hasMarkedText && !NSApp.modalWindow)
                     [weak returnKeyboardToTarget];
             });
+        }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification
+        object:self.settingsWindow queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            atomic_store_explicit(&gSettingsVisible, true, memory_order_release);
+            [weak flushPendingLogs];
+        }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidMiniaturizeNotification
+        object:self.settingsWindow queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            atomic_store_explicit(&gSettingsVisible, false, memory_order_release);
+        }];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidDeminiaturizeNotification
+        object:self.settingsWindow queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            atomic_store_explicit(&gSettingsVisible, true, memory_order_release);
+            [weak flushPendingLogs];
         }];
 #ifndef DOUDIVE_DESKTOP_CHECK
     if([NSBundle.mainBundle.bundleURL.pathExtension isEqualToString:@"app"]) {
@@ -373,7 +432,10 @@ static NSRunningApplication *DDVisibleOwner(void) {
         [self.floatingPanel orderFrontRegardless];
     }
     if (front.processIdentifier == getpid()) {
-        if (self.settingsWindow.isVisible) [self.settingsWindow orderOut:nil];
+        if (self.settingsWindow.isVisible) {
+            [self.settingsWindow orderOut:nil];
+            atomic_store_explicit(&gSettingsVisible, false, memory_order_release);
+        }
         // The app under the floating bar may have changed since the last
         // workspace notification. Never activate a stale hidden destination.
         // An application previously used on another Space is not a
@@ -532,6 +594,12 @@ static NSRunningApplication *DDVisibleOwner(void) {
     };
     p.contentView=self.bar;
     [self.bar render:NO];[self.bar refresh];
+    atomic_store_explicit(&gUIInitialized, true, memory_order_release);
+    if (atomic_load_explicit(&gPassThroughUsers, memory_order_seq_cst) > 0) {
+        p.ignoresMouseEvents = YES;
+        atomic_store_explicit(&gPassThroughState, true, memory_order_seq_cst);
+    }
+    DDUpdatePillGeometryCache(p, self.bar.indicator, self.bar.ring.focused);
 }
 
 - (void)setupConfirmPillPanel {
@@ -605,17 +673,48 @@ static NSRunningApplication *DDVisibleOwner(void) {
 
 #pragma mark - Actions
 
+- (void)flushPendingLogs {
+    atomic_store_explicit(&gLogFlushScheduled, false, memory_order_release);
+    if (!self.logView || !self.settingsWindow.isVisible) return;
+    NSString *batch = nil;
+    os_unfair_lock_lock(&gLogLock);
+    if (gPendingLog.length > 0) {
+        batch = [gPendingLog copy];
+        [gPendingLog setString:@""];
+    }
+    os_unfair_lock_unlock(&gLogLock);
+    if (!batch.length) return;
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:batch attributes:@{
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: DDColor(DDInk)
+    }];
+    NSTextStorage *storage = self.logView.textStorage;
+    if (storage.length + as.length > 32000) {
+        if (storage.length > 8000) {
+            NSRange cut = [storage.string rangeOfString:@"\n" options:0 range:NSMakeRange(8000, storage.length - 8000)];
+            if (cut.location != NSNotFound) [storage deleteCharactersInRange:NSMakeRange(0, NSMaxRange(cut))];
+        }
+    }
+    [storage appendAttributedString:as];
+    self.emptyLogLabel.hidden = storage.length > 0;
+    [self.logView scrollToEndOfDocument:nil];
+}
+
 - (void)menuTogglePill:(id)sender { (void)sender; doudive_ui_toggle_pill(); }
 - (void)menuOpenLiveHud:(id)sender {
     (void)sender;
     [self selectPage:4];
     [self.settingsWindow makeKeyAndOrderFront:nil];
+    atomic_store_explicit(&gSettingsVisible, true, memory_order_release);
+    [self flushPendingLogs];
     [NSApp activateIgnoringOtherApps:YES];
 }
 - (void)menuOpenSettings:(id)sender {
     (void)sender;
     [self selectPage:0];
     [self.settingsWindow makeKeyAndOrderFront:nil];
+    atomic_store_explicit(&gSettingsVisible, true, memory_order_release);
+    [self flushPendingLogs];
     [NSApp activateIgnoringOtherApps:YES];
 }
 - (void)menuCloseSettings:(id)sender {
@@ -1106,8 +1205,17 @@ bool doudive_frontmost_app_info(int32_t *out_pid, char *name_buf, size_t name_le
 }
 
 // Called only when AX still hits Doudive despite temporary click-through.
-// Move only our non-activating bar, never the user's windows or an active editor.
+// Fast-path checks cached screen geometry off the main thread so non-overlapping
+// calls incur ZERO dispatch_sync(main_queue).
 bool doudive_pill_avoid(double x, double y) {
+    if (!atomic_load_explicit(&gUIInitialized, memory_order_acquire)) return false;
+    os_unfair_lock_lock(&gPillBoundsLock);
+    BOOL mayOverlap = gPillCache.visible && !gPillCache.focused &&
+        (CGRectContainsPoint(CGRectInset(gPillCache.panelRect, -2, -2), CGPointMake(x, y)) ||
+         (!CGRectIsEmpty(gPillCache.indicatorRect) &&
+          CGRectContainsPoint(CGRectInset(gPillCache.indicatorRect, -2, -2), CGPointMake(x, y))));
+    os_unfair_lock_unlock(&gPillBoundsLock);
+    if (!mayOverlap) return false;
     __block BOOL moved=NO;
     void (^apply)(void)=^{
         NSWindow *panel=gUI.floatingPanel;
@@ -1126,16 +1234,44 @@ bool doudive_pill_avoid(double x, double y) {
 }
 
 void doudive_pill_pass_through(bool enabled) {
-    // A cancelled blocking input may be unwinding as a new turn starts.
-    // Keep hit testing disabled until the last input guard has left.
-    static NSUInteger users = 0;
+    // Lock-free refcount + seq_cst Dekker handshake with main thread:
+    // - Zero dispatch_sync on no-op, nested acquire/drop, or headless calls.
+    // - Release restores hit-testing asynchronously without blocking the worker.
+    int32_t prev;
+    if (enabled) {
+        prev = atomic_fetch_add_explicit(&gPassThroughUsers, 1, memory_order_seq_cst);
+    } else {
+        prev = atomic_load_explicit(&gPassThroughUsers, memory_order_seq_cst);
+        while (prev > 0 && !atomic_compare_exchange_weak_explicit(
+                &gPassThroughUsers, &prev, prev - 1, memory_order_seq_cst, memory_order_seq_cst)) {}
+    }
+    bool want = enabled ? true : (prev > 1);
+    if (!atomic_load_explicit(&gUIInitialized, memory_order_acquire)) return;
+    if (atomic_load_explicit(&gPassThroughState, memory_order_seq_cst) == want) return;
+
     void (^apply)(void) = ^{
-        if (enabled) users++;
-        else if (users) users--;
-        if (gUI) gUI.floatingPanel.ignoresMouseEvents = users > 0;
+        if (!gUI || !gUI.floatingPanel) return;
+        if (atomic_load_explicit(&gPassThroughUsers, memory_order_seq_cst) > 0) {
+            if (!gUI.floatingPanel.ignoresMouseEvents) gUI.floatingPanel.ignoresMouseEvents = YES;
+            atomic_store_explicit(&gPassThroughState, true, memory_order_seq_cst);
+        } else {
+            // Dekker barrier: publish false before re-reading users so a concurrent
+            // acquire either sees false (and synchronizes) or we see users > 0 here.
+            atomic_store_explicit(&gPassThroughState, false, memory_order_seq_cst);
+            if (atomic_load_explicit(&gPassThroughUsers, memory_order_seq_cst) > 0) {
+                atomic_store_explicit(&gPassThroughState, true, memory_order_seq_cst);
+                return;
+            }
+            if (gUI.floatingPanel.ignoresMouseEvents) gUI.floatingPanel.ignoresMouseEvents = NO;
+        }
     };
-    if (NSThread.isMainThread) apply();
-    else dispatch_sync(dispatch_get_main_queue(), apply);
+    if (NSThread.isMainThread) {
+        apply();
+    } else if (want) {
+        dispatch_sync(dispatch_get_main_queue(), apply);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), apply);
+    }
 }
 
 void doudive_ui_toggle_pill(void) {
@@ -1267,10 +1403,22 @@ void doudive_ui_set_waveform(const float *bars16) {
     if (!bars16) return;
     float acc = 0.0f;
     for (int i = 0; i < 16; i++) acc += bars16[i];
-    float avg = acc / 16.0f;
+    float energy = (float)DDUnit((acc / 16.0f - 0.06f) * 1.9f);
+    // Coalesce latest energy and throttle main-queue UI updates to <= 20Hz (50ms).
+    static _Atomic(float) gPendingWaveformEnergy = 0.0f;
+    static _Atomic(uint64_t) gLastWaveformNs = 0;
+    static _Atomic(bool) gWaveformScheduled = false;
+    atomic_store_explicit(&gPendingWaveformEnergy, energy, memory_order_relaxed);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = atomic_load_explicit(&gLastWaveformNs, memory_order_relaxed);
+    if (now - prev < 50000000ULL) return;
+    if (!atomic_compare_exchange_strong_explicit(
+            &gLastWaveformNs, &prev, now, memory_order_acq_rel, memory_order_relaxed)) return;
+    if (atomic_exchange_explicit(&gWaveformScheduled, true, memory_order_acq_rel)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        atomic_store_explicit(&gWaveformScheduled, false, memory_order_release);
         if (gUI && gUI.bar.voice) {
-            gUI.bar.energy = DDUnit((avg-.06)*1.9);
+            gUI.bar.energy = atomic_load_explicit(&gPendingWaveformEnergy, memory_order_relaxed);
         }
     });
 }
@@ -1287,22 +1435,30 @@ void doudive_ui_set_telemetry(const char *telemetry_line) {
 
 void doudive_ui_append_log(const char *line) {
     NSString *s = line ? [NSString stringWithUTF8String:line] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gUI || !gUI.logView) return;
-        NSString *entry = [NSString stringWithFormat:@"%@\n", s];
-        [gUI consumeSettingsNotice:s];
-        NSAttributedString *as = [[NSAttributedString alloc] initWithString:entry attributes:@{
-            NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular],
-            NSForegroundColorAttributeName: DDColor(DDInk)
-        }];
-        NSTextStorage *storage=gUI.logView.textStorage;
-        if (storage.length>32000) {
-            NSRange cut=[storage.string rangeOfString:@"\n" options:0 range:NSMakeRange(8000,storage.length-8000)];
-            if (cut.location!=NSNotFound) [storage deleteCharactersInRange:NSMakeRange(0,NSMaxRange(cut))];
+    // Connection test / API key save notices still update Settings status even if hidden.
+    if ([s hasPrefix:@"连接检测"] || [s containsString:@"密钥已保存"] || [s containsString:@"保存失败"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [gUI consumeSettingsNotice:s];
+        });
+    }
+    os_unfair_lock_lock(&gLogLock);
+    if (!gPendingLog) gPendingLog = [[NSMutableString alloc] initWithCapacity:4096];
+    [gPendingLog appendString:s];
+    [gPendingLog appendString:@"\n"];
+    if (gPendingLog.length > 32000) {
+        NSRange cut = [gPendingLog rangeOfString:@"\n" options:0 range:NSMakeRange(8000, gPendingLog.length - 8000)];
+        if (cut.location != NSNotFound) {
+            [gPendingLog deleteCharactersInRange:NSMakeRange(0, NSMaxRange(cut))];
         }
-        [storage appendAttributedString:as];
-        gUI.emptyLogLabel.hidden=storage.length>0;
-        [gUI.logView scrollToEndOfDocument:nil];
+    }
+    os_unfair_lock_unlock(&gLogLock);
+
+    // When Settings window is hidden, keep logs in the backing NSMutableString ONLY
+    // (zero main-queue dispatch, zero NSTextView layout/scroll storm). Flush on open!
+    if (!atomic_load_explicit(&gSettingsVisible, memory_order_acquire)) return;
+    if (atomic_exchange_explicit(&gLogFlushScheduled, true, memory_order_acq_rel)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gUI flushPendingLogs];
     });
 }
 
@@ -1441,10 +1597,13 @@ bool doudive_fixture_preview(const char *dir, int page, bool dark) {
             [b sendAction:b.action to:b.target];
             if(!b.selected || [gUI.tabs indexOfTabViewItem:gUI.tabs.selectedTabViewItem]!=page)return;
             [gUI.settingsWindow makeKeyAndOrderFront:nil];
+            atomic_store_explicit(&gSettingsVisible, true, memory_order_release);
+            [gUI flushPendingLogs];
             view=gUI.settingsWindow.contentView;
         }else if((page>=5 && page<8) || page>=10){
             DDCommandBar *bar=gUI.bar;
             [gUI.settingsWindow orderOut:nil];
+            atomic_store_explicit(&gSettingsVisible, false, memory_order_release);
             bar.immediate=YES;
             BOOL focus=page==6 || page==10 || page==11 || page==15;
             if(focus) {

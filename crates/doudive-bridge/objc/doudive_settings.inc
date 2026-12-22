@@ -54,7 +54,11 @@
 }
 - (void)onPage:(NSButton *)b {[self selectPage:b.tag];}
 - (void)showModelPage:(id)sender {
-    [self selectPage:1];[self.settingsWindow makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
+    [self selectPage:1];
+    [self.settingsWindow makeKeyAndOrderFront:nil];
+    atomic_store_explicit(&gSettingsVisible, true, memory_order_release);
+    [self flushPendingLogs];
+    [NSApp activateIgnoringOtherApps:YES];
 }
 - (DDPane *)addPage:(NSString *)title subtitle:(NSString *)detail {
     DDPane *panel=[[DDPane alloc]initWithFrame:NSMakeRect(0,0,636,568)];
@@ -354,6 +358,10 @@
     self.reportButton=[self button:@"语音诊断…" in:page frame:NSMakeRect(464,497,140,31) action:@selector(toggleVoiceReport:)];
 }
 - (void)clearActivity:(id)sender {
+    (void)sender;
+    os_unfair_lock_lock(&gLogLock);
+    [gPendingLog setString:@""];
+    os_unfair_lock_unlock(&gLogLock);
     self.logView.string=@"";self.emptyLogLabel.hidden=NO;
     self.telemetryLabel.stringValue=@"完成一次操作后，这里会显示响应时间。";
     self.telemetryLabel.toolTip=nil;

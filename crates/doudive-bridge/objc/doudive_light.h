@@ -15,7 +15,32 @@ static NSBezierPath *DDRound(NSRect r,CGFloat radius) {
     return [NSBezierPath bezierPathWithRoundedRect:r xRadius:radius yRadius:radius];
 }
 static void DDShade(NSBezierPath *path,NSColor *a, NSColor *b, CGFloat angle) {
-    [[[NSGradient alloc] initWithStartingColor:a endingColor:b] drawInBezierPath:path angle:angle];
+    NSColor *sa=[a colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    NSColor *sb=[b colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if(!sa || !sb)return;
+    CGFloat ra=0,ga=0,ba=0,aa=1,rb=0,gb=0,bb=0,ab=1;
+    [sa getRed:&ra green:&ga blue:&ba alpha:&aa];
+    [sb getRed:&rb green:&gb blue:&bb alpha:&ab];
+    static CGColorSpaceRef srgb=NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{ srgb=CGColorSpaceCreateWithName(kCGColorSpaceSRGB); });
+    CGFloat comps[8]={ra,ga,ba,aa,rb,gb,bb,ab};
+    CGFloat locs[2]={0.,1.};
+    CGGradientRef grad=CGGradientCreateWithColorComponents(srgb,comps,locs,2);
+    if(!grad)return;
+    NSRect bounds=path.bounds;
+    CGFloat rad=angle*M_PI/180., c=cos(rad), s=sin(rad);
+    CGFloat half=.5*(fabs(NSWidth(bounds)*c)+fabs(NSHeight(bounds)*s));
+    CGPoint mid=CGPointMake(NSMidX(bounds),NSMidY(bounds));
+    CGContextRef cg=NSGraphicsContext.currentContext.CGContext;
+    CGContextSaveGState(cg);
+    [path addClip];
+    CGContextDrawLinearGradient(cg,grad,
+        CGPointMake(mid.x-half*c,mid.y-half*s),
+        CGPointMake(mid.x+half*c,mid.y+half*s),
+        kCGGradientDrawsBeforeStartLocation|kCGGradientDrawsAfterEndLocation);
+    CGContextRestoreGState(cg);
+    CGGradientRelease(grad);
 }
 
 // The arrow is separate from the glass petals so it can leave its socket.
@@ -29,21 +54,14 @@ static void DDOrb(NSRect rect,DDPalette palette,BOOL dark,BOOL flipped,CGFloat p
     DDShade(shell,DDMix(a,DDPaletteColor(palette,DDAccentFill,dark),.28),b,54);
     [NSGraphicsContext saveGraphicsState];
     [shell addClip];
-    DDGlow(NSMakePoint(-4.8,5.8),10,9,c,1);
-    DDGlow(NSMakePoint(3,-7),9,6,b,.94);
-    DDGlow(NSMakePoint(-6,-5),5,5,a,.86);
-    DDGlow(NSMakePoint(.2,.2),8,8,NSColor.whiteColor,(dark?.55:.46)+pulse*.32);
-    NSBezierPath *lip=[DDPetals() copy];
-    [NSGraphicsContext saveGraphicsState];
-    CGContextScaleCTM(NSGraphicsContext.currentContext.CGContext,.934,.934);
-    [[NSColor.whiteColor colorWithAlphaComponent:.15]setStroke];lip.lineWidth=.55;[lip stroke];
-    [NSGraphicsContext restoreGraphicsState];
-    DDGlow(NSMakePoint(-1,8.35),5,2.4,NSColor.whiteColor,.84);
-    DDGlow(NSMakePoint(7.3,3.7),3.4,4,NSColor.whiteColor,.53);
-    DDGlow(NSMakePoint(-4.5,-6.88),4,1.8,c,.84);
+    // 3 lightweight cached radial glows preserve the luminous Liquid Glass depth
+    // without allocating 7 per-frame NSGradients on a 22-32pt icon.
+    DDGlow(NSMakePoint(-4.2,6.2),9.5,8.5,c,.95);
+    DDGlow(NSMakePoint(3.2,-6.5),8.5,6.0,b,.85);
+    DDGlow(NSMakePoint(0.,1.0),7.5,7.5,NSColor.whiteColor,(dark?.52:.44)+pulse*.32);
     [NSGraphicsContext restoreGraphicsState];
     [[NSColor.whiteColor colorWithAlphaComponent:dark?.44:.34] setStroke];
-    shell.lineWidth=.28;
+    shell.lineWidth=.32;
     [shell stroke];
     if(pointer>0) {
         [[DDPaletteColor(palette,DDOnSignal,dark) colorWithAlphaComponent:DDUnit(pointer)] setFill];
@@ -96,8 +114,9 @@ static void DDGlassFill(NSRect rect,CGFloat radius,BOOL dark) {
     DDShade(shape,[bottom colorWithAlphaComponent:alpha],[top colorWithAlphaComponent:alpha],74);
 }
 
-// Two distinct bands: a broad, soft bloom and a hairline with a moving glint.
-// The animation only advances during interaction, never on an idle desktop.
+// Lightweight Liquid Glass rim: uniform outer halo strokes + inside-glass sheen
+// + crisp specular hairline glint. Zero offscreen transparency layers and zero
+// per-frame NSGradient allocations.
 static void DDDrawRim(NSRect rect,CGFloat radius,CGFloat phase,CGFloat intensity,BOOL dark,BOOL paused,CGFloat impact,CGFloat hitX) {
     if (NSWidth(rect)<2 || NSHeight(rect)<2)return;
     BOOL contrast=NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
@@ -105,48 +124,55 @@ static void DDDrawRim(NSRect rect,CGFloat radius,CGFloat phase,CGFloat intensity
     NSColor *deep=DDColor(paused?DDWarning:DDBrandDeep);
     NSColor *bright=DDColor(paused?DDWarning:DDBrandLight);
     NSColor *glint=DDColor(paused?DDWarning:DDGlint);
-    NSPoint p=DDRimPoint(rect,radius,phase),q=DDRimPoint(rect,radius,phase+.48);
-    CGFloat alpha=(dark?.20:.28)+power*(dark?.68:.59);
+    CGFloat r=MIN(radius,MIN(NSWidth(rect),NSHeight(rect))*.5);
+    NSPoint p=DDRimPoint(rect,r,phase);
+    CGFloat alpha=(dark?.24:.30)+power*(dark?.62:.54);
     CGContextRef cg=NSGraphicsContext.currentContext.CGContext;
+    CGPathRef rimPath=CGPathCreateWithRoundedRect(rect,r,r,NULL);
+    CGFloat rimWidth=contrast?1.65:(dark?.92:.85);
+
     CGContextSaveGState(cg);
-    NSBezierPath *rim=DDRound(rect,radius);
-    rim.lineWidth=contrast?1.65:(dark?.86:.83);
-    // Compositing a moving radial gradient directly into a clear window
-    // gives its alpha mask two lobes. Instead, the full perimeter gets one
-    // fixed falloff. Source-atop changes the colour, never the silhouette.
-    CGContextBeginTransparencyLayerWithRect(cg,NSInsetRect(rect,-11,-11),NULL);
-    static const CGFloat bands[]={.082,.072,.062,.052,.042,.032,.022,.014,.008,.004};
-    NSColor *base=DDMix(DDColor(DDCanvas),deep,dark?.54:.31);
-    for(NSInteger i=10;i>=1;i--) {
-        [[base colorWithAlphaComponent:bands[i-1]*power*(dark?1.:.67)] setStroke];
-        CGContextSetLineWidth(cg,i*2);
-        CGContextAddPath(cg,rim.CGPath); CGContextStrokePath(cg);
+    // 1. Uniform soft ambient halo (2 lightweight strokes replace the 10-band offscreen transparency layer).
+    if (power > 0.02) {
+        NSColor *halo=DDMix(deep,bright,dark?.48:.34);
+        CGContextSetStrokeColorWithColor(cg,[halo colorWithAlphaComponent:(dark?.12:.08)*power].CGColor);
+        CGContextSetLineWidth(cg,6.0);
+        CGContextAddPath(cg,rimPath); CGContextStrokePath(cg);
+        CGContextSetStrokeColorWithColor(cg,[halo colorWithAlphaComponent:(dark?.22:.14)*power].CGColor);
+        CGContextSetLineWidth(cg,2.4);
+        CGContextAddPath(cg,rimPath); CGContextStrokePath(cg);
     }
-    CGContextSetBlendMode(cg,kCGBlendModeSourceAtop);
-    DDEdgeLight(rect,radius,phase,bright,1.,YES);
-    DDEdgeLight(rect,radius,phase+.48,dark?glint:deep,.9,NO);
-    if(impact>0)DDGlow(NSMakePoint(hitX,NSMinY(rect)),65,12,bright,impact);
-    CGContextEndTransparencyLayer(cg);
-    // The concentrated shine is entirely *inside* the glass.
-    CGContextSaveGState(cg);
-    [rim addClip];
-    DDEdgeLight(rect,radius,phase,bright,power*(dark?.64:.30),YES);
-    DDEdgeLight(rect,radius,phase+.48,glint,power*(dark?.35:.19),NO);
-    if(impact>0){
-        NSPoint hit=NSMakePoint(hitX,NSMinY(rect));
-        DDGlow(hit,24+impact*47,9,bright,impact*.65);
-        DDGlow(hit,19,3,NSColor.whiteColor,impact);
+
+    // 2. Concentrated luminous sheen clipped strictly inside the glass capsule.
+    if (power > 0.15 || impact > 0.01) {
+        CGContextSaveGState(cg);
+        CGContextAddPath(cg,rimPath);
+        CGContextClip(cg);
+        if (power > 0.15) {
+            DDEdgeLight(rect,r,phase,bright,power*(dark?.56:.26),NO);
+        }
+        if (impact > 0.01) {
+            NSPoint hit=NSMakePoint(hitX,NSMinY(rect));
+            DDGlow(hit,24+impact*44,9,bright,impact*.65);
+        }
+        CGContextRestoreGState(cg);
+    }
+
+    // 3. Crisp Liquid Glass hairline stroke + orbiting cached specular glint.
+    NSColor *edgeBase=DDMix(deep,bright,dark?.42:.28);
+    CGContextSetStrokeColorWithColor(cg,[edgeBase colorWithAlphaComponent:alpha].CGColor);
+    CGContextSetLineWidth(cg,rimWidth);
+    CGContextAddPath(cg,rimPath);
+    CGContextStrokePath(cg);
+
+    if (power > 0.18) {
+        CGContextAddPath(cg,rimPath);
+        CGContextSetLineWidth(cg,rimWidth);
+        CGContextReplacePathWithStrokedPath(cg);
+        CGContextClip(cg);
+        DDGlow(p,72,50,bright,.85*power);
+        DDGlow(p,16,16,dark?NSColor.whiteColor:glint,.95*power);
     }
     CGContextRestoreGState(cg);
-    CGContextAddPath(cg,rim.CGPath);
-    CGContextSetLineWidth(cg,rim.lineWidth);
-    CGContextReplacePathWithStrokedPath(cg); CGContextClip(cg);
-    NSGradient *edge=[[NSGradient alloc] initWithColors:@[
-        [glint colorWithAlphaComponent:alpha],[deep colorWithAlphaComponent:alpha],
-        [bright colorWithAlphaComponent:alpha]]];
-    [edge drawInRect:NSInsetRect(rect,-2,-2) angle:14];
-    DDGlow(q,64,44,glint,.78*power);
-    DDGlow(p,85,62,bright,.88*power);
-    DDGlow(p,17,17,dark?NSColor.whiteColor:deep,1.1*power);
-    CGContextRestoreGState(cg);
+    CGPathRelease(rimPath);
 }

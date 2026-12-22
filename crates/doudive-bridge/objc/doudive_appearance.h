@@ -159,7 +159,7 @@ static void DDHorizon(NSRect rect,DDPalette palette,BOOL dark,CGFloat height) {
     [self showTime:0];
     if(!self.clock){
         self.clock=[self displayLinkWithTarget:self selector:@selector(tick:)];
-        self.clock.preferredFrameRateRange=CAFrameRateRangeMake(24,60,60);
+        self.clock.preferredFrameRateRange=CAFrameRateRangeMake(24,30,30);
         [self.clock addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
 }

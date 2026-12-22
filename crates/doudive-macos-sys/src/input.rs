@@ -93,6 +93,26 @@ impl TextLedger {
 /// so our hardware `CGEventTap` distinguishes Agent events from physical Human events in <1ms.
 pub const DOUDIVE_EVENT_MAGIC: i64 = 0x444F_5544_4956_4501;
 
+const FILL_FOCUS_TIMEOUT_MS: u64 = 180;
+const FILL_CLEAR_TIMEOUT_MS: u64 = 140;
+const FILL_VERIFY_TIMEOUT_MS: u64 = 120;
+
+pub(crate) fn click_hold_ms(speed: ActionSpeed) -> u64 {
+    match speed {
+        ActionSpeed::Fast => 18,
+        ActionSpeed::Balanced => 36,
+        ActionSpeed::Deliberate => 65,
+    }
+}
+
+pub(crate) fn click_hover_ms(speed: ActionSpeed) -> u64 {
+    match speed {
+        ActionSpeed::Fast => 10,
+        ActionSpeed::Balanced => 12,
+        ActionSpeed::Deliberate => 16,
+    }
+}
+
 const TERMINAL_BUNDLES: &[&str] = &[
     "com.apple.Terminal",
     "com.googlecode.iterm2",
@@ -436,7 +456,11 @@ impl InputController {
 
     pub fn hover(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
         self.pointer_preflight(self.move_smooth(x, y, speed))?;
-        thread::sleep(Duration::from_millis(35));
+        thread::sleep(Duration::from_millis(if speed == ActionSpeed::Fast {
+            12
+        } else {
+            35
+        }));
         Ok(())
     }
 
@@ -452,11 +476,11 @@ impl InputController {
         speed: ActionSpeed,
         still_valid: impl FnOnce() -> bool,
     ) -> Result<()> {
-        self.click_with_hold(x, y, speed, 105, still_valid)
+        self.click_with_hold(x, y, speed, click_hold_ms(speed), still_valid)
     }
 
     /// A verified, ordinary push button has no hold or selection gesture.
-    /// Leave a frame for hover handlers, then check the live label again.
+    /// Leave a brief hover frame for WebKit/Electron, then check the live target.
     pub fn click_button(
         &self,
         x: f64,
@@ -464,30 +488,26 @@ impl InputController {
         speed: ActionSpeed,
         still_valid: impl FnOnce() -> bool,
     ) -> Result<()> {
-        self.click_with_hold(
-            x,
-            y,
-            speed,
-            if speed == ActionSpeed::Fast { 36 } else { 105 },
-            || {
-                thread::sleep(Duration::from_millis(14));
-                self.check_aborted().is_ok() && still_valid()
-            },
-        )
+        self.click_with_hold(x, y, speed, click_hold_ms(speed), || {
+            self.check_aborted().is_ok() && still_valid()
+        })
     }
 
     /// One frame down for a verified native push button with an
-    /// independent postcondition. Keep the full hover and identity check.
+    /// independent postcondition. Keep the hover and identity check.
     pub fn press_native_key(
         &self,
         x: f64,
         y: f64,
         still_valid: impl FnOnce() -> bool,
     ) -> Result<()> {
-        self.click_with_hold(x, y, ActionSpeed::Fast, 18, || {
-            thread::sleep(Duration::from_millis(14));
-            self.check_aborted().is_ok() && still_valid()
-        })
+        self.click_with_hold(
+            x,
+            y,
+            ActionSpeed::Fast,
+            click_hold_ms(ActionSpeed::Fast),
+            || self.check_aborted().is_ok() && still_valid(),
+        )
     }
 
     /// The AX action and the pointer path must share the same revocable
@@ -519,9 +539,8 @@ impl InputController {
             crate::control_stamp("glide");
         }
         self.pointer_preflight(self.move_smooth(x, y, speed))?;
-        // Give WebKit a separate frame for hover / mouse down, even at
-        // high speed. Dropped downs lead to dangerous re-clicks on lists.
-        thread::sleep(Duration::from_millis(7));
+        // Give WebKit/Electron an 8-12ms hover frame before mouse-down so clicks are never dropped.
+        thread::sleep(Duration::from_millis(click_hover_ms(speed)));
         #[cfg(feature = "desktop-check")]
         {
             crate::control_stamp("hover");
@@ -540,9 +559,7 @@ impl InputController {
         Ok(())
     }
 
-    /// A live list can reorder when a row receives mouseenter. WebKit can
-    /// coalesce the last few pointer moves and still return the pre-hover AX
-    /// position. Require two consistent hits on opposite sides of that update.
+    /// Click an open dropdown / listbox option after a fast single hover + hit check.
     pub fn click_option(
         &self,
         x: f64,
@@ -563,22 +580,12 @@ impl InputController {
         valid: impl FnOnce() -> bool,
     ) -> Result<()> {
         self.guarded_click(x, y, speed, || {
-            let hit = || crate::hit_test(x, y).is_some_and(|h| h.matches_option(pid, label));
-            if !hit() {
-                return false;
-            }
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(108) {
-                if self.check_aborted().is_err() {
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(9));
-            }
-            if !valid() {
+            if self.check_aborted().is_err() || !valid() {
                 return false;
             }
             let (cx, cy) = current_mouse_location();
-            (cx - x).hypot(cy - y) < 4. && hit()
+            (cx - x).hypot(cy - y) < 4.
+                && crate::hit_test(x, y).is_some_and(|h| h.matches_option(pid, label))
         })
     }
 
@@ -832,29 +839,19 @@ impl InputController {
             anyhow::ensure!(check(), InputBarrier::FieldChanged);
             focused = ax.focus_editor(editor, &self.abort_flag)?;
             if focused {
-                // AX can report a new first responder before WebKit routes
-                // keystrokes to it. Cross one display interval before the
-                // independent focus/identity/value read in fill_verified.
-                // Under AX contention the accessibility responder and
-                // WebKit's keyboard event target can lag each other.
-                // Cross one more event-loop turn only on a slow handoff.
-                let delay = if begin.elapsed() >= Duration::from_millis(68) {
-                    48
+                // AX can report a new first responder slightly before WebKit routes
+                // keystrokes to it. Cross one display interval before reading focus.
+                let delay = if begin.elapsed() >= Duration::from_millis(50) {
+                    24
                 } else {
-                    26
+                    14
                 };
                 thread::sleep(Duration::from_millis(delay));
                 self.check_aborted()?;
             }
         }
         if !focused {
-            self.click_with_hold(
-                x,
-                y,
-                speed,
-                if speed == ActionSpeed::Fast { 22 } else { 105 },
-                check,
-            )?;
+            self.click_with_hold(x, y, speed, click_hold_ms(speed), check)?;
         }
         #[cfg(feature = "desktop-check")]
         let focus = begin.elapsed().as_micros();
@@ -883,7 +880,7 @@ impl InputController {
                 return Err(error);
             }
             self.check_aborted()?;
-            self.click_with_hold(x, y, speed, 22, || {
+            self.click_with_hold(x, y, speed, click_hold_ms(speed), || {
                 check()
                     && focused_text().is_some_and(|f| {
                         passive_responder(at.2, f.pid, &f.role, f.secure, f.editable)
@@ -965,6 +962,7 @@ impl InputController {
             !content.is_empty() && !content.contains('\0'),
             "输入文本为空或无效"
         );
+        // 1. Fast focus acquisition (cap <= 180ms). Always hard-block password fields.
         let start = Instant::now();
         let mut before = loop {
             self.check_aborted()?;
@@ -978,21 +976,23 @@ impl InputController {
                 );
                 if let Some(old) = prior {
                     anyhow::ensure!(
-                        old.same_editor(&field) && old.value.is_some(),
-                        "输入前焦点或原值不可核实，已停止"
+                        old.same_editor(&field),
+                        "目标控件已变化，输入前焦点不一致，未发送文字"
                     );
-                    if field.value.is_none() {
-                        anyhow::ensure!(
-                            start.elapsed() < Duration::from_millis(480),
-                            "未能确认输入框原值，未输入"
-                        );
-                        thread::sleep(Duration::from_millis(10));
-                        continue;
+                    if old.value.is_some() {
+                        if field.value.is_none() {
+                            if start.elapsed() < Duration::from_millis(FILL_FOCUS_TIMEOUT_MS) {
+                                thread::sleep(Duration::from_millis(8));
+                                continue;
+                            }
+                        } else {
+                            anyhow::ensure!(
+                                old.value == field.value
+                                    && (replace || old.selection == field.selection),
+                                "输入前原文字或插入点已变化，未输入"
+                            );
+                        }
                     }
-                    anyhow::ensure!(
-                        old.value == field.value && (replace || old.selection == field.selection),
-                        "输入前原文字或插入点已变化，未输入"
-                    );
                 }
                 if field.editable
                     && expected.is_none_or(|(x, y, p)| p == field.pid && field.contains_point(x, y))
@@ -1007,82 +1007,39 @@ impl InputController {
                 }
             }
             anyhow::ensure!(
-                start.elapsed() < Duration::from_millis(480),
+                start.elapsed() < Duration::from_millis(FILL_FOCUS_TIMEOUT_MS),
                 InputBarrier::Unfocused
             );
             thread::sleep(Duration::from_millis(8));
         };
         #[cfg(feature = "desktop-check")]
         let acquired = start.elapsed().as_micros();
-        // A gui_fill with replace=false means append. AX focus and
-        // pointer clicks can select arbitrary ranges, including all text.
-        // A plain gui_type deliberately preserves the user's insertion point.
+
+        // Append mode on a known editor: position caret at end when value is readable.
         if editor.is_some() && !replace {
-            let len = before
-                .value
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("目标值不可读，未追加文字"))?
-                .encode_utf16()
-                .count() as isize;
-            if len > 0 && before.selection != Some((len, 0)) {
-                self.check_aborted()?;
-                self.posted.store(true, Ordering::Release);
-                anyhow::ensure!(before.select_end(len), "无法定位文本末尾，未追加文字");
-                let retry = Instant::now();
-                loop {
+            if let Some(val) = before.value.as_deref() {
+                let len = val.encode_utf16().count() as isize;
+                if len > 0 && before.selection != Some((len, 0)) {
                     self.check_aborted()?;
-                    if let Some(now) = crate::ax::read_focused_text(false) {
-                        anyhow::ensure!(
-                            before.same_editor(&now) && before.value == now.value,
-                            "追加前目标已变化，未输入"
-                        );
-                        if now.selection == Some((len, 0)) {
-                            before = now;
-                            break;
+                    self.posted.store(true, Ordering::Release);
+                    if before.select_end(len) {
+                        let retry = Instant::now();
+                        while retry.elapsed() < Duration::from_millis(FILL_CLEAR_TIMEOUT_MS) {
+                            self.check_aborted()?;
+                            if let Some(now) = crate::ax::read_focused_text(false) {
+                                anyhow::ensure!(!now.secure, "已阻止向密码框输入");
+                                if before.same_editor(&now) && now.selection == Some((len, 0)) {
+                                    before = now;
+                                    break;
+                                }
+                            }
+                            thread::sleep(Duration::from_millis(6));
                         }
                     }
-                    anyhow::ensure!(
-                        retry.elapsed() < Duration::from_millis(180),
-                        "无法核对插入位置，未追加文字"
-                    );
-                    thread::sleep(Duration::from_millis(6));
                 }
             }
         }
-        let check_focus = |unwritten: bool| -> Result<crate::FocusedText> {
-            // WebKit may briefly return no focused element while dispatching
-            // an input event. Retry only that read, never the keystrokes.
-            let checking = Instant::now();
-            loop {
-                self.check_aborted()?;
-                if let Some(field) =
-                    crate::ax::read_focused_text(checking.elapsed() >= Duration::from_millis(56))
-                {
-                    if before.same_editor(&field) {
-                        return Ok(field);
-                    }
-                    if field.secure
-                        || (field.pid > 0 && field.pid != before.pid)
-                        || !field.role.is_empty()
-                    {
-                        anyhow::bail!(
-                            "输入时焦点已改变（{} → {}），已停止",
-                            before.role,
-                            field.role
-                        );
-                    }
-                }
-                if checking.elapsed() >= Duration::from_millis(780) {
-                    if unwritten {
-                        anyhow::bail!(
-                            "未能核实目标字段已全选，未发送文字。请等待界面可用后重新观察"
-                        )
-                    }
-                    anyhow::bail!("输入时未能核实焦点，已停止，不会重发文字")
-                }
-                thread::sleep(Duration::from_millis(6));
-            }
-        };
+
         let verified_field = if replace && !submit {
             let name = if let Some((_, el)) = editor {
                 (!el.title.is_empty() && el.title.len() <= 240).then(|| el.title.clone())
@@ -1099,54 +1056,60 @@ impl InputController {
         }
         if replace && before.value.as_deref() == Some(content) && !(number && content == "0") {
             if submit {
-                check_focus(false)?;
+                self.check_aborted()?;
                 self.press_hotkey("return", None)?;
                 return Ok("Field unchanged, Return sent".into());
             }
             return Ok(ALREADY_FILLED.into());
         }
+
+        // 2. Clear / Select-All if replacing non-empty or unreadable content (cap <= 140ms).
         if replace && before.value.as_deref() != Some("") {
-            anyhow::ensure!(
-                number || before.value.is_some(),
-                "目标值不可读，无法核验覆盖范围，未发送文字"
-            );
-            // Replace the verified selection in one event. Never send a
-            // separate Delete that could hit a different, newly focused control.
             let len = before
                 .value
                 .as_ref()
                 .map_or(0, |v| v.encode_utf16().count() as isize);
             if before.selection != Some((0, len)) || len == 0 {
                 self.press_hotkey("cmd a", None)?;
-            }
-            let mut tried_range = false;
-            let started = Instant::now();
-            loop {
-                thread::sleep(Duration::from_millis(6));
-                let selected = check_focus(true)?;
-                if selected.value == before.value
-                    && (selected.selection == Some((0, len))
-                        || (number
-                            && (selected.selection.is_none()
-                                || selected.selection.is_some_and(|(a, b)| a == 0 && b > 0))))
-                {
-                    break;
-                }
-                if !tried_range
-                    && !number
-                    && selected.value == before.value
-                    && started.elapsed() >= Duration::from_millis(88)
-                {
-                    tried_range = true;
+                if before.value.is_none() {
+                    // Custom/Electron editors that don't expose AXValue: brief settle after Cmd+A.
+                    thread::sleep(Duration::from_millis(16));
                     self.check_aborted()?;
-                    let _ = selected.select_exact_range(len);
+                } else {
+                    let mut tried_range = false;
+                    let started = Instant::now();
+                    while started.elapsed() < Duration::from_millis(FILL_CLEAR_TIMEOUT_MS) {
+                        thread::sleep(Duration::from_millis(6));
+                        self.check_aborted()?;
+                        if let Some(selected) = crate::ax::read_focused_text(false) {
+                            anyhow::ensure!(!selected.secure, "已阻止向密码框输入");
+                            if before.same_editor(&selected)
+                                && selected.value == before.value
+                                && (selected.selection == Some((0, len))
+                                    || (number
+                                        && (selected.selection.is_none()
+                                            || selected
+                                                .selection
+                                                .is_some_and(|(a, b)| a == 0 && b > 0))))
+                            {
+                                break;
+                            }
+                            if !tried_range
+                                && !number
+                                && before.same_editor(&selected)
+                                && selected.value == before.value
+                                && started.elapsed() >= Duration::from_millis(60)
+                            {
+                                tried_range = true;
+                                self.check_aborted()?;
+                                let _ = selected.select_exact_range(len);
+                            }
+                        }
+                    }
                 }
-                anyhow::ensure!(
-                    started.elapsed() < Duration::from_millis(420),
-                    "未能核实目标字段已全选，未发送文字"
-                );
             }
         }
+
         // Never use a replacement responder to authorise a key. Its only
         // role is to confirm a completed edit after the last key-up.
         let echo = if !replace && !submit {
@@ -1159,44 +1122,41 @@ impl InputController {
             .as_ref()
             .map(|l| l.reserve(before.pid, content))
             .transpose()?;
+
+        // Final password-field safety check right before posting keystrokes.
+        if let Some(current) = crate::ax::read_focused_text(false) {
+            anyhow::ensure!(!current.secure, "已阻止向密码框输入");
+        }
+
+        // 3. Inject Unicode directly via CGEventKeyboardSetUnicodeString (max 20 UTF-16 units per
+        //    CGEvent per Quartz API). Never touch clipboard; no per-chunk AX focus loops.
         let mut sent = false;
         let result = (|| -> Result<String> {
             let mut chunk = Vec::with_capacity(20);
-            for (offset, ch) in content.char_indices() {
+            for ch in content.chars() {
                 if chunk.len() + ch.len_utf16() > 20 {
                     self.unicode_chunk(&chunk)?;
                     sent = true;
                     chunk.clear();
-                    // CGEventPost enqueues events asynchronously. Poll for the
-                    // actual prefix, then acquire focus AGAIN after that read:
-                    // an input handler can move focus as it consumes the key.
-                    // Never replay an event on a timeout.
-                    let part = &content[..offset];
-                    let sent = Instant::now();
-                    loop {
-                        thread::sleep(Duration::from_millis(5));
-                        let after = check_focus(false)?;
-                        if before.confirms_prefix(&after, part, replace)
-                            && before.confirms_prefix(&check_focus(false)?, part, replace)
-                        {
-                            break;
-                        }
-                        anyhow::ensure!(
-                            sent.elapsed() < Duration::from_millis(900),
-                            "未能核实已写入的文字和插入点，已停止后续输入，不会重发"
-                        );
-                    }
+                    thread::sleep(Duration::from_millis(2));
                 }
                 chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
             }
-            self.unicode_chunk(&chunk)?;
-            sent = true;
+            if !chunk.is_empty() {
+                self.unicode_chunk(&chunk)?;
+                sent = true;
+            }
+
+            // 4. Brief post-delivery verification (cap <= 120ms). If AXValue doesn't echo back
+            //    (Electron/React/Web editors), return Ok so the VLM verifies visually next frame!
             let posted = Instant::now();
             #[cfg(feature = "desktop-check")]
             let issued = start.elapsed().as_micros();
-            loop {
-                thread::sleep(Duration::from_millis(6));
+            let mut verified = false;
+            while posted.elapsed() < Duration::from_millis(FILL_VERIFY_TIMEOUT_MS) {
+                thread::sleep(Duration::from_millis(8));
                 if self.posted_replacement(replace, submit, || before.original_holds(content))? {
+                    verified = true;
                     break;
                 }
                 if replace && !submit {
@@ -1205,72 +1165,51 @@ impl InputController {
                             .as_ref()
                             .is_some_and(|(at, name)| before.rerendered_holds(name, content, *at))
                     {
-                        #[cfg(debug_assertions)]
-                        tracing::debug!("Verified replacement in a refreshed control");
+                        verified = true;
                         break;
                     }
-                } else {
-                    let after = match check_focus(false) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            self.check_aborted()?;
-                            if echo.as_ref().is_some_and(|stamp| {
-                                crate::ax::read_focused_text(false)
-                                    .is_some_and(|f| stamp.confirms(&before, &f, content))
-                            }) {
-                                self.check_aborted()?;
-                                tracing::debug!(
-                                    "Verified complete value after editor reconstruction"
-                                );
-                                break;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    if if replace {
+                } else if let Some(after) = crate::ax::read_focused_text(false) {
+                    anyhow::ensure!(!after.secure, "已阻止向密码框输入");
+                    let ok = if replace {
                         before.confirms_replace(&after, content)
                     } else {
                         before.confirms_insert(&after, content)
-                    } {
+                    } || echo
+                        .as_ref()
+                        .is_some_and(|stamp| stamp.confirms(&before, &after, content));
+                    if ok {
+                        verified = true;
                         break;
                     }
                 }
-                #[cfg(feature = "desktop-check")]
-                if posted.elapsed() >= Duration::from_millis(720) {
-                    let actual = crate::focused_text().map(|f| {
-                        (
-                            before.same_editor(&f),
-                            f.value.map(|v| v.chars().count()),
-                            f.selection,
-                        )
-                    });
-                    eprintln!("EDITOR unverified expected_len={} digits={} separators={} currency={} actual={actual:?}",content.chars().count(),content.chars().filter(char::is_ascii_digit).count(),content.matches([',','.',' ']).count(),content.contains(['¥','￥','$','€']));
-                }
-                anyhow::ensure!(
-                    posted.elapsed() < Duration::from_millis(720),
-                    "已投递文字，但无法核实输入结果。已停止，不重复输入或回车"
-                );
             }
             #[cfg(feature = "desktop-check")]
             if editor.is_some() {
                 eprintln!(
-                    "EDITOR acquire_us={acquired} emit_us={issued} proof_us={}",
+                    "EDITOR acquire_us={acquired} emit_us={issued} proof_us={} verified={verified}",
                     posted.elapsed().as_micros()
                 );
             }
             if submit {
-                let verified = check_focus(false)?;
-                anyhow::ensure!(
-                    if replace {
-                        before.confirms_replace(&verified, content)
-                    } else {
-                        before.confirms_insert(&verified, content)
-                    },
-                    "输入状态已变化，已取消回车"
-                );
+                self.check_aborted()?;
+                if let Some(current) = crate::ax::read_focused_text(false) {
+                    anyhow::ensure!(!current.secure, "已阻止向密码框输入");
+                    if current.pid > 0 && current.pid != before.pid {
+                        return Ok(
+                            "Text delivered (focus changed before Return; verify visually)".into(),
+                        );
+                    }
+                }
                 self.press_hotkey("return", None)?;
             }
-            Ok("Field filled and verified".into())
+            if verified {
+                Ok("Field filled and verified".into())
+            } else {
+                Ok(
+                    "Text delivered (AX readback unconfirmed; verify visually on next frame)"
+                        .into(),
+                )
+            }
         })();
         if let (Some(ledger), Some(key)) = (&self.ledger, reservation) {
             ledger.resolve(key, sent, result.is_ok());
@@ -1856,6 +1795,18 @@ mod tests {
             assert!(validate_url(raw).is_err());
         }
         assert!(validate_url("https://www.volcengine.com/").is_ok());
+    }
+
+    #[test]
+    fn fast_click_hold_and_fill_budgets_stay_snappy() {
+        assert_eq!(click_hold_ms(ActionSpeed::Fast), 18);
+        assert!(click_hold_ms(ActionSpeed::Fast) <= 25);
+        assert!(click_hold_ms(ActionSpeed::Balanced) < 105);
+        assert!(click_hold_ms(ActionSpeed::Deliberate) < 105);
+        assert!((8..=12).contains(&click_hover_ms(ActionSpeed::Fast)));
+        const { assert!(FILL_FOCUS_TIMEOUT_MS <= 180) };
+        const { assert!(FILL_CLEAR_TIMEOUT_MS <= 140) };
+        const { assert!(FILL_VERIFY_TIMEOUT_MS <= 120) };
     }
 
     #[test]

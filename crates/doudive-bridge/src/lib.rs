@@ -3,6 +3,7 @@ use doudive_config::SecretKey;
 use doudive_vision::DisplayGeometry;
 use libc::c_char;
 use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 pub use text::{may_review_qualifier, menu_text, same_mandarin_reading, screen_text, ScreenLine};
 
@@ -176,6 +177,7 @@ pub enum PillStatusCode {
 type EventHandler = Box<dyn Fn(BridgeEvent) + Send + Sync>;
 
 static HANDLER: OnceLock<EventHandler> = OnceLock::new();
+static CAPTURING: AtomicBool = AtomicBool::new(false);
 
 fn emit(ev: BridgeEvent) {
     // Audio, screen capture and AppKit may re-enter one another. Never hold a
@@ -197,7 +199,8 @@ extern "C" fn cb_frame(
     lh: f64,
     scale: f64,
 ) {
-    if bgra.is_null() || width == 0 || height == 0 || bpr == 0 {
+    if !CAPTURING.load(Ordering::Acquire) || bgra.is_null() || width == 0 || height == 0 || bpr == 0
+    {
         return;
     }
     let len = (bpr as usize).saturating_mul(height as usize);
@@ -287,6 +290,7 @@ extern "C" fn cb_open_perm(kind: i32) {
     emit(BridgeEvent::OpenPermission(kind));
 }
 extern "C" fn cb_capture_stopped() {
+    CAPTURING.store(false, Ordering::Release);
     emit(BridgeEvent::CaptureStopped);
 }
 extern "C" fn cb_ui_ready() {
@@ -411,10 +415,16 @@ pub fn export_voice_report(bytes: &[u8], log: Option<&std::path::Path>, media: b
 }
 
 pub fn start_screen_capture(display_id: u32) -> bool {
-    unsafe { doudive_capture_start(display_id) }
+    CAPTURING.store(true, Ordering::Release);
+    let ok = unsafe { doudive_capture_start(display_id) };
+    if !ok {
+        CAPTURING.store(false, Ordering::Release);
+    }
+    ok
 }
 
 pub fn stop_screen_capture() {
+    CAPTURING.store(false, Ordering::Release);
     unsafe { doudive_capture_stop() };
 }
 
@@ -926,5 +936,17 @@ mod credential_tests {
             assert!(rendered.contains("[REDACTED]"));
             assert!(!rendered.contains(value));
         }
+    }
+
+    #[test]
+    fn frame_callback_drops_frames_when_capture_gate_is_closed() {
+        CAPTURING.store(false, Ordering::Release);
+        // Must return immediately before touching the buffer or allocating.
+        let dummy = [0u8; 4];
+        cb_frame(dummy.as_ptr(), 1, 1, 4, 1, 0.0, 0.0, 1440.0, 900.0, 2.0);
+        // No-op pass-through & avoid calls without UI initialized must not block.
+        let _guard = PillPassThrough::acquire();
+        drop(_guard);
+        assert!(!PillPassThrough::avoid(100.0, 100.0));
     }
 }

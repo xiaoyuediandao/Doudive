@@ -1,4 +1,5 @@
 #import "doudive_theme.h"
+#import <os/lock.h>
 #import <stdatomic.h>
 
 NSNotificationName const DDThemeDidChange = @"DoudiveThemeDidChange";
@@ -179,16 +180,70 @@ NSColor *DDColor(DDColorRole role) {
     return dynamic[role];
 }
 
+typedef struct {
+    uint32_t key;
+    CGGradientRef gradient;
+} DDGlowCacheEntry;
+
+#define DD_GLOW_CACHE_SIZE 32
+
+static CGGradientRef cachedGlowGradient(CGFloat r, CGFloat g, CGFloat b, CGFloat s) {
+    uint32_t rk = (uint32_t)lround(MIN(1.0, MAX(0.0, r)) * 255.0);
+    uint32_t gk = (uint32_t)lround(MIN(1.0, MAX(0.0, g)) * 255.0);
+    uint32_t bk = (uint32_t)lround(MIN(1.0, MAX(0.0, b)) * 255.0);
+    // Quantize strength to 64 levels to keep cache hit rate near 100% during animation.
+    uint32_t sk = (uint32_t)lround(MIN(1.0, MAX(0.0, s)) * 63.0);
+    uint32_t key = (rk << 24) | (gk << 16) | (bk << 8) | sk;
+
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static DDGlowCacheEntry entries[DD_GLOW_CACHE_SIZE];
+    static uint32_t nextSlot = 0;
+    static CGColorSpaceRef srgbSpace = NULL;
+
+    os_unfair_lock_lock(&lock);
+    for (int i = 0; i < DD_GLOW_CACHE_SIZE; i++) {
+        if (entries[i].gradient && entries[i].key == key) {
+            CGGradientRef hit = entries[i].gradient;
+            CGGradientRetain(hit);
+            os_unfair_lock_unlock(&lock);
+            return hit;
+        }
+    }
+    if (!srgbSpace) srgbSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGFloat a0 = (CGFloat)sk / 63.0;
+    CGFloat components[12] = {
+        r, g, b, a0,
+        r, g, b, a0 * 0.35,
+        r, g, b, 0.0
+    };
+    CGFloat locations[3] = {0.0, 0.42, 1.0};
+    CGGradientRef grad = CGGradientCreateWithColorComponents(srgbSpace, components, locations, 3);
+    if (grad) {
+        uint32_t slot = nextSlot++ % DD_GLOW_CACHE_SIZE;
+        if (entries[slot].gradient) CGGradientRelease(entries[slot].gradient);
+        entries[slot].key = key;
+        entries[slot].gradient = grad;
+        CGGradientRetain(grad);
+    }
+    os_unfair_lock_unlock(&lock);
+    return grad;
+}
+
 void DDGlow(NSPoint center,CGFloat rx,CGFloat ry,NSColor *color,CGFloat strength) {
-    if(strength<=0 || rx<=0 || ry<=0)return;
-    NSGradient *falloff=[[NSGradient alloc] initWithColorsAndLocations:
-        [color colorWithAlphaComponent:MIN(1.,strength)],(CGFloat)0,
-        [color colorWithAlphaComponent:MIN(1.,strength*.35)],(CGFloat).42,
-        [color colorWithAlphaComponent:0],(CGFloat)1,nil];
+    if(strength<=0 || rx<=0 || ry<=0 || !color)return;
+    NSColor *srgb=[color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if(!srgb)return;
+    CGFloat r=0,g=0,b=0,a=1;
+    [srgb getRed:&r green:&g blue:&b alpha:&a];
+    CGFloat effective=MIN(1.,strength*a);
+    if(effective<=0.004)return;
+    CGGradientRef grad=cachedGlowGradient(r,g,b,effective);
+    if(!grad)return;
     CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
     CGContextSaveGState(ctx);
     CGContextTranslateCTM(ctx,center.x,center.y);
     CGContextScaleCTM(ctx,1,ry/rx);
-    [falloff drawFromCenter:NSZeroPoint radius:0 toCenter:NSZeroPoint radius:rx options:0];
+    CGContextDrawRadialGradient(ctx,grad,CGPointZero,0,CGPointZero,rx,0);
     CGContextRestoreGState(ctx);
+    CGGradientRelease(grad);
 }

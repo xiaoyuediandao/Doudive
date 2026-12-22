@@ -153,6 +153,7 @@ static const CGFloat DDParagraphInset=12;
 @property(nonatomic,strong) CADisplayLink *lights;
 @property(nonatomic) CGFloat energy;
 @property(nonatomic) CFTimeInterval lightTime;
+@property(nonatomic) CFTimeInterval lastLightDraw;
 @property(nonatomic,copy) void (^activityChanged)(BOOL present);
 @property(nonatomic,strong) DDCommandButton *stop;
 @property(nonatomic,strong) DDCommandButton *dismiss;
@@ -381,6 +382,7 @@ static const CGFloat DDParagraphInset=12;
     self.mark.bounds=NSMakeRect(0,0,32,32);
     self.ring.landingX=NSMinX(frame)-NSMinX(f)+NSMidX(self.mark.frame);
     [CATransaction commit];
+    DDUpdatePillGeometryCache(self.window,self.indicator,self.ring.focused);
 }
 - (void)syncActivity {
     BOOL show=(self.active || self.ring.focused) && self.window.visible;
@@ -389,16 +391,19 @@ static const CGFloat DDParagraphInset=12;
         [self positionActivity];
         if(!self.indicator.visible)[self.indicator orderFrontRegardless];
     }else if(self.indicator.visible) [self.indicator orderOut:nil];
+    DDUpdatePillGeometryCache(self.window,self.indicator,self.ring.focused);
     if(self.activityChanged)self.activityChanged(show);
     self.ring.active=self.active;
     self.ring.hovering=self.hovering;
     self.ring.paused=self.held;
     [self.ring setNeedsDisplay:YES];
-    BOOL animate=(show || (self.hovering && self.window.visible)) && !self.held && !DDReducedMotion();
+    // Run the animation display link ONLY while a task or voice session is active (0Hz when idle!).
+    BOOL animate=self.active && self.window.visible && !self.held && !DDReducedMotion();
     if(animate && !self.lights && !self.immediate){
         self.lightTime=CACurrentMediaTime();
+        self.lastLightDraw=0;
         self.lights=[self displayLinkWithTarget:self selector:@selector(advanceLight:)];
-        self.lights.preferredFrameRateRange=CAFrameRateRangeMake(24,60,60);
+        self.lights.preferredFrameRateRange=CAFrameRateRangeMake(24,30,30);
         [self.lights addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }else if(!animate){
         [self.lights invalidate];self.lights=nil;
@@ -408,17 +413,22 @@ static const CGFloat DDParagraphInset=12;
     }
 }
 - (void)advanceLight:(CADisplayLink *)clock {
-    if(DDReducedMotion() || !self.window.visible){[self syncActivity];return;}
-    [self sampleLight:clock.targetTimestamp-self.lightTime];
+    if(DDReducedMotion() || !self.window.visible || !self.active){[self syncActivity];return;}
+    CFTimeInterval ts=clock.targetTimestamp;
+    // Cap CPU draw cadence strictly to <= 30Hz even on 120Hz ProMotion panels.
+    if(self.lastLightDraw>0 && (ts-self.lastLightDraw)<(1./30.-.002))return;
+    self.lastLightDraw=ts;
+    [self sampleLight:ts-self.lightTime];
 }
 - (void)sampleLight:(CFTimeInterval)elapsed {
     CGFloat energy=self.voice?DDUnit(self.energy):0;
     CGFloat delta=energy-self.ring.energy;
-    self.ring.energy+=delta*(delta>0?.38:.12);
+    self.ring.energy+=delta*(delta>0?.42:.16);
     self.ring.phase=.555+elapsed/(self.active?2.65:4.5);
     self.mark.phase=elapsed*.68;self.mark.energy=self.ring.energy;
     self.mic.level=self.ring.energy;self.mic.phase=elapsed*1.85;
-    [self.ring setNeedsDisplay:YES];[self.mark setNeedsDisplay:YES];
+    [self.ring setNeedsDisplay:YES];
+    if(self.indicator.visible)[self.mark setNeedsDisplay:YES];
     if(self.voice)[self.mic setNeedsDisplay:YES];
 }
 - (void)position {
@@ -432,6 +442,7 @@ static const CGFloat DDParagraphInset=12;
     f=NSMakeRect(round(left),NSMaxY(bounds)-height-2,width,height);
     if(!NSEqualRects(f,window.frame))[window setFrame:f display:YES];
     [self positionActivity];
+    DDUpdatePillGeometryCache(window,self.indicator,self.ring.focused);
     if(self.moved)self.moved(f);
 }
 - (void)updateMic {
@@ -556,7 +567,7 @@ static const CGFloat DDParagraphInset=12;
     // No sleeps on the input path. Returning focus precedes every animation.
     CFTimeInterval begin=CACurrentMediaTime();
     __weak typeof(self) weakSelf=self;
-    self.transition=[NSTimer timerWithTimeInterval:1./60. repeats:YES block:^(NSTimer *t){
+    self.transition=[NSTimer timerWithTimeInterval:1./30. repeats:YES block:^(NSTimer *t){
         __strong typeof(self) s=weakSelf;
         if(!s || s.transition!=t){ [t invalidate];return; }
         CGFloat time=(CACurrentMediaTime()-begin)/.165;

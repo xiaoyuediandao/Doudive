@@ -5,6 +5,7 @@
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
+#import <stdatomic.h>
 
 static NSColor *colorFromHex(NSString *hex, NSColor *fallback) {
     if (!hex || hex.length < 6) return fallback;
@@ -355,6 +356,7 @@ static const CGFloat DDBubbleInsetX = 18;
 
 static NSWindow *gOverlayWin = nil;
 static DoudiveOverlayView *gOverlayView = nil;
+static _Atomic(bool) gOverlayCursorVisible = false;
 
 void doudive_overlay_init(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -388,6 +390,9 @@ void doudive_overlay_init(void) {
 }
 
 void doudive_overlay_move_cursor(double lx, double ly, bool visible) {
+    // Skip redundant main-queue dispatches when hiding an already-hidden cursor.
+    if (!visible && !atomic_load_explicit(&gOverlayCursorVisible, memory_order_acquire)) return;
+    atomic_store_explicit(&gOverlayCursorVisible, visible, memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
         [CATransaction begin];
@@ -608,6 +613,7 @@ void doudive_overlay_flash_border(void) {
 
 void doudive_overlay_clear(void) {
     doudive_guide_clear();
+    atomic_store_explicit(&gOverlayCursorVisible, false, memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
         NSArray<CALayer *> *subs = [gOverlayView.annotationsRoot.sublayers copy];

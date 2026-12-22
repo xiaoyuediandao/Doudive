@@ -10,7 +10,9 @@
 
 // This is only demand, never permission to start or extend a stream.
 static _Atomic(unsigned) gInteractions = 0;
-static int captureRate(void) { return atomic_load(&gInteractions) ? 30 : 15; }
+// Atomic frame delivery gate: prevents ~6MB BGRA copies during stopped/idle teardown.
+static _Atomic(bool) gCapturing = false;
+static int captureRate(void) { return atomic_load_explicit(&gInteractions, memory_order_acquire) ? 15 : 5; }
 
 static SCStreamConfiguration *displayConfiguration(size_t width, size_t height, int rate) {
     SCStreamConfiguration *cfg = [SCStreamConfiguration new];
@@ -23,11 +25,16 @@ static SCStreamConfiguration *displayConfiguration(size_t width, size_t height, 
     return cfg;
 }
 
-@interface DoudiveCaptureManager : NSObject <SCStreamOutput, SCStreamDelegate>
+@interface DoudiveCaptureManager : NSObject <SCStreamOutput, SCStreamDelegate> {
+    SCStream *_stream;
+}
 @property (atomic, strong) SCStream *stream;
-// Only videoQueue reads or writes the rate state below.
+// Only videoQueue reads or writes the rate/config state below.
 @property (nonatomic, weak) SCStream *running;
 @property (nonatomic, assign) int currentRate;
+@property (nonatomic, assign) BOOL currentShowsCursor;
+@property (nonatomic, assign) size_t currentWidth;
+@property (nonatomic, assign) size_t currentHeight;
 @property (nonatomic, assign) BOOL changingRate;
 - (void)applyDesiredRate;
 @property (atomic, assign) uint64_t captureID;
@@ -58,15 +65,28 @@ static DoudiveCaptureManager *gCapture = nil;
 
 @implementation DoudiveCaptureManager
 
+- (SCStream *)stream {
+    @synchronized(self) { return _stream; }
+}
+
+- (void)setStream:(SCStream *)stream {
+    @synchronized(self) {
+        _stream = stream;
+        atomic_store_explicit(&gCapturing, stream != nil, memory_order_release);
+    }
+}
+
 - (instancetype)init {
     if ((self = [super init])) {
         _videoQueue = dispatch_queue_create("com.doudive.capture.video", DISPATCH_QUEUE_SERIAL);
         _writerQueue = dispatch_queue_create("com.doudive.capture.writer", DISPATCH_QUEUE_SERIAL);
+        _currentShowsCursor = YES;
     }
     return self;
 }
 
 - (void)captureFailed:(uint64_t)captureID {
+    atomic_store_explicit(&gCapturing, false, memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (captureID != self.captureID) return;
         DoudiveCallbacks cbs=doudive_get_callbacks();
@@ -77,18 +97,27 @@ static DoudiveCaptureManager *gCapture = nil;
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)error;
     @synchronized(self) {
-        if (self.stream==stream) [self captureFailed:self.captureID];
+        if (self.stream==stream && atomic_load_explicit(&gCapturing, memory_order_acquire)) {
+            [self captureFailed:self.captureID];
+        }
     }
 }
 
-// Serialize configuration changes. A stale completion after stop or
-// replacement cannot reconfigure the next capture or restart an old one.
+// Serialize configuration changes. Skip redundant updateConfiguration: calls
+// when rate, cursor visibility, and dimensions are unchanged.
 - (void)applyDesiredRate {
+    if (!atomic_load_explicit(&gCapturing, memory_order_acquire)) return;
     SCStream *stream=self.running;
     int desired=captureRate();
-    if (!stream || self.stream!=stream || self.changingRate || desired==self.currentRate) return;
+    BOOL desiredCursor=YES;
+    size_t desiredW=self.clipVideoW > 0 ? (size_t)self.clipVideoW : 1280;
+    size_t desiredH=self.clipVideoH > 0 ? (size_t)self.clipVideoH : 800;
+    if (!stream || self.stream!=stream || self.changingRate) return;
+    BOOL sizeMatches = (self.currentWidth == 0 || self.currentWidth == desiredW)
+                    && (self.currentHeight == 0 || self.currentHeight == desiredH);
+    if (desired==self.currentRate && desiredCursor==self.currentShowsCursor && sizeMatches) return;
     self.changingRate=YES;
-    SCStreamConfiguration *cfg=displayConfiguration(self.clipVideoW,self.clipVideoH,desired);
+    SCStreamConfiguration *cfg=displayConfiguration(desiredW,desiredH,desired);
     __weak typeof(self) weakSelf=self;
     [stream updateConfiguration:cfg completionHandler:^(NSError *error) {
         DoudiveCaptureManager *owner=weakSelf;
@@ -96,9 +125,16 @@ static DoudiveCaptureManager *gCapture = nil;
         dispatch_async(owner.videoQueue, ^{
             if (owner.running!=stream || owner.stream!=stream) return;
             owner.changingRate=NO;
-            if (!error) owner.currentRate=desired;
+            if (!error) {
+                owner.currentRate=desired;
+                owner.currentShowsCursor=desiredCursor;
+                owner.currentWidth=desiredW;
+                owner.currentHeight=desiredH;
+            }
             // Do not spin on an unavailable rate. Keep the existing stream.
-            if (desired!=captureRate()) [owner applyDesiredRate];
+            if (atomic_load_explicit(&gCapturing, memory_order_acquire) && desired!=captureRate()) {
+                [owner applyDesiredRate];
+            }
         });
     }];
 }
@@ -132,8 +168,19 @@ static DoudiveCaptureManager *gCapture = nil;
 
                 CGDirectDisplayID did = target.displayID;
                 CGRect bounds = CGDisplayBounds(did);
-                size_t pixW = CGDisplayPixelsWide(did);
-                double scale = (bounds.size.width > 0 && pixW > 0) ? ((double)pixW / bounds.size.width) : 2.0;
+                // Use CGDisplayModeGetPixelWidth (matches input.rs::display_geometry) so Retina
+                // displays report the real backing scaleFactor instead of 1.0 from CGDisplayPixelsWide.
+                CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+                size_t pixW = 0;
+                if (mode) {
+                    pixW = CGDisplayModeGetPixelWidth(mode);
+                    CGDisplayModeRelease(mode);
+                } else {
+                    pixW = CGDisplayPixelsWide(did);
+                }
+                double scale = (bounds.size.width > 0 && pixW > 0)
+                    ? fmin(4.0, fmax(1.0, (double)pixW / bounds.size.width))
+                    : 2.0;
 
                 strong.displayId = did;
                 strong.originX = bounds.origin.x;
@@ -177,6 +224,9 @@ static DoudiveCaptureManager *gCapture = nil;
                             if (strong.stream!=stream || strong.captureID!=captureID) return;
                             strong.running=stream;
                             strong.currentRate=initialRate;
+                            strong.currentShowsCursor=cfg.showsCursor;
+                            strong.currentWidth=cfg.width;
+                            strong.currentHeight=cfg.height;
                             strong.changingRate=NO;
                             [strong applyDesiredRate];
                         });
@@ -195,6 +245,7 @@ static DoudiveCaptureManager *gCapture = nil;
 
 - (void)stopCapture {
     SCStream *current;
+    atomic_store_explicit(&gCapturing, false, memory_order_release);
     @synchronized(self) {
         ++self.captureID;
         current=self.stream;
@@ -375,11 +426,15 @@ static DoudiveCaptureManager *gCapture = nil;
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
+    // Fast lock-free gate: skip pixel lock & ~6MB Rust copy when capture is stopped/paused.
+    if (!atomic_load_explicit(&gCapturing, memory_order_acquire)) return;
     if (type != SCStreamOutputTypeScreen || stream != self.stream || !CMSampleBufferIsValid(sampleBuffer)) return;
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
     if (attachments && CFArrayGetCount(attachments)) {
         NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
-        if ([info[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
+        NSNumber *status = info[SCStreamFrameInfoStatus];
+        // Ignore SCFrameStatusIdle and transient updateConfiguration: frames without clearing frame cache.
+        if (status && [status integerValue] != SCFrameStatusComplete) return;
     }
     CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pixelBuffer) return;
@@ -432,6 +487,7 @@ bool doudive_capture_start(uint32_t display_id) {
 void doudive_capture_interaction(bool entering) {
     // Only first and last holders need to notify the capture queue.
     if (entering ? atomic_fetch_add(&gInteractions,1)!=0 : atomic_fetch_sub(&gInteractions,1)!=1) return;
+    if (!atomic_load_explicit(&gCapturing, memory_order_acquire)) return;
     // gCapture is constructed under the runtime capture lock. Serialize
     // reads with its publication on first startup.
     DoudiveCaptureManager *owner;

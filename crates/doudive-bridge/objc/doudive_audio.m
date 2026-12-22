@@ -166,8 +166,7 @@ typedef struct {
 
 static OSStatus copyNative(DDAudioRing *ring, UInt32 count, const AudioBufferList *input) {
     micFrames(count);
-    if (!input || !input->mNumberBuffers || !input->mBuffers[0].mData || !count ||
-        input->mBuffers[0].mDataByteSize < count*sizeof(float)) {
+    if (!input || !input->mNumberBuffers || !count) {
         micCount(&micDrops,1);
         return noErr;
     }
@@ -179,9 +178,68 @@ static OSStatus copyNative(DDAudioRing *ring, UInt32 count, const AudioBufferLis
     }
     UInt32 offset=(UInt32)(w%DD_RING_SIZE);
     UInt32 head=MIN(count,DD_RING_SIZE-offset);
-    const float *in=input->mBuffers[0].mData;
-    memcpy(ring->data+offset,in,head*sizeof(float));
-    if (count>head) memcpy(ring->data,in+head,(count-head)*sizeof(float));
+    UInt32 tail=count-head;
+
+    if (input->mNumberBuffers == 1) {
+        const AudioBuffer *buf = &input->mBuffers[0];
+        UInt32 channels = buf->mNumberChannels ? buf->mNumberChannels : 1;
+        if (!buf->mData || buf->mDataByteSize < count * channels * sizeof(float)) {
+            micCount(&micDrops,1);
+            return noErr;
+        }
+        const float *in = (const float *)buf->mData;
+        if (channels == 1) {
+            memcpy(ring->data+offset, in, head*sizeof(float));
+            if (tail) memcpy(ring->data, in+head, tail*sizeof(float));
+        } else {
+            // Interleaved multi-channel downmix to mono float32 without allocation.
+            float inv = 1.0f / (float)channels;
+            for (UInt32 i = 0; i < head; i++) {
+                float acc = 0.0f;
+                const float *frame = in + i * channels;
+                for (UInt32 c = 0; c < channels; c++) acc += frame[c];
+                ring->data[offset + i] = acc * inv;
+            }
+            for (UInt32 i = 0; i < tail; i++) {
+                float acc = 0.0f;
+                const float *frame = in + (head + i) * channels;
+                for (UInt32 c = 0; c < channels; c++) acc += frame[c];
+                ring->data[i] = acc * inv;
+            }
+        }
+    } else {
+        // Non-interleaved (planar) multi-channel downmix to mono float32.
+        const float *ptrs[32];
+        UInt32 valid = 0;
+        UInt32 maxBufs = MIN(input->mNumberBuffers, (UInt32)32);
+        for (UInt32 b = 0; b < maxBufs; b++) {
+            const AudioBuffer *buf = &input->mBuffers[b];
+            if (buf->mData && buf->mDataByteSize >= count * sizeof(float)) {
+                ptrs[valid++] = (const float *)buf->mData;
+            }
+        }
+        if (!valid) {
+            micCount(&micDrops,1);
+            return noErr;
+        }
+        if (valid == 1) {
+            memcpy(ring->data+offset, ptrs[0], head*sizeof(float));
+            if (tail) memcpy(ring->data, ptrs[0]+head, tail*sizeof(float));
+        } else {
+            float inv = 1.0f / (float)valid;
+            for (UInt32 i = 0; i < head; i++) {
+                float acc = 0.0f;
+                for (UInt32 c = 0; c < valid; c++) acc += ptrs[c][i];
+                ring->data[offset + i] = acc * inv;
+            }
+            for (UInt32 i = 0; i < tail; i++) {
+                float acc = 0.0f;
+                UInt32 idx = head + i;
+                for (UInt32 c = 0; c < valid; c++) acc += ptrs[c][idx];
+                ring->data[i] = acc * inv;
+            }
+        }
+    }
     atomic_store_explicit(&ring->write,w+count,memory_order_release);
     return noErr;
 }
@@ -279,7 +337,14 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
         return NO;
     }
     @try {
-        if ([self startSink]) return YES;
+        if ([self startSinkWithVoiceProcessing:YES]) return YES;
+    } @catch (NSException *exception) {
+        (void)exception;
+        micSinkStatus=-2;
+    }
+    [self stopSink];
+    @try {
+        if ([self startSinkWithVoiceProcessing:NO]) return YES;
     } @catch (NSException *exception) {
         (void)exception;
         micSinkStatus=-2;
@@ -288,20 +353,38 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
     return [self startQueue];
 }
 
-- (BOOL)startSink {
+- (BOOL)startSinkWithVoiceProcessing:(BOOL)enableVP {
     self.engine=[AVAudioEngine new];
     AVAudioInputNode *input=self.engine.inputNode;
+    if (enableVP) {
+        NSError *vpErr=nil;
+        BOOL vpOK=[input setVoiceProcessingEnabled:YES error:&vpErr];
+        if (!vpOK || vpErr) {
+            micSinkStatus=vpErr ? (int)vpErr.code : -3;
+            return NO;
+        }
+    }
+    // Always query the input format AFTER enabling Voice Processing (VPIO may
+    // change sample rate and expose multi-channel mic-array layouts).
     AVAudioFormat *format=[input outputFormatForBus:0];
     micRate=(int)format.sampleRate;
     micChannels=(int)format.channelCount;
-    if (!format || format.channelCount!=1 || format.commonFormat!=AVAudioPCMFormatFloat32 ||
+    if (!format || format.channelCount<1 || format.channelCount>32 ||
+        format.commonFormat!=AVAudioPCMFormatFloat32 ||
         format.sampleRate<8000 || format.sampleRate>192000) return NO;
-    AVAudioConverter *converter=[[AVAudioConverter alloc] initFromFormat:format toFormat:self.targetFormat];
+    // copyNative downmixes any channel count into mono float32 at native sampleRate.
+    AVAudioFormat *monoInputFormat=[[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+                                                                    sampleRate:format.sampleRate
+                                                                      channels:1
+                                                                   interleaved:NO];
+    if (!monoInputFormat) return NO;
+    AVAudioConverter *converter=[[AVAudioConverter alloc] initFromFormat:monoInputFormat toFormat:self.targetFormat];
     if (!converter) return NO;
     converter.primeMethod=AVAudioConverterPrimeMethod_None;
     converter.sampleRateConverterQuality=AVAudioQualityMedium;
     UInt32 count=(UInt32)round(format.sampleRate*0.010);
-    AVAudioPCMBuffer *chunk=[[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:count];
+    if (!count || count > DD_RING_SIZE / 2) return NO;
+    AVAudioPCMBuffer *chunk=[[AVAudioPCMBuffer alloc] initWithPCMFormat:monoInputFormat frameCapacity:count];
     AVAudioPCMBuffer *mono=[[AVAudioPCMBuffer alloc] initWithPCMFormat:self.targetFormat frameCapacity:192];
     if (!chunk || !mono) return NO;
     // Keep storage alive for as long as either the sink or the pump can use it.
@@ -357,7 +440,7 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
                     continue;
                 }
                 const float *pcm=mono.floatChannelData[0];
-                UInt32 n=mono.frameLength;
+                UInt32 n=MIN(mono.frameLength, (AVAudioFrameCount)192);
                 DoudiveCallbacks callbacks=doudive_get_callbacks();
                 if (callbacks.on_audio_pcm) callbacks.on_audio_pcm(pcm,n);
                 int16_t raw[192];
