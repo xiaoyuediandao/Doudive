@@ -265,8 +265,61 @@ async fn dispatch_live_action(
         exec.token.clone(),
         action,
         settings.action_speed,
+        None,
     )
     .await
+}
+
+/// Snaps a model-proposed normalized `[0..1000]` point onto the exact verified AX element center
+/// when the model referenced an element ID (`e12 ...`) or exact enabled control title nearby.
+pub(crate) fn snap_to_ax_center(
+    x: f64,
+    y: f64,
+    target: &str,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> (f64, f64) {
+    let Some(snap) = ax_snap else {
+        return (x, y);
+    };
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return (x, y);
+    }
+    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+    if first_tok.starts_with('e')
+        && first_tok.len() >= 2
+        && first_tok[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        if let Some(el) = snap
+            .elements
+            .iter()
+            .find(|e| e.id == first_tok && e.enabled && !e.occluded)
+        {
+            return (el.cx as f64, el.cy as f64);
+        }
+    }
+    // Secondary match: unique enabled control with exact title within 120/1000 normalized radius.
+    let mut best: Option<(f64, f64, f64)> = None;
+    for el in snap
+        .elements
+        .iter()
+        .filter(|e| e.enabled && !e.occluded && e.role != "AXStaticText")
+    {
+        if !el.title.is_empty() && el.title.eq_ignore_ascii_case(trimmed) {
+            let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
+            if d <= 120.0 && best.is_none_or(|b| d < b.2) {
+                best = Some((el.cx as f64, el.cy as f64, d));
+            }
+        }
+    }
+    best.map(|(bx, by, _)| (bx, by)).unwrap_or((x, y))
+}
+
+fn prepare_pointer_pass_through(lx: f64, ly: f64) -> bridge::PillPassThrough {
+    if bridge::PillPassThrough::avoid(lx, ly) {
+        std::thread::sleep(Duration::from_millis(28));
+    }
+    bridge::PillPassThrough::acquire()
 }
 
 pub(crate) async fn dispatch_live_action_raw(
@@ -274,6 +327,7 @@ pub(crate) async fn dispatch_live_action_raw(
     token: std::sync::Arc<std::sync::atomic::AtomicBool>,
     action: &AgentAction,
     speed: doudive_config::ActionSpeed,
+    ax_snap: Option<std::sync::Arc<doudive_macos_sys::AxSnapshot>>,
 ) -> Result<String> {
     let geom = frames
         .latest()
@@ -289,24 +343,33 @@ pub(crate) async fn dispatch_live_action_raw(
 
     tokio::task::spawn_blocking(move || -> Result<String> {
         let ctl = InputController::new(token, None);
+        let snap_ref = ax_snap.as_deref();
         match action {
             AgentAction::Click { x, y, target } => {
-                let (lx, ly) = geom.norm_to_logical(x, y);
+                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
+                let (lx, ly) = geom.norm_to_logical(sx, sy);
+                let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.click(lx, ly, speed)?;
-                Ok(format!("Clicked {target} at ({x:.0},{y:.0})"))
+                Ok(format!("Clicked {target} at ({sx:.0},{sy:.0})"))
             }
             AgentAction::DoubleClick { x, y, target } => {
-                let (lx, ly) = geom.norm_to_logical(x, y);
+                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
+                let (lx, ly) = geom.norm_to_logical(sx, sy);
+                let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.double_click(lx, ly, speed)?;
                 Ok(format!("Double-clicked {target}"))
             }
             AgentAction::RightClick { x, y, target } => {
-                let (lx, ly) = geom.norm_to_logical(x, y);
+                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
+                let (lx, ly) = geom.norm_to_logical(sx, sy);
+                let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.right_click(lx, ly, speed)?;
                 Ok(format!("Right-clicked {target}"))
             }
             AgentAction::Hover { x, y, target } => {
-                let (lx, ly) = geom.norm_to_logical(x, y);
+                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
+                let (lx, ly) = geom.norm_to_logical(sx, sy);
+                let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.move_smooth(lx, ly, speed)?;
                 Ok(format!("Hovered {target}"))
             }
@@ -315,10 +378,12 @@ pub(crate) async fn dispatch_live_action_raw(
                 start_y,
                 end_x,
                 end_y,
-                ..
+                target,
             } => {
-                let (sx, sy) = geom.norm_to_logical(start_x, start_y);
+                let (ax0, ay0) = snap_to_ax_center(start_x, start_y, &target, snap_ref);
+                let (sx, sy) = geom.norm_to_logical(ax0, ay0);
                 let (ex, ey) = geom.norm_to_logical(end_x, end_y);
+                let _pass = prepare_pointer_pass_through(sx, sy);
                 ctl.drag(sx, sy, ex, ey, speed)?;
                 Ok("Dragged".into())
             }
@@ -329,25 +394,37 @@ pub(crate) async fn dispatch_live_action_raw(
                 amount,
             } => {
                 let (lx, ly) = geom.norm_to_logical(x, y);
+                let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.scroll(lx, ly, &direction, amount, speed)?;
                 Ok(format!("Scrolled {direction} {amount}"))
             }
             AgentAction::Fill {
                 x,
                 y,
+                target,
                 content,
                 replace,
-                ..
             } => {
-                let (lx, ly) = geom.norm_to_logical(x, y);
+                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
+                let (lx, ly) = geom.norm_to_logical(sx, sy);
+                let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.click(lx, ly, speed)?;
                 ctl.fill_text_at(&content, replace, false, None)?;
                 Ok(format!("Filled {} chars", content.chars().count()))
             }
-            AgentAction::Select { x, y, option, .. } => {
-                let (lx, ly) = geom.norm_to_logical(x, y);
+            AgentAction::Select {
+                x,
+                y,
+                target,
+                option,
+            } => {
+                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
+                let (lx, ly) = geom.norm_to_logical(sx, sy);
+                let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.click(lx, ly, speed)?;
-                Ok(format!("Opened selector for option {option} at ({x:.0},{y:.0}); inspect updated frame and click the visible option"))
+                Ok(format!(
+                    "Opened selector {target} for option {option} at ({sx:.0},{sy:.0}); inspect updated frame and click the visible option"
+                ))
             }
             AgentAction::TypeText { content, submit } => {
                 ctl.type_text_at(&content, submit, None)?;

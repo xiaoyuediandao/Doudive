@@ -34,9 +34,13 @@ use tracing::warn;
 /// and prevents multi-frame prefill bloat and stale-dialog hallucinations.
 const MAX_RETAINED_DESKTOP_FRAMES: usize = 1;
 
-/// ~60ms at 24 kHz mono PCM16 LE (24000 * 2 * 0.06 = 2880 bytes).
-/// Reduces JSON/TLS framing overhead 3x on lossy/high-RTT links while keeping audio latency crisp.
-const AUDIO_BATCH_BYTES: usize = 2_880;
+/// ~20ms at 24 kHz mono PCM16 LE (24000 * 2 * 0.02 = 960 bytes).
+/// Low tail latency paired with bounded drop-oldest buffering prevents weak-network backlog buildup.
+const AUDIO_BATCH_BYTES: usize = 960;
+
+/// Maximum queued audio frames (~500ms at 20ms/frame); older frames are dropped if the socket stalls
+/// so voice never drifts seconds behind live speech on weak links.
+const MAX_QUEUED_AUDIO_FRAMES: usize = 25;
 
 /// Adaptive JPEG compression profile driven by measured connection RTT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +84,9 @@ pub struct OpenAiRealtimeConfig {
     /// allowing the client to attach the exact current screen + AX snapshot immediately before
     /// issuing `response.create` (eliminates stale-frame races; also enables transcription-only ears).
     pub auto_create_response: bool,
+    /// When `true` and `tools` is non-empty, sets `tool_choice: "required"` so the Realtime model
+    /// MUST emit a tool call (`gui_*` or `done(summary)`) instead of narrating planned actions in text.
+    pub require_tool_call: bool,
     pub transcribe_model: String,
 }
 
@@ -98,7 +105,6 @@ pub enum OpenAiRealtimeEvent {
 }
 
 enum OutboundMsg {
-    AudioPcm24k(Vec<u8>),
     DesktopSnapshot {
         jpeg: Arc<Vec<u8>>,
         context: Option<String>,
@@ -118,10 +124,61 @@ enum OutboundMsg {
     Close,
 }
 
+/// Bounded drop-oldest audio ring so mic PCM stays prioritized over images and never accumulates
+/// multi-second lag on weak/congested TCP links.
+struct BoundedAudioQueue {
+    queue: std::sync::Mutex<VecDeque<Vec<u8>>>,
+    notify: tokio::sync::Notify,
+}
+
+impl BoundedAudioQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: std::sync::Mutex::new(VecDeque::with_capacity(MAX_QUEUED_AUDIO_FRAMES)),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn push(&self, chunk: Vec<u8>) {
+        if let Ok(mut q) = self.queue.lock() {
+            while q.len() >= MAX_QUEUED_AUDIO_FRAMES {
+                q.pop_front();
+            }
+            q.push_back(chunk);
+        }
+        self.notify.notify_one();
+    }
+
+    fn drain_available(&self, out: &mut Vec<u8>, max_bytes: usize) -> bool {
+        let Ok(mut q) = self.queue.lock() else {
+            return false;
+        };
+        let mut pulled = false;
+        while let Some(front) = q.pop_front() {
+            out.extend_from_slice(&front);
+            pulled = true;
+            if out.len() >= max_bytes {
+                break;
+            }
+        }
+        pulled
+    }
+
+    async fn wait_for_audio(&self) {
+        loop {
+            if self.queue.lock().map(|q| !q.is_empty()).unwrap_or(false) {
+                return;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
 /// Cloneable full-duplex transport handle for OpenAI Realtime WebSocket sessions.
 #[derive(Clone)]
 pub struct OpenAiRealtimeTransport {
     cmd_tx: mpsc::UnboundedSender<OutboundMsg>,
+    audio: Arc<BoundedAudioQueue>,
     video: Arc<LatestVideoSlot>,
     rtt_ms: Arc<AtomicU64>,
 }
@@ -155,14 +212,17 @@ impl OpenAiRealtimeTransport {
     }
 
     /// Streams raw 16 kHz mono f32 microphone audio (resampled to 24 kHz PCM16 LE).
+    /// Drops oldest frames automatically if the link stalls so voice never lags behind live speech.
     pub fn send_audio_f32_16k(&self, samples: &[f32]) -> Result<()> {
         if samples.is_empty() {
             return Ok(());
         }
+        if self.cmd_tx.is_closed() {
+            anyhow::bail!("OpenAI Realtime 通道已关闭");
+        }
         let pcm24k = resample_16k_f32_to_24k_pcm16_le(samples);
-        self.cmd_tx
-            .send(OutboundMsg::AudioPcm24k(pcm24k))
-            .map_err(|_| anyhow::anyhow!("OpenAI Realtime 通道已关闭"))
+        self.audio.push(pcm24k);
+        Ok(())
     }
 
     /// Injects a typed/steered user instruction into the live session and triggers a response.
@@ -268,12 +328,28 @@ pub fn resample_16k_f32_to_24k_pcm16_le(input: &[f32]) -> Vec<u8> {
 
 /// Builds the GA `session.update` client payload for OpenAI Realtime API.
 pub fn build_session_update(config: &OpenAiRealtimeConfig) -> Value {
+    let mut clean_tools = config.tools.clone();
+    // Strip the turn-based `final` shortcut flag so Realtime sessions terminate
+    // exclusively on explicit `done(...)` or user interruption.
+    for tool in &mut clean_tools {
+        if let Some(props) = tool
+            .pointer_mut("/parameters/properties")
+            .and_then(Value::as_object_mut)
+        {
+            props.remove("final");
+        }
+    }
+    let tool_choice = if config.require_tool_call && !clean_tools.is_empty() {
+        "required"
+    } else {
+        "auto"
+    };
     let mut session = json!({
         "type": "realtime",
         "output_modalities": ["text"],
         "instructions": config.instructions,
-        "tools": config.tools,
-        "tool_choice": "auto",
+        "tools": clean_tools,
+        "tool_choice": tool_choice,
     });
     if config.enable_audio_input {
         session["audio"] = json!({
@@ -364,6 +440,7 @@ pub async fn connect(
             .context("invalid OpenAI Authorization header")?,
     );
 
+    let connect_t0 = Instant::now();
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(15),
         connect_async_with_config(request, None, true),
@@ -371,10 +448,12 @@ pub async fn connect(
     .await
     .context("OpenAI Realtime WebSocket 连接超时")?
     .context("OpenAI Realtime WebSocket 连接失败")?;
+    // Measure actual TCP+TLS+WS upgrade latency (typically ~140-350ms), NOT server session init
+    // time (~2.2-2.8s), so frame #1 uses accurate RTT-adaptive JPEG quality instead of degrading.
+    let initial_rtt_ms = (connect_t0.elapsed().as_millis() as u64 / 2).max(1);
 
     let (mut sink, mut stream) = ws.split();
 
-    let update_sent_at = Instant::now();
     let update_payload = build_session_update(&config);
     sink.send(Message::Text(update_payload.to_string().into()))
         .await
@@ -412,20 +491,21 @@ pub async fn connect(
     }
     anyhow::ensure!(ready, "OpenAI Realtime 握手未返回 session.updated");
 
-    let initial_rtt_ms = (update_sent_at.elapsed().as_millis() as u64).max(1);
     let rtt_ms = Arc::new(AtomicU64::new(initial_rtt_ms));
     let ping_sent_ms = Arc::new(AtomicU64::new(0));
     let session_epoch = Instant::now();
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundMsg>();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<OpenAiRealtimeEvent>();
+    let audio = BoundedAudioQueue::new();
+    let audio_writer = audio.clone();
     let video = LatestVideoSlot::new();
     let video_writer = video.clone();
     let _ = ev_tx.send(OpenAiRealtimeEvent::SessionReady);
 
     // Outbound full-duplex writer with:
-    // - 60ms audio batching (low weak-network packet overhead)
-    // - 12s WebSocket Ping keepalive (warm TCP cwnd + live RTT tracking)
+    // - Strict priority: control commands & 20ms bounded audio ALWAYS preempt image uploads
+    // - Immediate initial Ping + 12s WebSocket Ping keepalive for accurate RTT & warm TCP cwnd
     // - Atomic single-frame desktop snapshot replacement
     let writer_ping_sent = ping_sent_ms.clone();
     tokio::spawn(async move {
@@ -433,11 +513,16 @@ pub async fn connect(
         let frame_seq = AtomicU64::new(0);
         let mut live_frame_ids: VecDeque<String> = VecDeque::new();
         let mut audio_buf: Vec<u8> = Vec::with_capacity(AUDIO_BATCH_BYTES * 2);
-        let mut audio_flush = tokio::time::interval(Duration::from_millis(60));
-        audio_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut keepalive = tokio::time::interval(Duration::from_secs(12));
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        keepalive.tick().await; // consume immediate tick
+
+        // Send an immediate post-handshake Ping to calibrate true wire RTT right away.
+        let init_ping_ms = session_epoch.elapsed().as_millis() as u64;
+        writer_ping_sent.store(init_ping_ms.max(1), Ordering::Relaxed);
+        let _ = sink
+            .send(Message::Ping(init_ping_ms.to_be_bytes().to_vec().into()))
+            .await;
+        keepalive.tick().await;
 
         loop {
             let mut ws_msgs: Vec<Message> = Vec::new();
@@ -445,29 +530,28 @@ pub async fn connect(
 
             tokio::select! {
                 biased;
+                _ = audio_writer.wait_for_audio() => {
+                    audio_buf.clear();
+                    if audio_writer.drain_available(&mut audio_buf, AUDIO_BATCH_BYTES) && !audio_buf.is_empty() {
+                        let payload = json!({
+                            "type": "input_audio_buffer.append",
+                            "audio": b64.encode(&audio_buf),
+                        });
+                        ws_msgs.push(Message::Text(payload.to_string().into()));
+                    }
+                }
                 cmd = cmd_rx.recv() => {
+                    // Flush any queued audio before control/snapshot/tool frames.
+                    audio_buf.clear();
+                    if audio_writer.drain_available(&mut audio_buf, AUDIO_BATCH_BYTES * 4) && !audio_buf.is_empty() {
+                        let payload = json!({
+                            "type": "input_audio_buffer.append",
+                            "audio": b64.encode(&audio_buf),
+                        });
+                        ws_msgs.push(Message::Text(payload.to_string().into()));
+                    }
                     match cmd {
-                        Some(OutboundMsg::AudioPcm24k(pcm)) => {
-                            audio_buf.extend_from_slice(&pcm);
-                            if audio_buf.len() >= AUDIO_BATCH_BYTES {
-                                let payload = json!({
-                                    "type": "input_audio_buffer.append",
-                                    "audio": b64.encode(&audio_buf),
-                                });
-                                audio_buf.clear();
-                                ws_msgs.push(Message::Text(payload.to_string().into()));
-                            }
-                        }
                         Some(other) => {
-                            // Flush any pending audio before control/snapshot/tool frames.
-                            if !audio_buf.is_empty() {
-                                let payload = json!({
-                                    "type": "input_audio_buffer.append",
-                                    "audio": b64.encode(&audio_buf),
-                                });
-                                audio_buf.clear();
-                                ws_msgs.push(Message::Text(payload.to_string().into()));
-                            }
                             let mut json_msgs: Vec<Value> = Vec::new();
                             match other {
                                 OutboundMsg::DesktopSnapshot { jpeg, context, trigger_response } => {
@@ -516,7 +600,6 @@ pub async fn connect(
                                     ws_msgs.push(Message::Close(None));
                                     should_break = true;
                                 }
-                                OutboundMsg::AudioPcm24k(_) => unreachable!(),
                             }
                             for val in json_msgs {
                                 ws_msgs.push(Message::Text(val.to_string().into()));
@@ -528,16 +611,8 @@ pub async fn connect(
                         }
                     }
                 }
-                _ = audio_flush.tick(), if !audio_buf.is_empty() => {
-                    let payload = json!({
-                        "type": "input_audio_buffer.append",
-                        "audio": b64.encode(&audio_buf),
-                    });
-                    audio_buf.clear();
-                    ws_msgs.push(Message::Text(payload.to_string().into()));
-                }
                 _ = keepalive.tick() => {
-                    let now_ms = session_epoch.elapsed().as_millis() as u64;
+                    let now_ms = (session_epoch.elapsed().as_millis() as u64).max(1);
                     writer_ping_sent.store(now_ms, Ordering::Relaxed);
                     ws_msgs.push(Message::Ping(now_ms.to_be_bytes().to_vec().into()));
                 }
@@ -626,6 +701,7 @@ pub async fn connect(
     Ok(OpenAiRealtimeSession {
         transport: OpenAiRealtimeTransport {
             cmd_tx,
+            audio,
             video,
             rtt_ms,
         },
@@ -783,14 +859,21 @@ mod tests {
             base_url: doudive_config::DEFAULT_OPENAI_BASE_URL.into(),
             model: "gpt-realtime-2.1".into(),
             instructions: "Desktop assistant".into(),
-            tools: vec![json!({"type": "function", "name": "gui_keys"})],
+            tools: vec![json!({
+                "type": "function",
+                "name": "gui_keys",
+                "parameters": {"type": "object", "properties": {"keys": {"type": "array"}, "final": {"type": "boolean"}}}
+            })],
             enable_audio_input: true,
             auto_create_response: false,
+            require_tool_call: true,
             transcribe_model: doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL.into(),
         };
         let payload = build_session_update(&cfg);
         assert_eq!(payload["type"], "session.update");
         assert_eq!(payload["session"]["type"], "realtime");
+        assert_eq!(payload["session"]["tool_choice"], "required");
+        assert!(payload["session"]["tools"][0]["parameters"]["properties"]["final"].is_null());
         assert_eq!(payload["session"]["output_modalities"], json!(["text"]));
         assert_eq!(
             payload["session"]["audio"]["input"]["format"]["rate"],

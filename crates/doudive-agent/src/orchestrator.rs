@@ -373,6 +373,9 @@ pub struct DoudiveRuntime {
     realtime_key: RwLock<(SecretKey, KeySource)>,
     live: Mutex<Option<live::LiveInput>>,
     openai_live: Mutex<Option<crate::openai_live_runner::OpenAiVoiceSession>>,
+    pub(crate) live_ax: Arc<AxEngine>,
+    pub(crate) warm_openai_rt:
+        tokio::sync::Mutex<Option<crate::openai_live_runner::WarmOpenAiRealtime>>,
     pub interrupt: Arc<HumanInterruptMonitor>,
     takeover: Arc<tokio::sync::Notify>,
     editing_command: AtomicBool,
@@ -465,6 +468,8 @@ impl DoudiveRuntime {
             realtime_key: RwLock::new(resolve_realtime_key()),
             live: Mutex::new(None),
             openai_live: Mutex::new(None),
+            live_ax: Arc::new(AxEngine::new().with_native_container(bridge::native_container)),
+            warm_openai_rt: tokio::sync::Mutex::new(None),
             interrupt,
             takeover,
             editing_command: AtomicBool::new(false),
@@ -1306,6 +1311,11 @@ impl DoudiveRuntime {
         self.conversation.lock().take();
         self.dialogue.lock().clear();
         self.nack_context.lock().take();
+        if let Ok(mut warm) = self.warm_openai_rt.try_lock() {
+            if let Some(w) = warm.take() {
+                w.session.transport.close();
+            }
+        }
         self.idle();
     }
 
@@ -1795,6 +1805,7 @@ impl DoudiveRuntime {
                             tools: doudive_ark::skydive_tools_schema(s.operating_mode),
                             enable_audio_input: true,
                             auto_create_response: false,
+                            require_tool_call: s.operating_mode == OperatingMode::Live,
                             transcribe_model: doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL
                                 .to_owned(),
                         };
@@ -1964,44 +1975,32 @@ impl Execution {
                 ensure!(!self.api_key.read().0.is_empty(), "请先配置方舟密钥");
             }
         }
-        // OpenAI unified routing:
-        // - Realtime models (`gpt-realtime-2.1` etc.) run natively on full-duplex WebSocket.
-        // - Non-realtime OpenAI models (`gpt-6.1-terra` etc.) transcribe voice via
-        //   `gpt-4o-mini-transcribe` so OpenAI mode has zero Volcengine voice dependency.
-        let initial = if settings.live_backend == LiveBackendKind::OpenAi && !self.has_fixture() {
-            if doudive_config::is_openai_realtime_model(&settings.openai_model) {
-                let goal = match &initial {
-                    UserInputTurn::Text(g) => g.clone(),
-                    UserInputTurn::Voice { wav_bytes, .. } => {
-                        bridge::set_status(PillStatusCode::Thinking, "OpenAI 语音识别中");
-                        let client = self.ark.read().clone();
-                        let text = client.transcribe_openai_wav(wav_bytes).await?;
-                        if text.trim().is_empty() {
-                            return Ok(());
-                        }
-                        bridge::append_log(&format!("🗣️ [OpenAI 语音] {text}"));
-                        text
-                    }
-                };
-                return crate::openai_live_runner::run_openai_realtime_goal(self, &goal, &settings)
-                    .await;
-            }
-            match initial {
+        // OpenAI unified thin-executor routing (zero legacy 54k-line turn-based gate overhead):
+        // - Realtime models (`gpt-realtime-2.1*`) run natively on warm full-duplex WebSocket.
+        // - Flagship Responses models (`gpt-6.1-terra`, `gpt-6.2-sol`, etc.) run on the Thin
+        //   Skydive Direct Streaming Executor (`tool_choice=required`, no premature `final=true`
+        //   termination, 15-30fps motion settle, AX center snapping + `PillPassThrough`).
+        if settings.live_backend == LiveBackendKind::OpenAi && !self.has_fixture() {
+            let goal = match &initial {
+                UserInputTurn::Text(g) => g.clone(),
                 UserInputTurn::Voice { wav_bytes, .. } => {
                     bridge::set_status(PillStatusCode::Thinking, "OpenAI 语音识别中");
                     let client = self.ark.read().clone();
-                    let text = client.transcribe_openai_wav(&wav_bytes).await?;
+                    let text = client.transcribe_openai_wav(wav_bytes).await?;
                     if text.trim().is_empty() {
                         return Ok(());
                     }
                     bridge::append_log(&format!("🗣️ [OpenAI 语音] {text}"));
-                    UserInputTurn::Text(text)
+                    text
                 }
-                other => other,
+            };
+            if doudive_config::is_openai_realtime_model(&settings.openai_model) {
+                return crate::openai_live_runner::run_openai_realtime_goal(self, &goal, &settings)
+                    .await;
             }
-        } else {
-            initial
-        };
+            return crate::openai_live_runner::run_openai_flagship_loop(self, &goal, &settings)
+                .await;
+        }
         // Public reads and composition can run without a screen. The first
         // screen-dependent operation waits for a fresh frame.
         if self.active_task.lock().surface.is_none() && !self.has_fixture() {
@@ -5728,7 +5727,7 @@ impl Execution {
                                 || (covered && grounding::gesture_is_result(&context))
                                 || (!covered
                                     && final_flag
-                                    && (step == 1 || settings.model_speed == ModelSpeed::Fastest)
+                                    && step == 1
                                     && !review.unresolved()
                                     && !grounding::needs_observation(&context));
                             if result == UNVERIFIED_POSTED_TEXT {

@@ -1035,8 +1035,31 @@ impl AxEngine {
         geom: DisplayGeometry,
         max_elements: usize,
     ) -> AxSnapshot {
-        self.capture_with_budget(hint_pid, hint_name, geom, max_elements, false, true)
+        self.capture_with_budget(hint_pid, hint_name, geom, max_elements, false, true, None)
             .0
+    }
+
+    /// Captures the frontmost application's AX tree with an explicit millisecond deadline
+    /// (waking `AXManualAccessibility` once per PID for Chromium/Electron apps without
+    /// ever spawning an unbounded background walk).
+    pub fn capture_frontmost_bounded(
+        &self,
+        hint_pid: Option<i32>,
+        hint_name: Option<&str>,
+        geom: DisplayGeometry,
+        max_elements: usize,
+        budget_ms: u64,
+    ) -> AxSnapshot {
+        self.capture_with_budget(
+            hint_pid,
+            hint_name,
+            geom,
+            max_elements,
+            false,
+            true,
+            Some(budget_ms.clamp(25, 400)),
+        )
+        .0
     }
 
     /// Allow extra time on a retry or the final pre-input proof. There
@@ -1058,7 +1081,7 @@ impl AxEngine {
         geom: DisplayGeometry,
         max_elements: usize,
     ) -> (AxSnapshot, ReadTimings) {
-        self.capture_with_budget(hint_pid, hint_name, geom, max_elements, true, true)
+        self.capture_with_budget(hint_pid, hint_name, geom, max_elements, true, true, None)
     }
 
     /// Speculative reads do not enable enhanced accessibility modes in
@@ -1070,10 +1093,11 @@ impl AxEngine {
         geom: DisplayGeometry,
         max_elements: usize,
     ) -> AxSnapshot {
-        self.capture_with_budget(hint_pid, hint_name, geom, max_elements, false, false)
+        self.capture_with_budget(hint_pid, hint_name, geom, max_elements, false, false, None)
             .0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_with_budget(
         &self,
         hint_pid: Option<i32>,
@@ -1082,6 +1106,7 @@ impl AxEngine {
         max_elements: usize,
         retry: bool,
         can_activate: bool,
+        budget_override_ms: Option<u64>,
     ) -> (AxSnapshot, ReadTimings) {
         let t0 = Instant::now();
         let mut timing = ReadTimings::default();
@@ -1170,7 +1195,8 @@ impl AxEngine {
                 let y2 = (wy + wh).min(geom.origin_y + geom.logical_height) + 8.0;
                 (x1, y1, x2, y2)
             });
-            let deadline = walk_t0 + Duration::from_millis(if retry { 500 } else { 180 });
+            let budget_ms = budget_override_ms.unwrap_or(if retry { 500 } else { 180 });
+            let deadline = walk_t0 + Duration::from_millis(budget_ms);
 
             // Phase 0: Check app-level direct children for any open native AXMenu (context menu or
             // HTML `<select>` popup menu!) or AXSheet so menu items are ALWAYS Priority 0.

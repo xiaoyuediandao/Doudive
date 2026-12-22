@@ -52,6 +52,7 @@ async fn main() -> Result<()> {
     let options = InferenceOptions {
         fast_tier: env::var("BENCH_TIER").as_deref() == Ok("fast"),
         disable_thinking: env::var("BENCH_REASONING").as_deref() == Ok("disabled"),
+        ..Default::default()
     };
     let formats: Vec<_> = modes.split(',').map(str::trim).collect();
     for (i, format) in formats

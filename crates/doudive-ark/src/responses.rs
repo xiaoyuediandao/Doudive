@@ -125,6 +125,12 @@ pub struct PublicPlan {
 pub struct InferenceOptions {
     pub fast_tier: bool,
     pub disable_thinking: bool,
+    /// Forces `tool_choice: "required"` so Live-mode agents never narrate planned actions
+    /// as plain prose instead of invoking an action tool or `done(summary)`.
+    pub require_tool_call: bool,
+    /// Removes the single-step `final` boolean from GUI tool schemas so multi-step
+    /// continuous loops only terminate on explicit `done(...)`.
+    pub strip_final_flag: bool,
 }
 
 impl InferenceOptions {
@@ -985,6 +991,16 @@ impl ResponsesClient {
             // prefix remains byte-identical across turns and hits Ark's KV prefix cache.
             tools.extend(req.context_tools);
         }
+        if options.strip_final_flag {
+            for tool in &mut tools {
+                if let Some(props) = tool
+                    .pointer_mut("/parameters/properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    props.remove("final");
+                }
+            }
+        }
         let mut body = json!({
             "model": req.model,
             "stream": true,
@@ -992,6 +1008,9 @@ impl ResponsesClient {
             "tools": tools,
             "input": input_items,
         });
+        if options.require_tool_call && !tools.is_empty() {
+            body["tool_choice"] = json!("required");
+        }
 
         options.apply(&mut body, &self.base_url, &req.model, req.speed);
         if let Some(prev) = &req.previous_response_id {
@@ -1450,6 +1469,7 @@ mod tests {
                 InferenceOptions {
                     fast_tier,
                     disable_thinking,
+                    ..Default::default()
                 }
                 .apply(
                     &mut body,
@@ -1476,6 +1496,7 @@ mod tests {
         InferenceOptions {
             fast_tier: true,
             disable_thinking: true,
+            ..Default::default()
         }
         .apply(
             &mut oai_body,
