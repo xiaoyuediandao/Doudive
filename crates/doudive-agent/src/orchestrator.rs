@@ -376,6 +376,8 @@ pub struct DoudiveRuntime {
     pub(crate) live_ax: Arc<AxEngine>,
     pub(crate) warm_openai_rt:
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmOpenAiRealtime>>,
+    pub(crate) warm_responses_ws:
+        tokio::sync::Mutex<Option<crate::openai_live_runner::WarmResponsesWs>>,
     /// Inbox of the running streaming agent loop: (loop id, sender). New utterances are
     /// appended to the live task instead of cancelling it.
     pub(crate) agent_inbox: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
@@ -475,6 +477,7 @@ impl DoudiveRuntime {
             openai_live: Mutex::new(None),
             live_ax: Arc::new(AxEngine::new().with_native_container(bridge::native_container)),
             warm_openai_rt: tokio::sync::Mutex::new(None),
+            warm_responses_ws: tokio::sync::Mutex::new(None),
             agent_inbox: Mutex::new(None),
             agent_memory: Mutex::new(std::collections::VecDeque::new()),
             interrupt,
@@ -1320,6 +1323,9 @@ impl DoudiveRuntime {
             if let Some(w) = warm.take() {
                 w.session.transport.close();
             }
+        }
+        if let Ok(mut warm_ws) = self.warm_responses_ws.try_lock() {
+            warm_ws.take();
         }
         self.idle();
     }

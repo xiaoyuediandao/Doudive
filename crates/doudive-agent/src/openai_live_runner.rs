@@ -18,7 +18,7 @@ use doudive_ark::responses::InferenceOptions;
 use doudive_ark::{
     build_system_prompt, openai_realtime, skydive_tools_schema, AdaptiveJpegProfile, AgentAction,
     LiveToolCall, MultimodalPart, OpenAiRealtimeConfig, OpenAiRealtimeEvent, OpenAiRealtimeSession,
-    OpenAiRealtimeTransport, ResponsesTurnRequest, StreamEvent,
+    OpenAiRealtimeTransport, OpenAiResponsesWs, ResponsesTurnRequest, StreamEvent,
     DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
 };
 use doudive_bridge::{self as bridge, PillStatusCode};
@@ -281,6 +281,14 @@ pub(crate) struct WarmOpenAiRealtime {
     pub(crate) base_url: String,
     pub(crate) mode: OperatingMode,
     pub(crate) session: OpenAiRealtimeSession,
+    pub(crate) last_used: Instant,
+}
+
+/// Reusable warm OpenAI Responses WebSocket (`wss://api.openai.com/v1/responses`) for
+/// flagship models (`gpt-6.1-terra`, `gpt-6.2-sol`, etc.) so turns skip TLS/HTTP setup.
+pub(crate) struct WarmResponsesWs {
+    pub(crate) base_url: String,
+    pub(crate) ws: OpenAiResponsesWs,
     pub(crate) last_used: Instant,
 }
 
@@ -1158,6 +1166,31 @@ async fn run_streaming_ears_session(
     }
 
     let transport = session.transport.clone();
+    // Pre-connect persistent OpenAI Responses WebSocket in background (0 tokens) so the
+    // very first spoken clause executes with 0ms TCP/TLS handshake overhead.
+    {
+        let warm_rt = rt.clone();
+        let warm_key = api_key.clone();
+        let warm_url = settings.openai_base_url.clone();
+        tokio::spawn(async move {
+            let needs_connect = {
+                let guard = warm_rt.warm_responses_ws.lock().await;
+                guard.as_ref().is_none_or(|w| {
+                    w.base_url != warm_url || w.last_used.elapsed() >= WARM_SESSION_TTL
+                })
+            };
+            if needs_connect {
+                if let Ok(ws) = OpenAiResponsesWs::connect(&warm_key, &warm_url).await {
+                    let mut guard = warm_rt.warm_responses_ws.lock().await;
+                    *guard = Some(WarmResponsesWs {
+                        base_url: warm_url,
+                        ws,
+                        last_used: Instant::now(),
+                    });
+                }
+            }
+        });
+    }
     bridge::set_status(PillStatusCode::Listening, "OpenAI 边说边做 · 聆听中");
     bridge::append_log(&format!(
         "🎙️ OpenAI 语音已就绪（{}）→ {} · wire RTT ~{}ms",
@@ -1332,6 +1365,26 @@ pub(crate) async fn run_openai_flagship_loop(
     let mut user_updates: Vec<String> = Vec::new();
     let mut inbox_open = true;
 
+    // Prefer persistent `wss://api.openai.com/v1/responses` (TCP_NODELAY, zero per-turn HTTP setup),
+    // automatically degrading to HTTP `ResponsesClient` if a custom proxy does not support WS mode.
+    let ws_api_key = exec.openai_key.read().0.clone();
+    let mut ws_disabled = ws_api_key.is_empty();
+    let mut ws_conn: Option<OpenAiResponsesWs> = if ws_disabled {
+        None
+    } else {
+        let mut guard = exec.warm_responses_ws.lock().await;
+        match guard.take() {
+            Some(warm)
+                if warm.base_url == settings.openai_base_url
+                    && warm.last_used.elapsed() < WARM_SESSION_TTL =>
+            {
+                Some(warm.ws)
+            }
+            _ => None,
+        }
+    };
+    let mut last_used_ws = false;
+
     for step in 1..=max_steps {
         if exec.token.load(Ordering::Acquire) {
             remember_actions(exec, &action_history);
@@ -1348,10 +1401,37 @@ pub(crate) async fn run_openai_flagship_loop(
             chain_steps = 0;
         }
 
+        // Open a persistent Responses WebSocket if we don't hold one yet.
+        if !ws_disabled && ws_conn.is_none() {
+            match OpenAiResponsesWs::connect(&ws_api_key, &settings.openai_base_url).await {
+                Ok(ws) => {
+                    // A fresh WS connection does not carry prior connection-local `store: false` IDs.
+                    if last_used_ws {
+                        prev_response_id = None;
+                        pending_outputs.clear();
+                        chain_steps = 0;
+                    }
+                    ws_conn = Some(ws);
+                }
+                Err(err) => {
+                    bridge::append_log(&format!(
+                        "⚠️ Responses WS 不可用（{err}），自动回退 HTTP 流式"
+                    ));
+                    ws_disabled = true;
+                    if last_used_ws {
+                        prev_response_id = None;
+                        pending_outputs.clear();
+                        chain_steps = 0;
+                    }
+                }
+            }
+        }
+        let wire_rtt_ms = ws_conn.as_ref().map(|w| w.connect_rtt_ms()).unwrap_or(250);
+
         let snap = capture_live_desktop_snapshot(
             &exec.frames,
             &exec.live_ax,
-            250,
+            wire_rtt_ms,
             settings.enable_ax_tree,
         )
         .await;
@@ -1430,12 +1510,28 @@ pub(crate) async fn run_openai_flagship_loop(
         };
 
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<StreamEvent>();
-        let stream_client = client.clone();
-        let stream_task = tokio::spawn(async move {
-            stream_client
-                .stream_with_options(req, Some(ev_tx), opts)
-                .await
-        });
+        let stream_task: tokio::task::JoinHandle<(
+            Result<doudive_ark::TurnCompletion>,
+            Option<OpenAiResponsesWs>,
+        )> = if let Some(mut ws) = ws_conn.take() {
+            last_used_ws = true;
+            tokio::spawn(async move {
+                let res = ws.stream_turn(req, Some(ev_tx), opts).await;
+                match res {
+                    Ok(comp) => (Ok(comp), Some(ws)),
+                    Err(err) => (Err(err), None),
+                }
+            })
+        } else {
+            last_used_ws = false;
+            let stream_client = client.clone();
+            tokio::spawn(async move {
+                let res = stream_client
+                    .stream_with_options(req, Some(ev_tx), opts)
+                    .await;
+                (res, None)
+            })
+        };
 
         let mut step_outputs: Vec<(String, String)> = Vec::new();
         let mut finished_summary: Option<String> = None;
@@ -1579,23 +1675,30 @@ pub(crate) async fn run_openai_flagship_loop(
         }
 
         let comp = match stream_task.await {
-            Ok(Ok(comp)) => comp,
+            Ok((Ok(comp), returned_ws)) => {
+                ws_conn = returned_ws;
+                comp
+            }
             failed => {
                 let err = match failed {
-                    Ok(Err(e)) => e,
+                    Ok((Err(e), _)) => e,
                     Err(e) => anyhow::anyhow!("stream join failed: {e}"),
-                    Ok(Ok(_)) => unreachable!(),
+                    Ok((Ok(_), _)) => unreachable!(),
                 };
                 retries += 1;
                 if retries > FLAGSHIP_STREAM_RETRIES {
                     remember_actions(exec, &action_history);
                     return Err(err);
                 }
+                if last_used_ws && retries >= 2 {
+                    // Persistent WS failed twice; degrade cleanly to HTTP for remaining steps.
+                    ws_disabled = true;
+                }
                 bridge::append_log(&format!("⚠️ 模型流中断（{err}），第 {retries} 次重连继续"));
                 prev_response_id = None;
                 pending_outputs.clear();
                 chain_steps = 0;
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(350)).await;
                 continue;
             }
         };
@@ -1618,21 +1721,32 @@ pub(crate) async fn run_openai_flagship_loop(
             // Finish only if the user has nothing new. Checking the inbox under its lock makes
             // the hand-off atomic with `deliver_user_utterance`.
             if user_updates.is_empty() {
-                let mut slot = exec.agent_inbox.lock();
-                match inbox.try_recv() {
-                    Ok(m) => {
-                        drop(slot);
-                        remember(exec, format!("用户：{m}"));
-                        user_updates.push(m);
-                    }
-                    Err(_) => {
-                        if slot.as_ref().is_some_and(|(id, _)| *id == loop_id) {
-                            *slot = None;
+                let maybe_next = {
+                    let mut slot = exec.agent_inbox.lock();
+                    match inbox.try_recv() {
+                        Ok(m) => Some(m),
+                        Err(_) => {
+                            if slot.as_ref().is_some_and(|(id, _)| *id == loop_id) {
+                                *slot = None;
+                            }
+                            None
                         }
-                        drop(slot);
-                        remember_actions(exec, &action_history);
-                        return Ok(());
                     }
+                };
+                if let Some(m) = maybe_next {
+                    remember(exec, format!("用户：{m}"));
+                    user_updates.push(m);
+                } else {
+                    remember_actions(exec, &action_history);
+                    if let Some(ws) = ws_conn.take() {
+                        let mut warm = exec.warm_responses_ws.lock().await;
+                        *warm = Some(WarmResponsesWs {
+                            base_url: settings.openai_base_url.clone(),
+                            ws,
+                            last_used: Instant::now(),
+                        });
+                    }
+                    return Ok(());
                 }
             }
         }
@@ -1645,6 +1759,14 @@ pub(crate) async fn run_openai_flagship_loop(
                 bridge::show_answer(txt);
                 remember(exec, format!("Doudive：{txt}"));
                 remember_actions(exec, &action_history);
+                if let Some(ws) = ws_conn.take() {
+                    let mut warm = exec.warm_responses_ws.lock().await;
+                    *warm = Some(WarmResponsesWs {
+                        base_url: settings.openai_base_url.clone(),
+                        ws,
+                        last_used: Instant::now(),
+                    });
+                }
                 return Ok(());
             }
             empty_text_nudges += 1;
