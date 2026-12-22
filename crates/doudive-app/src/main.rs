@@ -492,16 +492,61 @@ async fn run_doctor() -> Result<()> {
                 Err(e) => println!("❌ OpenAI Realtime ({}) : {e}", settings.openai_model),
             }
         } else {
-            println!("\n--- Live OpenAI Responses Connectivity ---");
-            let oai = ResponsesClient::new(&settings.openai_base_url, openai_key)?;
-            match oai.ping_model(&settings.openai_model).await {
-                Ok((ms, txt)) => println!(
-                    "✅ OpenAI Responses ({}) : {:.1}ms (reply: {})",
-                    settings.openai_model,
-                    ms,
-                    txt.trim()
-                ),
-                Err(e) => println!("❌ OpenAI Responses ({}) : {e}", settings.openai_model),
+            println!("\n--- Live OpenAI Responses WebSocket & Live Transcribe (0 tokens) ---");
+            let ws_t0 = std::time::Instant::now();
+            match doudive_ark::OpenAiResponsesWs::connect(&openai_key, &settings.openai_base_url)
+                .await
+            {
+                Ok(mut ws) => {
+                    let opts = doudive_ark::responses::InferenceOptions {
+                        require_tool_call: settings.operating_mode == OperatingMode::Live,
+                        strip_final_flag: true,
+                        ..Default::default()
+                    };
+                    match ws
+                        .prewarm(
+                            &settings.openai_model,
+                            settings.operating_mode,
+                            &settings.custom_instructions,
+                            settings.model_speed,
+                            opts,
+                        )
+                        .await
+                    {
+                        Ok(resp_id) => println!(
+                            "✅ OpenAI Responses WS ({}) : {}ms prewarmed {} (wire RTT ~{}ms, 0 tokens)",
+                            settings.openai_model,
+                            ws_t0.elapsed().as_millis(),
+                            resp_id,
+                            ws.connect_rtt_ms()
+                        ),
+                        Err(e) => println!(
+                            "⚠️ OpenAI Responses WS prewarm ({}) : {e}",
+                            settings.openai_model
+                        ),
+                    }
+                    ws.close().await;
+                }
+                Err(e) => println!("❌ OpenAI Responses WS ({}) : {e}", settings.openai_model),
+            }
+            let tr_t0 = std::time::Instant::now();
+            match doudive_ark::openai_realtime::connect_live_transcription(
+                &openai_key,
+                &settings.openai_base_url,
+                doudive_ark::DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+            )
+            .await
+            {
+                Ok(conn) => {
+                    println!(
+                        "✅ OpenAI Live Transcribe ({}) : {}ms (streaming deltas, wire RTT ~{}ms, 0 tokens)",
+                        doudive_ark::DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+                        tr_t0.elapsed().as_millis(),
+                        conn.transport.rtt_ms()
+                    );
+                    conn.transport.close();
+                }
+                Err(e) => println!("❌ OpenAI Live Transcribe : {e}"),
             }
         }
         return Ok(());

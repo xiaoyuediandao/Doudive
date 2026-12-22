@@ -29,6 +29,10 @@ use tokio_tungstenite::{
 };
 use tracing::warn;
 
+/// Default OpenAI true-streaming live transcription model (emits continuous incremental deltas
+/// mid-sentence with `turn_detection: null` over `wss://api.openai.com/v1/realtime?intent=transcription`).
+pub const DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL: &str = "gpt-live-transcribe";
+
 /// Single live desktop snapshot retained in server conversation history.
 /// Replacing the prior snapshot on each turn guarantees 100% fresh visual grounding
 /// and prevents multi-frame prefill bloat and stale-dialog hallucinations.
@@ -297,6 +301,59 @@ pub fn realtime_ws_url(base_url: &str, model: &str) -> String {
     format!("{ws_base}/realtime?model={}", model.trim())
 }
 
+/// Converts an HTTP(S) OpenAI base URL into the dedicated Realtime transcription endpoint
+/// (`wss://api.openai.com/v1/realtime?intent=transcription`).
+pub fn transcription_ws_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+        trimmed.to_owned()
+    } else {
+        format!("wss://{trimmed}")
+    };
+    format!("{ws_base}/realtime?intent=transcription")
+}
+
+/// Builds the GA `session.update` payload for a dedicated Realtime transcription session.
+/// Empirically verified: `gpt-live-transcribe` requires `"turn_detection": null` and streams
+/// continuous incremental `conversation.item.input_audio_transcription.delta` fragments mid-speech.
+pub fn build_transcription_session_update(transcribe_model: &str) -> Value {
+    let is_live = transcribe_model
+        .to_ascii_lowercase()
+        .contains("live-transcribe");
+    let turn_detection = if is_live {
+        Value::Null
+    } else {
+        json!({
+            "type": "server_vad",
+            "threshold": 0.58,
+            "prefix_padding_ms": 200,
+            "silence_duration_ms": 280
+        })
+    };
+    json!({
+        "type": "session.update",
+        "session": {
+            "type": "transcription",
+            "audio": {
+                "input": {
+                    "format": {
+                        "type": "audio/pcm",
+                        "rate": 24000
+                    },
+                    "transcription": {
+                        "model": transcribe_model
+                    },
+                    "turn_detection": turn_detection
+                }
+            }
+        }
+    })
+}
+
 /// Exact 2:3 linear resampler converting 16 kHz mono f32 samples into 24 kHz mono PCM16 LE bytes.
 pub fn resample_16k_f32_to_24k_pcm16_le(input: &[f32]) -> Vec<u8> {
     if input.is_empty() {
@@ -429,8 +486,30 @@ pub async fn connect(
     api_key: &SecretKey,
     config: OpenAiRealtimeConfig,
 ) -> Result<OpenAiRealtimeSession> {
-    anyhow::ensure!(!api_key.is_empty(), "缺少 OPENAI_API_KEY");
     let url = realtime_ws_url(&config.base_url, &config.model);
+    let update_payload = build_session_update(&config);
+    connect_with_payload(api_key, &url, update_payload).await
+}
+
+/// Opens a dedicated OpenAI Realtime transcription WebSocket (`?intent=transcription`)
+/// powered by `gpt-live-transcribe` (true mid-sentence incremental delta streaming with
+/// `turn_detection: null`) or a fallback OpenAI transcription model.
+pub async fn connect_live_transcription(
+    api_key: &SecretKey,
+    base_url: &str,
+    transcribe_model: &str,
+) -> Result<OpenAiRealtimeSession> {
+    let url = transcription_ws_url(base_url);
+    let update_payload = build_transcription_session_update(transcribe_model);
+    connect_with_payload(api_key, &url, update_payload).await
+}
+
+async fn connect_with_payload(
+    api_key: &SecretKey,
+    url: &str,
+    update_payload: Value,
+) -> Result<OpenAiRealtimeSession> {
+    anyhow::ensure!(!api_key.is_empty(), "缺少 OPENAI_API_KEY");
     let mut request = url
         .into_client_request()
         .context("build OpenAI Realtime WebSocket request")?;
@@ -454,7 +533,6 @@ pub async fn connect(
 
     let (mut sink, mut stream) = ws.split();
 
-    let update_payload = build_session_update(&config);
     sink.send(Message::Text(update_payload.to_string().into()))
         .await
         .context("发送 OpenAI Realtime session.update 失败")?;
@@ -841,6 +919,27 @@ mod tests {
         assert_eq!(
             realtime_ws_url("http://127.0.0.1:8080/v1", "gpt-realtime-2.1-mini"),
             "ws://127.0.0.1:8080/v1/realtime?model=gpt-realtime-2.1-mini"
+        );
+        assert_eq!(
+            transcription_ws_url("https://api.openai.com/v1/"),
+            "wss://api.openai.com/v1/realtime?intent=transcription"
+        );
+    }
+
+    #[test]
+    fn live_transcription_session_update_disables_vad_for_gpt_live_transcribe() {
+        let live = build_transcription_session_update(DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL);
+        assert_eq!(live["session"]["type"], "transcription");
+        assert_eq!(
+            live["session"]["audio"]["input"]["transcription"]["model"],
+            "gpt-live-transcribe"
+        );
+        assert!(live["session"]["audio"]["input"]["turn_detection"].is_null());
+
+        let vad = build_transcription_session_update("gpt-4o-mini-transcribe");
+        assert_eq!(
+            vad["session"]["audio"]["input"]["turn_detection"]["type"],
+            "server_vad"
         );
     }
 

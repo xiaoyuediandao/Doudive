@@ -862,176 +862,33 @@ impl ResponsesClient {
         options: InferenceOptions,
     ) -> Result<TurnCompletion> {
         let url = format!("{}/responses", self.base_url);
-        let b64 = base64::engine::general_purpose::STANDARD;
-
-        // A stateless request must not accidentally consume a previous
-        // response or attach function outputs belonging to one.
-        anyhow::ensure!(
-            req.enable_session_cache
-                || (req.previous_response_id.is_none() && req.tool_outputs.is_empty()),
-            "本轮已关闭云端上下文，不可以续接旧响应"
-        );
-        let program = req.mode == OperatingMode::Live
-            && !req.read_only
-            && req.context_tools.iter().any(|t| t["name"] == "gui_plan");
-        let mut input_items: Vec<Value> = Vec::new();
-
-        // Empirically verified: when explicit caching is enabled on Ark Responses API,
-        // system prompt MUST go inside `input` (role: "system") instead of top-level `instructions`.
-        if req.previous_response_id.is_none() {
-            let sys = scoped_system_prompt(req.mode, &req.custom_instructions, program);
-            input_items.push(json!({
-                "type": "message",
-                "role": "system",
-                "content": [{ "type": "input_text", "text": sys }]
-            }));
-        }
-
-        // Attach prior tool call outputs when continuing a stateful response chain.
-        for (call_id, output) in &req.tool_outputs {
-            input_items.push(json!({
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": output
-            }));
-        }
-
         let openai_mode = is_openai_model_or_url(&self.base_url, &req.model);
-        let mut user_content: Vec<Value> = Vec::new();
-        for part in &req.parts {
-            match part {
-                MultimodalPart::Text(t) => {
-                    user_content.push(json!({ "type": "input_text", "text": t }));
-                }
-                MultimodalPart::ImageJpeg { bytes, detail } => {
-                    let encoded = b64.encode(bytes);
-                    user_content.push(json!({
-                        "type": "input_image",
-                        "image_url": format!("data:image/jpeg;base64,{encoded}"),
-                        "detail": detail,
-                    }));
-                }
-                MultimodalPart::AudioWav { bytes } => {
-                    if !openai_mode {
-                        let encoded = b64.encode(bytes);
-                        user_content.push(json!({
-                            "type": "input_audio",
-                            "audio_url": format!("data:audio/wav;base64,{encoded}"),
-                        }));
-                    }
-                }
-                MultimodalPart::VideoMp4 { bytes, fps } => {
-                    if !openai_mode {
-                        let encoded = b64.encode(bytes);
-                        user_content.push(json!({
-                            "type": "input_video",
-                            "video_url": format!("data:video/mp4;base64,{encoded}"),
-                            "fps": fps,
-                        }));
-                    }
-                }
-            }
-        }
-
-        if !user_content.is_empty() {
-            input_items.push(json!({
-                "type": "message",
-                "role": "user",
-                "content": user_content,
-            }));
-        }
-
-        let mut tools = skydive_tools_schema(req.mode);
-        // Focus the first view of a public lookup on grounding the site's
-        // own search affordance. No need to sample a marketing carousel.
-        if req
-            .context_tools
-            .iter()
-            .any(|tool| tool["name"] == "gui_site_search")
-            && req.previous_response_id.is_none()
-            && req.tool_outputs.is_empty()
-        {
-            tools.retain(|t| matches!(t["name"].as_str(), Some("gui_wait" | "gui_zoom")));
-        }
-        if program
-            || req.mode == OperatingMode::Live
-                && req.context_tools.iter().any(|t| t["name"] == "gui_form")
-        {
-            tools.retain(|t| t["name"] != "gui_form");
-        }
-        // During a bound, same-page literal copy, an implicit insertion
-        // or navigation hotkey could edit the previous field or move back.
-        // Keep explicit targets available and restore the full tool set
-        // as soon as the requested values have been checked.
-        if req.mode == OperatingMode::Live
-            && req.context_tools.iter().any(|t| {
-                t["name"] == "gui_copy_fields" && t["parameters"]["properties"]["after"].is_object()
-            })
-        {
-            tools.retain(|t| !matches!(t["name"].as_str(), Some("gui_hotkey" | "gui_type")));
-        }
-        if req.revision_only {
-            tools.retain(|t| {
-                matches!(
-                    t["name"].as_str(),
-                    Some("done" | "gui_zoom" | "gui_wait" | "gui_scroll" | "gui_open_app")
-                )
-            });
-        }
-        if !req.allow_zoom {
-            tools.retain(|t| t["name"] != "gui_zoom");
-        }
-        if req.review_viewport {
-            tools.retain(|t| !matches!(t["name"].as_str(), Some("gui_scroll" | "gui_hotkey")));
-        }
-        if req.read_only {
-            tools.retain(|t| matches!(t["name"].as_str(), Some("done" | "gui_zoom")));
-        } else {
-            // Always append page-local context tools at the END so the base tool
-            // prefix remains byte-identical across turns and hits Ark's KV prefix cache.
-            tools.extend(req.context_tools);
-        }
-        if options.strip_final_flag {
-            for tool in &mut tools {
-                if let Some(props) = tool
-                    .pointer_mut("/parameters/properties")
-                    .and_then(Value::as_object_mut)
-                {
-                    props.remove("final");
-                }
-            }
-        }
-        let mut body = json!({
-            "model": req.model,
-            "stream": true,
-            "store": req.enable_session_cache,
-            "tools": tools,
-            "input": input_items,
-        });
-        if options.require_tool_call && !tools.is_empty() {
-            body["tool_choice"] = json!("required");
-        }
-
-        options.apply(&mut body, &self.base_url, &req.model, req.speed);
-        if let Some(prev) = &req.previous_response_id {
-            body["previous_response_id"] = Value::String(prev.clone());
-        }
+        let req_speed = req.speed;
+        let enable_session_cache = req.enable_session_cache;
+        let mut body = build_turn_body(&self.base_url, req, options, false)?;
         let use_explicit_cache = !openai_mode
-            && should_send_explicit_cache(req.enable_session_cache, explicit_cache_requested());
+            && should_send_explicit_cache(enable_session_cache, explicit_cache_requested());
         if use_explicit_cache {
             body["caching"] = json!({ "type": "enabled" });
         }
-        if let Some(max_tok) = effective_max_output_tokens(req.speed, req.max_output_tokens) {
-            body["max_output_tokens"] = Value::from(max_tok);
-        }
 
-        let idle_timeout = match req.speed {
-            ModelSpeed::Fastest => Duration::from_secs(8),
-            ModelSpeed::Default => Duration::from_secs(20),
-            ModelSpeed::Deep => Duration::from_secs(60),
+        // OpenAI cross-border flagship models (`gpt-6.1-terra` etc.) legitimately need >8s TTFT
+        // on multi-step vision turns; never abort them with Volcengine Ark's aggressive 8s cap.
+        let idle_timeout = if openai_mode {
+            match req_speed {
+                ModelSpeed::Fastest => Duration::from_secs(25),
+                ModelSpeed::Default => Duration::from_secs(35),
+                ModelSpeed::Deep => Duration::from_secs(75),
+            }
+        } else {
+            match req_speed {
+                ModelSpeed::Fastest => Duration::from_secs(8),
+                ModelSpeed::Default => Duration::from_secs(20),
+                ModelSpeed::Deep => Duration::from_secs(60),
+            }
         };
         let t0 = Instant::now();
-        let fast = req.speed == ModelSpeed::Fastest;
+        let fast = req_speed == ModelSpeed::Fastest && !openai_mode;
         let mut reconnect = true;
         let post = |input: &Value| {
             self.http
@@ -1189,7 +1046,174 @@ fn next_event(buf: &mut BytesMut) -> Result<Option<Value>> {
     Ok(None)
 }
 
-fn error_code(body: &Value) -> String {
+pub(crate) fn build_turn_body(
+    base_url: &str,
+    req: ResponsesTurnRequest,
+    options: InferenceOptions,
+    for_websocket: bool,
+) -> Result<Value> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+
+    // A stateless HTTP request must not accidentally consume a previous
+    // response or attach function outputs belonging to one. WebSocket mode
+    // keeps `previous_response_id` in connection memory even with `store: false`.
+    anyhow::ensure!(
+        for_websocket
+            || req.enable_session_cache
+            || (req.previous_response_id.is_none() && req.tool_outputs.is_empty()),
+        "本轮已关闭云端上下文，不可以续接旧响应"
+    );
+    let program = req.mode == OperatingMode::Live
+        && !req.read_only
+        && req.context_tools.iter().any(|t| t["name"] == "gui_plan");
+    let mut input_items: Vec<Value> = Vec::new();
+
+    if req.previous_response_id.is_none() {
+        let sys = scoped_system_prompt(req.mode, &req.custom_instructions, program);
+        input_items.push(json!({
+            "type": "message",
+            "role": "system",
+            "content": [{ "type": "input_text", "text": sys }]
+        }));
+    }
+
+    for (call_id, output) in &req.tool_outputs {
+        input_items.push(json!({
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": output
+        }));
+    }
+
+    let openai_mode = is_openai_model_or_url(base_url, &req.model);
+    let mut user_content: Vec<Value> = Vec::new();
+    for part in &req.parts {
+        match part {
+            MultimodalPart::Text(t) => {
+                user_content.push(json!({ "type": "input_text", "text": t }));
+            }
+            MultimodalPart::ImageJpeg { bytes, detail } => {
+                let encoded = b64.encode(bytes);
+                user_content.push(json!({
+                    "type": "input_image",
+                    "image_url": format!("data:image/jpeg;base64,{encoded}"),
+                    "detail": detail,
+                }));
+            }
+            MultimodalPart::AudioWav { bytes } => {
+                if !openai_mode {
+                    let encoded = b64.encode(bytes);
+                    user_content.push(json!({
+                        "type": "input_audio",
+                        "audio_url": format!("data:audio/wav;base64,{encoded}"),
+                    }));
+                }
+            }
+            MultimodalPart::VideoMp4 { bytes, fps } => {
+                if !openai_mode {
+                    let encoded = b64.encode(bytes);
+                    user_content.push(json!({
+                        "type": "input_video",
+                        "video_url": format!("data:video/mp4;base64,{encoded}"),
+                        "fps": fps,
+                    }));
+                }
+            }
+        }
+    }
+
+    if !user_content.is_empty() {
+        input_items.push(json!({
+            "type": "message",
+            "role": "user",
+            "content": user_content,
+        }));
+    }
+
+    let mut tools = skydive_tools_schema(req.mode);
+    if req
+        .context_tools
+        .iter()
+        .any(|tool| tool["name"] == "gui_site_search")
+        && req.previous_response_id.is_none()
+        && req.tool_outputs.is_empty()
+    {
+        tools.retain(|t| matches!(t["name"].as_str(), Some("gui_wait" | "gui_zoom")));
+    }
+    if program
+        || req.mode == OperatingMode::Live
+            && req.context_tools.iter().any(|t| t["name"] == "gui_form")
+    {
+        tools.retain(|t| t["name"] != "gui_form");
+    }
+    if req.mode == OperatingMode::Live
+        && req.context_tools.iter().any(|t| {
+            t["name"] == "gui_copy_fields" && t["parameters"]["properties"]["after"].is_object()
+        })
+    {
+        tools.retain(|t| !matches!(t["name"].as_str(), Some("gui_hotkey" | "gui_type")));
+    }
+    if req.revision_only {
+        tools.retain(|t| {
+            matches!(
+                t["name"].as_str(),
+                Some("done" | "gui_zoom" | "gui_wait" | "gui_scroll" | "gui_open_app")
+            )
+        });
+    }
+    if !req.allow_zoom {
+        tools.retain(|t| t["name"] != "gui_zoom");
+    }
+    if req.review_viewport {
+        tools.retain(|t| !matches!(t["name"].as_str(), Some("gui_scroll" | "gui_hotkey")));
+    }
+    if req.read_only {
+        tools.retain(|t| matches!(t["name"].as_str(), Some("done" | "gui_zoom")));
+    } else {
+        tools.extend(req.context_tools);
+    }
+    if options.strip_final_flag {
+        for tool in &mut tools {
+            if let Some(props) = tool
+                .pointer_mut("/parameters/properties")
+                .and_then(Value::as_object_mut)
+            {
+                props.remove("final");
+            }
+        }
+    }
+
+    let mut body = if for_websocket {
+        json!({
+            "type": "response.create",
+            "model": req.model,
+            "store": false,
+            "tools": tools,
+            "input": input_items,
+        })
+    } else {
+        json!({
+            "model": req.model,
+            "stream": true,
+            "store": req.enable_session_cache,
+            "tools": tools,
+            "input": input_items,
+        })
+    };
+    if options.require_tool_call && !tools.is_empty() {
+        body["tool_choice"] = json!("required");
+    }
+    options.apply(&mut body, base_url, &req.model, req.speed);
+    if let Some(prev) = &req.previous_response_id {
+        body["previous_response_id"] = Value::String(prev.clone());
+    }
+    if let Some(max_tok) = effective_max_output_tokens(req.speed, req.max_output_tokens) {
+        body["max_output_tokens"] = Value::from(max_tok);
+    }
+    Ok(body)
+}
+
+pub(crate) fn error_code(body: &Value) -> String {
     body.pointer("/error/code")
         .and_then(Value::as_str)
         .unwrap_or("unknown")
@@ -1200,14 +1224,18 @@ fn error_code(body: &Value) -> String {
 }
 
 #[derive(Default)]
-struct ToolStream {
+pub(crate) struct ToolStream {
     pending: HashMap<String, Value>,
     sent: HashSet<String>,
-    calls: Vec<ToolInvocation>,
+    pub(crate) calls: Vec<ToolInvocation>,
 }
 
 impl ToolStream {
-    fn event(&mut self, ev: &Value, tx: Option<&mpsc::UnboundedSender<StreamEvent>>) -> Result<()> {
+    pub(crate) fn event(
+        &mut self,
+        ev: &Value,
+        tx: Option<&mpsc::UnboundedSender<StreamEvent>>,
+    ) -> Result<()> {
         match ev["type"].as_str() {
             Some("response.output_item.added") if ev["item"]["type"] == "function_call" => {
                 if let Some(id) = ev["item"]["id"].as_str() {
@@ -1230,7 +1258,7 @@ impl ToolStream {
         Ok(())
     }
 
-    fn emit(
+    pub(crate) fn emit(
         &mut self,
         item: &Value,
         tx: Option<&mpsc::UnboundedSender<StreamEvent>>,
@@ -1276,7 +1304,7 @@ impl ToolStream {
     }
 }
 
-fn parse_usage(val: Option<&Value>) -> TokenUsage {
+pub(crate) fn parse_usage(val: Option<&Value>) -> TokenUsage {
     let Some(u) = val else {
         return TokenUsage::default();
     };
@@ -1318,7 +1346,7 @@ fn is_openai_model_or_url(base_url: &str, model: &str) -> bool {
         || m.starts_with("chatgpt-")
 }
 
-fn set_speed_for_url(body: &mut Value, base_url: &str, model: &str, speed: ModelSpeed) {
+pub(crate) fn set_speed_for_url(body: &mut Value, base_url: &str, model: &str, speed: ModelSpeed) {
     if is_openai_model_or_url(base_url, model) {
         let lower = model.to_ascii_lowercase();
         let is_reasoning_family = lower.starts_with("gpt-5")
@@ -1347,7 +1375,7 @@ fn set_speed(body: &mut Value, model: &str, speed: ModelSpeed) {
     }
 }
 
-fn extract_output_text(body: &Value) -> String {
+pub(crate) fn extract_output_text(body: &Value) -> String {
     let mut out = String::new();
     if let Some(items) = body.get("output").and_then(|v| v.as_array()) {
         for item in items {

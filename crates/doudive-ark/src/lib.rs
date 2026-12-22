@@ -1,6 +1,7 @@
 pub mod gemini_live;
 pub mod live_backend;
 pub mod openai_realtime;
+pub mod openai_responses_ws;
 pub mod realtime;
 pub mod responses;
 pub mod system_one;
@@ -14,8 +15,9 @@ pub use live_backend::{
 };
 pub use openai_realtime::{
     AdaptiveJpegProfile, OpenAiRealtimeConfig, OpenAiRealtimeEvent, OpenAiRealtimeSession,
-    OpenAiRealtimeTransport,
+    OpenAiRealtimeTransport, DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
 };
+pub use openai_responses_ws::OpenAiResponsesWs;
 pub use responses::{DialogueReply, MultimodalPart, ResponsesClient, ResponsesTurnRequest};
 pub use system_one::{SafetyModeProbe, SystemOneClient};
 pub use tools::{build_system_prompt, skydive_tools_schema};
