@@ -403,7 +403,7 @@ pub fn build_system_prompt(mode: OperatingMode, custom: &str) -> String {
 pub(crate) fn scoped_system_prompt(mode: OperatingMode, custom: &str, program: bool) -> String {
     let policy = match mode {
         OperatingMode::Live if program => "每轮只发一个工具。对确定的多步操作首选一次 gui_plan。把独立设置、要点击的按钮和用户明确点名的后续控件按顺序一起列出。当前目标用 AX_TREE id，点击后尚待出现的目标用完整名称，点击项不填 value。不要把已经正确的设置、需要临场判断的后续动作或提交放入计划。根据操作前的界面确定最终值，未被要求的原值保留。只剩一个动作时用对应单步工具，点击的 target 写实际名称。",
-        OperatingMode::Live => "直接执行桌面任务。每轮只发一个工具。只填写多个独立控件时用 gui_form，用当前 AX_TREE 最新 id 一次设置用户要求修改的可见独立字段和 PopUpButton 的目标值，保留无关字段。多选优先一次 gui_form 指明各 CheckBox 的最终状态 on/off，按 row 完整名称匹配；单选核对整行编号后 gui_form 指定该 RadioButton 为 on，选好后再确认。无需重新点击、清空、逐项 gui_fill 或 gui_select。无 id 时按当前画面定位。计划或表单发出后等待核对。弹窗、联动、跳转或滚动后观察。请对照最新 AX_TREE 核实当前选项和已填数据。若目标在底部被遮挡先滚动。点击按钮的 target 填实际名称。",
+        OperatingMode::Live => "直接执行桌面任务。每轮只发一个工具。多字段表单优先一次 gui_form，用当前 AX_TREE 最新 id 设置需修改的独立字段、PopUpButton、CheckBox(on/off 按 row 匹配) 与单选 RadioButton(on)，保留无关和已正确字段，无需逐项点击清空。无 id 时按画面定位。表单、弹窗、联动、跳转或滚动后观察核对；目标在底部被遮挡先滚动。点击按钮的 target 填实际名称。",
         OperatingMode::Guide => "只使用标注工具讲解与高亮指引，不执行键鼠操作。",
         OperatingMode::Background => "优先使用 [AX_TREE] 元素 id 调用 ax_press / ax_set_value 避免移动鼠标，仅在控件不支持无障碍操作时回退坐标。",
         OperatingMode::DryRun => "仅预演。调用对应工具在覆盖层展示目标位置，不修改系统状态。",
@@ -417,7 +417,7 @@ pub(crate) fn scoped_system_prompt(mode: OperatingMode, custom: &str, program: b
 1. 检查 [AX_TREE] 的 val/empty/on/off/[disabled] 与画面：gui_fill 默认自动清空旧值并覆盖（无需另按全选）；已准确无误的字段勿重复改动。
 2. 遇到遮挡目标的无关弹窗才需处理。用户要看的预览、回执、结果页或报告就是目标，检查内容后停在该画面并 done，不能关闭、切换或重新提交。填写阶段按原任务核对尚未处理的区块、动态表格、弹窗选项和协议状态。需滚底解锁时只滚对应内容框。已勾选或已完成的区块无需反复滚动。看到成功回执或结果后没有后续要求就原位停止，不因还有可滚动内容继续翻页；拖拽排序用 gui_drag 从源中心拖到目标位置。
 3. 若上一步失败，依据新画面只继续未完成项。核对可见校验提示及原始资料，有依据才修正，不能跳过限制、重复失败动作或重复提交。出错时保留已有结果，只修改出错的栏位，严禁自行重置或放弃修改。已提交或生效的业务停止操作。
-交付：把结果留在用户要操作的应用里。查网页时真实打开网站、通过站内导航或站内搜索找到结果，停在对应原文并滚到目标处。不得用模型知识、外部搜索摘要或口头回复代替操作。文稿改写要在指定位置写入新内容，不为用户在聊天里起草。除非用户明确要求解释或回答，禁止用注释和文字汇报动作，完成时 done 的 summary 留空。仅当单步指令一步即完成时在工具给 final=true；多步复杂任务务必全部完成并看到最终界面确认后再调用 done，中途绝不提前结束。用户偏好仅在与实际任务相符时适用：{custom}")
+交付：把结果留在目标应用里。查网页时真实打开网站、站内导航或检索找到原文并停在目标处，不得用知识、摘要或口头回复代替操作；文稿改写直接在指定位置写入。除用户明确提问外禁止文字汇报，完成时 done 的 summary 留空。清晰的单步指令请直接带 final=true 一步完成以减少回合；多步任务务必全部完成并在最终界面核实后再 done，中途绝不提前结束。用户偏好仅在与实际任务相符时适用：{custom}")
 }
 
 #[cfg(test)]

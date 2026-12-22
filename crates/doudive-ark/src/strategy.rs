@@ -97,6 +97,57 @@ const LOCATE_EDIT: &str = r#"只解释用户选择一条记录的条件，不接
 
 const CHECK_EDIT: &str = r#"本次有本机独立核实的 edit_receipt。已在同一个原生编辑区核实替换前的选区和对应原文，写入后逐字复读了全部内容。它可以直接证明文内修订结果。line 从 1 开始，total_lines 为总行数，from_goal、to_goal 指原话中与修改前后对应的部分。left_goal 和 right_goal 是同一行改动左侧或右侧与原话相同的词。matches_prior 表示实际改动处与前段已核实的值或独立推导的值完整匹配。没有印证的内容用 null。rest_unchanged 表示选区外的全文逐字不变，deletion 表示选区被删掉。row_comparison 非空时，本机在改前全文逐行核对了含同一原词的同构记录及其唯一数字列。ordinal、column 从 1 起，rows 是记录数。lower、equal、higher 分别是数值小于、等于、大于本行的记录数，含本行。separators 是数字段之间的分隔符，按各段整数从左到右比较。仅在这种排序确实适合用户的条件时据此核对位置，并列不能证明唯一。逐项核对要求的位置、对象、结果和限制，缺失的值不能猜。即使先前把本段标成 requires_content，也要依据用户原话核对。纯修订不额外需要只读标签或保存，不填 expected。未发出保存操作不能证明宿主没有自动保存。修订回执不能代替其他操作、查询结果或正文阅读。"#;
 
+fn build_suggest_body(
+    role: Role,
+    model: &str,
+    speed: ModelSpeed,
+    input: &Value,
+) -> Result<(Value, u64)> {
+    let (instructions, limit, seconds) = match role {
+        Role::Plan if input.get("pieces").is_some() => (STAGES, 1000, 8),
+        Role::Plan => (PLAN, 1000, 8),
+        Role::Sources => (SOURCES, 800, 8),
+        Role::Queries => (QUERIES, 850, 12),
+        Role::Select => (SELECT, 120, 12),
+        Role::Refine => (REFINE, 530, 13),
+        Role::Research => (RESEARCH, 4600, 45),
+        Role::Compose => (
+            COMPOSE,
+            if speed == ModelSpeed::Fastest {
+                1536
+            } else {
+                2300
+            },
+            19,
+        ),
+        Role::Review => (REVIEW, 220, 6),
+        Role::Rank => (RANK, 70, 3),
+        Role::Panel if input.get("fixed_keys").is_some() => (COMPLETE_DISPLAY, 260, 6),
+        Role::Limits => (LIMITS, 80, 4),
+        Role::Status => (STATUS, 80, 4),
+        Role::LocateEdit => (LOCATE_EDIT, 165, 5),
+        Role::Panel => (PANEL, 560, 7),
+        Role::Bind => (BIND, 150, 6),
+        Role::Compare => (COMPARE, 220, 6),
+        Role::Dependency if input.get("candidate").is_some() => (RECHECK, 300, 6),
+        Role::Dependency => (TRANSITION, 300, 6),
+        Role::InitialApp => (INITIAL_APP, 70, 4),
+        Role::Evidence => (EVIDENCE, 80, 4),
+    };
+    let mut body = json!({
+        "model": model,
+        "store": false,
+        "instructions": instructions,
+        "input": serde_json::to_string(input)?,
+        "max_output_tokens": limit
+    });
+    if matches!(role, Role::Review) && input["edit_verified"] == true {
+        body["instructions"] = json!(format!("{instructions}\n{CHECK_EDIT}"));
+    }
+    set_speed(&mut body, model, speed);
+    Ok((body, seconds))
+}
+
 impl ResponsesClient {
     pub async fn suggest(
         &self,
@@ -105,35 +156,7 @@ impl ResponsesClient {
         speed: ModelSpeed,
         input: &Value,
     ) -> Result<Suggestion> {
-        let (instructions, limit, seconds) = match role {
-            Role::Plan if input.get("pieces").is_some() => (STAGES, 1000, 8),
-            Role::Plan => (PLAN, 1000, 8),
-            Role::Sources => (SOURCES, 800, 8),
-            Role::Queries => (QUERIES, 850, 12),
-            Role::Select => (SELECT, 120, 12),
-            Role::Refine => (REFINE, 530, 13),
-            Role::Research => (RESEARCH, 4600, 45),
-            Role::Compose => (COMPOSE, 2300, 19),
-            Role::Review => (REVIEW, 220, 6),
-            Role::Rank => (RANK, 70, 3),
-            Role::Panel if input.get("fixed_keys").is_some() => (COMPLETE_DISPLAY, 260, 6),
-            Role::Limits => (LIMITS, 80, 4),
-            Role::Status => (STATUS, 80, 4),
-            Role::LocateEdit => (LOCATE_EDIT, 165, 5),
-            Role::Panel => (PANEL, 560, 7),
-            Role::Bind => (BIND, 150, 6),
-            Role::Compare => (COMPARE, 220, 6),
-            Role::Dependency if input.get("candidate").is_some() => (RECHECK, 300, 6),
-            Role::Dependency => (TRANSITION, 300, 6),
-            Role::InitialApp => (INITIAL_APP, 70, 4),
-            Role::Evidence => (EVIDENCE, 80, 4),
-        };
-        let mut body = json!({"model":model,"store":false,"instructions":instructions,
-            "input":serde_json::to_string(input)?,"max_output_tokens":limit});
-        if matches!(role, Role::Review) && input["edit_verified"] == true {
-            body["instructions"] = json!(format!("{instructions}\n{CHECK_EDIT}"));
-        }
-        set_speed(&mut body, model, speed);
+        let (body, seconds) = build_suggest_body(role, model, speed, input)?;
         let request = self
             .http
             .post(format!("{}/responses", self.base_url))
@@ -163,5 +186,37 @@ impl ResponsesClient {
             data,
             receipt: result["id"].as_str().is_some_and(|s| !s.is_empty()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastest_strategy_calls_disable_thinking_and_stay_lean() {
+        for model in [
+            "deepseek-v4-1-flash-261214",
+            "doubao-seed-2-2-turbo-261215",
+            "coze-2-2-turbo-261215",
+        ] {
+            for role in [Role::Plan, Role::Review, Role::Compose, Role::Compare] {
+                let (body, _) =
+                    build_suggest_body(role, model, ModelSpeed::Fastest, &json!({"goal": "test"}))
+                        .unwrap();
+                assert_eq!(body["thinking"], json!({"type": "disabled"}));
+                assert!(body.get("reasoning").is_none());
+                assert!(body["max_output_tokens"].as_u64().unwrap() <= 1536);
+            }
+        }
+        let (default_compose, _) = build_suggest_body(
+            Role::Compose,
+            "doubao-seed-2-2-turbo-261215",
+            ModelSpeed::Default,
+            &json!({"goal": "test"}),
+        )
+        .unwrap();
+        assert_eq!(default_compose["reasoning"], json!({"effort": "low"}));
+        assert_eq!(default_compose["max_output_tokens"], 2300);
     }
 }

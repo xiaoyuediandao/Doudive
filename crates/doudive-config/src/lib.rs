@@ -164,6 +164,22 @@ impl ModelSpeed {
             Self::Deep => 1920,
         }
     }
+
+    /// Crisp output token budget for desktop action turns.
+    pub fn max_action_output_tokens(self) -> u32 {
+        match self {
+            Self::Fastest => 1280,
+            Self::Default => 2400,
+            Self::Deep => 6144,
+        }
+    }
+}
+
+/// Volcengine Ark models verified to support `thinking: {"type": "disabled"}`.
+pub fn supports_thinking_disabled(model: &str) -> bool {
+    model.starts_with("deepseek-v4-1-flash")
+        || model.starts_with("doubao-seed-2-2-turbo")
+        || model.starts_with("coze-2-2-turbo")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -360,11 +376,11 @@ impl Default for Settings {
             prefer_realtime: true,
             parallel_speech: false,
             require_wake_word: false,
-            pause_on_other_mic: true,
+            pause_on_other_mic: false,
             enable_ax_tree: true,
             enable_document_edits: true,
             adaptive_recovery: true,
-            enable_session_cache: false,
+            enable_session_cache: true,
             completion_tip: false,
             custom_instructions: "在目标应用内完成操作，保留结果供检查。只在我提问时简短回答。"
                 .to_string(),
@@ -409,13 +425,12 @@ impl Settings {
         Ok(())
     }
 
-    /// Keep explicit endpoint/model choices and stateful chains intact.
+    /// Keep explicit endpoint/model choices intact while allowing KV prefix caching.
     pub fn allows_recovery_model(&self) -> bool {
         self.adaptive_recovery
             && self.operating_mode == OperatingMode::Live
             && self.base_url.trim_end_matches('/') == DEFAULT_ARK_BASE_URL
             && self.active_model == DEFAULT_ACTION_MODEL
-            && !self.enable_session_cache
             && self.model_speed == ModelSpeed::Fastest
     }
 
@@ -713,5 +728,37 @@ accent_hex = "#3B82F6FF""##,
         assert_eq!(m.next().next(), OperatingMode::Background);
         assert_eq!(m.next().next().next(), OperatingMode::DryRun);
         assert_eq!(m.next().next().next().next(), OperatingMode::Live);
+    }
+
+    #[test]
+    fn defaults_enable_session_cache_without_blocking_recovery_or_other_mic() {
+        let mut s = Settings::default();
+        assert!(s.enable_session_cache);
+        assert!(!s.pause_on_other_mic);
+        assert!(s.allows_recovery_model());
+        s.enable_session_cache = false;
+        assert!(s.allows_recovery_model());
+        s.adaptive_recovery = false;
+        assert!(!s.allows_recovery_model());
+    }
+
+    #[test]
+    fn thinking_disabled_support_matches_verified_ark_models() {
+        for model in [
+            "deepseek-v4-1-flash-261214",
+            "doubao-seed-2-2-turbo-261215",
+            "coze-2-2-turbo-261215",
+        ] {
+            assert!(supports_thinking_disabled(model), "{model}");
+        }
+        for model in [
+            "doubao-seed-2-0-mini-260428",
+            "doubao-seed-evolving",
+            "doubao-seed-2-1-pro-260915",
+            "ep-custom",
+        ] {
+            assert!(!supports_thinking_disabled(model), "{model}");
+        }
+        assert!(ModelSpeed::Fastest.max_action_output_tokens() <= 1536);
     }
 }

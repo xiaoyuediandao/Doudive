@@ -5,11 +5,11 @@
 //! comprehension. A successful flush is only a local transport milestone.
 use super::*;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::Instant;
 
 /// Metadata only. No pixels, speech, model responses or document contents.
@@ -41,10 +41,11 @@ impl MediaStats {
     }
 }
 
-const AUDIO_WINDOW: usize = 16;
+const AUDIO_WINDOW: usize = 64;
 const EVENT_WINDOW: usize = 48;
-const MAX_LAG: Duration = Duration::from_millis(320);
+const MAX_AUDIO_LAG: Duration = Duration::from_millis(1500);
 const MAX_VIDEO_AGE: Duration = Duration::from_millis(125);
+const SLOW_WRITE_THRESHOLD: Duration = Duration::from_millis(120);
 
 enum Packet {
     Audio(Box<[u8; PACKET_SAMPLES * 2]>),
@@ -60,23 +61,104 @@ struct Picture {
     ack: oneshot::Sender<bool>,
 }
 
+/// Latest-only, drop-stale video handoff decoupled from audio/control FIFO.
+struct VideoSlot {
+    pending: Mutex<Option<Picture>>,
+    notify: Notify,
+    closed: AtomicBool,
+    writing_video: AtomicBool,
+    counters: Arc<Count>,
+}
+
+impl VideoSlot {
+    fn new(counters: Arc<Count>) -> Self {
+        Self {
+            pending: Mutex::new(None),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            writing_video: AtomicBool::new(false),
+            counters,
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.writing_video.store(false, Ordering::Release);
+        if let Some(old) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = old.ack.send(false);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn enqueue(&self, frame: Picture) -> Result<()> {
+        let evicted = {
+            let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                bail!("画面上行已中断");
+            }
+            slot.replace(frame)
+        };
+        if let Some(old) = evicted {
+            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            let _ = old.ack.send(false);
+        }
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    async fn take(&self) -> Option<Picture> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(frame) = slot.take() {
+                    return Some(frame);
+                }
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 /// One producer at the edge of the rate limit. Never buffer a sequence
-/// of images to catch up. After a missed slot the producer samples again.
+/// of images to catch up. Stale or busy frames are dropped without harming audio.
 #[derive(Clone)]
-pub struct VideoSender(mpsc::Sender<Picture>);
+pub struct VideoSender(Arc<VideoSlot>);
 
 impl VideoSender {
     pub async fn publish(&self, jpeg: std::sync::Arc<Vec<u8>>) -> Result<bool> {
+        if self.0.closed.load(Ordering::Acquire) {
+            bail!("画面上行已中断");
+        }
+        if self.0.writing_video.load(Ordering::Acquire) {
+            self.0.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
         let (ack, sent) = oneshot::channel();
         let frame = Picture {
             at: Instant::now(),
             jpeg,
             ack,
         };
-        match self.0.try_send(frame) {
-            Ok(()) => sent.await.context("画面上行已中断"),
-            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
-            Err(mpsc::error::TrySendError::Closed(_)) => bail!("画面上行已中断"),
+        self.0.enqueue(frame)?;
+        match sent.await {
+            Ok(delivered) => Ok(delivered),
+            Err(_) => {
+                if self.0.closed.load(Ordering::Acquire) {
+                    bail!("画面上行已中断");
+                }
+                Ok(false)
+            }
         }
     }
 }
@@ -113,22 +195,24 @@ impl Duplex {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (ordered, commands) = mpsc::channel(AUDIO_WINDOW);
-        let (video, frames) = mpsc::channel(1);
+        let video_slot = Arc::new(VideoSlot::new(stats.0.clone()));
         let (incoming, events) = mpsc::channel(EVENT_WINDOW);
         let (end, ended) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
         let counters = stats.clone();
+        let slot_task = video_slot.clone();
         tokio::spawn(async move {
             let (mut tx, mut rx) = wire.split();
             let mut writing = false;
             let result = tokio::select! {
                 biased;
                 _ = stopped => Ok(()),
-                write = write_media(&mut tx, commands, frames, &mut writing, &counters.0) => write,
+                write = write_media(&mut tx, commands, &slot_task, &mut writing, &counters.0) => write,
                 read = read_events(&mut rx, &incoming) => read,
             };
             // Neither the media queues nor the planner can outlive this
             // connection. Don't wait for a close handshake on the UI path.
+            slot_task.close();
             let _ = end.send(result);
             // Never flush a partly buffered message after user cancellation.
             if writing {
@@ -149,7 +233,7 @@ impl Duplex {
         Self {
             stats,
             ordered,
-            video: VideoSender(video),
+            video: VideoSender(video_slot),
             events,
             ended,
             stop: Some(stop),
@@ -249,7 +333,7 @@ async fn read_events(
 async fn write_media(
     tx: &mut (impl futures_util::Sink<Message, Error = Error> + Unpin),
     mut commands: mpsc::Receiver<Ordered>,
-    mut frames: mpsc::Receiver<Picture>,
+    frames: &VideoSlot,
     writing: &mut bool,
     counters: &Count,
 ) -> Result<()> {
@@ -270,11 +354,15 @@ async fn write_media(
                 };
                 (wire,at,None,audio)
             }
-            frame = frames.recv() => {
+            frame = frames.take() => {
                 let Some(Picture {at,jpeg,ack})=frame else {break};
-                if ack.is_closed() || at.elapsed() > MAX_VIDEO_AGE || Instant::now()<next_frame {
+                if ack.is_closed()
+                    || at.elapsed() > MAX_VIDEO_AGE
+                    || Instant::now() < next_frame
+                    || !commands.is_empty()
+                {
                     counters.dropped.fetch_add(1, Ordering::Relaxed);
-                    let _=ack.send(false);
+                    let _ = ack.send(false);
                     continue;
                 }
                 seq=seq.wrapping_add(1);
@@ -282,12 +370,28 @@ async fn write_media(
                 (wire,at,Some(ack),false)
             }
         };
-        ensure!(start.elapsed() <= MAX_LAG, "语音上行超时，本次语音已作废");
+        let is_video = receipt.is_some();
+        let write_start = Instant::now();
+        let deadline = if is_video {
+            write_start + MAX_AUDIO_LAG
+        } else {
+            ensure!(
+                start.elapsed() <= MAX_AUDIO_LAG,
+                "语音上行超时，本次语音已作废"
+            );
+            start + MAX_AUDIO_LAG
+        };
+        if is_video {
+            frames.writing_video.store(true, Ordering::Release);
+        }
         *writing = true;
-        tokio::time::timeout_at(start + MAX_LAG, tx.send(Message::Text(msg.into())))
-            .await
-            .context("媒体发送超时，重建连接")??;
+        let send_res = tokio::time::timeout_at(deadline, tx.send(Message::Text(msg.into()))).await;
         *writing = false;
+        if is_video {
+            frames.writing_video.store(false, Ordering::Release);
+        }
+        send_res.context("媒体发送超时，重建连接")??;
+        let write_dt = write_start.elapsed();
         if is_audio {
             let now = Instant::now();
             if let Some(prev) = last_audio.replace(now) {
@@ -302,9 +406,15 @@ async fn write_media(
             );
             counters.pcm.fetch_add(1, Ordering::Relaxed);
         }
+        if write_dt > SLOW_WRITE_THRESHOLD {
+            // Back off non-essential image uploads during transient Wi-Fi jitter
+            // so audio packets keep exclusive access to the TCP pipe.
+            let backoff = FRAME_INTERVAL.max(write_dt.saturating_mul(3));
+            next_frame = next_frame.max(Instant::now() + backoff);
+        }
         if let Some(ack) = receipt {
             counters.images.fetch_add(1, Ordering::Relaxed);
-            next_frame = Instant::now() + FRAME_INTERVAL;
+            next_frame = next_frame.max(Instant::now() + FRAME_INTERVAL);
             let _ = ack.send(true);
         }
     }
@@ -471,7 +581,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         live.video
             .0
-            .try_send(Picture {
+            .enqueue(Picture {
                 at: Instant::now() - MAX_VIDEO_AGE,
                 jpeg: std::sync::Arc::new(vec![4; 512]),
                 ack: tx,
@@ -480,5 +590,82 @@ mod tests {
         assert!(!rx.await.unwrap());
         live.cancel().unwrap();
         assert_eq!(read_json(&mut peer).await["type"], "response.cancel");
+    }
+
+    #[tokio::test]
+    async fn busy_and_stale_video_frames_drop_without_killing_audio_ws() {
+        // Fill a small pipe with a blocked video write; a second video publish must drop
+        // immediately (non-blocking) while audio keeps queuing into AUDIO_WINDOW headroom.
+        let (live, mut peer) = pair(96).await;
+        let video = live.video();
+        let first = tokio::spawn({
+            let video = video.clone();
+            async move { video.publish(Arc::new(vec![7; 4096])).await }
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!first.is_finished());
+
+        // Second publish while WS is busy writing video drops immediately instead of blocking.
+        let second = timeout(
+            Duration::from_millis(40),
+            video.publish(Arc::new(vec![8; 256])),
+        )
+        .await
+        .expect("second video publish must be non-blocking")
+        .expect("busy drop must not error");
+        assert!(!second);
+        assert!(live.stats().dropped() >= 1);
+
+        // Queue > 16 audio packets (previously blew AUDIO_WINDOW = 16) while pipe is delayed
+        // for 420ms (previously blew MAX_LAG = 320ms!).
+        for i in 0..24u8 {
+            live.audio([i; PACKET_SAMPLES * 2]).unwrap();
+        }
+        live.commit().unwrap();
+        tokio::time::sleep(Duration::from_millis(420)).await;
+
+        // Peer resumes draining: first image + all 24 audio packets + commit arrive intact!
+        let img = read_json(&mut peer).await;
+        assert_eq!(img["frame_id"], "frame_1");
+        assert!(first.await.unwrap().unwrap());
+        for i in 0..24u8 {
+            let pkt = read_json(&mut peer).await;
+            assert_eq!(pkt["type"], "input_audio_buffer.append");
+            assert_eq!(
+                STANDARD.decode(pkt["audio"].as_str().unwrap()).unwrap(),
+                vec![i; PACKET_SAMPLES * 2]
+            );
+        }
+        assert_eq!(
+            read_json(&mut peer).await["type"],
+            "input_audio_buffer.commit"
+        );
+        assert_eq!(live.stats().sent(), (24, 1));
+    }
+
+    #[tokio::test]
+    async fn latest_only_video_slot_evicts_older_unsent_frame() {
+        let counters = Arc::new(Count::default());
+        let slot = VideoSlot::new(counters.clone());
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        slot.enqueue(Picture {
+            at: Instant::now(),
+            jpeg: Arc::new(vec![1; 16]),
+            ack: tx1,
+        })
+        .unwrap();
+        slot.enqueue(Picture {
+            at: Instant::now(),
+            jpeg: Arc::new(vec![2; 16]),
+            ack: tx2,
+        })
+        .unwrap();
+        assert!(!rx1.await.unwrap());
+        assert_eq!(counters.dropped.load(Ordering::Relaxed), 1);
+        let latest = slot.take().await.unwrap();
+        assert_eq!(*latest.jpeg, vec![2; 16]);
+        let _ = latest.ack.send(true);
+        assert!(rx2.await.unwrap());
     }
 }

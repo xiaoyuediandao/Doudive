@@ -183,6 +183,14 @@ pub fn compute_luma_signature_bgra(
     sig
 }
 
+const PIXEL_DIFF_THRESHOLD: u8 = 10;
+const TILE_W: usize = 10;
+const TILE_H: usize = 10;
+const TILES_X: usize = SIG_W / TILE_W;
+const TILES_Y: usize = SIG_H / TILE_H;
+const GLOBAL_CHANGE_THRESHOLD: f32 = 0.00025;
+const LOCAL_TILE_CHANGE_THRESHOLD: f32 = 0.03;
+
 /// Frame change ratio in [0.0, 1.0]. Skip identical bands before counting:
 /// a static window or a small control update typically leaves most of the
 /// signature untouched. The last short band still contributes to the count.
@@ -191,7 +199,6 @@ pub fn luma_diff_ratio(a: &[u8], b: &[u8]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 1.0;
     }
-    const PIXEL_THRESHOLD: u8 = 10;
     let mut changed: u32 = 0;
     const BAND: usize = 1024;
     for (left, right) in a.chunks(BAND).zip(b.chunks(BAND)) {
@@ -199,12 +206,73 @@ pub fn luma_diff_ratio(a: &[u8], b: &[u8]) -> f32 {
             continue;
         }
         for (&pa, &pb) in left.iter().zip(right) {
-            if pa.abs_diff(pb) > PIXEL_THRESHOLD {
+            if pa.abs_diff(pb) > PIXEL_DIFF_THRESHOLD {
                 changed += 1;
             }
         }
     }
     changed as f32 / a.len() as f32
+}
+
+/// Computes `(global_diff_ratio, peak_tile_diff_ratio)` over the `160x100` luma signature
+/// in a single zero-allocation pass so localized UI updates (typing, focus rings, checkboxes,
+/// hover states covering <0.2% of the full display) register immediately without stalling.
+#[inline]
+pub fn luma_change_metrics(a: &[u8], b: &[u8]) -> (f32, f32) {
+    if a.len() != b.len() || a.is_empty() {
+        return (1.0, 1.0);
+    }
+    if a.len() != SIG_W * SIG_H {
+        let ratio = luma_diff_ratio(a, b);
+        return (ratio, ratio);
+    }
+    let band_len = SIG_W * TILE_H;
+    let mut changed: u32 = 0;
+    let mut peak_tile: u8 = 0;
+    for by in 0..TILES_Y {
+        let off = by * band_len;
+        let a_band = &a[off..off + band_len];
+        let b_band = &b[off..off + band_len];
+        if a_band == b_band {
+            continue;
+        }
+        let mut tile_changed = [0u8; TILES_X];
+        for row in 0..TILE_H {
+            let row_off = row * SIG_W;
+            let a_row = &a_band[row_off..row_off + SIG_W];
+            let b_row = &b_band[row_off..row_off + SIG_W];
+            if a_row == b_row {
+                continue;
+            }
+            for (tx, tile) in tile_changed.iter_mut().enumerate() {
+                let col_off = tx * TILE_W;
+                let mut count = 0u8;
+                for dx in 0..TILE_W {
+                    if a_row[col_off + dx].abs_diff(b_row[col_off + dx]) > PIXEL_DIFF_THRESHOLD {
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    changed += count as u32;
+                    *tile = tile.saturating_add(count);
+                }
+            }
+        }
+        for &tc in &tile_changed {
+            if tc > peak_tile {
+                peak_tile = tc;
+            }
+        }
+    }
+    (
+        changed as f32 / (SIG_W * SIG_H) as f32,
+        peak_tile as f32 / (TILE_W * TILE_H) as f32,
+    )
+}
+
+#[inline]
+fn is_significant_change(global_ratio: f32, peak_tile_ratio: f32) -> bool {
+    global_ratio >= GLOBAL_CHANGE_THRESHOLD || peak_tile_ratio >= LOCAL_TILE_CHANGE_THRESHOLD
 }
 
 /// Fast BGRA -> downscaled RGB -> JPEG encoder for lowest API upload latency.
@@ -420,7 +488,9 @@ impl FrameHub {
     }
 
     /// Waits dynamically until the UI responds to an action AND settles, instead of hard sleeping.
-    /// Flags `stalled = true` if diff from `before_sig` stays below 0.002 (0.2% pixels).
+    /// Uses both global luma delta (`>= 0.025%`) and localized 10x10 tile delta (`>= 3%` of a tile)
+    /// so small UI updates (typing a word, checkbox toggle, focus ring, button hover) settle fast
+    /// without falsely tripping `stalled = true`.
     pub async fn wait_for_settle(
         &self,
         before_sig: &[u8],
@@ -439,22 +509,31 @@ impl FrameHub {
         let mut seen_seq = None;
         let mut last_sig: Option<Arc<RawFrame>> = None;
         let mut diff = 0.0;
+        let mut changed_from_before = false;
         loop {
             let wake = self.changed.notified();
             let curr = self.latest()?;
             let now = Instant::now();
             if Some(curr.seq) != seen_seq {
                 seen_seq = Some(curr.seq);
-                diff = luma_diff_ratio(before_sig, &curr.luma_sig);
-                if last_sig
+                let same_pixels = last_sig
                     .as_ref()
-                    .is_none_or(|o| luma_diff_ratio(&o.luma_sig, &curr.luma_sig) >= 0.002)
-                {
-                    last_change = now;
-                    last_sig = Some(curr.clone());
+                    .is_some_and(|o| o.pixel_seq == curr.pixel_seq);
+                if !same_pixels {
+                    let (global, peak_tile) = luma_change_metrics(before_sig, &curr.luma_sig);
+                    diff = global;
+                    changed_from_before = is_significant_change(global, peak_tile);
+                    let moved_since_last = last_sig.as_ref().is_none_or(|o| {
+                        let (g, t) = luma_change_metrics(&o.luma_sig, &curr.luma_sig);
+                        is_significant_change(g, t)
+                    });
+                    if moved_since_last {
+                        last_change = now;
+                        last_sig = Some(curr.clone());
+                    }
                 }
             }
-            let stalled = diff < 0.002;
+            let stalled = !changed_from_before;
             let until = if stalled {
                 limit
             } else {
@@ -642,5 +721,74 @@ mod tests {
         hub.clear();
         hub.confirm_unchanged();
         assert!(hub.latest().is_none());
+    }
+
+    #[tokio::test]
+    async fn localized_small_ui_change_settles_fast_without_stalling() {
+        let hub = FrameHub::new();
+        let base = vec![30u8; SIG_W * SIG_H * 4];
+        hub.push_bgra(
+            SIG_W as u32,
+            SIG_H as u32,
+            (SIG_W * 4) as u32,
+            DisplayGeometry::default(),
+            base.clone(),
+        );
+        let before = hub.latest().unwrap().luma_sig.clone();
+
+        // Simulate toggling a small checkbox / typing a short word: only 4x2 = 8 sig pixels
+        // changed (0.05% of screen — far below the old 0.2% stall trap!).
+        let mut small_ui = base.clone();
+        for y in 42..44 {
+            for x in 82..86 {
+                let p = (y * SIG_W + x) * 4;
+                small_ui[p] = 230;
+                small_ui[p + 1] = 230;
+                small_ui[p + 2] = 230;
+                small_ui[p + 3] = 255;
+            }
+        }
+        let (res, ()) = tokio::join!(hub.wait_for_settle(&before, 20, 35, 380), async {
+            tokio::time::sleep(Duration::from_millis(12)).await;
+            hub.push_bgra(
+                SIG_W as u32,
+                SIG_H as u32,
+                (SIG_W * 4) as u32,
+                DisplayGeometry::default(),
+                small_ui,
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            hub.confirm_unchanged();
+        });
+        let got = res.unwrap();
+        assert!(
+            !got.stalled,
+            "localized 0.05% UI change must not be marked stalled"
+        );
+        assert!(
+            got.diff_from_before > 0.0 && got.diff_from_before < 0.002,
+            "diff={}",
+            got.diff_from_before
+        );
+        assert!(
+            got.waited_ms < 180.0,
+            "localized UI change should settle fast, waited={}ms",
+            got.waited_ms
+        );
+
+        // Single stray pixel flicker stays stalled (does not falsely trigger change).
+        let mut one_px = base;
+        one_px[0] = 250;
+        one_px[1] = 250;
+        one_px[2] = 250;
+        hub.push_bgra(
+            SIG_W as u32,
+            SIG_H as u32,
+            (SIG_W * 4) as u32,
+            DisplayGeometry::default(),
+            one_px,
+        );
+        let noise = hub.wait_for_settle(&before, 5, 5, 18).await.unwrap();
+        assert!(noise.stalled);
     }
 }

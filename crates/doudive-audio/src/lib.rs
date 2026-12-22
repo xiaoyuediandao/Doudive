@@ -188,10 +188,12 @@ impl AudioPipeline {
 
     /// When `strict = true` (Agent is actively Thinking/Executing), requires strong sustained
     /// speech before triggering Barge-In so background noise never cancels an in-flight API call!
+    /// Idempotent across repeated calls while already strict so per-tick polling never resets onset.
     pub fn set_barge_in_strict(&self, strict: bool) {
         let mut s = self.inner.lock();
+        let entering_strict = strict && !s.barge_in_strict;
         s.barge_in_strict = strict;
-        if !s.in_speech && strict {
+        if entering_strict && !s.in_speech {
             s.onset_voiced_samples = 0;
             s.pre_roll.clear();
         }
@@ -441,7 +443,7 @@ impl AudioPipeline {
                     onset_threshold
                 };
         let required_onset_samples = if s.barge_in_strict {
-            (SAMPLE_RATE as usize * 22) / 100
+            (SAMPLE_RATE as usize * 20) / 100
         } else {
             (SAMPLE_RATE as usize * 12) / 100
         };
@@ -458,11 +460,17 @@ impl AudioPipeline {
                 };
                 s.noise_floor = (s.noise_floor * (1. - weight) + rms * weight).clamp(floor, 0.03);
                 // A flat tone that ended without a modulated onset must
-                // not count as a head start on the next sound.
+                // not count as a head start on the next sound. During strict
+                // barge-in, decay faster so intermittent clicks/keystrokes never accumulate.
+                let decay = if s.barge_in_strict {
+                    samples.len().saturating_mul(2)
+                } else {
+                    samples.len()
+                };
                 s.onset_voiced_samples = if s.onset_voiced_samples >= required_onset_samples {
                     0
                 } else {
-                    s.onset_voiced_samples.saturating_sub(samples.len())
+                    s.onset_voiced_samples.saturating_sub(decay)
                 };
                 if s.onset_voiced_samples == 0 {
                     s.peak_rms = 0.;
@@ -787,6 +795,53 @@ mod tests {
         for _ in 0..8 {
             assert!(pipe.push_f32_samples(&ambient).is_none());
         }
+    }
+
+    #[test]
+    fn strict_barge_in_rejects_clicks_and_keystrokes_but_interrupts_speech_within_220ms() {
+        let pipe = AudioPipeline::realtime();
+        let (_, normal_onset) = pipe.detection_levels();
+        pipe.set_barge_in_strict(true);
+        let (_, strict_onset) = pipe.detection_levels();
+        assert!(strict_onset > normal_onset * 4.0);
+
+        // Ambient fan (0.035 RMS) and repeated sharp clicks/keystrokes (40ms spike + 20ms gap)
+        // must never trigger SpeechStarted even while set_barge_in_strict(true) is polled every tick.
+        for _ in 0..30 {
+            pipe.set_barge_in_strict(true);
+            assert!(pipe.push_f32_samples(&[0.035; 320]).is_none());
+        }
+        for _ in 0..12 {
+            for level in [0.12, 0.11, 0.002] {
+                pipe.set_barge_in_strict(true);
+                assert!(
+                    pipe.push_f32_samples(&[level; 320]).is_none(),
+                    "intermittent click/keystroke must not trigger strict barge-in"
+                );
+            }
+        }
+        assert!(!pipe.is_in_speech());
+
+        // Clear sustained human speech (0.15 RMS) interrupts cleanly in <= 220ms even when
+        // set_barge_in_strict(true) is called idempotently on every 20ms audio tick.
+        let mut started_at_ms = None;
+        for block in 1..=15 {
+            if !pipe.is_in_speech() {
+                pipe.set_barge_in_strict(true);
+            }
+            if matches!(
+                pipe.push_f32_samples(&[0.15; 320]),
+                Some(VadEvent::SpeechStarted)
+            ) {
+                started_at_ms = Some(block * 20);
+                break;
+            }
+        }
+        let ms = started_at_ms.expect("sustained speech must trigger strict barge-in");
+        assert!(
+            ms <= 220,
+            "strict barge-in onset took {ms}ms, expected <= 220ms"
+        );
     }
 
     #[test]

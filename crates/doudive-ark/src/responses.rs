@@ -13,9 +13,26 @@ pub use preflight::read_backoff;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::warn;
+
+/// Remember per-process when the active Ark account rejects explicit `caching`
+/// with HTTP 403 `AccessDenied.CacheService` so subsequent steps incur zero wasted 403 RTTs.
+static CACHE_SERVICE_DENIED: AtomicBool = AtomicBool::new(false);
+
+/// Upper bound for action turns in `ModelSpeed::Fastest` so zero-thinking responses stay crisp.
+const FASTEST_MAX_ACTION_TOKENS: u32 = 1536;
+
+fn effective_max_output_tokens(speed: ModelSpeed, requested: Option<u32>) -> Option<u32> {
+    match (speed, requested) {
+        (ModelSpeed::Fastest, Some(n)) => Some(n.min(FASTEST_MAX_ACTION_TOKENS)),
+        (ModelSpeed::Fastest, None) => Some(speed.max_action_output_tokens()),
+        (_, Some(n)) => Some(n),
+        (_, None) => None,
+    }
+}
 
 /// An isolated voice verification. Do not infer the format from input bytes.
 #[derive(Clone, Copy)]
@@ -704,6 +721,7 @@ impl ResponsesClient {
         self.credential_epoch = Default::default();
         self.base_url = base_url.into().trim_end_matches('/').to_string();
         self.api_key = api_key;
+        CACHE_SERVICE_DENIED.store(false, Ordering::Relaxed);
     }
 
     /// Lightweight connectivity & latency ping for Settings verification / `doudive doctor`.
@@ -903,10 +921,12 @@ impl ResponsesClient {
         if let Some(prev) = &req.previous_response_id {
             body["previous_response_id"] = Value::String(prev.clone());
         }
-        if req.enable_session_cache {
+        let use_explicit_cache =
+            req.enable_session_cache && !CACHE_SERVICE_DENIED.load(Ordering::Relaxed);
+        if use_explicit_cache {
             body["caching"] = json!({ "type": "enabled" });
         }
-        if let Some(max_tok) = req.max_output_tokens {
+        if let Some(max_tok) = effective_max_output_tokens(req.speed, req.max_output_tokens) {
             body["max_output_tokens"] = Value::from(max_tok);
         }
 
@@ -926,9 +946,10 @@ impl ResponsesClient {
         };
         let mut resp = preflight::send(post(&body), idle_timeout, fast, &mut reconnect).await?;
         let mut status = resp.status();
-        if status.as_u16() == 403 && req.enable_session_cache {
+        if status.as_u16() == 403 && use_explicit_cache {
             let err_text = resp.text().await.unwrap_or_default();
             if err_text.contains("AccessDenied.CacheService") {
+                CACHE_SERVICE_DENIED.store(true, Ordering::Relaxed);
                 warn!("Ark explicit CacheService not activated on account; falling back to implicit caching");
                 if let Some(obj) = body.as_object_mut() {
                     obj.remove("caching");
@@ -1192,7 +1213,7 @@ fn can_retry_clip(base: &str, settings: &doudive_config::Settings, status: Optio
 }
 
 fn set_speed(body: &mut Value, model: &str, speed: ModelSpeed) {
-    if speed == ModelSpeed::Fastest && model.starts_with("deepseek-v4-1-flash") {
+    if speed == ModelSpeed::Fastest && doudive_config::supports_thinking_disabled(model) {
         body["thinking"] = json!({"type":"disabled"});
     } else {
         body["reasoning"] = json!({"effort":speed.reasoning_effort()});
@@ -1342,13 +1363,26 @@ mod tests {
     }
     #[test]
     fn fast_flash_disables_thinking_only_for_fastest() {
-        let flash = "deepseek-v4-1-flash-261214";
-        let mut body = json!({});
-        set_speed(&mut body, flash, ModelSpeed::Fastest);
-        assert_eq!(body, json!({"thinking":{"type":"disabled"}}));
+        for model in [
+            "deepseek-v4-1-flash-261214",
+            "doubao-seed-2-2-turbo-261215",
+            "coze-2-2-turbo-261215",
+        ] {
+            let mut body = json!({});
+            set_speed(&mut body, model, ModelSpeed::Fastest);
+            assert_eq!(body, json!({"thinking":{"type":"disabled"}}), "{model}");
+            let mut default_body = json!({});
+            set_speed(&mut default_body, model, ModelSpeed::Default);
+            assert_eq!(
+                default_body,
+                json!({"reasoning":{"effort":"low"}}),
+                "{model}"
+            );
+        }
         for (model, speed) in [
-            (flash, ModelSpeed::Deep),
+            ("deepseek-v4-1-flash-261214", ModelSpeed::Deep),
             ("doubao-seed-evolving", ModelSpeed::Fastest),
+            ("doubao-seed-2-0-mini-260428", ModelSpeed::Fastest),
             ("ep-test", ModelSpeed::Default),
         ] {
             let mut slow = json!({});
@@ -1358,6 +1392,26 @@ mod tests {
                 json!({"reasoning":{"effort":speed.reasoning_effort()}})
             );
         }
+        assert_eq!(
+            effective_max_output_tokens(ModelSpeed::Fastest, Some(3072)),
+            Some(FASTEST_MAX_ACTION_TOKENS)
+        );
+        assert_eq!(
+            effective_max_output_tokens(ModelSpeed::Fastest, Some(6144)),
+            Some(FASTEST_MAX_ACTION_TOKENS)
+        );
+        assert_eq!(
+            effective_max_output_tokens(ModelSpeed::Fastest, Some(512)),
+            Some(512)
+        );
+        assert_eq!(
+            effective_max_output_tokens(ModelSpeed::Fastest, None),
+            Some(ModelSpeed::Fastest.max_action_output_tokens())
+        );
+        assert_eq!(
+            effective_max_output_tokens(ModelSpeed::Deep, Some(6144)),
+            Some(6144)
+        );
         assert_eq!(
             extract_output_text(&json!({"output":[
             {"type":"reasoning","content":[{"type":"reasoning_text","text":"ignored"}]},
@@ -1560,5 +1614,129 @@ mod transport_tests {
                 matches!(status, 408 | 429 | 500..=599)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cache_service_403_sets_process_flag_and_skips_caching_on_next_turn() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        struct ResetCacheFlag;
+        impl Drop for ResetCacheFlag {
+            fn drop(&mut self) {
+                CACHE_SERVICE_DENIED.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetCacheFlag;
+        CACHE_SERVICE_DENIED.store(false, Ordering::SeqCst);
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = ResponsesClient::new(
+            format!("http://{}", server.local_addr().unwrap()),
+            SecretKey::new("test-only"),
+        )
+        .unwrap();
+        client.http = Client::builder().no_proxy().build().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut seen_caching = Vec::new();
+            for req_idx in 0..3 {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let body_start = loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|s| s == b"\r\n\r\n") {
+                        let size = String::from_utf8_lossy(&raw[..pos])
+                            .lines()
+                            .find_map(|s| {
+                                s.to_lowercase()
+                                    .strip_prefix("content-length: ")?
+                                    .parse::<usize>()
+                                    .ok()
+                            })
+                            .unwrap();
+                        if raw.len() >= pos + 4 + size {
+                            break pos + 4;
+                        }
+                    }
+                };
+                let parsed: Value = serde_json::from_slice(&raw[body_start..]).unwrap();
+                seen_caching.push(parsed.get("caching").is_some());
+                assert_eq!(parsed["thinking"], json!({"type": "disabled"}));
+                assert!(parsed["max_output_tokens"].as_u64().unwrap() <= 1536);
+
+                if req_idx == 0 {
+                    let err_body =
+                        r#"{"error":{"code":"AccessDenied.CacheService","message":"not enabled"}}"#;
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                                err_body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    let sse = format!(
+                        "data: {}\n\n",
+                        json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": format!("resp_{req_idx}"),
+                                "output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}],
+                                "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+                            }
+                        })
+                    );
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                                sse.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                socket.shutdown().await.unwrap();
+            }
+            seen_caching
+        });
+
+        let make_req = || ResponsesTurnRequest {
+            model: "doubao-seed-2-2-turbo-261215".into(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: String::new(),
+            context_tools: vec![],
+            read_only: true,
+            review_viewport: false,
+            revision_only: false,
+            allow_zoom: false,
+            previous_response_id: None,
+            enable_session_cache: true,
+            tool_outputs: vec![],
+            parts: vec![MultimodalPart::Text("probe".into())],
+            max_output_tokens: Some(3072),
+        };
+
+        // Turn 1: sends caching -> 403 AccessDenied.CacheService -> retries without caching -> OK.
+        let r1 = client.stream_turn(make_req(), None).await.unwrap();
+        assert_eq!(r1.full_text, "OK");
+        assert!(CACHE_SERVICE_DENIED.load(Ordering::Relaxed));
+
+        // Turn 2: skips caching immediately (no 403 RTT wasted!).
+        let r2 = client.stream_turn(make_req(), None).await.unwrap();
+        assert_eq!(r2.full_text, "OK");
+
+        let seen = server_task.await.unwrap();
+        assert_eq!(seen, vec![true, false, false]);
     }
 }
