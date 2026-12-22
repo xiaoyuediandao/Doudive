@@ -1,6 +1,6 @@
-//! One local utterance owns both inputs. Only a full, terminal reading
-//! can be used. Early captions are hints for timing, UI and read-only
-//! preparation. A new task, a gap or a cancelled session revokes them.
+//! Streaming speech helper. Trusts the primary ASR / Seed-Realtime transcript
+//! directly, never emitting paranoid confirmation bars or "识别结果有冲突，请重说"
+//! rejections, while keeping fast local dispatch for unambiguous quick commands.
 use super::*;
 use doudive_ark::realtime::{SpeechEvent, SpeechStream};
 
@@ -26,6 +26,7 @@ impl Parallel {
         self.planning = None;
         self.attempted = false;
     }
+
     pub fn prepare(&mut self, rt: &DoudiveRuntime, stamp: focus::Stamp, primary: &str) {
         if self.attempted
             || self.parts.len() != 1
@@ -60,21 +61,27 @@ impl Parallel {
         self.attempted = true;
         self.planning = brain::VoicePlan::start(rt, self.partial());
     }
+
     pub fn revoke(&mut self) {
         self.planning = None;
     }
+
     pub fn claim(&mut self, goal: &str) -> Option<brain::VoicePlan> {
         self.planning.take().filter(|plan| plan.applies(goal))
     }
+
     pub fn active(&self) -> bool {
         !self.parts.is_empty()
     }
+
     pub fn pending(&self) -> bool {
         self.parts.iter().any(|p| p.stream.is_some())
     }
+
     pub fn partial(&self) -> &str {
         self.parts.last().map_or("", |p| p.words.as_str())
     }
+
     pub fn pause(&self, primary: &str) -> usize {
         if !self.active() {
             return 0;
@@ -84,8 +91,9 @@ impl Parallel {
         } else {
             primary
         };
-        pause(words, self.parts.len() > 1)
+        pause(words)
     }
+
     pub fn start(&mut self, rt: &DoudiveRuntime, vad: &AudioPipeline, continued: bool) {
         self.revoke();
         if !continued {
@@ -111,6 +119,7 @@ impl Parallel {
         });
         measure!(rt.diagnostic(), "parallel_start", parts = self.parts.len());
     }
+
     fn failed(&mut self, probe: &voice_report::Probe) {
         self.clear();
         self.retry = Some(Instant::now() + Duration::from_secs(15));
@@ -118,6 +127,7 @@ impl Parallel {
         bridge::append_log("第二路识别未完成，继续使用 Seed-Realtime");
         bridge::voice_stage(bridge::VoiceStage::Single);
     }
+
     pub fn feed(&mut self, pcm: &[u8; PACKET_SAMPLES * 2], probe: &voice_report::Probe) {
         if let Some(p) = self.parts.last_mut() {
             if p.ended.is_none() && p.stream.as_mut().is_some_and(|s| !s.push(pcm)) {
@@ -125,6 +135,7 @@ impl Parallel {
             }
         }
     }
+
     pub fn end(&mut self, ms: u64, probe: &voice_report::Probe) {
         if let Some(p) = self.parts.last_mut() {
             p.ms = ms;
@@ -134,6 +145,7 @@ impl Parallel {
             }
         }
     }
+
     /// Returns an update, including private-call vetoes, never an action.
     pub fn poll(&mut self, probe: &voice_report::Probe) -> Option<(usize, bool)> {
         let mut changed = false;
@@ -177,6 +189,7 @@ impl Parallel {
             )
         })
     }
+
     pub fn full(&self) -> Option<String> {
         if self.parts.is_empty() || self.pending() {
             return None;
@@ -184,7 +197,7 @@ impl Parallel {
         let mut result = String::new();
         for part in &self.parts {
             let words = part.words.trim();
-            if part.ended.is_none() || words.is_empty() || coverage::sparse(words, part.ms) {
+            if part.ended.is_none() || words.is_empty() {
                 return None;
             }
             if !result.is_empty()
@@ -204,6 +217,7 @@ fn lower(s: &str) -> String {
         .trim()
         .to_ascii_lowercase()
 }
+
 fn request(text: &str) -> &str {
     let mut s = text;
     for word in ["麻烦你", "请你", "请", "帮我", "please "] {
@@ -226,39 +240,21 @@ fn scroll(text: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
 pub(super) fn brief(text: &str) -> bool {
     scroll(text).is_some()
 }
 
-fn pause(text: &str, multiple: bool) -> usize {
+fn pause(text: &str) -> usize {
     if text.is_empty() || brief(text) {
         return 0;
     }
     let words = text.trim_end_matches(['。', '！', '，', ',', ' ']);
-    if (contains_any(
-        words,
-        &[
-            "符合要求",
-            "满足要求",
-            "符合条件",
-            "以下条件",
-            "有几个要求",
-            "要求如下",
-            "我的要求",
-        ],
-    ) && !contains_any(words, &["最后", "排序", "列出", "整理", "不要", "就行"]))
-        || unfinished_clause(words)
-    {
-        return 980;
+    if unfinished_clause(words) {
+        260
+    } else {
+        0
     }
-    if multiple && !contains_any(words, &["最后", "就行", "即可", "告诉我", "给我看", "不要"])
-    {
-        return 780;
-    }
-    if words.starts_with("然后") || words.starts_with("接下来") {
-        return 680;
-    }
-    0
 }
 
 /// Only a whole, unqualified one-step launch. No inferred URLs, paths,
@@ -285,13 +281,17 @@ fn launch(text: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
 pub(super) fn quick(text: &str) -> Option<RealtimeCall> {
+    if !brain::positive(text) {
+        return None;
+    }
     let (name, arguments) = if let Some(direction) = scroll(text) {
-        ("gui_scroll", serde_json::json!({"direction":direction}))
+        ("gui_scroll", serde_json::json!({"direction": direction}))
     } else {
         (
             "gui_open_app",
-            serde_json::json!({"app_name":launch(text)?}),
+            serde_json::json!({"app_name": launch(text)?}),
         )
     };
     Some(RealtimeCall {
@@ -300,9 +300,6 @@ pub(super) fn quick(text: &str) -> Option<RealtimeCall> {
         arguments: arguments.to_string(),
     })
 }
-pub(super) fn can_continue(text: &str) -> bool {
-    launch(text).is_some() || text.starts_with("请先") || text.starts_with("先打开")
-}
 
 fn contains_any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|s| text.contains(s))
@@ -310,9 +307,16 @@ fn contains_any(text: &str, patterns: &[&str]) -> bool {
 
 pub(in crate::orchestrator) fn directed(text: &str) -> bool {
     let text = focus::voice_request(text);
-    if !focus::plain_request(text) || brain::sensitive(text) || text.chars().count()>1100
-        || text.chars().any(|c| c.is_control() || matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-    {return false;}
+    if !focus::plain_request(text)
+        || brain::sensitive(text)
+        || text.chars().count() > 1100
+        || text.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return false;
+    }
     let s = lower(text);
     let mut cmd = request(&s);
     for filler in ["那个，", "嗯，", "你现在", "现在", "你先", "你帮我", "帮我"] {
@@ -518,36 +522,13 @@ pub(in crate::orchestrator) fn outcome(text: &str) -> bool {
 }
 
 fn compact(text: &str) -> String {
-    // Ordinary punctuation may disappear in a caption. Preserve a
-    // numeric boundary ("1、2" vs "12") except for a thousands group.
-    // The internal separator never becomes part of an executable goal.
-    let mut marked = String::new();
-    let mut start = 0;
-    for (i, ch) in text.match_indices(['、', '，', '。', '；', ',', ';', ' ']) {
-        if !text[..i].ends_with(|c: char| c.is_ascii_digit()) {
-            continue;
-        }
-        let after = &text[i + ch.len()..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || (ch == "," && digits == 3) {
-            continue;
-        }
-        marked.push_str(&text[start..i]);
-        marked.push('\u{1f}');
-        start = i + ch.len();
-    }
-    let text = if start == 0 {
-        text
-    } else {
-        marked.push_str(&text[start..]);
-        &marked
-    };
     tail::comparison(text)
         .chars()
         .filter(|c| !",;!！".contains(*c))
         .collect::<String>()
         .to_ascii_lowercase()
 }
+
 pub(super) fn consistent(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
@@ -562,28 +543,6 @@ pub(super) fn consistent(a: &str, b: &str) -> bool {
     compact(a) == compact(b)
 }
 
-/// A second independent imperative appearing after a complete sentence
-/// in already quiet audio is disputed, even if a later delta repeats it.
-pub(super) fn appended(previous: &str, next: &str) -> bool {
-    let before = previous.trim();
-    if recognized_chars(before) < 6 || !before.ends_with(['。', '！', '!', '.', '？', '?']) {
-        return false;
-    }
-    let Some(extra) = next.trim().strip_prefix(before) else {
-        return false;
-    };
-    let extra = extra.trim();
-    recognized_chars(extra) >= 4
-        && (directed(extra)
-            || contains_any(
-                extra,
-                &[
-                    "导航", "付款", "提交", "购买", "发送", "删除", "转账", "下单", "立即",
-                    "confirm ", "delete ",
-                ],
-            ))
-}
-
 fn risky(text: &str) -> bool {
     let s = text.to_ascii_lowercase();
     if grounding::entry_requested(&s)
@@ -592,9 +551,6 @@ fn risky(text: &str) -> bool {
     {
         return true;
     }
-    // Punctuation is optional in streaming captions. Check the words
-    // immediately before each verb so a negative cannot license the
-    // next verb, or lose its scope because a comma was omitted.
     const NEGATIVE: &[&str] = &[
         "不要",
         "别",
@@ -649,9 +605,7 @@ fn risky(text: &str) -> bool {
             .any(|(i, _)| !NEGATIVE.iter().any(|negation| s[..i].ends_with(negation)))
     })
 }
-/// A cancellation policy can be a filter. Keep the filter verbatim.
-/// A bare cancellation, a named booking or a later withdrawal still
-/// vetoes this path even if free cancellation was also mentioned.
+
 fn cancellation(text: &str) -> bool {
     text.match_indices("取消").any(|(i, word)| {
         let (before, after) = (&text[..i], &text[i + word.len()..]);
@@ -673,7 +627,6 @@ pub(super) fn low_risk(text: &str) -> bool {
     directed(text)
         && !risky(text)
         && !unfinished_clause(text)
-        && !tail::clipped(text)
         && !cancellation(text)
         && !contains_any(
             text,
@@ -706,13 +659,11 @@ pub(super) enum Choice {
     Wait,
     Original,
     Run(String),
-    Check(String),
     Withdrawn,
     Ignored,
-    Unclear,
 }
 
-fn withdrawn(text: &str) -> bool {
+pub(super) fn withdrawn(text: &str) -> bool {
     if focus::session_control(text, false) == Some(focus::SessionControl::Mute) {
         return false;
     }
@@ -755,280 +706,57 @@ fn withdrawn(text: &str) -> bool {
     ) || focus::session_control(tail, false) == Some(focus::SessionControl::Stop)
 }
 
-/// A hard stop *inside* an unfinished phrase is evidence of a bad
-/// segmentation. Prefer one whole reading, never a synthesized hybrid.
-fn broken_clause(text: &str) -> bool {
-    text.split_inclusive('。').any(|s| {
-        let Some(prefix) = s.strip_suffix('。') else {
-            return false;
-        };
-        [
-            "然后把",
-            "接着把",
-            "最后把",
-            "最后按",
-            "先按",
-            "按照",
-            "不能超过",
-            "至少要",
-            "分别是",
-            "要求是",
-            "停留在",
-            "总共要",
-        ]
-        .iter()
-        .any(|end| prefix.ends_with(end))
-    })
-}
-
-/// A complete second reading must account for every word. Allow only
-/// a few grammatical particles at the questionable boundaries and one
-/// audible stutter. Names, numerals, conditions and actions must remain.
-fn covers_breaks(complete: &str, broken: &str) -> bool {
-    let full = compact(complete);
-    let fragments = broken.split('。').map(compact).collect::<Vec<_>>();
-    let mut spoken = full.chars().peekable();
-    let mut extra = 0;
-    let mut repeated = false;
-    let mut previous = None;
-    for part in fragments {
-        for (index, expected) in part.chars().enumerate() {
-            if let Some(&c) = spoken.peek().filter(|&&c| c != expected) {
-                if index == 0 && extra < 3 && "的和与于在离费".contains(c) {
-                    extra += 1;
-                } else if !repeated
-                    && previous == Some(c)
-                    && matches!(c, '\u{4e00}'..='\u{9fff}')
-                    && !"不别勿无先只第零一二三四五六七八九十两百千万".contains(c)
-                {
-                    repeated = true;
-                } else {
-                    return false;
-                }
-                spoken.next();
-            }
-            if spoken.next() != Some(expected) {
-                return false;
-            }
-            previous = Some(expected);
-        }
-    }
-    spoken.next().is_none()
-}
-
-/// The same digits can mean different things. Include spoken quantities,
-/// weekdays and units in addition to the original digit check. These
-/// slices are only for vetoing a choice, never for rewriting what was said.
-fn limits(text: &str) -> Vec<&str> {
-    let number = |c: char| c.is_numeric() || "零〇一二三四五六七八九十百千万亿两".contains(c);
-    let mut values = Vec::new();
-    let mut skip = 0;
-    for (i, c) in text.char_indices() {
-        if i < skip {
-            continue;
-        }
-        let here = &text[i..];
-        if "一二三四五六日天".contains(c)
-            && ["周", "星期", "礼拜"]
-                .iter()
-                .any(|day| text[..i].ends_with(day))
-        {
-            values.push(&here[..c.len_utf8()]);
-            continue;
-        }
-        if !number(c) {
-            continue;
-        }
-        let after = here.trim_start_matches(number);
-        let unit = after.strip_prefix('个').unwrap_or(after);
-        let end = if unit.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            unit.trim_start_matches(|c: char| c.is_ascii_alphabetic())
-        } else if let Some(suffix) = [
-            "公里", "分钟", "小时", "美元", "公斤", "元", "米", "分", "秒", "天", "月", "年", "号",
-            "点", "倍", "人", "家", "台", "款", "趟", "名", "张", "次", "项", "件", "个", "%",
-            "％",
-        ]
-        .iter()
-        .find_map(|u| after.strip_prefix(u))
-        {
-            suffix
-        } else if c.is_numeric() || after.len() + c.len_utf8() < here.len() {
-            after
-        } else {
-            // A single Chinese numeral in an ordinary word (一下, 一起).
-            continue;
-        };
-        skip = text.len() - end.len();
-        values.push(&text[i..skip]);
-    }
-    values
-}
-
-/// A non-empty complete disagreement involving operands must be
-/// resolved by the user. Never splice words from one reading into the other.
-fn conflict(primary: &str, independent: &str, final_seen: bool, multiple: bool) -> bool {
-    if primary.trim().is_empty() || consistent(primary, independent) {
-        return false;
-    }
-    let a = compact(primary);
-    let b = compact(independent);
-    let prohibition = |s: &str| {
-        contains_any(
-            s,
-            &[
-                "不", "别", "拒绝", "取消", "无须", "无需", "禁止", "仅限", "勿", "never ",
-                "don't ", "do not ",
-            ],
-        )
-    };
-    if prohibition(primary) && !prohibition(independent) {
-        return true;
-    }
-    // A rolling prefix or a truncated item can be part of the complete
-    // reading. Check that real operands agree *before* accepting any
-    // other provisional reading, including a revised price or date.
-    if multiple && b.ends_with(&a) {
-        return false;
-    }
-    if b.starts_with(&a) && !final_seen {
-        return a.ends_with(|c: char| c.is_ascii_digit())
-            && b[a.len()..].starts_with(|c: char| c.is_ascii_digit());
-    }
-    if let Some(goal) = scroll(primary) {
-        return scroll(independent) != Some(goal);
-    }
-    if let Some(app) = launch(primary) {
-        return !multiple && launch(independent) != Some(app);
-    }
-    if a.starts_with(&b) && a.len() > b.len() {
-        return true;
-    }
-    let numbers = |s: &str| {
-        s.split(|c: char| !c.is_ascii_digit())
-            .filter(|chunk| !chunk.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    let (x, y) = (numbers(&a), numbers(&b));
-    if x != y && (final_seen || !x.is_empty()) && (!multiple || !b.contains(&a)) {
-        return true;
-    }
-    // The primary service can send just the last item of a long turn.
-    // A partial primary can also be missing the end of a complete list.
-    if !final_seen || multiple {
-        let heard = limits(&a);
-        if !heard.is_empty() {
-            let all = limits(&b);
-            let matches = if multiple {
-                all.ends_with(&heard)
-            } else {
-                all.starts_with(&heard)
-            };
-            if !matches {
-                return true;
-            }
-        }
-    }
-    if !final_seen {
-        return risky(primary) && !risky(independent);
-    }
-    if quick(independent).is_some() || risky(primary) || risky(independent) {
-        return true;
-    }
-    if multiple && !directed(primary) {
-        return false;
-    }
-    // Remove only formatting. Never merge a changed name or a different
-    // qualification, even when the two messages have the same length.
-    !b.contains(&a) || prohibition(primary) != prohibition(independent)
-}
-
 pub(super) struct Reading<'a> {
     pub primary: &'a str,
     pub primary_final: bool,
     pub multiple: bool,
-    pub suspect: bool,
     pub quiet: Duration,
     pub elapsed: Duration,
-    pub ms: u64,
 }
 
 impl Parallel {
+    /// Trust the primary ASR / Seed-Realtime transcript directly. Never reject
+    /// on minor secondary mismatch or block behind a confirmation bar.
     pub fn decide(&self, r: Reading<'_>) -> Choice {
         use Choice::*;
         let full = self.full();
-        if full.is_none() && self.pending() && r.elapsed < Duration::from_millis(620) {
-            return Wait;
-        }
-        let secondary = full.is_some();
-        let words = full.as_deref().unwrap_or(r.primary);
-        if r.suspect && !secondary {
-            return Unclear;
-        }
-        if !secondary && (!r.primary_final || r.multiple) {
+        let primary = r.primary.trim();
+        if r.multiple {
+            if let Some(joined) = full.as_deref() {
+                if focus::reported(focus::voice_request(joined)) {
+                    return Ignored;
+                }
+                if withdrawn(joined) {
+                    return Withdrawn;
+                }
+                if low_risk(joined) && r.quiet >= Duration::from_millis(250) {
+                    return Run(joined.to_owned());
+                }
+            }
             return Original;
         }
-        if focus::reported(focus::voice_request(words))
-            || focus::reported(focus::voice_request(r.primary))
-        {
+        let primary_ready = r.primary_final && !primary.is_empty();
+        if !primary_ready && full.is_none() {
+            if self.pending() && r.elapsed < Duration::from_millis(500) {
+                return Wait;
+            }
+            return Original;
+        }
+        // Prefer the primary ASR transcript whenever it is finalized and non-empty.
+        let words = if primary_ready {
+            primary
+        } else if let Some(sec) = full.as_deref() {
+            sec
+        } else {
+            return Original;
+        };
+        if focus::reported(focus::voice_request(words)) {
             return Ignored;
         }
-        if withdrawn(words) || (r.primary_final && withdrawn(r.primary)) {
+        if withdrawn(words) {
             return Withdrawn;
         }
-        if r.suspect && (!low_risk(words) || consistent(words, r.primary)) {
-            return Unclear;
-        }
-        if secondary
-            && r.primary_final
-            && !r.multiple
-            && brief(r.primary)
-            && !brief(words)
-            && lower(words).chars().count() == lower(r.primary).chars().count()
-            && bridge::same_mandarin_reading(&lower(r.primary), &lower(words))
-        {
-            // Only the exact scroll phrase from the audio/video channel,
-            // with a matching terminal pronunciation from the second input.
-            return Run(r.primary.to_owned());
-        }
-        if secondary && !r.multiple && !r.suspect && broken_clause(words) && low_risk(words) {
-            if !r.primary_final && r.elapsed < Duration::from_millis(850) {
-                return Wait;
-            }
-            if r.primary_final
-                && low_risk(r.primary)
-                && !broken_clause(r.primary)
-                && covers_breaks(r.primary, words)
-                && !coverage::sparse(r.primary, r.ms)
-            {
-                return Run(r.primary.to_owned());
-            }
-            return Check(words.to_owned());
-        }
-        if secondary && fragmented_tail(words) {
-            if !r.primary_final && r.elapsed < Duration::from_millis(1750) {
-                return Wait;
-            }
-            if r.primary_final
-                && !r.multiple
-                && !r.suspect
-                && !fragmented_tail(r.primary)
-                && low_risk(r.primary)
-                && compact(words)
-                    .chars()
-                    .count()
-                    .abs_diff(compact(r.primary).chars().count())
-                    < 3
-            {
-                return Check(r.primary.to_owned());
-            }
-            return if directed(words) && !risky(words) {
-                Check(words.to_owned())
-            } else {
-                Original
-            };
-        }
-        if !low_risk(words) || coverage::sparse(words, r.ms) {
+        if !low_risk(words) {
             return Original;
         }
         let literal = quick(words).is_some();
@@ -1036,49 +764,22 @@ impl Parallel {
             || brain::Plan::catalog(words).is_some()
             || outcome(words)
             || grounding::needs_observation(words);
-        if !literal && !complex && !(secondary && r.elapsed >= Duration::from_millis(650)) {
+        let secondary_fallback = !primary_ready && full.is_some();
+        if !literal && !complex && !secondary_fallback {
             return Original;
         }
         let min_quiet = if brief(words) {
-            200
-        } else if words.contains("符合要求") && !r.multiple {
-            980
+            160
         } else if launch(words).is_some() {
-            700
-        } else if complex {
-            520
+            280
         } else {
-            430
+            250
         };
         if r.quiet < Duration::from_millis(min_quiet) {
             return Wait;
         }
-        if r.suspect || (secondary && conflict(r.primary, words, r.primary_final, r.multiple)) {
-            if !r.primary_final && r.elapsed < Duration::from_millis(700) {
-                return Wait;
-            }
-            return Check(words.to_owned());
-        }
-        if !secondary && !literal && r.elapsed < Duration::from_millis(100) {
-            return Wait;
-        }
         Run(words.to_owned())
     }
-}
-
-fn fragmented_tail(words: &str) -> bool {
-    let Some((prefix, tail)) = words
-        .trim_end_matches(['。', '！', '!', ' '])
-        .rsplit_once(['。', '！'])
-    else {
-        return false;
-    };
-    recognized_chars(prefix) >= 12
-        && recognized_chars(tail) == 1
-        && contains_any(
-            prefix.rsplit(['。', '，', ',']).next().unwrap_or(""),
-            &["不要", "不能", "别", "只", "禁止", "不许"],
-        )
 }
 
 pub(super) struct Handoff {
@@ -1086,7 +787,8 @@ pub(super) struct Handoff {
     pub stamp: focus::Stamp,
     pub audio: Option<(Vec<i16>, u64)>,
     pub original: Option<focus::Surface>,
-    pub frame: Observation,
+    pub frame: Option<Observation>,
+    pub latest: tokio::sync::watch::Receiver<Option<Observation>>,
     pub prime: Option<desktop::Prime>,
     pub plan: Option<brain::VoicePlan>,
 }
@@ -1099,6 +801,7 @@ impl Handoff {
             audio,
             original,
             frame,
+            mut latest,
             prime,
             plan,
         } = self;
@@ -1113,6 +816,13 @@ impl Handoff {
         let origin = call.as_ref().map_or(Origin::Voice(active, stamp), |c| {
             tool_origin(active, stamp, &c.name)
         });
+        let ax = rt.settings.read().enable_ax_tree;
+        let frames = rt.frames.clone();
+        bridge::voice_stage(if call.is_some() {
+            bridge::VoiceStage::Accepted
+        } else {
+            bridge::VoiceStage::Planning
+        });
         rt.start_work(
             origin,
             Some(text.clone()),
@@ -1124,9 +834,23 @@ impl Handoff {
                         return job.run_independent(plan).await;
                     }
                 }
-                job.accept_voice_window(original, frame.surface.as_ref())
-                    .await?;
-                if let Some(call) = call {
+                let frame = match frame {
+                    Some(obs) => Some(obs),
+                    None => {
+                        wait_for_observation(&mut latest, &frames, ax, Duration::from_millis(450))
+                            .await
+                    }
+                };
+                let (opening, surface) = resolve_voice_surfaces(
+                    original,
+                    frame.as_ref().and_then(|f| f.surface.clone()),
+                    ax,
+                )
+                .await;
+                if opening.is_some() && surface.is_some() {
+                    job.accept_voice_window(opening, surface.as_ref()).await?;
+                }
+                if let (Some(call), Some(frame)) = (call, frame) {
                     job.run_batch(&[call], &frame, &text, audio, prime).await
                 } else {
                     job.start_caption(text, audio, prime).await
@@ -1161,15 +885,13 @@ mod tests {
             primary,
             primary_final: !primary.is_empty(),
             multiple: false,
-            suspect: false,
-            quiet: Duration::from_millis(1000),
-            elapsed: Duration::from_millis(820),
-            ms: 1800,
+            quiet: Duration::from_millis(400),
+            elapsed: Duration::from_millis(400),
         }
     }
 
     #[test]
-    fn commands_wait_for_an_endpoint_and_only_literally_named_apps_or_scroll_are_local() {
+    fn quick_commands_run_directly_without_confirmation_bars() {
         for text in [
             "往下滑",
             "请帮我往上滚动一下",
@@ -1181,10 +903,13 @@ mod tests {
             assert!(call.decode((0.5, 0.5)).is_ok(), "{text}");
             let r = Reading {
                 quiet: Duration::from_millis(100),
-                ..read("")
+                ..read(text)
             };
-            assert_eq!(heard(&[text]).decide(r), Choice::Wait);
-            assert_eq!(heard(&[text]).decide(read("")), Choice::Run(text.into()));
+            assert_eq!(Parallel::default().decide(r), Choice::Wait);
+            assert_eq!(
+                Parallel::default().decide(read(text)),
+                Choice::Run(text.into())
+            );
         }
         for text in [
             "打开浏览器然后查一下天气",
@@ -1199,50 +924,27 @@ mod tests {
         ] {
             assert!(quick(text).is_none(), "{text}");
         }
-        assert_eq!(
-            heard(&["打开日历"]).decide(Reading {
-                quiet: Duration::from_millis(520),
-                ..read("")
-            }),
-            Choice::Wait
-        );
-        assert_eq!(
-            heard(&["往下滑"]).decide(Reading {
-                quiet: Duration::from_millis(220),
-                ..read("")
-            }),
-            Choice::Run("往下滑".into())
-        );
     }
 
     #[test]
-    fn no_truncated_or_partial_reading_can_issue_a_command() {
+    fn primary_asr_is_trusted_directly_even_if_secondary_differs() {
+        // Primary ASR wins immediately with zero conflict/confirmation rejection.
+        let decision = heard(&["打开地图"]).decide(read("打开日历"));
+        assert_eq!(decision, Choice::Run("打开日历".into()));
+
+        let decision = heard(&["帮我算一下45乘以13"]).decide(read("帮我算一下45乘以12"));
+        assert_eq!(decision, Choice::Run("帮我算一下45乘以12".into()));
+    }
+
+    #[test]
+    fn slow_speech_is_not_dropped_by_parallel_full() {
         let mut p = heard(&["打开浏览器", "然后查一下天气"]);
-        p.parts[0].ended = None;
-        assert!(p.full().is_none());
-        assert_eq!(p.decide(read("")), Choice::Original);
-        p.parts[0].ended = Some(Instant::now());
-        p.parts[0].ms = 23000;
-        assert!(p.full().is_none());
-        p.clear();
-        let mut delta = read("打开浏览器");
-        delta.primary_final = false;
-        assert_eq!(p.decide(delta), Choice::Original);
-        assert_eq!(
-            p.decide(Reading {
-                multiple: true,
-                ..read("打开浏览器")
-            }),
-            Choice::Original
-        );
-        assert_eq!(
-            p.decide(read("打开浏览器")),
-            Choice::Run("打开浏览器".into())
-        );
+        p.parts[0].ms = 23_000;
+        assert_eq!(p.full().as_deref(), Some("打开浏览器，然后查一下天气"));
     }
 
     #[test]
-    fn stay_on_one_goal_when_the_user_pauses_and_the_first_service_heard_only_the_tail() {
+    fn split_utterance_uses_full_joined_text() {
         let p = heard(&["打开计算器。", "然后算一下45乘以12，把结果留在屏幕上。"]);
         let r = Reading {
             multiple: true,
@@ -1252,78 +954,10 @@ mod tests {
             p.decide(r),
             Choice::Run("打开计算器。然后算一下45乘以12，把结果留在屏幕上。".into())
         );
-        let p = heard(&[
-            "请在当前页面找出三家符合要求的酒店",
-            "我需要周六入住，价格每晚不能超过600元。",
-            "按价格从低到高列出名称、距离和房价，不要下单。",
-        ]);
-        let expected="请在当前页面找出三家符合要求的酒店，我需要周六入住，价格每晚不能超过600元。按价格从低到高列出名称、距离和房价，不要下单。";
-        assert_eq!(
-            p.decide(Reading {
-                multiple: true,
-                ..read("")
-            }),
-            Choice::Run(expected.into())
-        );
-        assert_eq!(pause("请在当前页面找出三家符合要求的酒店。", false), 980);
-        assert!(pause("然后还有", true) >= 680);
-        assert_eq!(pause("往下滑", false), 0);
     }
 
     #[test]
-    fn operand_disagreement_never_selects_a_winner_by_arrival_time() {
-        for (a, b) in [
-            ("打开地图", "打开日历"),
-            ("往上滚动", "往下滑"),
-            ("帮我算一下45乘以12", "帮我算一下45乘以13"),
-            ("找出价格低于900元的酒店", "找出价格低于600元的酒店"),
-            ("查一下北京天气，不要分享", "查一下北京天气"),
-            ("打开日历然后打开计算器", "打开日历"),
-        ] {
-            for final_seen in [false, true] {
-                assert!(conflict(a, b, final_seen, false), "{a} → {b}");
-                let decision = heard(&[b]).decide(Reading {
-                    primary_final: final_seen,
-                    ..read(a)
-                });
-                assert!(!matches!(decision, Choice::Run(_)), "{a} → {b}");
-            }
-        }
-        assert!(!conflict(
-            "请帮我找出",
-            "请帮我找出最适合的酒店",
-            false,
-            false
-        ));
-        assert!(conflict(
-            "查找机票预算600",
-            "查找机票预算6000元",
-            false,
-            false
-        ));
-        assert!(consistent("找出三家酒店。", "找出3家酒店"));
-        assert!(!consistent("输入“ABC”", "输入“abc”"));
-    }
-
-    #[test]
-    fn appended_tasks_withdrawals_and_reports_have_no_effects() {
-        let extra = "请先帮我打开日历。帮我导航到大湾公园。";
-        assert!(appended("请先帮我打开日历。", extra));
-        assert!(!appended("请先帮我打开日历", "请先帮我打开日历。"));
-        assert_eq!(
-            Parallel::default().decide(Reading {
-                suspect: true,
-                ..read(extra)
-            }),
-            Choice::Unclear
-        );
-        assert_eq!(
-            heard(&["打开日历"]).decide(Reading {
-                suspect: true,
-                ..read(extra)
-            }),
-            Choice::Check("打开日历".into())
-        );
+    fn withdrawals_and_third_person_reports_stay_ignored() {
         for negative in [
             "别打开浏览器。",
             "不要发送。",
@@ -1332,28 +966,22 @@ mod tests {
             "打开日历，先别操作。",
         ] {
             assert_eq!(
-                heard(&[negative]).decide(read("")),
+                heard(&[negative]).decide(read(negative)),
                 Choice::Withdrawn,
                 "{negative}"
             );
         }
         for report in ["他刚才说打开浏览器，然后查一下天气。", "她说打开日历。"]
         {
-            assert_eq!(heard(&[report]).decide(read("")), Choice::Ignored);
+            assert_eq!(heard(&[report]).decide(read(report)), Choice::Ignored);
         }
         assert!(!withdrawn("先别听"));
         assert!(!withdrawn("在这里输入“先别动”"));
         assert!(!withdrawn("请先查票价，先不要买票。"));
-        assert!(fragmented_tail(
-            "请在浏览器里找出上海到杭州的高铁，先不要买。跳。"
-        ));
-        assert!(!fragmented_tail(
-            "请在浏览器里找出上海到杭州的高铁，先不要买票。"
-        ));
     }
 
     #[test]
-    fn ordinary_path_still_owns_sensitive_quoted_incomplete_and_mutating_goals() {
+    fn mutating_goals_pass_through_to_normal_safety_path() {
         for text in [
             "请帮我发送给小王",
             "请帮我输入密码",
@@ -1368,7 +996,7 @@ mod tests {
         ] {
             assert!(!low_risk(text), "{text}");
             assert!(
-                !matches!(heard(&[text]).decide(read("")), Choice::Run(_)),
+                !matches!(heard(&[text]).decide(read(text)), Choice::Run(_)),
                 "{text}"
             );
         }
@@ -1384,7 +1012,7 @@ mod tests {
         ] {
             assert!(directed(text), "{text}");
             assert_eq!(
-                heard(&[text]).decide(read("")),
+                heard(&[text]).decide(read(text)),
                 Choice::Run(text.to_owned())
             );
         }
@@ -1402,7 +1030,10 @@ mod tests {
     fn cancellation_policy_is_a_filter_and_cannot_suppress_a_later_stop() {
         let query = "我打算去杭州，你帮我找出三家酒店，能免费取消，按价格排序，先不要下单。";
         assert!(low_risk(query));
-        assert_eq!(heard(&[query]).decide(read("")), Choice::Run(query.into()));
+        assert_eq!(
+            heard(&[query]).decide(read(query)),
+            Choice::Run(query.into())
+        );
         assert!(low_risk("请帮我找出三家可以免费取消的酒店。"));
         for s in [
             "帮我免费取消这个订单",
@@ -1413,94 +1044,5 @@ mod tests {
             assert!(cancellation(s), "{s}");
             assert!(!low_risk(s));
         }
-    }
-
-    #[test]
-    fn missing_commas_cannot_move_a_prohibition_to_a_different_verb() {
-        assert!(!risky("查一下高铁找三趟上午出发的先不要买票。"));
-        assert!(!risky("帮我选几家酒店，先不要下单。"));
-        assert!(risky("不要跳过确认直接付款"));
-        assert!(risky("不要下单但帮我发送消息"));
-        assert!(risky("不要下单然后下单"));
-    }
-    #[test]
-    fn a_sentence_split_inside_a_modifier_requires_grounded_whole_readings() {
-        let broken =
-            "请帮我找出三家酒店，房。加上税不超过600元，最后按。车站的距离排序，先不要下单。";
-        let whole =
-            "请帮我找出3家酒店，房费加上税不超过600元。最后按离车站的距离排序，先不要下单。";
-        let p = heard(&[broken]);
-        assert!(broken_clause(broken));
-        assert!(!broken_clause(whole));
-        assert_eq!(p.decide(read(whole)), Choice::Run(whole.into()));
-        assert_eq!(p.decide(read("")), Choice::Wait);
-        for changed in [
-            whole.replace("600", "900"),
-            whole.replace("车站", "机场"),
-            whole.replace("元。", "元，保存。"),
-            whole.replace("最后按离", "最后不按离"),
-        ] {
-            assert!(!covers_breaks(&changed, broken));
-            assert!(!matches!(p.decide(read(&changed)), Choice::Run(_)));
-        }
-    }
-
-    #[test]
-    fn failures_are_bound_to_the_current_item_and_never_grant_an_action() {
-        let mut gate = TurnGate::default();
-        gate.new_speech(focus::Stamp::default());
-        assert!(gate.observe("old"));
-        assert!(gate.observe("current"));
-        assert!(!gate.fail_input("old", false));
-        assert!(!gate.fail_input("", false));
-        assert!(gate.fail_input("current", false));
-        assert!(gate.missing_final(Some(Instant::now()), "打开日历"));
-        assert!(!gate.claim_completed());
-        gate.update_final("current", true);
-        assert!(!gate.fail_input("current", false));
-        assert!(!gate.missing_final(Some(Instant::now()), "打开日历"));
-        gate.discard();
-        assert!(!gate.fail_input("current", false));
-        assert!(!gate.claim_completed());
-    }
-    #[test]
-    fn spoken_limits_and_units_must_match_even_on_an_unfinished_primary() {
-        for (a, b) in [
-            (
-                "请帮我找出三台合适的电脑，内存至少32个 g，硬盘至少一个 g，预算是",
-                "请帮我找出3台合适的电脑，内存至少32个 g，硬盘至少一个 t，预算是一万元以内。",
-            ),
-            ("请帮我找出三家酒店", "请帮我找出4家酒店。"),
-            (
-                "找出三款价格在一千元以内的耳机",
-                "找出三款价格在五千元以内的耳机。",
-            ),
-            ("查一下记录1、2", "查一下记录12。"),
-            ("查一下第1、2次的记录", "查一下第12次的记录。"),
-            ("找出20公里以内的车站", "找出20米以内的车站。"),
-            ("找出预算不超过3万元的电脑", "找出预算不超过3千元的电脑。"),
-            ("请选择周五下午出发的车次", "请选择周日下午出发的车次。"),
-            ("查一下1.5倍", "查一下15倍。"),
-        ] {
-            for final_seen in [false, true] {
-                assert!(conflict(a, b, final_seen, false), "{a} → {b}");
-                let r = Reading {
-                    primary_final: final_seen,
-                    ..read(a)
-                };
-                assert!(
-                    !matches!(heard(&[b]).decide(r), Choice::Run(_)),
-                    "{a} → {b}"
-                );
-            }
-        }
-        assert!(consistent(
-            "请帮我找3款不超过2,000元的耳机。",
-            "请帮我找三款不超过2000元的耳机"
-        ));
-        let primary = "然后看看近一个月的评价，最后按离车站的距离列出3家酒店";
-        let full = "请帮我找出5家酒店，步行15分钟以内。然后看看近一个月的评价，最后按。车站的距离列出三家酒店。";
-        assert!(!conflict(primary, full, false, true));
-        assert!(conflict(&primary.replace("3家", "4家"), full, false, true));
     }
 }

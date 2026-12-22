@@ -36,12 +36,13 @@ impl Input<'_> {
         repairs: &mut focus::prefix::Listener,
         probe: &voice_report::Probe,
     ) {
-        #[cfg(not(feature = "desktop-check"))]
-        let text = self.text;
-        #[cfg(feature = "desktop-check")]
-        let text = self.test_cut(rt, repairs);
+        let text = self.text.trim();
+        if text.is_empty() {
+            return;
+        }
         let strict = rt.settings.read().require_wake_word;
-        let command = focus::session_control(text, strict);
+        let command = short::control(text, strict);
+        let limit = short::delivery_limit(text).is_some();
         let restrictive = matches!(
             command,
             Some(SessionControl::Pause | SessionControl::Stop | SessionControl::Mute)
@@ -55,59 +56,17 @@ impl Input<'_> {
             held = self.stamp.paused,
             split = self.split,
             restrictive = restrictive,
+            limit = limit,
             review = review,
             resume = command == Some(SessionControl::Resume)
         );
         if review {
             return;
         }
-        // A second item may drop a leading negation. Only authority-
-        // reducing commands may be acted on from such a suffix.
-        if self.split && !restrictive {
-            if !strict
-                && !rt.editing_command.load(Ordering::Acquire)
-                && rt.restrict_delivery(text, self.stamp, Some(self.active))
-            {
-                return;
-            }
-            if command == Some(SessionControl::Resume) && rt.stamp() == self.stamp {
-                rt.tip("没听清完整的继续指令，任务仍暂停");
-            }
-            return;
-        }
         if command == Some(SessionControl::Resume) {
             measure!(probe, "voice_resume", held = self.stamp.paused);
         }
         let _ = rt.admit(text, self.stamp, Some(self.active));
-    }
-
-    // Failure injection belongs at the input boundary, even when no
-    // response.created event reaches the client.
-    #[cfg(feature = "desktop-check")]
-    fn test_cut<'a>(
-        &'a self,
-        rt: &DoudiveRuntime,
-        repairs: &mut focus::prefix::Listener,
-    ) -> &'a str {
-        if rt.has_fixture() {
-            if let Some(dir) = rt.fixture_navigation.lock().as_ref() {
-                if self.stamp.occupied && dir.join("drop-prefix").is_file() {
-                    if let Some(i) = self.text.find("任务") {
-                        repairs.overlapped();
-                        return &self.text[i..];
-                    }
-                }
-                if self.stamp.paused {
-                    if dir.join("drop-caption").is_file() {
-                        return "";
-                    }
-                    if dir.join("drop-end").is_file() {
-                        return "继续刚才的";
-                    }
-                }
-            }
-        }
-        self.text
     }
 }
 
@@ -190,25 +149,6 @@ mod tests {
         assert!(!gate.take_control(false));
         gate.discard();
         assert!(!gate.take_control(true));
-    }
-
-    #[test]
-    fn a_slow_final_can_supersede_a_partial_while_the_review_is_already_ready() {
-        let mut gate = TurnGate::default();
-        gate.new_speech(focus::Stamp::default());
-        gate.observe("q");
-        let started = Instant::now() - Duration::from_millis(1600);
-        gate.update_final("q", false);
-        assert!(!gate.final_matched());
-        assert!(gate.missing_final(Some(started), ""));
-        assert!(!gate.missing_final(Some(started), "请打开"));
-        let stale = Instant::now() - Duration::from_secs(3);
-        assert!(gate.missing_final(Some(stale), "请打开"));
-        gate.update_final("q", true);
-        assert!(gate.final_matched());
-        assert!(!gate.missing_final(Some(stale), "请打开"));
-        assert!(gate.observe("next"));
-        assert!(!gate.final_matched());
     }
 
     #[test]

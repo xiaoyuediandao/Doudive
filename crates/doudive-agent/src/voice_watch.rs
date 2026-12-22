@@ -88,10 +88,7 @@ impl Receipts {
         for id in self.pending.drain(..) {
             if seen.len() < 1024 {
                 seen.insert(id.clone());
-                declined.push((
-                    id,
-                    "不再通过本次工具调用继续。结束本轮，等待用户下一次发言，不要重试。".to_owned(),
-                ));
+                declined.push((id, "本轮工具调用已结束，等待用户下一次发言。".to_owned()));
             }
         }
         self.closed = !declined.is_empty();
@@ -134,7 +131,7 @@ impl Report {
         let status = if ok {
             "已按整句核实结束。"
         } else {
-            "整句任务已停止。不要重试。"
+            "本轮执行未完成，等待下一步指令。"
         };
         let rows = self
             .ids
