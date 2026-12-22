@@ -427,7 +427,7 @@
     NSString *idText=self.currentModelId ?: self.modelPopup.selectedItem.representedObject;
     BOOL primary=backend==0 && [idText isEqual:self.defaultModelId];
     BOOL oaiRealtime = backend == 1 && [idText.lowercaseString containsString:@"realtime"];
-    self.modelHelp.stringValue=custom?idText:(oaiRealtime?@"OpenAI 全双工实时音视频 · 毫秒级语音打断":(backend==1?@"OpenAI Responses API + 语音转写":(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步"))));
+    self.modelHelp.stringValue=custom?idText:(oaiRealtime?@"OpenAI 全双工实时音视频 · 单帧+AX精准操控":(backend==1?@"双脑架构：Realtime 实时语音 + 旗舰视觉模型":(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步"))));
     self.modelHelp.toolTip=idText;self.modelPopup.toolTip=idText;
     BOOL enabled=primary && self.supportsRecovery && i==0 && self.modelSpeedSeg.selectedSegment==0;
     self.recoveryCheck.enabled=enabled;
@@ -438,9 +438,9 @@
         if ([idText isEqual:p[@"id"]]) { audio=[p[@"supports_audio"] boolValue]; break; }
     }
     self.modelStatus.stringValue = oaiRealtime
-        ? @"全双工一体：OpenAI Realtime 单连接直传麦克风语音 + 桌面视频流，支持随时打断与自我纠错。"
+        ? @"全双工一体：单帧最新桌面 + AX 控件坐标 + TCP_NODELAY 弱网自适应，随时打断。"
         : (backend == 1
-            ? @"使用 OpenAI Responses API（如 GPT-6.1 Terra）分析桌面画面，语音经 OpenAI gpt-4o-mini-transcribe 识别。"
+            ? @"双脑架构：Realtime 流式实时语音（支持开口即打断）+ 旗舰模型（GPT-6.1 Terra / GPT-6.2 Sol）高精度执行。"
             : (backend == 2
                 ? @"使用 Gemini 4 Live 全双工 WebSocket 持续推送桌面视频流并异步调用键鼠。"
                 : (audio?@"处理画面和文字，也能直接接收分段语音。":@"处理画面和文字。分段语音由备用模型接收。")));
@@ -467,7 +467,7 @@
         self.openaiBaseUrlLabel.stringValue = @"Base URL";
         self.openaiBaseUrlField.placeholderString = @"https://api.openai.com/v1";
     }
-    self.speechStatus.stringValue=muted?@"语音已关闭。可以在悬浮条中输入文字指令。":(oaiRealtime?@"OpenAI 全双工一体：麦克风直连 Realtime WebSocket，说话即打断，不依赖火山语音。":(backend==1?@"OpenAI 语音模式：录音经 gpt-4o-mini-transcribe 识别后交给当前 OpenAI 模型，不依赖火山语音。":(real?@"当前使用实时音视频。连接中断后会先重连，必要时再切换到方舟。":@"当前使用方舟分段语音。说完一条指令后，原声和画面会一起发出。")));
+    self.speechStatus.stringValue=muted?@"语音已关闭。可以在悬浮条中输入文字指令。":(oaiRealtime?@"OpenAI 全双工一体：麦克风直连 Realtime WebSocket，说话即打断，不依赖火山语音。":(backend==1?@"OpenAI 双脑实时语音：Realtime 流式识别 + 开口即打断，直接驱动旗舰视觉模型执行。":(real?@"当前使用实时音视频。连接中断后会先重连，必要时再切换到方舟。":@"当前使用方舟分段语音。说完一条指令后，原声和画面会一起发出。")));
     if (backend == 0 && !muted && self.wakeCheck.state==NSControlStateValueOn) {
         self.speechStatus.stringValue=real?@"以「豆豆」开头，例如「豆豆，圈出搜索框」。实时连接断开时会关闭麦克风。":@"需要开启 Seed-Realtime 并配置密钥，或先关闭唤醒词。";
     }

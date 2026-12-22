@@ -344,6 +344,11 @@ pub(crate) async fn dispatch_live_action_raw(
                 ctl.fill_text_at(&content, replace, false, None)?;
                 Ok(format!("Filled {} chars", content.chars().count()))
             }
+            AgentAction::Select { x, y, option, .. } => {
+                let (lx, ly) = geom.norm_to_logical(x, y);
+                ctl.click(lx, ly, speed)?;
+                Ok(format!("Opened selector for option {option} at ({x:.0},{y:.0}); inspect updated frame and click the visible option"))
+            }
             AgentAction::TypeText { content, submit } => {
                 ctl.type_text_at(&content, submit, None)?;
                 Ok(format!("Typed {} chars", content.chars().count()))

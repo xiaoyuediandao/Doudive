@@ -16,8 +16,31 @@
 
 - (void)dismissAnswer:(id)sender {
     (void)sender;
-    [self.answerPanel orderOut:nil];
+    NSPanel *panel=self.answerPanel;
     self.answerPanel=nil;
+    [panel orderOut:nil];
+}
+- (void)scheduleAnswerAutoHideForVersion:(NSUInteger)version delay:(double)seconds {
+    __weak typeof(self) weak=self;
+    int64_t ns=(int64_t)(seconds * (double)NSEC_PER_SEC);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ns), dispatch_get_main_queue(), ^{
+        if (!weak || weak.answerVersion!=version || !weak.answerPanel) return;
+        // Pause auto-hide while the user's cursor is hovering over the answer card (reading/copying).
+        NSRect hot=NSInsetRect(weak.answerPanel.frame,-8,-8);
+        if (NSPointInRect(NSEvent.mouseLocation, hot)) {
+            [weak scheduleAnswerAutoHideForVersion:version delay:1.5];
+            return;
+        }
+        NSPanel *panel=weak.answerPanel;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){
+            ctx.duration=0.24;
+            panel.animator.alphaValue=0.0;
+        } completionHandler:^{
+            if (weak && weak.answerVersion==version && weak.answerPanel==panel) {
+                [weak dismissAnswer:nil];
+            }
+        }];
+    });
 }
 - (void)copyAnswer:(NSButton *)sender {
     if (!self.lastAnswer.length) return;
@@ -27,6 +50,8 @@
     if ([pb setString:visible forType:NSPasteboardTypeString]) {
         sender.image=DDSymbol(@"checkmark",13,NSFontWeightMedium);
         sender.toolTip=@"已复制";
+        NSUInteger v=++self.answerVersion;
+        [self scheduleAnswerAutoHideForVersion:v delay:2.5];
     }
 }
 - (void)reopenAnswer:(id)sender {
@@ -66,12 +91,12 @@
 - (void)displayAnswer:(NSString *)text {
     [self dismissAnswer:nil];
     NSUInteger version=++self.answerVersion;
-    self.lastAnswer=text;
     if (!text.length) return;
-    __weak typeof(self) weak=self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,900LL*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-        if (weak.answerVersion==version) [weak displayAnswer:nil];
-    });
+    self.lastAnswer=text;
+    // Length-adaptive reading duration: short confirmations dismiss quickly (~3.5-5s),
+    // longer explanations remain visible proportionally up to 16s (paused on hover).
+    double autoHideSeconds=fmin(16.0, fmax(3.5, 2.8 + (double)text.length * 0.085));
+    [self scheduleAnswerAutoHideForVersion:version delay:autoHideSeconds];
     if (self.confirmPanel.visible || !self.floatingPanel.visible) return;
     NSScreen *screen=self.floatingPanel.screen ?: NSScreen.mainScreen;
     CGFloat width=MIN(text.length>100?460:374, NSWidth(screen.visibleFrame)-32);

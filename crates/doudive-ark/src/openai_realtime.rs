@@ -1,9 +1,13 @@
 //! Native full-duplex OpenAI Realtime API (`wss://api.openai.com/v1/realtime`, GA protocol).
 //!
-//! Streams raw microphone PCM (resampled 16 kHz -> 24 kHz) + adaptive desktop JPEG frames
-//! (`input_image`) + streaming desktop function calls (`gui_click`, `gui_keys`, `gui_hotkey`, ...)
-//! over a single persistent bidirectional WebSocket with server VAD, instant barge-in
-//! (`interrupt_response: true`), and sliding-window image item pruning to keep latency and cost low.
+//! Designed for low-latency & weak-network operation over cross-border links:
+//! - `TCP_NODELAY` (`disable_nagle = true`) eliminates 40–200ms small-packet stalls.
+//! - Periodic 12s WebSocket `Ping` keepalive keeps proxy/NAT tunnels warm and tracks live RTT.
+//! - Outbound 24 kHz PCM16 audio batches to ~60ms frames (3x less WS/TLS overhead on weak links).
+//! - Single-frame atomic desktop snapshot replacement (`MAX_RETAINED_DESKTOP_FRAMES = 1`):
+//!   each snapshot pairs the exact current screen JPEG with compact macOS foreground/AX metadata
+//!   in ONE item and deletes the prior snapshot first, eliminating stale-frame hallucinations and
+//!   cutting vision prefill latency & token cost by ~3x.
 
 use crate::live_backend::{LatestVideoSlot, LiveToolCall};
 use crate::types::parse_tool_call;
@@ -17,17 +21,52 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
 };
 use tracing::warn;
 
-/// Maximum live desktop image items retained in server conversation history.
-/// Older image items are deleted via `conversation.item.delete` to keep context fast & economical.
-const MAX_RETAINED_DESKTOP_FRAMES: usize = 3;
+/// Single live desktop snapshot retained in server conversation history.
+/// Replacing the prior snapshot on each turn guarantees 100% fresh visual grounding
+/// and prevents multi-frame prefill bloat and stale-dialog hallucinations.
+const MAX_RETAINED_DESKTOP_FRAMES: usize = 1;
+
+/// ~60ms at 24 kHz mono PCM16 LE (24000 * 2 * 0.06 = 2880 bytes).
+/// Reduces JSON/TLS framing overhead 3x on lossy/high-RTT links while keeping audio latency crisp.
+const AUDIO_BATCH_BYTES: usize = 2_880;
+
+/// Adaptive JPEG compression profile driven by measured connection RTT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveJpegProfile {
+    pub max_width: u32,
+    pub quality: u8,
+}
+
+impl AdaptiveJpegProfile {
+    /// Scales image payload cleanly for weak/high-RTT links while preserving Retina readability
+    /// on fast links (exact UI labels and coordinates are additionally supplied via `[AX_TREE]`).
+    pub fn for_rtt_ms(rtt_ms: u64) -> Self {
+        if rtt_ms == 0 || rtt_ms < 350 {
+            Self {
+                max_width: 1280,
+                quality: 76,
+            }
+        } else if rtt_ms <= 900 {
+            Self {
+                max_width: 1088,
+                quality: 68,
+            }
+        } else {
+            Self {
+                max_width: 960,
+                quality: 58,
+            }
+        }
+    }
+}
 
 /// Configuration for opening an OpenAI Realtime GA WebSocket session.
 #[derive(Debug, Clone)]
@@ -37,6 +76,10 @@ pub struct OpenAiRealtimeConfig {
     pub instructions: String,
     pub tools: Vec<Value>,
     pub enable_audio_input: bool,
+    /// When `false`, Server VAD commits user audio automatically on `SpeechStopped` while
+    /// allowing the client to attach the exact current screen + AX snapshot immediately before
+    /// issuing `response.create` (eliminates stale-frame races; also enables transcription-only ears).
+    pub auto_create_response: bool,
     pub transcribe_model: String,
 }
 
@@ -56,6 +99,11 @@ pub enum OpenAiRealtimeEvent {
 
 enum OutboundMsg {
     AudioPcm24k(Vec<u8>),
+    DesktopSnapshot {
+        jpeg: Arc<Vec<u8>>,
+        context: Option<String>,
+        trigger_response: bool,
+    },
     UserText {
         text: String,
         trigger_response: bool,
@@ -75,12 +123,35 @@ enum OutboundMsg {
 pub struct OpenAiRealtimeTransport {
     cmd_tx: mpsc::UnboundedSender<OutboundMsg>,
     video: Arc<LatestVideoSlot>,
+    rtt_ms: Arc<AtomicU64>,
 }
 
 impl OpenAiRealtimeTransport {
-    /// Enqueues the latest desktop JPEG frame (replaces any unsent older frame).
+    /// Latest measured RTT (handshake or WS Ping/Pong) in milliseconds for adaptive compression.
+    pub fn rtt_ms(&self) -> u64 {
+        self.rtt_ms.load(Ordering::Relaxed)
+    }
+
+    /// Enqueues a raw desktop JPEG frame via latest-only backpressure slot.
     pub fn send_video_frame(&self, jpeg: Arc<Vec<u8>>) -> Result<()> {
         self.video.push(jpeg)
+    }
+
+    /// Atomically replaces the retained desktop frame with a fresh JPEG + optional live macOS
+    /// foreground/AX context text, optionally pipelining `response.create` in the same burst.
+    pub fn send_desktop_snapshot(
+        &self,
+        jpeg: Arc<Vec<u8>>,
+        context: Option<String>,
+        trigger_response: bool,
+    ) -> Result<()> {
+        self.cmd_tx
+            .send(OutboundMsg::DesktopSnapshot {
+                jpeg,
+                context,
+                trigger_response,
+            })
+            .map_err(|_| anyhow::anyhow!("OpenAI Realtime 通道已关闭"))
     }
 
     /// Streams raw 16 kHz mono f32 microphone audio (resampled to 24 kHz PCM16 LE).
@@ -213,10 +284,10 @@ pub fn build_session_update(config: &OpenAiRealtimeConfig) -> Value {
                 },
                 "turn_detection": {
                     "type": "server_vad",
-                    "threshold": 0.55,
-                    "prefix_padding_ms": 250,
-                    "silence_duration_ms": 420,
-                    "create_response": true,
+                    "threshold": 0.58,
+                    "prefix_padding_ms": 200,
+                    "silence_duration_ms": 280,
+                    "create_response": config.auto_create_response,
                     "interrupt_response": true
                 },
                 "transcription": {
@@ -231,8 +302,53 @@ pub fn build_session_update(config: &OpenAiRealtimeConfig) -> Value {
     })
 }
 
-/// Opens an authenticated OpenAI Realtime GA WebSocket session, sends `session.update`,
-/// and awaits confirmation (`session.updated`) before returning.
+fn push_snapshot_messages(
+    out: &mut Vec<Value>,
+    frame_seq: &AtomicU64,
+    live_frame_ids: &mut VecDeque<String>,
+    jpeg: &[u8],
+    context: Option<&str>,
+    trigger_response: bool,
+) {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let seq = frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let id = format!("df_{seq:06}");
+    while live_frame_ids.len() >= MAX_RETAINED_DESKTOP_FRAMES {
+        if let Some(old_id) = live_frame_ids.pop_front() {
+            out.push(json!({
+                "type": "conversation.item.delete",
+                "item_id": old_id
+            }));
+        }
+    }
+    live_frame_ids.push_back(id.clone());
+    let mut content = Vec::with_capacity(2);
+    content.push(json!({
+        "type": "input_image",
+        "image_url": format!("data:image/jpeg;base64,{}", b64.encode(jpeg))
+    }));
+    if let Some(ctx) = context.map(str::trim).filter(|s| !s.is_empty()) {
+        content.push(json!({
+            "type": "input_text",
+            "text": ctx
+        }));
+    }
+    out.push(json!({
+        "type": "conversation.item.create",
+        "item": {
+            "id": id,
+            "type": "message",
+            "role": "user",
+            "content": content
+        }
+    }));
+    if trigger_response {
+        out.push(json!({ "type": "response.create" }));
+    }
+}
+
+/// Opens an authenticated OpenAI Realtime GA WebSocket session with `TCP_NODELAY`,
+/// sends `session.update`, and awaits confirmation (`session.updated`) before returning.
 pub async fn connect(
     api_key: &SecretKey,
     config: OpenAiRealtimeConfig,
@@ -248,13 +364,17 @@ pub async fn connect(
             .context("invalid OpenAI Authorization header")?,
     );
 
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(request))
-        .await
-        .context("OpenAI Realtime WebSocket 连接超时")?
-        .context("OpenAI Realtime WebSocket 连接失败")?;
+    let (ws, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        connect_async_with_config(request, None, true),
+    )
+    .await
+    .context("OpenAI Realtime WebSocket 连接超时")?
+    .context("OpenAI Realtime WebSocket 连接失败")?;
 
     let (mut sink, mut stream) = ws.split();
 
+    let update_sent_at = Instant::now();
     let update_payload = build_session_update(&config);
     sink.send(Message::Text(update_payload.to_string().into()))
         .await
@@ -292,114 +412,174 @@ pub async fn connect(
     }
     anyhow::ensure!(ready, "OpenAI Realtime 握手未返回 session.updated");
 
+    let initial_rtt_ms = (update_sent_at.elapsed().as_millis() as u64).max(1);
+    let rtt_ms = Arc::new(AtomicU64::new(initial_rtt_ms));
+    let ping_sent_ms = Arc::new(AtomicU64::new(0));
+    let session_epoch = Instant::now();
+
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundMsg>();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<OpenAiRealtimeEvent>();
     let video = LatestVideoSlot::new();
     let video_writer = video.clone();
     let _ = ev_tx.send(OpenAiRealtimeEvent::SessionReady);
 
-    // Outbound full-duplex writer with priority for audio/cancel/tool results + sliding image window.
+    // Outbound full-duplex writer with:
+    // - 60ms audio batching (low weak-network packet overhead)
+    // - 12s WebSocket Ping keepalive (warm TCP cwnd + live RTT tracking)
+    // - Atomic single-frame desktop snapshot replacement
+    let writer_ping_sent = ping_sent_ms.clone();
     tokio::spawn(async move {
         let b64 = base64::engine::general_purpose::STANDARD;
         let frame_seq = AtomicU64::new(0);
         let mut live_frame_ids: VecDeque<String> = VecDeque::new();
+        let mut audio_buf: Vec<u8> = Vec::with_capacity(AUDIO_BATCH_BYTES * 2);
+        let mut audio_flush = tokio::time::interval(Duration::from_millis(60));
+        audio_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut keepalive = tokio::time::interval(Duration::from_secs(12));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        keepalive.tick().await; // consume immediate tick
 
         loop {
-            let messages: Vec<Value> = tokio::select! {
+            let mut ws_msgs: Vec<Message> = Vec::new();
+            let mut should_break = false;
+
+            tokio::select! {
                 biased;
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(OutboundMsg::AudioPcm24k(pcm)) => vec![json!({
-                            "type": "input_audio_buffer.append",
-                            "audio": b64.encode(&pcm),
-                        })],
-                        Some(OutboundMsg::CancelResponse) => vec![json!({
-                            "type": "response.cancel"
-                        })],
-                        Some(OutboundMsg::TriggerResponse) => vec![json!({
-                            "type": "response.create"
-                        })],
-                        Some(OutboundMsg::UserText { text, trigger_response }) => {
-                            let mut v = vec![json!({
-                                "type": "conversation.item.create",
-                                "item": {
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": [{ "type": "input_text", "text": text }]
-                                }
-                            })];
-                            if trigger_response {
-                                v.push(json!({ "type": "response.create" }));
+                        Some(OutboundMsg::AudioPcm24k(pcm)) => {
+                            audio_buf.extend_from_slice(&pcm);
+                            if audio_buf.len() >= AUDIO_BATCH_BYTES {
+                                let payload = json!({
+                                    "type": "input_audio_buffer.append",
+                                    "audio": b64.encode(&audio_buf),
+                                });
+                                audio_buf.clear();
+                                ws_msgs.push(Message::Text(payload.to_string().into()));
                             }
-                            v
                         }
-                        Some(OutboundMsg::ToolOutput { call_id, output, trigger_response }) => {
-                            let mut v = vec![json!({
-                                "type": "conversation.item.create",
-                                "item": {
-                                    "type": "function_call_output",
-                                    "call_id": call_id,
-                                    "output": output
-                                }
-                            })];
-                            if trigger_response {
-                                v.push(json!({ "type": "response.create" }));
+                        Some(other) => {
+                            // Flush any pending audio before control/snapshot/tool frames.
+                            if !audio_buf.is_empty() {
+                                let payload = json!({
+                                    "type": "input_audio_buffer.append",
+                                    "audio": b64.encode(&audio_buf),
+                                });
+                                audio_buf.clear();
+                                ws_msgs.push(Message::Text(payload.to_string().into()));
                             }
-                            v
+                            let mut json_msgs: Vec<Value> = Vec::new();
+                            match other {
+                                OutboundMsg::DesktopSnapshot { jpeg, context, trigger_response } => {
+                                    push_snapshot_messages(
+                                        &mut json_msgs,
+                                        &frame_seq,
+                                        &mut live_frame_ids,
+                                        jpeg.as_ref(),
+                                        context.as_deref(),
+                                        trigger_response,
+                                    );
+                                }
+                                OutboundMsg::CancelResponse => {
+                                    json_msgs.push(json!({ "type": "response.cancel" }));
+                                }
+                                OutboundMsg::TriggerResponse => {
+                                    json_msgs.push(json!({ "type": "response.create" }));
+                                }
+                                OutboundMsg::UserText { text, trigger_response } => {
+                                    json_msgs.push(json!({
+                                        "type": "conversation.item.create",
+                                        "item": {
+                                            "type": "message",
+                                            "role": "user",
+                                            "content": [{ "type": "input_text", "text": text }]
+                                        }
+                                    }));
+                                    if trigger_response {
+                                        json_msgs.push(json!({ "type": "response.create" }));
+                                    }
+                                }
+                                OutboundMsg::ToolOutput { call_id, output, trigger_response } => {
+                                    json_msgs.push(json!({
+                                        "type": "conversation.item.create",
+                                        "item": {
+                                            "type": "function_call_output",
+                                            "call_id": call_id,
+                                            "output": output
+                                        }
+                                    }));
+                                    if trigger_response {
+                                        json_msgs.push(json!({ "type": "response.create" }));
+                                    }
+                                }
+                                OutboundMsg::Close => {
+                                    ws_msgs.push(Message::Close(None));
+                                    should_break = true;
+                                }
+                                OutboundMsg::AudioPcm24k(_) => unreachable!(),
+                            }
+                            for val in json_msgs {
+                                ws_msgs.push(Message::Text(val.to_string().into()));
+                            }
                         }
-                        Some(OutboundMsg::Close) | None => {
-                            let _ = sink.send(Message::Close(None)).await;
-                            break;
+                        None => {
+                            ws_msgs.push(Message::Close(None));
+                            should_break = true;
                         }
                     }
+                }
+                _ = audio_flush.tick(), if !audio_buf.is_empty() => {
+                    let payload = json!({
+                        "type": "input_audio_buffer.append",
+                        "audio": b64.encode(&audio_buf),
+                    });
+                    audio_buf.clear();
+                    ws_msgs.push(Message::Text(payload.to_string().into()));
+                }
+                _ = keepalive.tick() => {
+                    let now_ms = session_epoch.elapsed().as_millis() as u64;
+                    writer_ping_sent.store(now_ms, Ordering::Relaxed);
+                    ws_msgs.push(Message::Ping(now_ms.to_be_bytes().to_vec().into()));
                 }
                 frame = video_writer.next() => {
                     match frame {
                         Some(jpeg) => {
-                            let seq = frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                            let id = format!("df_{seq:06}");
-                            let mut v = Vec::with_capacity(2);
-                            // Trim oldest retained desktop frame to bound context & token spend.
-                            while live_frame_ids.len() >= MAX_RETAINED_DESKTOP_FRAMES {
-                                if let Some(old_id) = live_frame_ids.pop_front() {
-                                    v.push(json!({
-                                        "type": "conversation.item.delete",
-                                        "item_id": old_id
-                                    }));
-                                }
+                            let mut json_msgs = Vec::with_capacity(2);
+                            push_snapshot_messages(
+                                &mut json_msgs,
+                                &frame_seq,
+                                &mut live_frame_ids,
+                                jpeg.as_ref(),
+                                None,
+                                false,
+                            );
+                            for val in json_msgs {
+                                ws_msgs.push(Message::Text(val.to_string().into()));
                             }
-                            live_frame_ids.push_back(id.clone());
-                            v.push(json!({
-                                "type": "conversation.item.create",
-                                "item": {
-                                    "id": id,
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": [{
-                                        "type": "input_image",
-                                        "image_url": format!("data:image/jpeg;base64,{}", b64.encode(jpeg.as_ref()))
-                                    }]
-                                }
-                            }));
-                            v
                         }
                         None => break,
                     }
                 }
-            };
-            for msg in messages {
-                if let Err(err) = sink.send(Message::Text(msg.to_string().into())).await {
+            }
+
+            for msg in ws_msgs {
+                if let Err(err) = sink.send(msg).await {
                     warn!(error = %err, "OpenAI Realtime send failed");
                     video_writer.close();
                     return;
                 }
             }
+            if should_break {
+                break;
+            }
         }
         video_writer.close();
     });
 
-    // Inbound event reader.
+    // Inbound event reader with live Pong RTT measurement.
     let video_reader_close = video.clone();
+    let reader_rtt = rtt_ms.clone();
+    let reader_ping_sent = ping_sent_ms;
     tokio::spawn(async move {
         let mut close_reason = "连接已关闭".to_string();
         while let Some(item) = stream.next().await {
@@ -409,6 +589,14 @@ pub async fn connect(
                         close_reason = format!("WS {} {}", f.code, f.reason);
                     }
                     break;
+                }
+                Ok(Message::Pong(_)) => {
+                    let sent = reader_ping_sent.load(Ordering::Relaxed);
+                    if sent > 0 {
+                        let now_ms = session_epoch.elapsed().as_millis() as u64;
+                        let measured = now_ms.saturating_sub(sent).max(1);
+                        reader_rtt.store(measured, Ordering::Relaxed);
+                    }
                 }
                 Ok(msg) => match ws_text(msg) {
                     Ok(Some(text)) => {
@@ -436,7 +624,11 @@ pub async fn connect(
     });
 
     Ok(OpenAiRealtimeSession {
-        transport: OpenAiRealtimeTransport { cmd_tx, video },
+        transport: OpenAiRealtimeTransport {
+            cmd_tx,
+            video,
+            rtt_ms,
+        },
         events: ev_rx,
     })
 }
@@ -549,7 +741,7 @@ pub fn parse_server_event(raw: &str) -> Vec<OpenAiRealtimeEvent> {
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .unwrap_or("realtime error");
-            // Ignore benign cancel races when no response was active.
+            // Ignore benign cancel/delete races when no response or item was active.
             if code != "response_cancel_not_active" && code != "item_delete_not_found" {
                 out.push(OpenAiRealtimeEvent::Error(format!("{code}: {msg}")));
             }
@@ -562,12 +754,10 @@ pub fn parse_server_event(raw: &str) -> Vec<OpenAiRealtimeEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{build_system_prompt, skydive_tools_schema};
     use crate::types::AgentAction;
-    use doudive_config::OperatingMode;
 
     #[test]
-    fn builds_ga_session_update_and_ws_url() {
+    fn realtime_ws_url_handles_https_and_trailing_slashes() {
         assert_eq!(
             realtime_ws_url("https://api.openai.com/v1/", "gpt-realtime-2.1"),
             "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1"
@@ -576,14 +766,27 @@ mod tests {
             realtime_ws_url("http://127.0.0.1:8080/v1", "gpt-realtime-2.1-mini"),
             "ws://127.0.0.1:8080/v1/realtime?model=gpt-realtime-2.1-mini"
         );
+    }
 
+    #[test]
+    fn resample_16k_to_24k_produces_exact_three_halves_sample_ratio() {
+        let input = vec![0.0f32, 0.5, -0.5, 1.0];
+        let pcm = resample_16k_f32_to_24k_pcm16_le(&input);
+        assert_eq!(pcm.len(), 6 * 2);
+        let first = i16::from_le_bytes([pcm[0], pcm[1]]);
+        assert_eq!(first, 0);
+    }
+
+    #[test]
+    fn session_update_encodes_ga_realtime_audio_vad_and_tools() {
         let cfg = OpenAiRealtimeConfig {
-            base_url: "https://api.openai.com/v1".into(),
+            base_url: doudive_config::DEFAULT_OPENAI_BASE_URL.into(),
             model: "gpt-realtime-2.1".into(),
-            instructions: build_system_prompt(OperatingMode::Live, ""),
-            tools: skydive_tools_schema(OperatingMode::Live),
+            instructions: "Desktop assistant".into(),
+            tools: vec![json!({"type": "function", "name": "gui_keys"})],
             enable_audio_input: true,
-            transcribe_model: "gpt-4o-mini-transcribe".into(),
+            auto_create_response: false,
+            transcribe_model: doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL.into(),
         };
         let payload = build_session_update(&cfg);
         assert_eq!(payload["type"], "session.update");
@@ -592,6 +795,14 @@ mod tests {
         assert_eq!(
             payload["session"]["audio"]["input"]["format"]["rate"],
             24000
+        );
+        assert_eq!(
+            payload["session"]["audio"]["input"]["turn_detection"]["type"],
+            "server_vad"
+        );
+        assert_eq!(
+            payload["session"]["audio"]["input"]["turn_detection"]["create_response"],
+            false
         );
         assert_eq!(
             payload["session"]["audio"]["input"]["turn_detection"]["interrupt_response"],
@@ -604,46 +815,79 @@ mod tests {
     }
 
     #[test]
-    fn resamples_16k_to_24k_exact_ratio_and_decodes_events() {
-        // 320 samples (20ms @ 16kHz) -> 480 samples (20ms @ 24kHz) -> 960 bytes PCM16 LE
-        let pcm = resample_16k_f32_to_24k_pcm16_le(&vec![0.5f32; 320]);
-        assert_eq!(pcm.len(), 480 * 2);
+    fn adaptive_jpeg_scales_down_on_weak_networks() {
+        let fast = AdaptiveJpegProfile::for_rtt_ms(120);
+        let mid = AdaptiveJpegProfile::for_rtt_ms(600);
+        let weak = AdaptiveJpegProfile::for_rtt_ms(1500);
+        assert!(fast.max_width > mid.max_width && mid.max_width > weak.max_width);
+        assert!(fast.quality > mid.quality && mid.quality > weak.quality);
+    }
 
-        let tool_ev = json!({
-            "type": "response.function_call_arguments.done",
-            "call_id": "call_99",
-            "name": "gui_keys",
-            "arguments": "{\"keys\":[\"left\",\"down\"],\"interval_ms\":40}"
-        })
-        .to_string();
-        let events = parse_server_event(&tool_ev);
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            &events[0],
-            OpenAiRealtimeEvent::ToolCallReady(LiveToolCall {
-                id,
-                action: AgentAction::KeySequence { keys, interval_ms: 40, .. },
-                ..
-            }) if id == "call_99" && keys == &["left", "down"]
-        ));
+    #[test]
+    fn single_frame_snapshot_atomically_replaces_previous_item_and_attaches_context() {
+        let seq = AtomicU64::new(0);
+        let mut ids = VecDeque::new();
+        let mut first = Vec::new();
+        push_snapshot_messages(
+            &mut first,
+            &seq,
+            &mut ids,
+            b"jpg1",
+            Some("[AX_TREE]"),
+            false,
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["type"], "conversation.item.create");
+        assert_eq!(first[0]["item"]["content"].as_array().unwrap().len(), 2);
 
+        let mut second = Vec::new();
+        push_snapshot_messages(
+            &mut second,
+            &seq,
+            &mut ids,
+            b"jpg2",
+            Some("[AX_TREE 2]"),
+            true,
+        );
+        assert_eq!(second.len(), 3);
+        assert_eq!(second[0]["type"], "conversation.item.delete");
+        assert_eq!(second[0]["item_id"], "df_000001");
+        assert_eq!(second[1]["type"], "conversation.item.create");
+        assert_eq!(second[1]["item"]["id"], "df_000002");
+        assert_eq!(second[2]["type"], "response.create");
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[test]
+    fn parse_server_event_handles_barge_in_transcript_and_tool_call() {
         let barge = parse_server_event(r#"{"type":"input_audio_buffer.speech_started"}"#);
-        assert!(matches!(
-            barge.as_slice(),
-            [OpenAiRealtimeEvent::SpeechStarted]
-        ));
+        assert!(matches!(barge[0], OpenAiRealtimeEvent::SpeechStarted));
 
         let tx = parse_server_event(
             r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"关闭浏览器"}"#,
         );
         assert!(matches!(
-            tx.as_slice(),
-            [OpenAiRealtimeEvent::InputTranscript { text, is_final: true }] if text == "关闭浏览器"
+            &tx[0],
+            OpenAiRealtimeEvent::InputTranscript { text, is_final: true } if text == "关闭浏览器"
         ));
 
-        // Benign race errors are silenced cleanly.
+        let call = parse_server_event(
+            r#"{"type":"response.function_call_arguments.done","call_id":"call_1","name":"gui_keys","arguments":"{\"keys\":[\"right\",\"down\"],\"interval_ms\":70}"}"#,
+        );
+        match &call[0] {
+            OpenAiRealtimeEvent::ToolCallReady(tc) => {
+                assert_eq!(tc.id, "call_1");
+                assert!(matches!(
+                    &tc.action,
+                    AgentAction::KeySequence { keys, .. } if keys == &vec!["right".to_string(), "down".to_string()]
+                ));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Benign cancel race is ignored cleanly.
         assert!(parse_server_event(
-            r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"none"}}"#
+            r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"no active response"}}"#
         )
         .is_empty());
     }

@@ -21,9 +21,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.15</string>
+    <string>2.0.16</string>
     <key>CFBundleVersion</key>
-    <string>218</string>
+    <string>219</string>
     <key>NSHumanReadableCopyright</key>
     <string>© 2026 小月点刀（@xiaoyuediandao）</string>
     <key>DoudiveSourceURL</key>

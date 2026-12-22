@@ -20,7 +20,6 @@ mod short;
 #[path = "voice_stream.rs"]
 mod streaming;
 pub(super) use streaming::directed as directed_speech;
-pub(super) use streaming::is_risky as risky_speech;
 pub(super) use streaming::outcome as spoken_outcome;
 pub(super) use streaming::quick as quick_call;
 pub(super) use streaming::quick_for_desktop as quick_desktop_call;

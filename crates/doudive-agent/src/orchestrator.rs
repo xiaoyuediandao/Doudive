@@ -372,7 +372,7 @@ pub struct DoudiveRuntime {
     pub audio: AudioPipeline,
     realtime_key: RwLock<(SecretKey, KeySource)>,
     live: Mutex<Option<live::LiveInput>>,
-    openai_live: Mutex<Option<crate::openai_live_runner::OpenAiLiveHandle>>,
+    openai_live: Mutex<Option<crate::openai_live_runner::OpenAiVoiceSession>>,
     pub interrupt: Arc<HumanInterruptMonitor>,
     takeover: Arc<tokio::sync::Notify>,
     editing_command: AtomicBool,
@@ -871,8 +871,8 @@ impl DoudiveRuntime {
 
     fn idle(&self) {
         if self.voice_mode.lock().is_some() {
-            let text = if self.openai_live.lock().is_some() {
-                "OpenAI 实时 · 聆听中"
+            let text = if let Some(oai) = self.openai_live.lock().as_ref() {
+                oai.status_label()
             } else if self.live.lock().is_some() {
                 "实时 · 聆听中"
             } else if self.settings.read().live_backend == LiveBackendKind::OpenAi {
@@ -892,6 +892,45 @@ impl DoudiveRuntime {
             if let Some(msg) = reason {
                 self.tip(msg);
             }
+        }
+    }
+
+    /// Captures any active goal context and immediately aborts the running task on live voice barge-in.
+    pub(crate) fn interrupt_active_for_speech(&self) -> Option<String> {
+        let prev = {
+            let slot = self.active_task.lock();
+            if !slot.stamp().occupied && !slot.stamp().paused {
+                return None;
+            }
+            slot.goal
+                .as_deref()
+                .map(focus::base_goal)
+                .map(str::to_owned)
+        };
+        self.cancel_work();
+        prev.filter(|g| !g.is_empty())
+    }
+
+    /// Launches a finalized streaming-voice goal directly on the active flagship model without
+    /// local keyword whitelists.
+    pub(crate) fn submit_direct_voice_goal(self: &Arc<Self>, goal: String) {
+        let stored = goal.clone();
+        self.start_work(
+            Origin::Typed,
+            Some(stored),
+            move |job| async move { job.run_task(UserInputTurn::Text(goal)).await },
+            false,
+        );
+    }
+
+    /// Gracefully degrades Dual-Brain Streaming Ears to local VAD + `/audio/transcriptions`
+    /// when a custom OpenAI-compatible proxy does not expose `/realtime`.
+    pub(crate) fn fallback_from_openai_ears(&self) {
+        self.openai_live.lock().take();
+        if self.voice_mode.lock().is_some() {
+            self.fallback_active.store(true, Ordering::Release);
+            self.audio.set_listening(true);
+            self.idle();
         }
     }
 
@@ -1031,11 +1070,17 @@ impl DoudiveRuntime {
             let oai_key = self.openai_key.read().0.clone();
             let handle =
                 crate::openai_live_runner::OpenAiLiveHandle::start(Arc::clone(self), oai_key, s);
-            *self.openai_live.lock() = Some(handle);
+            *self.openai_live.lock() = Some(
+                crate::openai_live_runner::OpenAiVoiceSession::FullDuplex(handle),
+            );
         } else if is_openai && has_openai {
-            self.fallback_active.store(true, Ordering::Release);
-            self.audio.set_listening(true);
-            self.idle();
+            // Dual-Brain architecture: stream mic continuously to Realtime Ears WebSocket
+            // while flagship OpenAI Responses models (gpt-6.1-terra, gpt-6.2-sol, etc.) execute.
+            let oai_key = self.openai_key.read().0.clone();
+            let ears =
+                crate::openai_live_runner::OpenAiEarsHandle::start(Arc::clone(self), oai_key, s);
+            *self.openai_live.lock() =
+                Some(crate::openai_live_runner::OpenAiVoiceSession::StreamingEars(ears));
         } else if s.prefer_realtime && !self.realtime_key.read().0.is_empty() {
             self.start_live();
         } else {
@@ -1668,14 +1713,32 @@ impl DoudiveRuntime {
     }
 
     pub fn submit_turn(self: &Arc<Self>, turn: UserInputTurn) {
-        let brief = if let UserInputTurn::Text(goal) = &turn {
-            if self.admit(goal, self.stamp(), None).is_none() {
-                self.idle_if_free();
-                return;
-            }
-            Some(goal.clone())
+        let stamp = self.stamp();
+        let prev_goal = if stamp.occupied {
+            self.active_task
+                .lock()
+                .goal
+                .as_deref()
+                .map(focus::base_goal)
+                .map(str::to_owned)
         } else {
             None
+        };
+        let (turn, brief) = match turn {
+            UserInputTurn::Text(goal) => {
+                if self.admit(&goal, stamp, None).is_none() {
+                    self.idle_if_free();
+                    return;
+                }
+                let contextual = match prev_goal {
+                    Some(prev) if !prev.is_empty() && !goal.starts_with("[当前正执行：") => {
+                        format!("[当前正执行：{prev}] 用户中途打断说：{goal}")
+                    }
+                    _ => goal,
+                };
+                (UserInputTurn::Text(contextual.clone()), Some(contextual))
+            }
+            other => (other, None),
         };
         self.start_work(
             Origin::Typed,
@@ -1731,6 +1794,7 @@ impl DoudiveRuntime {
                             instructions: "Connection check.".into(),
                             tools: doudive_ark::skydive_tools_schema(s.operating_mode),
                             enable_audio_input: true,
+                            auto_create_response: false,
                             transcribe_model: doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL
                                 .to_owned(),
                         };

@@ -475,6 +475,7 @@ async fn run_doctor() -> Result<()> {
                 instructions: "Connection check.".into(),
                 tools: doudive_ark::skydive_tools_schema(settings.operating_mode),
                 enable_audio_input: true,
+                auto_create_response: false,
                 transcribe_model: doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL.to_owned(),
             };
             let t0 = std::time::Instant::now();
@@ -575,6 +576,7 @@ async fn run_bench(only_model: Option<String>) -> Result<()> {
                 instructions: "Connection check.".into(),
                 tools: vec![],
                 enable_audio_input: false,
+                auto_create_response: false,
                 transcribe_model: doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL.to_owned(),
             };
             let t0 = std::time::Instant::now();

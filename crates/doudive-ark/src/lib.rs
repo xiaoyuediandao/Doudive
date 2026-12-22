@@ -13,7 +13,8 @@ pub use live_backend::{
     ToolScheduling,
 };
 pub use openai_realtime::{
-    OpenAiRealtimeConfig, OpenAiRealtimeEvent, OpenAiRealtimeSession, OpenAiRealtimeTransport,
+    AdaptiveJpegProfile, OpenAiRealtimeConfig, OpenAiRealtimeEvent, OpenAiRealtimeSession,
+    OpenAiRealtimeTransport,
 };
 pub use responses::{DialogueReply, MultimodalPart, ResponsesClient, ResponsesTurnRequest};
 pub use system_one::{SafetyModeProbe, SystemOneClient};

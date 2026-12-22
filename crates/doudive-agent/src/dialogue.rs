@@ -473,8 +473,8 @@ impl Execution {
         if self.has_fixture()
             || !self.has_active_model_key(&settings)
             || settings.live_backend == LiveBackendKind::GeminiLive
-            || (settings.live_backend == LiveBackendKind::OpenAi
-                && doudive_config::is_openai_realtime_model(&settings.openai_model))
+            || settings.live_backend == LiveBackendKind::OpenAi
+            || goal.starts_with("[当前正执行：")
         {
             return Ok(Some(goal));
         }

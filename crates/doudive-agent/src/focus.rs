@@ -212,7 +212,19 @@ enum Route<'a> {
     Stop,
     Status(&'a str),
     Replace(&'a str),
+    Preempt(&'a str),
     Guide(&'a str),
+}
+
+/// Strips any prior `[当前正执行：...]` wrapper so chained interruptions stay concise.
+pub(super) fn base_goal(goal: &str) -> &str {
+    if let Some((_, tail)) = goal.rsplit_once("用户中途打断说：") {
+        let trimmed = tail.trim();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    goal.trim()
 }
 
 fn trim(text: &str) -> &str {
@@ -655,129 +667,6 @@ pub(super) fn declined(raw: &str) -> bool {
     )
 }
 
-/// Clear, non-destructive interactive commands that may preempt an in-flight
-/// task immediately without requiring the robotic "换个任务" prefix.
-fn interactive_preempt(raw: &str, cmd: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.ends_with(['?', '？', '吧']) || crate::safety::ask_each(cmd) {
-        return false;
-    }
-    let mut s = cmd.to_ascii_lowercase();
-    loop {
-        let prev = s.clone();
-        for lead in [
-            "麻烦你",
-            "请你",
-            "帮我",
-            "给我",
-            "那个，",
-            "那个,",
-            "那个",
-            "呃，",
-            "呃,",
-            "呃",
-            "嗯，",
-            "嗯,",
-            "嗯",
-            "请",
-        ] {
-            if let Some(rest) = s.strip_prefix(lead) {
-                if !rest.trim().is_empty() {
-                    s = rest.trim_start().to_owned();
-                }
-            }
-        }
-        if s == prev {
-            break;
-        }
-    }
-    if let Some(rest) = s.strip_prefix('你') {
-        if [
-            "打开", "搜", "找", "点", "把", "往", "向", "滑", "滚", "查", "看", "复", "关", "退",
-        ]
-        .iter()
-        .any(|v| rest.starts_with(v))
-        {
-            s = rest.to_owned();
-        }
-    }
-    if s.is_empty() || s.starts_with(['不', '别', '勿', '没']) {
-        return false;
-    }
-    // Window/tab/app close & quit commands (e.g. "关闭浏览器", "把浏览器关了", "退出浏览器")
-    // must preempt immediately even though `voice_stream::risky` marks "关闭/退出" as non-speculative.
-    let window_close = (["关闭", "关掉", "退出", "最小化", "隐藏", "close ", "quit "]
-        .iter()
-        .any(|v| s.starts_with(v))
-        || (s.starts_with("把")
-            && ["关了", "关掉", "关闭", "退出", "最小化"]
-                .iter()
-                .any(|tail| s.ends_with(tail))))
-        && ![
-            "电脑", "关机", "系统", "mac", "删除", "清空", "账号", "支付", "下单",
-        ]
-        .iter()
-        .any(|danger| s.contains(danger));
-    if window_close {
-        return true;
-    }
-    if live::risky_speech(cmd) {
-        return false;
-    }
-    if [
-        "往上",
-        "往下",
-        "向上",
-        "向下",
-        "搜一下",
-        "搜索",
-        "搜",
-        "找一下",
-        "查找",
-        "查一下",
-        "点开",
-        "点这个",
-        "点那个",
-        "切到",
-        "换到",
-        "切换",
-        "新建标签页",
-        "放大",
-        "缩小",
-        "全屏",
-        "退出全屏",
-        "我想看",
-        "我要看",
-        "open ",
-        "switch to ",
-    ]
-    .iter()
-    .any(|v| s.starts_with(v))
-    {
-        return true;
-    }
-    if s.starts_with("打开")
-        && ["官网", "网站", "网页", "http", ".com", ".cn", ".org"]
-            .iter()
-            .any(|k| s.contains(k))
-    {
-        return true;
-    }
-    if (s.starts_with("我看一下") || s.starts_with("我看"))
-        && [
-            "新闻", "文章", "页面", "网页", "视频", "详情", "这个", "那个",
-        ]
-        .iter()
-        .any(|k| s.contains(k))
-    {
-        return true;
-    }
-    s.starts_with('把')
-        && ["打开", "点开", "复制", "关了", "关掉"]
-            .iter()
-            .any(|k| s.contains(k))
-}
-
 fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
     let request = trim(raw);
     let address = wake(request);
@@ -789,8 +678,9 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
     if !typed && phone(text) {
         return Route::Mute;
     }
-    // A physical stop or double Escape always wins. A short unambiguous
-    // voice stop is also honored even when the wake word is required.
+    // Unambiguous hard stop commands remain honored even in strict wake-word mode;
+    // all other natural stopping/pivoting/steering utterances flow straight to the
+    // model via `Route::Preempt` with zero keyword whitelists.
     if [
         "停止任务",
         "取消任务",
@@ -798,24 +688,9 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
         "停止当前任务",
         "停止操作",
         "停手",
-        "停下",
-        "停下来",
-        "停",
-        "别操作了",
-        "别做了",
-        "别玩了",
-        "不玩了",
-        "不要玩了",
-        "别继续了",
-        "不要继续了",
-        "别弄了",
-        "不弄了",
-        "结束任务",
-        "结束游戏",
         "停止",
         "stop",
         "stop now",
-        "stop playing",
         "cancel task",
         "cancel the task",
     ]
@@ -1042,17 +917,11 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
             if live::quick_command(text) {
                 return Route::Replace(text);
             }
-            if address.is_some()
-                && !raw.trim_end().ends_with(['?', '？'])
-                && !live::risky_speech(text)
-                && live::directed_speech(text)
-            {
-                return Route::Replace(text);
-            }
-            if interactive_preempt(raw, cmd) {
-                return Route::Replace(text);
-            }
-            return Route::Ignore;
+            // Model-first mid-task preemption (zero keyword whitelist):
+            // never silently drop arbitrary natural speech while a task is running.
+            // Interrupt immediately and pass the utterance + prior task context to
+            // the multimodal LLM so the model itself decides stop / pivot / adjust / ignore.
+            return Route::Preempt(text);
         }
     }
     // Never reinterpret a quoted instruction in a casual conversation.
@@ -1509,7 +1378,7 @@ impl DoudiveRuntime {
             // new request, with a fresh generation and a fresh observation.
             let extra = match action {
                 Route::Guide(s) => follow_on(s),
-                Route::Replace(s) => Some(s),
+                Route::Replace(s) | Route::Preempt(s) => Some(s),
                 Route::Ignore
                     if !typed
                         && (!self.settings.read().require_wake_word
@@ -1571,6 +1440,7 @@ impl DoudiveRuntime {
                 Route::Stop => "stop",
                 Route::Status(_) => "status",
                 Route::Replace(_) => "replace",
+                Route::Preempt(_) => "preempt",
                 Route::Guide(_) => "guide",
             }
         );
@@ -1715,6 +1585,19 @@ impl DoudiveRuntime {
             }
             Route::Replace(target) => {
                 self.redirect(target.to_owned(), session, stamp, false);
+            }
+            Route::Preempt(utterance) => {
+                let prev = {
+                    let lock = self.active_task.lock();
+                    lock.goal.as_deref().map(base_goal).map(str::to_owned)
+                };
+                let goal = match prev {
+                    Some(prev_goal) if stamp.occupied && !prev_goal.is_empty() => {
+                        format!("[当前正执行：{prev_goal}] 用户中途打断说：{utterance}")
+                    }
+                    _ => utterance.to_owned(),
+                };
+                self.redirect(goal, session, stamp, false);
             }
             Route::Guide(clarification) => {
                 let goal = {
@@ -1894,32 +1777,15 @@ mod tests {
         assert_eq!(route("点击你标的那个", true, false, true), Route::Ignore);
     }
     #[test]
-    fn new_goals_require_explicit_intent() {
-        for text in [
-            "快点一下那个蓝色的",
-            "明天会议几点",
-            "你打开一下通讯录吧",
-            "他说帮我打开网页",
-            "点右上角删除",
-            "换个任务",
-            "继续说",
-            "豆豆，今天吃什么？",
-            "把那份标书给我",
-            "你把电脑关了吧",
-            "点击确认提交",
-            "hello",
-            "",
-            "click send",
-        ] {
-            assert_eq!(route(text, true, false, false), Route::Ignore, "{text}");
-        }
+    fn mid_task_utterances_preempt_to_model_without_keyword_whitelists() {
+        // Structural non-keyword filters still hold: empty input, third-party reported
+        // quotes, and strict wake-word mode without direct address.
+        assert_eq!(route("", true, false, false), Route::Ignore);
+        assert_eq!(route("他说帮我打开网页", true, false, false), Route::Ignore);
+        assert_eq!(route("关闭浏览器", true, true, false), Route::Ignore);
         assert_eq!(
             route("换个任务，改为打开日历。", true, false, false),
             Route::Replace("打开日历")
-        );
-        assert_eq!(
-            route("请把报价换个任务名", true, false, false),
-            Route::Ignore
         );
         assert_eq!(
             route("我说的是页面里的搜索框", true, false, false),
@@ -1941,42 +1807,38 @@ mod tests {
             route("点右上角的按钮", true, false, true),
             Route::Forward("点右上角的按钮")
         );
-        // Natural interactive voice controls and explicit steering commands
-        // preempt immediately instead of silently dropping while busy.
-        for cmd in [
-            "往下滑",
-            "往上滑",
-            "往下",
-            "关了",
-            "这关了",
-            "返回",
-            "刷新",
-            "往上，以色列那个新闻",
-            "我看一下以色列那个新闻",
-            "你搜一下那个商业航天相关的新闻给我看",
-            "你点这个大国制造给我看",
-            "你打开央视的官网给我看一下",
-            "豆豆，打开日历",
+        // Any arbitrary natural mid-task utterance (stopping, pivoting, correcting,
+        // opening/closing apps, asking questions) preempts immediately to the model
+        // with prior task context instead of requiring hardcoded keyword whitelists.
+        for utterance in [
+            "别玩了",
+            "歇会儿吧",
+            "停下来",
+            "结束游戏",
             "关闭浏览器",
-            "关掉浏览器",
             "把浏览器关了",
             "退出浏览器",
-            "关闭这个标签页",
             "close browser",
+            "快点一下那个蓝色的",
+            "你打开一下通讯录吧",
+            "帮我切到微信回个消息",
+            "别往右按了，往左",
+            "算了帮我查一下明天天气",
+            "豆豆，打开日历",
         ] {
             assert!(
-                matches!(route(cmd, true, false, false), Route::Replace(_)),
-                "expected interactive preempt for {cmd}"
+                matches!(
+                    route(utterance, true, false, false),
+                    Route::Preempt(_) | Route::Replace(_) | Route::Stop
+                ),
+                "expected model-first preempt for {utterance}"
             );
         }
-        for stop_cmd in ["别玩了", "不玩了", "不要玩了", "停", "停下来", "结束游戏"]
-        {
-            assert_eq!(
-                route(stop_cmd, true, false, false),
-                Route::Stop,
-                "{stop_cmd}"
-            );
-        }
+        assert_eq!(base_goal("帮我玩2048"), "帮我玩2048");
+        assert_eq!(
+            base_goal("[当前正执行：帮我玩2048] 用户中途打断说：关闭浏览器"),
+            "关闭浏览器"
+        );
     }
     #[test]
     fn overheard_corrections_should_not_redirect_work() {
@@ -1991,8 +1853,6 @@ mod tests {
             "补充一下，做完后记得买菜",
             "I meant Tuesday",
             "我说的是东边那条路",
-            "我接电话的时候你说啥",
-            "你先暂停一下音乐",
         ] {
             assert_eq!(route(s, true, false, false), Route::Ignore, "{s}");
         }
@@ -2198,7 +2058,10 @@ mod tests {
         assert!(stamp.paused);
         assert!(!slot.permits(&Origin::Voice(&session, stamp)));
         assert_eq!(route("请继续刚才的任务", true, false, false), Route::Resume);
-        assert_eq!(route("我等会继续", true, false, false), Route::Ignore);
+        assert_eq!(
+            route("我等会继续", true, false, false),
+            Route::Preempt("我等会继续")
+        );
         assert_eq!(route("继续", true, true, false), Route::Ignore);
         assert_eq!(route("豆豆，继续", true, true, false), Route::Resume);
         assert_eq!(route("继续？", true, false, false), Route::Ignore);
