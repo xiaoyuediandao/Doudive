@@ -84,8 +84,13 @@ impl Execution {
                 || self.feed.speaking()
         };
         let mut issue = "原窗口还不可用";
-        for delay in [55, 135, 250] {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+        let deadline = Instant::now() + Duration::from_millis(120);
+        for delay in [35, 75] {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(delay).min(remaining)).await;
             if cancelled() {
                 return Err("用户接管、任务状态或实际窗口已变化");
             }

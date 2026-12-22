@@ -247,6 +247,18 @@ impl Record {
     }
 }
 
+pub(in crate::orchestrator) enum PendingRecovery {
+    None,
+    Clear {
+        seq: u64,
+    },
+    Save {
+        seq: u64,
+        bytes: Vec<u8>,
+        scope: [u8; 32],
+    },
+}
+
 impl DoudiveRuntime {
     fn recovery_scope(&self, settings: &Settings) -> Result<[u8; 32]> {
         Ok(Checkpoint::scope(
@@ -254,14 +266,23 @@ impl DoudiveRuntime {
             &serde_json::to_vec(&policy::ScopeKey::new(settings))?,
         ))
     }
+
     pub(in crate::orchestrator) fn clear_recovery(&self) {
-        if self
-            .recovery
-            .get()
-            .is_some_and(|store| store.clear().is_err())
-        {
-            bridge::append_log("未能移除本机恢复记录");
-        }
+        let Some(store) = self.recovery.get().cloned() else {
+            return;
+        };
+        let seq = self.recovery_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq_ref = self.recovery_seq.clone();
+        let io = self.recovery_io.clone();
+        self.rt_handle.spawn_blocking(move || {
+            let _guard = io.lock();
+            if seq != seq_ref.load(Ordering::Acquire) {
+                return;
+            }
+            if store.clear().is_err() {
+                bridge::append_log("未能移除本机恢复记录");
+            }
+        });
     }
 
     /// Called only by the regular GUI, never CLI, diagnostics or replay.
@@ -273,63 +294,78 @@ impl DoudiveRuntime {
             bridge::append_log("登录钥匙串不可用，未完成的任务仅在本次运行中保留");
             return;
         };
-        let mut slot = self.active_task.lock();
-        if self.recovery.set(store).is_err() {
-            return;
-        }
-        if slot.goal.is_some() || slot.stamp().generation != 0 {
-            self.persist(&mut slot);
-            return;
-        }
-        let read = || -> Result<Option<focus::Work>> {
+        let store = Arc::new(store);
+        // Perform checkpoint disk read BEFORE acquiring active_task.lock().
+        let read_result = (|| -> Result<Option<focus::Work>> {
             let settings = self.settings.read().clone();
-            let record = self
-                .recovery
-                .get()
-                .unwrap()
-                .load::<Record>(&self.recovery_scope(&settings)?)?;
+            let record = store.load::<Record>(&self.recovery_scope(&settings)?)?;
             record
                 .map(|r| r.restore(&settings, self.ark.read().credential_epoch()))
                 .transpose()
-        };
-        match read() {
-            Ok(Some(work)) => {
-                *slot = work;
-                let progress = slot
-                    .journey
-                    .as_ref()
-                    .and_then(Journey::paused_progress)
-                    .unwrap_or_else(|| "尚在规划".into());
-                bridge::set_held(true);
-                bridge::set_task_caption(
-                    slot.goal.as_deref().and_then(|goal| {
-                        activity::caption(goal, self.settings.read().operating_mode)
-                    }),
-                );
-                self.expire_paused(&slot);
-                self.tip(&format!(
-                    "已找回未完成任务 · {progress} · 输入「继续」接着做"
-                ));
+        })();
+        let mut tip_msg = None;
+        let mut pending = PendingRecovery::None;
+        let mut should_clear = false;
+        {
+            let mut slot = self.active_task.lock();
+            if self.recovery.set(store).is_err() {
+                return;
             }
-            Ok(None) => {}
-            Err(_) => {
-                self.clear_recovery();
-                bridge::append_log("恢复记录已过期、损坏或与当前设置不符，未执行任何操作");
+            if slot.goal.is_some() || slot.stamp().generation != 0 {
+                pending = self.prepare_persist(&mut slot);
+            } else {
+                match read_result {
+                    Ok(Some(work)) => {
+                        *slot = work;
+                        let progress = slot
+                            .journey
+                            .as_ref()
+                            .and_then(Journey::paused_progress)
+                            .unwrap_or_else(|| "尚在规划".into());
+                        bridge::set_held(true);
+                        bridge::set_task_caption(slot.goal.as_deref().and_then(|goal| {
+                            activity::caption(goal, self.settings.read().operating_mode)
+                        }));
+                        self.expire_paused(&slot);
+                        tip_msg = Some(format!(
+                            "已找回未完成任务 · {progress} · 输入「继续」接着做"
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        should_clear = true;
+                    }
+                }
             }
+        }
+        if !matches!(pending, PendingRecovery::None) {
+            self.flush_recovery(pending);
+        }
+        if should_clear {
+            self.clear_recovery();
+            bridge::append_log("恢复记录已过期、损坏或与当前设置不符，未执行任何操作");
+        }
+        if let Some(msg) = tip_msg {
+            self.tip(&msg);
         }
     }
 
-    // Serialized with start/stop and owner revocation by active_task.
-    pub(in crate::orchestrator) fn persist(&self, slot: &mut focus::Work) {
-        let Some(store) = self.recovery.get() else {
-            return;
-        };
+    /// Snapshot and serialize checkpoint payload while holding `active_task.lock()`,
+    /// performing ZERO disk I/O. Caller MUST drop `active_task.lock()` and then
+    /// pass the returned `PendingRecovery` to `flush_recovery` (or `flush_recovery_blocking`).
+    pub(in crate::orchestrator) fn prepare_persist(
+        &self,
+        slot: &mut focus::Work,
+    ) -> PendingRecovery {
+        if self.recovery.get().is_none() {
+            return PendingRecovery::None;
+        }
         let Some(record) = Record::capture(slot) else {
             slot.recover_until = None;
-            self.clear_recovery();
-            return;
+            let seq = self.recovery_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            return PendingRecovery::Clear { seq };
         };
-        let save = || -> Result<()> {
+        let prepared = (|| -> Result<(Vec<u8>, [u8; 32])> {
             let settings = self.settings.read().clone();
             ensure!(
                 slot.journey.as_ref().is_none_or(|j| j.settings
@@ -339,21 +375,84 @@ impl DoudiveRuntime {
                         .is_some_and(|epoch| epoch.ptr_eq(&self.ark.read().credential_epoch()))),
                 "任务环境已变化"
             );
-            store.save(
-                &serde_json::to_vec(&record)?,
-                &self.recovery_scope(&settings)?,
-            )
-        };
-        if save().is_ok() {
-            if !slot.stamp().paused || slot.recover_until.is_none() {
-                slot.recover_until = Some(Instant::now() + LIFETIME);
+            Ok((
+                serde_json::to_vec(&record)?,
+                self.recovery_scope(&settings)?,
+            ))
+        })();
+        let seq = self.recovery_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        match prepared {
+            Ok((bytes, scope)) => {
+                if !slot.stamp().paused || slot.recover_until.is_none() {
+                    slot.recover_until = Some(Instant::now() + LIFETIME);
+                }
+                PendingRecovery::Save { seq, bytes, scope }
             }
-        } else {
-            slot.recover_until = None;
-            self.clear_recovery();
-            bridge::append_log("无法安全更新本机记录，本任务仅可在本次运行中继续");
+            Err(_) => {
+                slot.recover_until = None;
+                bridge::append_log("无法安全更新本机记录，本任务仅可在本次运行中继续");
+                PendingRecovery::Clear { seq }
+            }
         }
     }
+
+    fn execute_recovery_io(
+        store: &Checkpoint,
+        seq_ref: &std::sync::atomic::AtomicU64,
+        io: &Mutex<()>,
+        pending: PendingRecovery,
+    ) {
+        let _guard = io.lock();
+        match pending {
+            PendingRecovery::None => {}
+            PendingRecovery::Clear { seq } => {
+                if seq != seq_ref.load(Ordering::Acquire) {
+                    return;
+                }
+                if store.clear().is_err() {
+                    bridge::append_log("未能移除本机恢复记录");
+                }
+            }
+            PendingRecovery::Save { seq, bytes, scope } => {
+                if seq != seq_ref.load(Ordering::Acquire) {
+                    return;
+                }
+                if store.save(&bytes, &scope).is_err() {
+                    let _ = store.clear();
+                    bridge::append_log("无法安全更新本机记录，本任务仅可在本次运行中继续");
+                }
+            }
+        }
+    }
+
+    /// Flush prepared recovery payload inside `spawn_blocking` (NEVER while holding
+    /// `active_task.lock()` and NEVER blocking a Tokio async worker).
+    pub(in crate::orchestrator) fn flush_recovery(&self, pending: PendingRecovery) {
+        if matches!(pending, PendingRecovery::None) {
+            return;
+        }
+        let Some(store) = self.recovery.get().cloned() else {
+            return;
+        };
+        let seq_ref = self.recovery_seq.clone();
+        let io = self.recovery_io.clone();
+        self.rt_handle.spawn_blocking(move || {
+            Self::execute_recovery_io(&store, &seq_ref, &io, pending);
+        });
+    }
+
+    /// Flush prepared recovery payload synchronously on an already-blocking worker
+    /// (e.g. publish-link durability callback), AFTER `active_task.lock()` is dropped.
+    pub(in crate::orchestrator) fn flush_recovery_blocking(&self, pending: PendingRecovery) {
+        if matches!(pending, PendingRecovery::None) {
+            return;
+        }
+        let Some(store) = self.recovery.get() else {
+            return;
+        };
+        Self::execute_recovery_io(store, &self.recovery_seq, &self.recovery_io, pending);
+    }
+
     pub(in crate::orchestrator) fn expire_paused(self: &Arc<Self>, slot: &focus::Work) {
         let held = slot.stamp();
         let Some(remaining) = slot.remaining() else {
@@ -363,8 +462,11 @@ impl DoudiveRuntime {
         self.rt_handle.spawn(async move {
             tokio::time::sleep(remaining).await;
             if let Some(rt) = weak.upgrade() {
-                let mut slot = rt.active_task.lock();
-                if slot.expire(held) {
+                let expired = {
+                    let mut slot = rt.active_task.lock();
+                    slot.expire(held)
+                };
+                if expired {
                     rt.clear_recovery();
                     bridge::set_task_caption(None);
                     bridge::set_held(false);
@@ -378,13 +480,16 @@ impl DoudiveRuntime {
 
 impl Execution {
     pub(super) fn save_progress(&self) -> Result<()> {
-        let mut slot = self.active_task.lock();
-        self.check()?;
-        ensure!(
-            Arc::ptr_eq(&self.token, &self.interrupt.abort_flag()),
-            "任务已切换"
-        );
-        self.persist(&mut slot);
+        let pending = {
+            let mut slot = self.active_task.lock();
+            self.check()?;
+            ensure!(
+                Arc::ptr_eq(&self.token, &self.interrupt.abort_flag()),
+                "任务已切换"
+            );
+            self.prepare_persist(&mut slot)
+        };
+        self.flush_recovery(pending);
         Ok(())
     }
     pub(super) fn planning(&self, goal: &str, spoken: bool) -> Result<()> {
@@ -392,17 +497,22 @@ impl Execution {
             return Ok(());
         }
         let persist = public_request(goal);
-        let mut slot = self.active_task.lock();
-        self.check()?;
-        ensure!(
-            Arc::ptr_eq(&self.token, &self.interrupt.abort_flag())
-                && slot.goal.as_deref() == Some(goal),
-            "任务已切换"
-        );
-        slot.planning = true;
-        if persist {
-            self.persist(&mut slot);
-        }
+        let pending = {
+            let mut slot = self.active_task.lock();
+            self.check()?;
+            ensure!(
+                Arc::ptr_eq(&self.token, &self.interrupt.abort_flag())
+                    && slot.goal.as_deref() == Some(goal),
+                "任务已切换"
+            );
+            slot.planning = true;
+            if persist {
+                self.prepare_persist(&mut slot)
+            } else {
+                PendingRecovery::None
+            }
+        };
+        self.flush_recovery(pending);
         Ok(())
     }
 

@@ -367,7 +367,6 @@ pub(in crate::orchestrator) fn prepare(
 ) -> Option<Start> {
     if settings.operating_mode != OperatingMode::Live
         || !settings.enable_ax_tree
-        || settings.enable_session_cache
         || settings.model_speed == ModelSpeed::Deep
         || !doudive_ark::verification::standard(&settings.custom_instructions)
         || crate::safety::ask_each(&settings.custom_instructions)

@@ -210,6 +210,21 @@ impl Monitor {
             ..Default::default()
         }
     }
+    /// In `Fastest` mode, restrict independent `Role::Review` audits to genuine
+    /// cross-app or document/output multi-item tasks so simple/standard commands
+    /// finish cleanly in one turn without mandatory sidecar reviews.
+    pub(super) fn for_speed(goal: &str, mentions: &[String], speed: ModelSpeed) -> Self {
+        if speed != ModelSpeed::Fastest {
+            return Self::fallback(goal, mentions);
+        }
+        let needs_audit = !policy::sensitive(goal)
+            && (mentions.len() >= 2 || document::requested(goal) || policy::output_requested(goal));
+        Self {
+            broad: needs_audit,
+            adaptive: false,
+            ..Default::default()
+        }
+    }
     pub fn outstanding(&self) -> bool {
         self.active && self.remaining > 0
     }

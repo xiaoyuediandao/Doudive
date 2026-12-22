@@ -37,7 +37,7 @@ use tokio::sync::{watch, Notify};
 
 /// Limit expensive whole-window AX traversals during animation. Neither
 /// this rate nor the provider's video limit gates the local pixel stream.
-const PERIOD: Duration = Duration::from_millis(105);
+const PERIOD: Duration = Duration::from_millis(350);
 const MAX_AGE: Duration = Duration::from_millis(300);
 
 pub(super) struct Scene {
@@ -162,9 +162,11 @@ impl Desktop {
     }
 
     /// Any future observation used to plan must have started *after*
-    /// the local action it is supposed to show. Does not force a sleep.
+    /// the local action it is supposed to show. Wakes the observer immediately
+    /// without waiting for the background polling period.
     pub fn applied(&mut self) {
         self.barrier = Instant::now();
+        self.request.notify_one();
     }
 
     pub fn latest(&self) -> Option<Arc<Scene>> {
@@ -385,21 +387,33 @@ impl Source {
             // for the current edit. Keep sampling during long actions,
             // always let explicit refreshes through, and never slow the
             // independent pixel, microphone or remote media producers.
-            if !manual
-                && self.ax.input_in_progress()
-                && input_resume.is_some_and(|when| Instant::now() < when)
-            {
-                continue;
+            if !manual && self.ax.input_in_progress() {
+                if let Some(when) = input_resume.filter(|when| Instant::now() < *when) {
+                    next = next.max(when);
+                    continue;
+                }
             }
             if !manual
-                && published.as_ref().is_some_and(|old| {
-                    same_display(old, &frame) && old.luma_sig == frame.luma_sig
-                    // A short status, an individual digit or a checkbox can
-                    // fall entirely between two luminance samples.
-                    && old.bgra == frame.bgra
-                })
+                && published
+                    .as_ref()
+                    .is_some_and(|old| same_display(old, &frame))
             {
-                continue;
+                let old = published.as_ref().unwrap().clone();
+                let unchanged =
+                    if old.pixel_seq == frame.pixel_seq || Arc::ptr_eq(&old.bgra, &frame.bgra) {
+                        true
+                    } else if old.luma_sig == frame.luma_sig {
+                        let cur = frame.clone();
+                        tokio::task::spawn_blocking(move || old.bgra == cur.bgra)
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                if unchanged {
+                    next = Instant::now() + PERIOD;
+                    continue;
+                }
             }
             let began = Instant::now();
             next = began + PERIOD;

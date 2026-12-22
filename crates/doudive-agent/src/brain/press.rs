@@ -162,7 +162,7 @@ impl Press {
         }
         job.journey(|j| j.agenda.fail(self.a, Failure::Uncertain))??;
         bridge::append_log("点击结果不明，正在原窗口回读，不重复点击");
-        for delay in [90, 180, 380, 760, 1200] {
+        for delay in [60, 120, 180] {
             job.check()?;
             tokio::time::sleep(Duration::from_millis(delay)).await;
             desktop.applied();

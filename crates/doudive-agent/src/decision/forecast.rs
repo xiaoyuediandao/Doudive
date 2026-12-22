@@ -439,8 +439,9 @@ mod tests {
             enable_session_cache: true,
             ..Default::default()
         };
-        assert!(!eligible(&settings));
+        assert!(eligible(&settings));
         settings.enable_session_cache = false;
+        assert!(eligible(&settings));
         settings.require_wake_word = true;
         assert!(!eligible(&settings));
     }

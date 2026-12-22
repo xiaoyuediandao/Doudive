@@ -206,17 +206,20 @@ impl Execution {
     }
 
     fn install(&self, mut j: Journey) -> Result<()> {
-        let mut slot = self.active_task.lock();
-        self.check()?;
-        ensure!(
-            Arc::ptr_eq(&self.token, &self.interrupt.abort_flag()) && slot.journey.is_none(),
-            "任务已更换"
-        );
-        j.apply_delivery(&slot.audit.lock())?;
-        j.credentials = Some(self.ark.read().credential_epoch());
-        slot.planning = false;
-        slot.journey = Some(j);
-        self.persist(&mut slot);
+        let pending = {
+            let mut slot = self.active_task.lock();
+            self.check()?;
+            ensure!(
+                Arc::ptr_eq(&self.token, &self.interrupt.abort_flag()) && slot.journey.is_none(),
+                "任务已更换"
+            );
+            j.apply_delivery(&slot.audit.lock())?;
+            j.credentials = Some(self.ark.read().credential_epoch());
+            slot.planning = false;
+            slot.journey = Some(j);
+            self.prepare_persist(&mut slot)
+        };
+        self.flush_recovery(pending);
         Ok(())
     }
 
@@ -257,7 +260,7 @@ impl Execution {
         } else {
             Vec::new()
         };
-        let mut fallback = Monitor::fallback(goal, &mentions);
+        let mut fallback = Monitor::for_speed(goal, &mentions, settings.model_speed);
         if self.resumed.is_some() && !resume && !self.active_task.lock().planning {
             // Keep the original baseline only when the first new frame
             // proves it is the same window. inspect drops it otherwise.
@@ -274,6 +277,21 @@ impl Execution {
             return Ok(Some(fallback));
         }
         let local = (!resume).then(|| Plan::catalog(goal)).flatten();
+        // In Fastest mode, do NOT run mandatory non-streaming Role::Plan before
+        // ordinary interactive commands — go straight to the streaming VLM actor.
+        // Still allow explicit local catalog / multi-source search / file-save journeys.
+        if !resume && settings.model_speed == ModelSpeed::Fastest {
+            let needs_journey = local.is_some()
+                || policy::explicit_save(goal)
+                || search::Request::read(goal).ok().flatten().is_some();
+            if !needs_journey {
+                return Ok(Some(if settings.enable_ax_tree {
+                    fallback
+                } else {
+                    Monitor::default()
+                }));
+            }
+        }
         if !resume && local.is_none() && !fallback.planning() && !compound(goal) {
             return Ok(Some(if settings.enable_ax_tree {
                 fallback
@@ -791,14 +809,18 @@ impl Execution {
                     &date,
                     || token.load(Ordering::Acquire),
                     |path| {
-                        let mut slot = runtime.active_task.lock();
-                        ensure!(
-                            !token.load(Ordering::Acquire)
-                                && Arc::ptr_eq(&token, &runtime.interrupt.abort_flag()),
-                            "任务已切换"
-                        );
-                        slot.journey.as_mut().context("计划已失效")?.candidate = Some(path.into());
-                        runtime.persist(&mut slot);
+                        let pending = {
+                            let mut slot = runtime.active_task.lock();
+                            ensure!(
+                                !token.load(Ordering::Acquire)
+                                    && Arc::ptr_eq(&token, &runtime.interrupt.abort_flag()),
+                                "任务已切换"
+                            );
+                            slot.journey.as_mut().context("计划已失效")?.candidate =
+                                Some(path.into());
+                            runtime.prepare_persist(&mut slot)
+                        };
+                        runtime.flush_recovery_blocking(pending);
                         Ok(())
                     },
                 )

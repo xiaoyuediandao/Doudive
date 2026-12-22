@@ -636,8 +636,9 @@ impl Execution {
             };
             // The format budget belongs to this set of receipts. A missing
             // item in an earlier window did not consume it for the new view.
-            let may_correct =
-                settings.adaptive_recovery && Judgment::can_reformat(&data, correction.is_some());
+            let may_correct = settings.model_speed != ModelSpeed::Fastest
+                && settings.adaptive_recovery
+                && Judgment::can_reformat(&data, correction.is_some());
             let judgment = match Judgment::read(data, facts.len(), earlier, current) {
                 Ok(r) => r,
                 Err(reason) if may_correct => {

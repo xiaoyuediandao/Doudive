@@ -1001,7 +1001,7 @@ impl screen::Monitor {
         let mut accepted = self
             .review(job, goal, read.claim, read.proof, settings, spoken)
             .await?;
-        if accepted && read.proof.count() > 0 {
+        if accepted && read.proof.count() > 0 && settings.model_speed != ModelSpeed::Fastest {
             desktop.applied();
             let latest = desktop.next().await?;
             job.require_surface().await?;

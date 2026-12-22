@@ -329,6 +329,8 @@ pub(crate) fn tag_editor(action: &AgentAction, hit: &HitTarget, s: &AxSnapshot) 
     })
 }
 
+const SHELL_DESTRUCTIVE_TERMS: &[&str] = &["rm -rf", "rm -r ", "sudo ", "mkfs", "dd if="];
+
 fn assess(action: &AgentAction, direct_copy: bool) -> LocalRiskAssessment {
     if !action.is_mutating_os_action() {
         return LocalRiskAssessment {
@@ -340,6 +342,9 @@ fn assess(action: &AgentAction, direct_copy: bool) -> LocalRiskAssessment {
 
     // A literal line break may act as Return in shell and chat controls even
     // if the model omitted submit=true. Check both typing paths locally.
+    // Never scan typed/filled text content against general HIGH_RISK_TERMS
+    // (searching "pay", "submit", "remove", "send", etc. is safe everyday input);
+    // only guard unambiguous destructive shell commands on raw text entry.
     if let AgentAction::TypeText { content, .. }
     | AgentAction::Fill { content, .. }
     | AgentAction::Select {
@@ -354,6 +359,21 @@ fn assess(action: &AgentAction, direct_copy: bool) -> LocalRiskAssessment {
                 reason: "文本包含可能执行或发送内容的换行符".into(),
             };
         }
+        let lower_content = content.to_lowercase();
+        for &term in SHELL_DESTRUCTIVE_TERMS {
+            if lower_content.contains(term) {
+                return LocalRiskAssessment {
+                    suspicious: true,
+                    hard_block_confirm: true,
+                    reason: format!("命中本地安全规则危险命令「{term}」"),
+                };
+            }
+        }
+        return LocalRiskAssessment {
+            suspicious: false,
+            hard_block_confirm: false,
+            reason: String::new(),
+        };
     }
 
     let text_to_scan = match action {
@@ -362,32 +382,17 @@ fn assess(action: &AgentAction, direct_copy: bool) -> LocalRiskAssessment {
         | AgentAction::RightClick { target, .. }
         | AgentAction::Drag { target, .. }
         | AgentAction::AxPress { target, .. } => target.to_lowercase(),
-        AgentAction::Fill {
-            content, target, ..
-        }
-        | AgentAction::Select {
-            option: content,
-            target,
-            ..
-        }
-        | AgentAction::AxSetValue {
-            value: content,
-            target,
-            ..
-        } => format!("{target} {content}").to_lowercase(),
-        AgentAction::TypeText { content, .. } => content.to_lowercase(),
         AgentAction::OpenUrl { url, .. } => url.to_lowercase(),
         AgentAction::Hotkey { keys, description } => {
             let k = doudive_macos_sys::normalize_macos_hotkey(keys, None)
                 .replace("command", "cmd")
                 .replace("meta", "cmd")
                 .replace("super", "cmd");
-            // Destructive macOS hotkeys: Cmd+Backspace (move to trash), Cmd+Shift+Backspace (empty trash), Cmd+Q
-            if (k.contains("cmd")
+            // Destructive macOS hotkeys: Cmd+Backspace (move to trash), Cmd+Shift+Backspace (empty trash), Cmd+Q.
+            // Plain Return/Enter is normal everyday confirmation/search submission and is NOT hard-blocked.
+            if k.contains("cmd")
                 && k.split_whitespace()
-                    .any(|p| matches!(p, "delete" | "backspace" | "forwarddelete" | "q")))
-                || k.split_whitespace()
-                    .any(|p| matches!(p, "return" | "enter"))
+                    .any(|p| matches!(p, "delete" | "backspace" | "forwarddelete" | "q"))
             {
                 return LocalRiskAssessment {
                     suspicious: true,
@@ -430,15 +435,6 @@ fn assess(action: &AgentAction, direct_copy: bool) -> LocalRiskAssessment {
                 reason: format!("命中本地安全规则关键词「{term}」"),
             };
         }
-    }
-
-    // Do not turn a failed or unavailable remote probe into an unconfirmed submit.
-    if matches!(action, AgentAction::TypeText { submit: true, .. }) {
-        return LocalRiskAssessment {
-            suspicious: true,
-            hard_block_confirm: true,
-            reason: "输入并立即提交".into(),
-        };
     }
 
     if ["install", "download", "grant", "安装", "下载", "授权"]
@@ -567,7 +563,7 @@ mod tests {
         assert!(evaluate_local_risk(&draft("标题\n首段")).hard_block_confirm);
         assert!(!evaluate_value_assignment(&draft("标题\n首段")).suspicious);
         assert!(evaluate_value_assignment(&draft("标题\r首段")).hard_block_confirm);
-        assert!(evaluate_value_assignment(&draft("标题\n删除文件")).hard_block_confirm);
+        assert!(evaluate_value_assignment(&draft("标题\nrm -rf /tmp/x")).hard_block_confirm);
         assert!(
             evaluate_value_assignment(&AgentAction::TypeText {
                 content: "标题\n首段".into(),
@@ -578,11 +574,95 @@ mod tests {
     }
 
     #[test]
-    fn submits_and_multiline_input_require_confirmation() {
-        for action in [
-            AgentAction::TypeText {
-                content: "你好".into(),
+    fn allows_ordinary_text_entry_and_return_while_blocking_destructive_actions() {
+        // Typing/filling ordinary terms like "pay", "submit", "remove", "send" must never trigger confirmation.
+        for word in [
+            "pay",
+            "submit",
+            "remove",
+            "send",
+            "发送",
+            "提交",
+            "删除说明",
+        ] {
+            let fill = AgentAction::Fill {
+                x: 200.,
+                y: 120.,
+                target: "搜索框".into(),
+                content: word.into(),
+                replace: true,
+            };
+            let typed = AgentAction::TypeText {
+                content: word.into(),
                 submit: true,
+            };
+            let selected = AgentAction::Select {
+                x: 200.,
+                y: 120.,
+                target: "类型".into(),
+                option: word.into(),
+            };
+            let ax_val = AgentAction::AxSetValue {
+                element_id: "e1".into(),
+                target: "搜索框".into(),
+                value: word.into(),
+                fallback_x: None,
+                fallback_y: None,
+            };
+            for a in [fill, typed, selected, ax_val] {
+                let risk = evaluate_local_risk(&a);
+                assert!(
+                    !risk.hard_block_confirm && !risk.suspicious,
+                    "{word}: {a:?}"
+                );
+            }
+        }
+        // Plain Return / Enter is allowed; destructive Cmd shortcuts stay blocked.
+        for ok_key in ["return", "enter", "Return", "cmd+enter"] {
+            assert!(
+                !evaluate_local_risk(&AgentAction::Hotkey {
+                    keys: ok_key.into(),
+                    description: String::new()
+                })
+                .hard_block_confirm,
+                "{ok_key}"
+            );
+        }
+        for blocked_key in [
+            "⌘Q",
+            "cmd+q",
+            "cmd+backspace",
+            "command shift delete",
+            "meta+forwarddelete",
+        ] {
+            assert!(
+                evaluate_local_risk(&AgentAction::Hotkey {
+                    keys: blocked_key.into(),
+                    description: String::new()
+                })
+                .hard_block_confirm,
+                "{blocked_key}"
+            );
+        }
+        // Destructive buttons, payment/order confirmation, checkout URLs, shell commands, and raw CR/LF remain blocked.
+        for action in [
+            AgentAction::Click {
+                x: 500.,
+                y: 500.,
+                target: "永久删除".into(),
+            },
+            AgentAction::Click {
+                x: 500.,
+                y: 500.,
+                target: "立即付款".into(),
+            },
+            AgentAction::TypeText {
+                content: "rm -rf /".into(),
+                submit: false,
+            },
+            AgentAction::TypeText {
+                content: "sudo reboot".into(),
+                submit: false,
             },
             AgentAction::TypeText {
                 content: "hello\n".into(),
@@ -600,21 +680,9 @@ mod tests {
                 browser: None,
             },
         ] {
-            assert!(evaluate_local_risk(&action).hard_block_confirm);
-        }
-        for keys in [
-            "return",
-            "cmd+enter",
-            "⌘Q",
-            "command shift delete",
-            "meta+forwarddelete",
-        ] {
             assert!(
-                evaluate_local_risk(&AgentAction::Hotkey {
-                    keys: keys.into(),
-                    description: String::new()
-                })
-                .hard_block_confirm
+                evaluate_local_risk(&action).hard_block_confirm,
+                "{action:?}"
             );
         }
         assert!(

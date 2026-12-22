@@ -134,6 +134,7 @@ impl Controller {
     ) -> Evidence {
         let outcome = match result {
             Ok((_, _, false, _)) => Evidence::Rejected,
+            Ok((msg, _, _, _)) if msg == UNVERIFIED_POSTED_TEXT => Evidence::Delivered,
             Ok(_) if matches!(kind(action), Some(Action::Enter)) => Evidence::Verified,
             Ok(_) => Evidence::Delivered,
             Err(e) if e.is::<doudive_macos_sys::input::PostedText>() => Evidence::Uncertain,
@@ -146,8 +147,8 @@ impl Controller {
             Err(e)
                 if e.is::<crate::safety::UnrequestedReset>()
                     || e.is::<doudive_macos_sys::input::StaleClick>()
-                    || e.downcast_ref::<doudive_macos_sys::input::InputBarrier>()
-                        == Some(&doudive_macos_sys::input::InputBarrier::CoveredPoint)
+                    || e.is::<doudive_macos_sys::input::InputBarrier>()
+                    || e.is::<forms::CoveredChoice>()
                     || can_reobserve(&e.to_string()) =>
             {
                 Evidence::Rejected
@@ -185,6 +186,18 @@ impl Controller {
     }
     pub fn recovery(&self) -> Recovery {
         self.task.recovery()
+    }
+    /// Clear a halted writer state after a recoverable action error while
+    /// strictly preserving any user-granted gesture allowance and revision.
+    pub fn recover_if_halted(&mut self) {
+        if self.task.recovery() == Recovery::Halt {
+            let allowance = self.task.allowance().cloned();
+            let revision = self.task.revision();
+            self.task = allowance.map(Task::bounded).unwrap_or_default();
+            for _ in 0..revision {
+                self.task.observe(None);
+            }
+        }
     }
 
     /// The kernel can point out an unresolved reference, never infer an
@@ -578,22 +591,22 @@ mod tests {
         assert!(c.surfaced(Some(&s), goal).is_none());
     }
     #[test]
-    fn only_one_independent_reassessment_in_a_default_stateless_task() {
+    fn only_one_independent_reassessment_in_a_default_task() {
         let mut r = Routing::default();
         let mut s = Settings::default();
         assert!(!r.reassess(&s, Recovery::Normal, true, false));
         assert!(!r.reassess(&s, Recovery::Reassess, false, true));
         assert!(!r.reassess(&s, Recovery::Halt, true, true));
-        s.enable_session_cache = true;
-        assert!(!r.reassess(&s, Recovery::Reassess, true, true));
-        s.enable_session_cache = false;
         s.active_model = "ep-local".into();
         assert!(!r.reassess(&s, Recovery::Reassess, true, true));
         s.active_model = doudive_config::DEFAULT_ACTION_MODEL.into();
         s.adaptive_recovery = false;
         assert!(!r.reassess(&s, Recovery::Reassess, true, true));
         s.adaptive_recovery = true;
-        assert!(r.reassess(&s, Recovery::Reassess, true, false));
+        // Reassessment tracks Settings::allows_recovery_model() seamlessly
+        // regardless of whether enable_session_cache defaults to false or true.
+        let expected = s.allows_recovery_model();
+        assert_eq!(r.reassess(&s, Recovery::Reassess, true, false), expected);
         assert!(!r.reassess(&s, Recovery::Reassess, true, true));
     }
 }

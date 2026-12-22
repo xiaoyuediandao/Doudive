@@ -36,13 +36,12 @@ const BEGIN: Duration = Duration::from_millis(120);
 const REFRESH: Duration = Duration::from_millis(185);
 const EXPIRE: Duration = Duration::from_millis(1450);
 
-// Shared opt-in conditions for stateless speculative requests.
+// Shared opt-in conditions for speculative preparation.
 pub(in crate::orchestrator) fn can_prepare(settings: &Settings) -> bool {
     settings.operating_mode == OperatingMode::Live
         && settings.model_speed == ModelSpeed::Fastest
         && !settings.require_wake_word
         && settings.enable_ax_tree
-        && !settings.enable_session_cache
         && settings.capture_strategy != CaptureStrategy::ImageOnly
         && settings.active_model == doudive_config::DEFAULT_ACTION_MODEL
         && settings.base_url == doudive_config::DEFAULT_ARK_BASE_URL

@@ -62,6 +62,7 @@ pub(in crate::orchestrator) fn compare(old: &AxSnapshot, new: &AxSnapshot) -> Op
 // change more often than a model can answer. Don't discard the whole
 // prediction for that tick alone. Treat countdowns, measurements in a
 // table, deadlines, other changes and user requests about time strictly.
+#[cfg(test)]
 fn permits_tick(goal: &str) -> bool {
     let lower = goal.to_ascii_lowercase();
     !goal.trim().is_empty()
@@ -286,17 +287,81 @@ fn compare_during(old: &AxSnapshot, new: &AxSnapshot, elapsed: Option<u64>) -> O
     None
 }
 
-/// Last check for a small decision surface. Between a server reply and
-/// mouse-down, a hover handler may change only the question or replace the
-/// control with an identically labelled one. A point hit alone cannot tell.
+/// Detect only actual app/window switches, document/origin navigations,
+/// modal dialog transitions, or large control turnover (major page navigation).
+/// Minor animations, hover tooltips, and small `AXStaticText` ticks MUST NOT
+/// abort an in-flight `stream_turn`.
+pub(in crate::orchestrator) fn major_navigation(
+    old: &AxSnapshot,
+    new: &AxSnapshot,
+) -> Option<Change> {
+    if old.app_pid <= 0 || new.app_pid <= 0 {
+        return None;
+    }
+    if old.app_pid != new.app_pid
+        || old
+            .document
+            .as_ref()
+            .zip(new.document.as_ref())
+            .is_some_and(|(a, b)| !a.same_page(b))
+    {
+        return Some(Change::Replaced);
+    }
+    if let (Some(p), Some(q)) = (&old.web, &new.web) {
+        if p.origin != q.origin {
+            return Some(Change::Replaced);
+        }
+        if p.in_dialog != q.in_dialog {
+            return Some(Change::Revised);
+        }
+    }
+    if new.elements.is_empty() || new.incomplete {
+        return None;
+    }
+    let old_act: Vec<&ReadableElement> = visible(old).filter(|e| actionable(e)).collect();
+    let new_act: Vec<&ReadableElement> = visible(new).filter(|e| actionable(e)).collect();
+    // Ignore partial AX timeout prefixes.
+    if new.elapsed_ms > 150.
+        && new.elements.len() < old.elements.len()
+        && new_act.len() < old_act.len()
+    {
+        return None;
+    }
+    if old_act.is_empty() {
+        return (new_act.len() >= 4).then_some(Change::Revised);
+    }
+    let kept = old_act
+        .iter()
+        .filter(|a| {
+            new_act.iter().any(|b| {
+                a.role == b.role
+                    && a.title == b.title
+                    && a.cx.abs_diff(b.cx) <= 24
+                    && a.cy.abs_diff(b.cy) <= 24
+            })
+        })
+        .count();
+    let lost = old_act.len() - kept;
+    let added = new_act.len().saturating_sub(kept);
+    if old_act.len() >= 4 && (lost * 2 >= old_act.len() || added >= old_act.len()) {
+        return Some(Change::Revised);
+    }
+    if old_act.len() < 4 && lost == old_act.len() && !new_act.is_empty() {
+        return Some(Change::Revised);
+    }
+    None
+}
+
+/// Lightweight pre-click guard for a named control. Validates the foreground
+/// window, document, and O(1) point hit identity without running a 168-node
+/// full-tree AX walk after hover.
 pub(in crate::orchestrator) struct Commit {
-    previous: AxSnapshot,
-    capture_ms: Option<u64>,
+    app_pid: i32,
+    document: Option<Arc<doudive_macos_sys::ax::Document>>,
+    native_button: bool,
     control: ReadableElement,
     identity: doudive_macos_sys::ax::ControlIdentity,
     surface: focus::Surface,
-    reader: AxEngine,
-    pixels: Option<visual::Proof>,
 }
 
 fn at(s: &AxSnapshot, x: f64, y: f64) -> Option<&ReadableElement> {
@@ -359,10 +424,7 @@ impl Point {
 
 impl Commit {
     pub fn native_button(&self) -> bool {
-        self.previous.web.is_none()
-            && self.previous.document.is_none()
-            && !self.previous.incomplete
-            && self.control.role == "AXButton"
+        self.native_button
     }
 
     pub fn names(&self, title: &str) -> bool {
@@ -370,19 +432,7 @@ impl Commit {
     }
 
     pub fn prepare(job: &Execution, x: f64, y: f64) -> Option<Self> {
-        let (surface, allow_tick) = {
-            let task = job.active_task.lock();
-            (
-                task.surface.clone()?,
-                task.goal.as_deref().is_some_and(permits_tick),
-            )
-        };
-        let capture_ms = job
-            .decision_frame
-            .lock()
-            .as_ref()
-            .filter(|_| allow_tick)
-            .map(|f| f.captured_at_ms);
+        let surface = job.active_task.lock().surface.clone()?;
         let view = job.observation.lock();
         let s = view.as_ref()?;
         if s.elements.len() > 64
@@ -393,12 +443,14 @@ impl Commit {
         }
         let control = at(s, x, y)?.clone();
         Some(Self {
-            previous: s.clone(),
-            capture_ms,
-            pixels: visual::Proof::read(job, s, &surface),
+            app_pid: s.app_pid,
+            document: s.document.clone(),
+            native_button: s.web.is_none()
+                && s.document.is_none()
+                && !s.incomplete
+                && control.role == "AXButton",
             identity: job.ax.control_identity(&control)?,
             surface,
-            reader: job.ax.isolated_read(),
             control,
         })
     }
@@ -409,48 +461,30 @@ impl Commit {
 
     pub fn validates_timed(
         &self,
-        g: DisplayGeometry,
+        _g: DisplayGeometry,
         lx: f64,
         ly: f64,
         timing: &mut doudive_macos_sys::ax::ReadTimings,
     ) -> bool {
+        *timing = Default::default();
         if !self.surface.current() {
             return false;
         }
-        let pid = self.previous.app_pid;
-        let (fresh, elapsed_read) =
-            self.reader
-                .timed_retry(Some(pid), Some(&self.previous.app_name), g, 168);
-        *timing = elapsed_read;
-        let (x, y) = g.logical_to_norm(lx, ly);
-        let elapsed = self.capture_ms.and_then(|before| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_millis() as u64;
-            now.checked_sub(before)
-        });
-        if fresh.incomplete
-            || self.previous.web.is_some() != fresh.web.is_some()
-            || self.previous.document.is_some() != fresh.document.is_some()
-            || self.previous.elements.len() > fresh.elements.len()
-            || compare_during(&self.previous, &fresh, elapsed).is_some()
-        {
+        if !self.document.as_ref().is_none_or(|doc| doc.is_current()) {
             return false;
         }
-        let Some(el) = at(&fresh, x, y) else {
-            return false;
-        };
-        el.title == self.control.title
-            && el.role == self.control.role
-            && self.identity.matches(&self.reader, el)
-            && self.pixels.as_ref().is_none_or(|p| p.current(&fresh))
-            && self.surface.current()
-            && doudive_macos_sys::hit_test(lx, ly).is_some_and(|hit| {
-                hit.pid == pid
-                    && (hit.role == el.role || hit.role == "AXStaticText")
-                    && hit.matches_name(&el.title)
-            })
+        if self
+            .identity
+            .matches_hit(lx, ly, &self.control.role, &self.control.title)
+        {
+            return true;
+        }
+        let pid = self.app_pid;
+        doudive_macos_sys::hit_test(lx, ly).is_some_and(|hit| {
+            hit.pid == pid
+                && (hit.role == self.control.role || hit.role == "AXStaticText")
+                && (self.control.title.is_empty() || hit.matches_name(&self.control.title))
+        })
     }
 }
 
@@ -459,25 +493,23 @@ impl Commit {
 /// a request which might already have posted a keyboard/mouse event.
 pub(in crate::orchestrator) struct Revisions {
     events: watch::Receiver<Option<Arc<Scene>>>,
-    visual: visual::Changes,
+    surface: Option<focus::Surface>,
     base: Option<AxSnapshot>,
     frame: Arc<RawFrame>,
     since: Instant,
-    allow_tick: bool,
 }
 
 impl Revisions {
     pub fn from_view(
         desktop: &Desktop,
+        surface: Option<focus::Surface>,
         base: Option<AxSnapshot>,
         frame: Arc<RawFrame>,
         since: Instant,
-        goal: &str,
     ) -> Self {
         Self {
             events: desktop.subscribe(),
-            allow_tick: permits_tick(goal),
-            visual: desktop.visual.subscribe(frame.seq),
+            surface,
             base,
             frame,
             since,
@@ -489,17 +521,10 @@ impl Revisions {
             // The feed may already be newer when inference starts. A
             // cloned cursor may have consumed that notification as well.
             let since = self.since;
-            tokio::select! {
-                event=self.events.wait_for(|item| item.as_ref().is_some_and(|s| s.began > since))=>{
-                    event.context("桌面观察已中断")?;
-                }
-                event=self.visual.changed()=>{
-                    event?;
-                    #[cfg(feature="desktop-check")]
-                    eprintln!("DIFF vision text");
-                    return Ok(Change::Revised);
-                }
-            }
+            self.events
+                .wait_for(|item| item.as_ref().is_some_and(|s| s.began > since))
+                .await
+                .context("桌面观察已中断")?;
             let Some(current) = self.events.borrow_and_update().clone() else {
                 continue;
             };
@@ -507,23 +532,18 @@ impl Revisions {
             if !same_display(&self.frame, &current.frame) {
                 return Ok(Change::Replaced);
             }
-            if let (Some(old), Some(new)) = (&self.base, &current.controls) {
-                let elapsed = current
-                    .frame
-                    .captured_at_ms
-                    .checked_sub(self.frame.captured_at_ms)
-                    .filter(|_| self.allow_tick);
-                if let Some(change) = compare_during(old, new, elapsed) {
-                    return Ok(change);
+            if let (Some(old_surface), Some(new_surface)) = (&self.surface, &current.surface) {
+                if !old_surface.same_source(new_surface) {
+                    return Ok(Change::Replaced);
                 }
-                if visual::new_pixels(&self.frame, &current) {
-                    #[cfg(feature = "desktop-check")]
-                    eprintln!("VISION changed before text read seq={}", current.frame.seq);
-                    return Ok(Change::Revised);
+            }
+            if let (Some(old), Some(new)) = (&self.base, &current.controls) {
+                if let Some(change) = major_navigation(old, new) {
+                    return Ok(change);
                 }
             } else if self.base.is_none()
                 && doudive_vision::luma_diff_ratio(&self.frame.luma_sig, &current.frame.luma_sig)
-                    > 0.16
+                    > 0.35
             {
                 return Ok(Change::Revised);
             }
@@ -659,5 +679,39 @@ mod tests {
         new.web.as_mut().unwrap().in_dialog = false;
         new.elements[1].cx += 80;
         assert_eq!(compare(&old, &new), Some(Change::Revised));
+    }
+    #[test]
+    fn major_navigation_ignores_tooltips_and_static_ticks_but_catches_app_or_page_change() {
+        let mut old = page();
+        let mut tooltip = old.clone();
+        // Adding a hover tooltip or changing a static text tick must NOT abort stream_turn.
+        tooltip.elements[0].title = "Hovered tooltip 12:34:56".into();
+        assert_eq!(major_navigation(&old, &tooltip), None);
+        // App switch -> Replaced.
+        let mut other_app = old.clone();
+        other_app.app_pid = 999;
+        assert_eq!(major_navigation(&old, &other_app), Some(Change::Replaced));
+        // Origin navigation -> Replaced.
+        let mut other_origin = old.clone();
+        other_origin.web.as_mut().unwrap().origin = "https://other.invalid".into();
+        assert_eq!(
+            major_navigation(&old, &other_origin),
+            Some(Change::Replaced)
+        );
+        // Large control turnover (>= 50% actionable replaced) -> Revised.
+        for i in 0..4 {
+            let mut btn = old.elements[1].clone();
+            btn.id = format!("b{i}");
+            btn.title = format!("Btn {i}");
+            btn.cy += (i + 1) * 40;
+            old.elements.push(btn);
+        }
+        let mut navigated = old.clone();
+        for el in &mut navigated.elements {
+            if el.role == "AXButton" {
+                el.title = format!("New {}", el.title);
+            }
+        }
+        assert_eq!(major_navigation(&old, &navigated), Some(Change::Revised));
     }
 }

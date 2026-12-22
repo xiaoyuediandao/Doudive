@@ -53,6 +53,18 @@ impl Quiet {
     }
 }
 
+pub(in crate::orchestrator) const MAX_SETTLE_WAIT: Duration = Duration::from_millis(650);
+
+async fn bounded_settle<F>(budget: Duration, work: F) -> Result<Recovery>
+where
+    F: std::future::Future<Output = Result<Recovery>>,
+{
+    match tokio::time::timeout(budget.min(MAX_SETTLE_WAIT), work).await {
+        Ok(res) => res,
+        Err(_) => Ok(Recovery::Refresh),
+    }
+}
+
 impl Desktop {
     // A burst of native layout changes invalidates a prediction once.
     // Wait only after revocation and never carry an old proposal to a
@@ -62,25 +74,25 @@ impl Desktop {
         task: &Execution,
         old: &Scene,
         window: &focus::Surface,
+        deadline: tokio::time::Instant,
     ) -> Result<Recovery> {
         let binding = Binding {
             window: window.clone(),
             document: None,
             replaced: false,
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(850);
         let mut quiet = Quiet::default();
         let mut previous = None::<Arc<Scene>>;
         loop {
             task.check()?;
             let Ok(next) =
-                tokio::time::timeout_at(deadline, self.on_change(Duration::from_millis(75), false))
+                tokio::time::timeout_at(deadline, self.on_change(Duration::from_millis(45), false))
                     .await
             else {
                 return Ok(if previous.is_some() {
                     Recovery::Settled(binding)
                 } else {
-                    Recovery::Pause
+                    Recovery::Refresh
                 });
             };
             let next = next?;
@@ -135,22 +147,13 @@ impl Desktop {
         change: revision::Change,
         last: Option<&AgentAction>,
     ) -> Result<Recovery> {
-        let mut result = self.settle_once(task, old, change, last).await?;
-        // Each pass validates against the original identity. Neither a
-        // delayed render nor absence of evidence permits a new destination.
-        for delay in [200, 450, 950] {
-            if !matches!(result, Recovery::Pause) {
-                break;
-            }
-            task.check()?;
-            task.wait_for_screen().await?;
-            task.wait_for_input(false).await?;
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            self.applied();
-            self.retry.store(true, Ordering::Release);
-            result = self.settle_once(task, old, change, last).await?;
-        }
-        Ok(result)
+        // Hard-cap total revision settle wait to <= 650ms (no multi-pass 5-8s retry loop).
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(580);
+        bounded_settle(
+            MAX_SETTLE_WAIT,
+            self.settle_once(task, old, change, last, deadline),
+        )
+        .await
     }
 
     async fn settle_once(
@@ -159,6 +162,7 @@ impl Desktop {
         old: &Scene,
         change: revision::Change,
         last: Option<&AgentAction>,
+        deadline: tokio::time::Instant,
     ) -> Result<Recovery> {
         let mut replaced = change == revision::Change::Replaced;
         let Some((window, snapshot)) = old
@@ -177,7 +181,7 @@ impl Desktop {
             return if replaced || snapshot.document.is_some() {
                 Ok(Recovery::Pause)
             } else {
-                self.settle_native(task, old, window).await
+                self.settle_native(task, old, window, deadline).await
             };
         }
         let expected = match last {
@@ -186,20 +190,13 @@ impl Desktop {
             }
             _ => None,
         };
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(if expected.is_some() { 1750 } else { 850 });
         let mut quiet = Quiet::default();
         let mut previous = None::<Arc<Scene>>;
         loop {
             task.check()?;
             let Ok(sample) = tokio::time::timeout_at(deadline, self.next()).await else {
-                // A busy page can still be refreshed. It cannot justify
-                // taking a different target without a verified landing.
-                return Ok(if replaced || previous.is_none() {
-                    Recovery::Pause
-                } else {
-                    Recovery::Refresh
-                });
+                // Bounded settle expired: refresh cleanly on next iteration instead of stalling.
+                return Ok(Recovery::Refresh);
             };
             let sample = sample?;
             if !same_display(&old.frame, &sample.frame)
@@ -235,7 +232,7 @@ impl Desktop {
                     || !known
                     || new.web.as_ref().is_none_or(|p| p.in_dialog)
                 {
-                    return Ok(Recovery::Pause);
+                    return Ok(Recovery::Refresh);
                 }
             }
             let changed = previous
@@ -244,8 +241,7 @@ impl Desktop {
                 .is_none_or(|p| revision::compare(p, new).is_some());
             let ready = quiet.ready(Instant::now(), changed);
             if ready
-                || (!changed
-                    && tokio::time::Instant::now() + Duration::from_millis(110) >= deadline)
+                || (!changed && tokio::time::Instant::now() + Duration::from_millis(80) >= deadline)
             {
                 let current = owner.clone();
                 let page = doc.clone();
@@ -261,7 +257,7 @@ impl Desktop {
                 }
             }
             previous = Some(sample);
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
         }
     }
 }
@@ -278,5 +274,20 @@ mod tests {
         }
         assert!(!quiet.ready(t + Duration::from_millis(540), false));
         assert!(quiet.ready(t + Duration::from_millis(610), false));
+    }
+
+    #[tokio::test]
+    async fn settle_revision_budget_is_strictly_bounded_to_650ms() {
+        assert!(MAX_SETTLE_WAIT <= Duration::from_millis(650));
+        let start = Instant::now();
+        let outcome = bounded_settle(Duration::from_secs(5), std::future::pending())
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(matches!(outcome, Recovery::Refresh));
+        assert!(
+            elapsed <= Duration::from_millis(750),
+            "bounded_settle took {elapsed:?}"
+        );
     }
 }

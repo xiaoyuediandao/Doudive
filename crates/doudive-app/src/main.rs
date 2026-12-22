@@ -116,17 +116,36 @@ fn run_gui() -> Result<()> {
 
     let runtime = DoudiveRuntime::new(rt.handle().clone())?;
     let handle = rt.handle().clone();
-    bridge::init_bridge(move |ev| {
-        if matches!(ev, bridge::BridgeEvent::UiReady) {
+    bridge::init_bridge(move |ev| match ev {
+        bridge::BridgeEvent::UiReady => {
             // Do not access the keychain or recovery file on AppKit's
             // main thread. CLI and fixture sessions do not load user work.
             let runtime = Arc::clone(&runtime);
             handle.spawn(async move {
-                runtime.sync_initial_ui();
-                runtime.load_unfinished();
+                let _ = tokio::task::spawn_blocking(move || {
+                    runtime.sync_initial_ui();
+                    runtime.load_unfinished();
+                })
+                .await;
             });
-        } else {
+        }
+        ev @ (bridge::BridgeEvent::FrameBgra { .. }
+        | bridge::BridgeEvent::AudioPcm(_)
+        | bridge::BridgeEvent::ClipReady(_)
+        | bridge::BridgeEvent::ConfirmDecision(_)
+        | bridge::BridgeEvent::EditorFocus(_)) => {
             runtime.handle_bridge_event(ev);
+        }
+        ev => {
+            // Dispatch UI actions, settings/keychain I/O, voice toggles, and text
+            // submissions off the AppKit main thread and Tokio async worker pool.
+            let runtime = Arc::clone(&runtime);
+            handle.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    runtime.handle_bridge_event(ev);
+                })
+                .await;
+            });
         }
     });
 
@@ -491,8 +510,24 @@ fn run_headless_prompt(
         s.max_steps_per_turn = max_steps;
     }
     let ev_runtime = Arc::clone(&runtime);
-    bridge::init_bridge(move |ev| {
-        ev_runtime.handle_bridge_event(ev);
+    let ev_handle = rt.handle().clone();
+    bridge::init_bridge(move |ev| match ev {
+        ev @ (bridge::BridgeEvent::FrameBgra { .. }
+        | bridge::BridgeEvent::AudioPcm(_)
+        | bridge::BridgeEvent::ClipReady(_)
+        | bridge::BridgeEvent::ConfirmDecision(_)
+        | bridge::BridgeEvent::EditorFocus(_)) => {
+            ev_runtime.handle_bridge_event(ev);
+        }
+        ev => {
+            let runtime = Arc::clone(&ev_runtime);
+            ev_handle.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    runtime.handle_bridge_event(ev);
+                })
+                .await;
+            });
+        }
     });
     let runner = Arc::clone(&runtime);
     let (out, received) = std::sync::mpsc::channel();

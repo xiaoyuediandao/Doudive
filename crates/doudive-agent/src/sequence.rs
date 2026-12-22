@@ -382,28 +382,39 @@ pub(super) struct Cursor {
     surface: focus::Surface,
     pid: i32,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceState {
+    Current,
+    Loading,
+    Drifted,
+}
+
 impl Cursor {
     // Busy WebKit windows may temporarily expose only browser chrome.
-    // Missing context cannot prove progress or authorize another press.
-    fn on_surface(&self, s: &AxSnapshot) -> Result<bool> {
-        ensure!(
-            s.app_pid == self.pid && s.web.as_ref().is_none_or(|w| !w.in_dialog),
-            "窗口或弹窗已变化，已停止后续点击"
-        );
+    // On genuine window/page/origin drift, hand control smoothly back to
+    // the main VLM loop instead of hard-killing the task.
+    fn on_surface(&self, s: &AxSnapshot) -> SurfaceState {
+        if s.app_pid != self.pid || s.web.as_ref().is_some_and(|w| w.in_dialog) {
+            return SurfaceState::Drifted;
+        }
         match (&self.origin, &s.web) {
-            (None, None) => Ok(true),
-            (Some(_), None) => Ok(false),
-            (Some(origin), Some(web)) if !origin.is_empty() && web.origin.is_empty() => Ok(false),
+            (None, None) => SurfaceState::Current,
+            (Some(_), None) => SurfaceState::Loading,
+            (Some(origin), Some(web)) if !origin.is_empty() && web.origin.is_empty() => {
+                SurfaceState::Loading
+            }
             (Some(origin), Some(web)) if origin == &web.origin => {
                 if let Some(initial) = &self.local_document {
                     let Some(current) = &s.document else {
-                        return Ok(false);
+                        return SurfaceState::Loading;
                     };
-                    ensure!(initial.same_page(current), "页面已变化，已停止后续点击");
+                    if !initial.same_page(current) {
+                        return SurfaceState::Drifted;
+                    }
                 }
-                Ok(true)
+                SurfaceState::Current
             }
-            _ => anyhow::bail!("页面来源已变化，已停止后续点击"),
+            _ => SurfaceState::Drifted,
         }
     }
 
@@ -560,11 +571,17 @@ impl Execution {
                 clock.0 = Instant::now();
                 continue;
             }
-            let complete = ready
+            let surface_state = ready
                 .filter(|s| !s.incomplete)
                 .map(|s| cursor.on_surface(s))
-                .transpose()?
-                .unwrap_or(false);
+                .unwrap_or(SurfaceState::Loading);
+            if surface_state == SurfaceState::Drifted {
+                self.active_task.lock().path = None;
+                bridge::append_log("序列执行期间页面或窗口已变化，转交视觉规划继续");
+                desktop.applied();
+                return Ok(false);
+            }
+            let complete = surface_state == SurfaceState::Current;
             if let Some(s) = ready.filter(|_| complete) {
                 if cursor.pending && cursor.receipt(s, &program.0) {
                     if let Some(origin) = pending_origin.take() {
@@ -629,9 +646,11 @@ impl Execution {
                             self.require_surface().await?;
                             let speed = settings.model_speed;
                             let words = glossary(s);
-                            let image = scene
-                                .frame
-                                .jpeg(speed.max_image_width(), speed.jpeg_quality())?;
+                            let frame_for_jpeg = scene.frame.clone();
+                            let image = tokio::task::spawn_blocking(move || {
+                                frame_for_jpeg.jpeg(speed.max_image_width(), speed.jpeg_quality())
+                            })
+                            .await??;
                             #[cfg(feature = "desktop-check")]
                             eprintln!("HOMOPHONE review screen=true labels={}", words.len());
                             tokio::time::timeout(
@@ -796,9 +815,12 @@ impl Execution {
                         let g = scene.frame.geometry;
                         let image = scene.frame.clone();
                         let speed = settings.model_speed;
-                        // The usual frame was encoded by the producer. No
-                        // re-encode or separate screenshot on this path.
-                        let bytes = image.jpeg(speed.max_image_width(), speed.jpeg_quality())?;
+                        // The usual frame was encoded by the producer. Run off
+                        // the async worker in case this resolution was not cached.
+                        let bytes = tokio::task::spawn_blocking(move || {
+                            image.jpeg(speed.max_image_width(), speed.jpeg_quality())
+                        })
+                        .await??;
                         cursor.following_was_present =
                             program.0.get(cursor.next + 1).is_some_and(|name| {
                                 controls(s)
@@ -822,7 +844,12 @@ impl Execution {
                             .await
                         {
                             Ok((_, _, changed, _)) => {
-                                ensure!(changed, "没有执行点击，已停止");
+                                if !changed {
+                                    cursor.pending = false;
+                                    self.active_task.lock().path = None;
+                                    desktop.applied();
+                                    return Ok(false);
+                                }
                                 stale = 0;
                             }
                             Err(e) if e.is::<doudive_macos_sys::input::StaleClick>() => {

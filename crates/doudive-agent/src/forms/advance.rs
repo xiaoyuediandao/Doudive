@@ -93,7 +93,6 @@ fn purpose(title: &str, dialog: bool) -> Option<Kind> {
 pub(in crate::orchestrator) fn requested(goal: &str, settings: &Settings) -> bool {
     if settings.operating_mode != OperatingMode::Live
         || !settings.enable_ax_tree
-        || settings.enable_session_cache
         || !doudive_ark::verification::standard(&settings.custom_instructions)
         || crate::safety::ask_each(goal)
         || crate::safety::ask_each(&settings.custom_instructions)
@@ -799,6 +798,13 @@ mod tests {
             assert!(!requested(goal, &Settings::default()));
         }
         assert!(requested("填好以后进入下一步", &Settings::default()));
+        let mut cached = Settings {
+            enable_session_cache: true,
+            ..Settings::default()
+        };
+        assert!(requested("填好以后进入下一步", &cached));
+        cached.enable_session_cache = false;
+        assert!(requested("填好以后进入下一步", &cached));
     }
     #[test]
     fn every_value_including_untouched_fields_must_match() {

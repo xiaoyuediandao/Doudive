@@ -478,10 +478,11 @@ impl DoudiveRuntime {
                 }
             }
         }
-        if result != Update::Issued {
-            self.clear_recovery();
-            self.persist(&mut slot);
-        }
+        let pending = if result != Update::Issued {
+            self.prepare_persist(&mut slot)
+        } else {
+            recovery::PendingRecovery::None
+        };
         if result == Update::ScopeChanged && stamp.occupied {
             self.interrupt.cancel();
             self.takeover.notify_one();
@@ -491,6 +492,7 @@ impl DoudiveRuntime {
             feed.progress(done, total);
         }
         drop(slot);
+        self.flush_recovery(pending);
         measure!(
             self.diagnostic(),
             "delivery_change",

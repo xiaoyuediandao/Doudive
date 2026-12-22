@@ -136,28 +136,6 @@ pub(super) fn new_pixels(before: &RawFrame, view: &Scene) -> bool {
     })
 }
 
-pub(super) struct Proof {
-    before: Arc<RawFrame>,
-    receiver: FrameHub,
-    scope: Scope,
-}
-impl Proof {
-    pub(super) fn read(job: &Execution, s: &AxSnapshot, window: &focus::Surface) -> Option<Self> {
-        let before = job.decision_frame.lock().clone()?;
-        let scope = Scope::for_window(s, window, before.geometry)?;
-        Some(Self {
-            before,
-            receiver: job.frames.clone(),
-            scope,
-        })
-    }
-    pub(super) fn current(&self, s: &AxSnapshot) -> bool {
-        self.receiver
-            .latest()
-            .is_some_and(|new| !repainted(&self.before, &new, &self.scope, s))
-    }
-}
-
 #[derive(Default)]
 struct Reading {
     seq: u64,
@@ -293,12 +271,6 @@ impl Monitor {
             text.push_str(&item.text);
         }
     }
-    pub(super) fn subscribe(&self, base: u64) -> Changes {
-        Changes {
-            rx: self.latest.clone(),
-            base,
-        }
-    }
     pub(in crate::orchestrator) fn labels(&self) -> Labels {
         Labels(self.latest.clone())
     }
@@ -334,20 +306,6 @@ impl Reading {
             .take(8)
             .cloned()
             .collect()
-    }
-}
-
-pub(super) struct Changes {
-    rx: watch::Receiver<Arc<Reading>>,
-    base: u64,
-}
-impl Changes {
-    pub(super) async fn changed(&mut self) -> Result<()> {
-        self.rx
-            .wait_for(|r| r.changed > self.base)
-            .await
-            .context("视觉观察已结束")?;
-        Ok(())
     }
 }
 

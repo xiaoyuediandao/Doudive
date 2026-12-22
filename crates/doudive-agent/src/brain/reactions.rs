@@ -289,9 +289,11 @@ impl Execution {
                             },
                         };
                         let speed = settings.model_speed;
-                        let jpeg = scene
-                            .frame
-                            .jpeg(speed.max_image_width(), speed.jpeg_quality())?;
+                        let frame_for_jpeg = scene.frame.clone();
+                        let jpeg = tokio::task::spawn_blocking(move || {
+                            frame_for_jpeg.jpeg(speed.max_image_width(), speed.jpeg_quality())
+                        })
+                        .await??;
                         let attempt = self.journey(|j| j.agenda.begin(index))??;
                         self.before_issue(&attempt).await?;
                         events.anticipate(&scene, index + 1, then);

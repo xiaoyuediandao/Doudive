@@ -92,26 +92,26 @@ impl Expectation<'_> {
                 || s.incomplete && s.elements.len() <= 64
                 || s.web.is_some() && s.elements.len() < 3 && s.document.is_none());
         let restoring = self.web_pid == Some(s.app_pid)
-            && ((s.web.is_none() || s.elements.is_empty()) && elapsed < Duration::from_millis(960)
+            && ((s.web.is_none() || s.elements.is_empty()) && elapsed < Duration::from_millis(350)
                 || missing_web_content(s, self.web_pid)
                 || s.incomplete && s.elapsed_ms >= 180. && attempt < 2);
         let sequence = self.previous.is_some_and(|m| m.in_transition(s))
             || self.progress.as_ref().is_some_and(|p| p.waiting(s));
         let updating = sequence
             || (self.web_pid == Some(s.app_pid)
-                && elapsed < Duration::from_millis(740)
+                && elapsed < Duration::from_millis(350)
                 && forms::matching::updating(s));
         let choices = self.choices
             && attempt < 2
-            && elapsed < Duration::from_millis(490)
+            && elapsed < Duration::from_millis(300)
             && decision::awaiting_choices(s);
-        let picker = elapsed < Duration::from_millis(720) && forms::pending_options(s);
+        let picker = elapsed < Duration::from_millis(350) && forms::pending_options(s);
         let budget = Duration::from_millis(if sequence {
-            1970
+            500
         } else if self.opening() {
-            1740
+            480
         } else {
-            1450
+            420
         });
         if elapsed >= budget
             || !(loading
@@ -144,13 +144,13 @@ impl Expectation<'_> {
             }
         }
         let silent = if updating {
-            110
+            70
         } else if picker {
-            120
+            75
         } else if loading {
-            135
-        } else {
             85
+        } else {
+            55
         };
         Some((
             Duration::from_millis(silent).min(budget - elapsed),
@@ -188,7 +188,7 @@ impl Desktop {
                     .is_some_and(|s| e.verified(goal, s, &[]))
             });
             let waiting_for_rows = attempt < 2
-                && start.elapsed() < Duration::from_millis(320)
+                && start.elapsed() < Duration::from_millis(220)
                 && expect
                     .scan
                     .is_some_and(|scan| scan.refresh_needed(view.controls.as_ref(), &view.handles));
@@ -196,29 +196,25 @@ impl Desktop {
             // value reaches the compositor. Do not OCR the old button.
             // Wait on the existing stream for *one* post-paint sample
             // only for custom popups with no accessible value.
-            let waiting_for_value = attempt < 4
+            let waiting_for_value = attempt < 3
                 && view.frame.seq == first_seq
-                && start.elapsed() < Duration::from_millis(180)
+                && start.elapsed() < Duration::from_millis(140)
                 && expect.selected.is_some_and(|note| {
                     view.controls
                         .as_ref()
                         .is_some_and(|s| note.needs_paint(s, &view.handles))
                 });
             let pending = if waiting_for_value {
-                Some((Duration::from_millis(82), false))
+                Some((Duration::from_millis(60), false))
             } else if waiting_for_rows {
-                Some((Duration::from_millis(42), false))
-            } else if awaiting_preview {
-                ensure!(
-                    start.elapsed() < Duration::from_millis(1650),
-                    "未在预览中核对到全部内容，已停止，未重复点击"
-                );
-                Some((Duration::from_millis(115), true))
+                Some((Duration::from_millis(40), false))
+            } else if awaiting_preview && start.elapsed() < Duration::from_millis(500) {
+                Some((Duration::from_millis(80), true))
             } else if attempt < 2
-                && start.elapsed() < Duration::from_millis(380)
+                && start.elapsed() < Duration::from_millis(280)
                 && expect.program.is_some_and(|p| !p.ready(&view))
             {
-                Some((Duration::from_millis(64), true))
+                Some((Duration::from_millis(55), true))
             } else {
                 view.controls
                     .as_ref()

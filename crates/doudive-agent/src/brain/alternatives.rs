@@ -278,46 +278,50 @@ impl screen::Monitor {
     pub(in crate::orchestrator) fn comparing(&self) -> bool {
         self.broad && !self.options.current.is_empty()
     }
-    pub(in crate::orchestrator) async fn compare_options(
-        &mut self,
+    /// Launch `Role::Compare` concurrently in the background without blocking
+    /// SSE tool-call consumption. Returns `None` when no comparison is needed.
+    pub(in crate::orchestrator) fn spawn_compare(
+        &self,
         job: &Execution,
         goal: &str,
         settings: &Settings,
-        spoken: bool,
-    ) -> Result<()> {
+    ) -> Option<JoinHandle<Result<Option<usize>>>> {
         if !self.broad
             || self.options.current.is_empty()
             || self.options.verdict.is_some()
             || job.private.load(Ordering::Acquire)
         {
-            return Ok(());
+            return None;
         }
-        let answer = job
-            .reason(
-                Role::Compare,
-                settings,
-                json!({"goal":goal,"rows":self.options.current}),
-                spoken,
-            )
-            .await;
-        job.check()?;
-        job.require_surface().await?;
-        match answer {
-            Ok(v) => {
-                self.options.verdict = serde_json::from_value::<Ballot>(v)
-                    .ok()
-                    .and_then(|b| b.validate(self.options.current.len()))
+        let client = job.ark.read().clone();
+        let model = settings.active_model.clone();
+        let speed = settings.model_speed;
+        let payload = json!({"goal": goal, "rows": self.options.current});
+        let count = self.options.current.len();
+        let token = job.token.clone();
+        Some(tokio::spawn(async move {
+            if token.load(Ordering::Acquire) {
+                return Ok(None);
             }
-            Err(e) if e.is::<serde_json::Error>() => {}
-            Err(e) => return Err(e),
-        }
+            let answer = client.suggest(Role::Compare, &model, speed, &payload).await;
+            match answer {
+                Ok(res) => Ok(serde_json::from_value::<Ballot>(res.data)
+                    .ok()
+                    .and_then(|b| b.validate(count))),
+                Err(e) if e.is::<serde_json::Error>() => Ok(None),
+                Err(_) => Ok(None),
+            }
+        }))
+    }
+
+    pub(in crate::orchestrator) fn apply_compare_verdict(&mut self, verdict: Option<usize>) {
+        self.options.verdict = verdict;
         if self.options.verdict.is_some_and(|i| i > 0) {
             bridge::append_log(&format!(
                 "已独立比较当前 {} 个候选，等待核对实际点击对象",
                 self.options.current.len()
             ));
         }
-        Ok(())
     }
 
     pub(in crate::orchestrator) fn compare_target(
@@ -361,7 +365,10 @@ impl screen::Monitor {
             self.options.verdict = None;
             return Ok(Some("当前候选已经变化，未点击，必须重新比较。".into()));
         }
-        if self.options.verdict == Some(0) || self.options.verdict == Some(target.id) {
+        if self.options.verdict.is_none()
+            || self.options.verdict == Some(0)
+            || self.options.verdict == Some(target.id)
+        {
             return Ok(None);
         }
         self.options.disagreements += 1;

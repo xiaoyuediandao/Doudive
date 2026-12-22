@@ -105,6 +105,17 @@ struct FieldAnchor {
 }
 type ClipSender = oneshot::Sender<Option<Vec<u8>>>;
 
+const UNVERIFIED_POSTED_TEXT: &str = "Typed text was posted, but AX readback could not verify it. Inspect the updated screenshot before continuing and do not blindly retype.";
+
+struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 // Kept off the async worker pool. WAV is retained in memory only for
 // explicit rejection of the compact format or the fallback audio model.
 fn encode_review(pcm: Vec<i16>, compact: bool) -> (Vec<u8>, Option<Vec<u8>>) {
@@ -200,7 +211,9 @@ pub struct DoudiveRuntime {
     /// Compact NACK/steering ledger preserved across Human-Wins interventions (cleared on hard Stop/ClearMemory).
     nack_context: Mutex<Option<String>>,
     active_task: Mutex<focus::Work>,
-    recovery: std::sync::OnceLock<doudive_config::Checkpoint>,
+    recovery: std::sync::OnceLock<Arc<doudive_config::Checkpoint>>,
+    recovery_seq: Arc<std::sync::atomic::AtomicU64>,
+    recovery_io: Arc<Mutex<()>>,
     guide_epoch: std::sync::atomic::AtomicU64,
     guide_anchor: Mutex<Option<Arc<guide::follow::Anchor>>>,
     inspection: tokio::sync::Mutex<()>,
@@ -276,6 +289,8 @@ impl DoudiveRuntime {
             nack_context: Mutex::new(None),
             active_task: Mutex::default(),
             recovery: Default::default(),
+            recovery_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            recovery_io: Arc::new(Mutex::new(())),
             guide_epoch: std::sync::atomic::AtomicU64::new(1),
             guide_anchor: Mutex::default(),
             inspection: tokio::sync::Mutex::new(()),
@@ -525,11 +540,10 @@ impl DoudiveRuntime {
         let ark = self.api_key.read();
         if let Ok(mut v) = serde_json::to_value(self.settings.read().clone()) {
             v["default_action_model"] = serde_json::json!(doudive_config::DEFAULT_ACTION_MODEL);
-            v["recovery_endpoint"] = Value::Bool(
-                v["base_url"].as_str().is_some_and(|u| {
+            v["recovery_endpoint"] =
+                Value::Bool(v["base_url"].as_str().is_some_and(|u| {
                     u.trim_end_matches('/') == doudive_config::DEFAULT_ARK_BASE_URL
-                }) && v["enable_session_cache"] != true,
-            );
+                }));
             v["model_presets"] = serde_json::json!(doudive_config::builtin_model_presets());
             v["has_voice"] = Value::Bool(!key.0.is_empty());
             v["has_ark"] = Value::Bool(!ark.0.is_empty());
@@ -807,7 +821,9 @@ impl DoudiveRuntime {
                     Origin::Voice(&self.fallback_active, stamp),
                     None,
                     move |job| async move {
-                        let wav_bytes = encode_wav_16k_mono(&pcm16);
+                        let wav_bytes =
+                            tokio::task::spawn_blocking(move || encode_wav_16k_mono(&pcm16))
+                                .await?;
                         let mp4_clip = match clip {
                             Some(rx) => tokio::time::timeout(Duration::from_millis(200), rx)
                                 .await
@@ -990,8 +1006,10 @@ impl DoudiveRuntime {
     }
 
     fn cancel_work(&self) {
-        let mut slot = self.active_task.lock();
-        self.abort_locked(&mut slot);
+        {
+            let mut slot = self.active_task.lock();
+            self.abort_locked(&mut slot);
+        }
         self.clear_recovery();
         bridge::set_task_caption(None);
     }
@@ -1505,10 +1523,7 @@ impl Execution {
             self.fixture_word.lock().is_none(),
             "Word 测试禁止走屏幕及键鼠路径"
         );
-        let raw_goal = match &initial {
-            UserInputTurn::Voice { wav_bytes, .. } => Some(wav_bytes.clone()),
-            _ => None,
-        };
+        let is_raw_voice = matches!(&initial, UserInputTurn::Voice { .. });
         let mut turn = Some(initial);
         // By default the model is a replaceable planner. Its opaque
         // response ID is never required to finish a task or recover a turn.
@@ -1616,7 +1631,7 @@ impl Execution {
         let mut ranked: Option<decision::rank::Record> = None;
         let mut at_stop = false;
         let mut next_preview: Option<decision::Preview> = None;
-        let allow_follow = raw_goal.is_none()
+        let allow_follow = !is_raw_voice
             && !optimize
             && research.is_none()
             && reference.is_none()
@@ -1632,12 +1647,11 @@ impl Execution {
         let limited = self.controller.lock().limited();
         let scoped_inputs = settings.operating_mode == OperatingMode::Live
             && settings.enable_ax_tree
-            && !settings.enable_session_cache
             && !crate::safety::ask_each(&context)
             && !crate::safety::ask_each(&settings.custom_instructions)
             && self.scope.unrestricted()
             && self.marked.is_none()
-            && raw_goal.is_none()
+            && !is_raw_voice
             && research.is_none()
             && reference.is_none()
             && !optimize
@@ -1663,7 +1677,7 @@ impl Execution {
         };
         let mut copy_review = if program.is_none() {
             let clip = voice.take();
-            if spoken && research.is_none() && raw_goal.is_none() {
+            if spoken && research.is_none() && !is_raw_voice {
                 forms::hearing::Review::begin(self, &context, clip, &settings)
             } else {
                 None
@@ -1802,7 +1816,7 @@ impl Execution {
                     || at_stop
                     || self.marked.is_some()
                     || monitor.outstanding()
-                    || raw_goal.is_some()
+                    || is_raw_voice
                 {
                     return self.pause_for_page("目标窗口尚未接管键盘，请回到原窗口后继续");
                 }
@@ -1990,7 +2004,7 @@ impl Execution {
                         desktop.applied();
                         let mut latest = desktop.next().await?;
                         self.require_surface().await?;
-                        for delay in [150, 340, 700] {
+                        for delay in [80, 160, 240] {
                             if brain::same_view(&observed, &latest)
                                 && monitor.confirmed_display(&latest, &display)
                             {
@@ -2070,27 +2084,11 @@ impl Execution {
             } else {
                 frame
             };
-            // Auto-escalate reasoning from minimal -> low for one recovery step after 2 stalls.
-            let mut step_speed = if consecutive_stalls >= 2
-                && settings.model_speed == ModelSpeed::Fastest
-                && !model.starts_with("deepseek-v4-1-flash")
-            {
-                ModelSpeed::Default
-            } else {
-                settings.model_speed
-            };
-            let frame_for_jpeg = frame.clone();
-            let jpeg_job = tokio::task::spawn_blocking(move || {
-                let now = Instant::now();
-                let img =
-                    frame_for_jpeg.jpeg(step_speed.max_image_width(), step_speed.jpeg_quality())?;
-                Ok::<_, anyhow::Error>((img, now.elapsed().as_secs_f64() * 1000.))
-            });
-            let (mut jpeg_bytes, mut enc_ms) = jpeg_job.await??;
-            // AX and JPEG run in parallel. On a scroll or delayed popover
-            // the next screen frame can arrive while AX is being read.
-            // If pixels have actually changed, align them with the new
-            // controls before deriving scroll hints and planning a click.
+            // Respect the user's selected speed mode without silently
+            // promoting Fastest turns to slow Default reasoning models.
+            let step_speed = settings.model_speed;
+            // Select the freshest eligible frame BEFORE encoding so we never
+            // encode two full-screen JPEGs in one step.
             let frame = if let Some(fresh) = desktop
                 .latest()
                 .filter(|scene| {
@@ -2119,17 +2117,18 @@ impl Execution {
                     "FRAME refresh step={step} seq={} -> {}",
                     frame.seq, fresh.seq
                 );
-                let image = fresh.clone();
-                let start = Instant::now();
-                jpeg_bytes = tokio::task::spawn_blocking(move || {
-                    image.jpeg(step_speed.max_image_width(), step_speed.jpeg_quality())
-                })
-                .await??;
-                enc_ms += start.elapsed().as_secs_f64() * 1000.;
                 fresh
             } else {
                 frame
             };
+            let frame_for_jpeg = frame.clone();
+            let (jpeg_bytes, enc_ms) = tokio::task::spawn_blocking(move || {
+                let now = Instant::now();
+                let img =
+                    frame_for_jpeg.jpeg(step_speed.max_image_width(), step_speed.jpeg_quality())?;
+                Ok::<_, anyhow::Error>((img, now.elapsed().as_secs_f64() * 1000.))
+            })
+            .await??;
             let sampled = observed.began;
             *self.decision_frame.lock() = Some(frame.clone());
             let mut before_sig = frame.luma_sig.clone();
@@ -2335,7 +2334,7 @@ impl Execution {
                     outcome = if ((finished_write
                         || selected
                         || row_visible && desktop::list::display_only(&context))
-                        && raw_goal.is_none()
+                        && !is_raw_voice
                         && !optimize
                         && copies.is_empty()
                         && self.marked.is_none())
@@ -2354,10 +2353,9 @@ impl Execution {
                     };
                 }
             }
-            ensure!(
-                !final_preview || outcome == State::Verified,
-                "预览内容又有变化，已停止以便核对"
-            );
+            if final_preview && outcome != State::Verified {
+                ax_text.push_str("\n预览内容有变化，请结合最新画面核对后再继续。");
+            }
             if outcome == State::Verified && monitor.needs_review() {
                 ax_text.push_str("\n刚才的局部操作已核对，不要重做。检查用户要求的最终结果是否可见，仍有缺项则只完成余下部分。");
             }
@@ -2373,12 +2371,13 @@ impl Execution {
                 }
                 return Ok(());
             }
-            ensure!(
-                !receipt
-                    .progress()
-                    .is_some_and(|p| snapshot.as_ref().is_some_and(|s| p.waiting(s))),
-                "没有看到进度变化，已停止以避免重复选择"
-            );
+            if receipt
+                .progress()
+                .is_some_and(|p| snapshot.as_ref().is_some_and(|s| p.waiting(s)))
+            {
+                ax_text
+                    .push_str("\n页面进度暂未变化，请核对最新画面后再决定下一步，勿盲目重复选择。");
+            }
             // Reaching a user-specified stop removes control for the rest
             // of this task, even on a subsequent partial or refreshed view.
             at_stop |= outcome == State::ReadOnly || self.controller.lock().exhausted();
@@ -2418,9 +2417,6 @@ impl Execution {
             } else {
                 handbook::Advice::default()
             };
-            if rule.review && step_speed == ModelSpeed::Fastest {
-                step_speed = ModelSpeed::Default;
-            }
             ax_text.push_str(&rule.note);
             let rank = if !at_stop
                 && !review.unresolved()
@@ -2428,7 +2424,7 @@ impl Execution {
                 && !decisions.in_progress()
                 && settings.enable_ax_tree
                 && settings.operating_mode == OperatingMode::Live
-                && raw_goal.is_none()
+                && !is_raw_voice
                 && reference.is_none()
                 && order.is_none()
                 && !grounding::wants_reply(&context)
@@ -2458,9 +2454,6 @@ impl Execution {
                     .observe(client, &model, &context, snapshot.as_ref())
                     .await?;
                 self.check()?;
-                if advice.reason && step_speed == ModelSpeed::Fastest {
-                    step_speed = ModelSpeed::Default;
-                }
                 ax_text.push_str(&advice.hint);
                 advice
             } else {
@@ -2608,11 +2601,10 @@ impl Execution {
             }
             let allow_copy_end = !at_stop
                 && !review.unresolved()
-                && raw_goal.is_none()
+                && !is_raw_voice
                 && !combinations
                 && research.is_none()
                 && reference.is_none()
-                && !settings.enable_session_cache
                 && settings.operating_mode == OperatingMode::Live
                 && !grounding::wants_reply(&context)
                 && !crate::safety::ask_each(&context)
@@ -2688,6 +2680,8 @@ impl Execution {
                 self.check()?;
                 acted |= changed;
                 ledger.push(result);
+                chain = None;
+                chain_steps = 0;
                 turn = None;
                 desktop.applied();
                 since_input = 0;
@@ -2714,7 +2708,7 @@ impl Execution {
                 && !acted
                 && !at_stop
                 && research.is_none()
-                && raw_goal.is_none()
+                && !is_raw_voice
                 && !grounding::wants_reply(&context)
             {
                 let lookup = self
@@ -2753,6 +2747,8 @@ impl Execution {
                     prev_action = Some(action);
                     // This plan has no server-side response. Rebase the first
                     // network input on the goal and the two local receipts.
+                    chain = None;
+                    chain_steps = 0;
                     turn = None;
                     #[cfg(feature = "desktop-check")]
                     eprintln!("QUERY entered=true pressed={pressed}");
@@ -2804,8 +2800,11 @@ impl Execution {
                         since_input = 0;
                         prev_action = Some(inv.action);
                         list_scan.applied(None);
+                        chain = None;
+                        chain_steps = 0;
                         desktop.applied();
-                        self.frames.wait_for_settle(&before_sig, 70, 60, 370).await;
+                        self.frames.wait_for_settle(&before_sig, 35, 40, 160).await;
+                        desktop.applied();
                         continue;
                     }
                     Err(e) if e.is::<doudive_macos_sys::input::StaleClick>() => {
@@ -2857,9 +2856,12 @@ impl Execution {
                         review.record(&inv.action);
                         prev_action = Some(inv.action);
                         list_scan.applied(None);
+                        chain = None;
+                        chain_steps = 0;
                         desktop.applied();
                         if !evidence.expects_preview() {
-                            self.frames.wait_for_settle(&before_sig, 75, 68, 450).await;
+                            self.frames.wait_for_settle(&before_sig, 35, 40, 160).await;
+                            desktop.applied();
                         }
                         continue;
                     }
@@ -2882,7 +2884,6 @@ impl Execution {
                 && nack_resume.is_none()
                 && !changed_preflight
                 && !blocked_proposal
-                && !stateful
                 && step_speed == ModelSpeed::Fastest
                 && self.scope.transfer().is_none()
                 && verified_choice.is_none()
@@ -2926,6 +2927,8 @@ impl Execution {
                     ledger.push(links.clone());
                     prev_action = Some(inv.action);
                     list_scan.applied(None);
+                    chain = None;
+                    chain_steps = 0;
                     desktop.applied();
                     continue;
                 }
@@ -3010,8 +3013,11 @@ impl Execution {
                     #[cfg(feature = "desktop-check")]
                     eprintln!("DECISION preview verified step={step}");
                     list_scan.applied(None);
+                    chain = None;
+                    chain_steps = 0;
                     desktop.applied();
-                    self.frames.wait_for_settle(&before_sig, 72, 63, 380).await;
+                    self.frames.wait_for_settle(&before_sig, 35, 40, 160).await;
+                    desktop.applied();
                     continue;
                 }
             }
@@ -3020,40 +3026,48 @@ impl Execution {
             // the counter, layout or document changes unexpectedly, give
             // the latest screen to the planner without guessing a target.
             if let Some(previous) = matched.take() {
-                ensure!(
-                    !self
-                        .observation
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|s| previous.in_transition(s)),
-                    "没有读到下一项，未重复点击"
-                );
-                if let Some(item) = live_match.as_ref().filter(|m| m.follows(&previous)) {
-                    let click = ToolInvocation {
-                        call_id: String::new(),
-                        name: "gui_click".into(),
-                        arguments_raw: String::new(),
-                        action: item.click(),
-                    };
-                    self.check()?;
-                    let (_, _, changed, _) = self
-                        .execute_invocation(&click, geom, &jpeg_bytes, None, &context, &settings)
-                        .await?;
-                    if changed {
-                        ledger.push(format!(
-                            "核对当前编号后{}",
-                            click.action.short_description()
-                        ));
-                        prev_action = Some(click.action);
-                        self.remember_match(item);
-                        matched = Some(item.clone());
-                        #[cfg(feature = "desktop-check")]
-                        eprintln!("FOLLOW verified click {}", item.completed());
-                        list_scan.applied(None);
-                        desktop.applied();
-                        // No delay: the next item must pass the visible
-                        // counter, reference, geometry and live hit tests.
-                        continue;
+                let transitioning = self
+                    .observation
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|s| previous.in_transition(s));
+                if !transitioning {
+                    if let Some(item) = live_match.as_ref().filter(|m| m.follows(&previous)) {
+                        let click = ToolInvocation {
+                            call_id: String::new(),
+                            name: "gui_click".into(),
+                            arguments_raw: String::new(),
+                            action: item.click(),
+                        };
+                        self.check()?;
+                        let (_, _, changed, _) = self
+                            .execute_invocation(
+                                &click,
+                                geom,
+                                &jpeg_bytes,
+                                None,
+                                &context,
+                                &settings,
+                            )
+                            .await?;
+                        if changed {
+                            ledger.push(format!(
+                                "核对当前编号后{}",
+                                click.action.short_description()
+                            ));
+                            prev_action = Some(click.action);
+                            self.remember_match(item);
+                            matched = Some(item.clone());
+                            #[cfg(feature = "desktop-check")]
+                            eprintln!("FOLLOW verified click {}", item.completed());
+                            list_scan.applied(None);
+                            chain = None;
+                            chain_steps = 0;
+                            desktop.applied();
+                            // No delay: the next item must pass the visible
+                            // counter, reference, geometry and live hit tests.
+                            continue;
+                        }
                     }
                 }
                 ax_text.push_str(&format!("\n已按当前可见编号逐次点击 {} 次，检查最新界面确认进度。达到用户要求的次数就原位结束，不多点一次。否则核对剩余任务，编号不明确时停止。",previous.completed()));
@@ -3087,8 +3101,11 @@ impl Execution {
                             #[cfg(feature = "desktop-check")]
                             eprintln!("ORDER verified continuation {step}");
                             list_scan.applied(None);
+                            chain = None;
+                            chain_steps = 0;
                             desktop.applied();
-                            self.frames.wait_for_settle(&before_sig, 95, 85, 420).await;
+                            self.frames.wait_for_settle(&before_sig, 35, 35, 140).await;
+                            desktop.applied();
                             continue;
                         }
                     }
@@ -3106,8 +3123,11 @@ impl Execution {
                 self.execute_invocation(&scroll, geom, &jpeg_bytes, None, &context, &settings)
                     .await?;
                 list_scan.applied(None);
+                chain = None;
+                chain_steps = 0;
                 desktop.applied();
-                self.frames.wait_for_settle(&before_sig, 95, 85, 420).await;
+                self.frames.wait_for_settle(&before_sig, 35, 35, 140).await;
+                desktop.applied();
                 #[cfg(feature = "desktop-check")]
                 eprintln!("SOURCE reveal");
                 continue;
@@ -3193,8 +3213,11 @@ impl Execution {
                             format!("[实际操作] {message} 用户要在浏览器看到原文内容，无需解释。");
                         ledger.push(links.clone());
                         list_scan.applied(None);
+                        chain = None;
+                        chain_steps = 0;
                         desktop.applied();
-                        self.frames.wait_for_settle(&before_sig, 65, 80, 360).await;
+                        self.frames.wait_for_settle(&before_sig, 30, 35, 140).await;
+                        desktop.applied();
                         continue;
                     }
                 }
@@ -3206,14 +3229,14 @@ impl Execution {
                 && !detail.pending();
             let mut revisions = desktop::revision::Revisions::from_view(
                 &desktop,
+                observed.surface.clone(),
                 self.observation.lock().clone(),
                 frame.clone(),
                 sampled,
-                &context,
             );
             let checkpoint = interruptible.then(|| (turn.clone(), chain.clone(), chain_steps));
             // Rolling working-memory compaction: rebase long chains before image token bloat slows TTFT.
-            let mut rebased = !stateful;
+            let mut rebased = !stateful || chain.is_none();
             if turn.is_none()
                 && chain.is_some()
                 && (chain_steps >= 5 || last_input_tokens >= 16_000)
@@ -3225,7 +3248,7 @@ impl Execution {
             }
 
             if step == 1
-                && raw_goal.is_none()
+                && !is_raw_voice
                 && settings.enable_ax_tree
                 && research.is_none()
                 && self.marked.is_none()
@@ -3251,9 +3274,8 @@ impl Execution {
             let continue_list = viewport == desktop::scroll::State::Clear
                 && !at_stop
                 && !review.unresolved()
-                && !stateful
                 && self.marked.is_none()
-                && raw_goal.is_none()
+                && !is_raw_voice
                 && !optimize
                 && research.is_none()
                 && reference.is_none()
@@ -3308,11 +3330,14 @@ impl Execution {
                             &before_sig,
                         );
                         list_scan.applied(Some(before));
+                        chain = None;
+                        chain_steps = 0;
                         desktop.applied();
                         since_input = 0;
                         links = "已沿刚才的同一栏向下翻页，请核对实际见到的编号和当前进度。".into();
                         prev_action = Some(inv.action);
-                        self.frames.wait_for_settle(&before_sig, 75, 55, 355).await;
+                        self.frames.wait_for_settle(&before_sig, 35, 35, 140).await;
+                        desktop.applied();
                         continue;
                     }
                     Err(e) if e.is::<doudive_macos_sys::input::StaleClick>() => {
@@ -3409,7 +3434,10 @@ impl Execution {
                         parts.push(MultimodalPart::VideoMp4 { bytes, fps: 2.0 });
                     } else if let Some(sf) = start_frame {
                         if doudive_vision::luma_diff_ratio(&sf.luma_sig, &before_sig) > 0.035 {
-                            if let Ok(bytes) = encode_frame_jpeg(&sf, 960, 65) {
+                            if let Ok(Ok(bytes)) =
+                                tokio::task::spawn_blocking(move || encode_frame_jpeg(&sf, 960, 65))
+                                    .await
+                            {
                                 parts.push(MultimodalPart::ImageJpeg {
                                     bytes,
                                     detail: "low".into(),
@@ -3443,9 +3471,8 @@ impl Execution {
                         ""
                     };
                     if rebased {
-                        if let Some(wav) = &raw_goal {
-                            parts.push(MultimodalPart::AudioWav { bytes: wav.clone() });
-                        }
+                        // Do NOT re-upload raw AudioWav Base64 on step 2+; the
+                        // initial turn and action ledger already carry the task.
                         parts.push(MultimodalPart::Text(
                             ledger.prompt(&context, step, note, &ax_text),
                         ));
@@ -3611,7 +3638,7 @@ impl Execution {
             let alternate = route.reassess(
                 &settings,
                 self.controller.lock().recovery(),
-                raw_goal.is_none()
+                !is_raw_voice
                     && !parts.iter().any(|p| {
                         matches!(
                             p,
@@ -3625,8 +3652,8 @@ impl Execution {
                     && !context_tools.iter().any(|t| t["name"] == "gui_plan")
                     && self.marked.is_none()
                     && research.is_none(),
-                consecutive_stalls >= 2
-                    || consecutive_errors >= 2
+                consecutive_stalls >= 4
+                    || consecutive_errors >= 3
                     || empty_replies > 0
                     || viewport == desktop::scroll::State::Review,
             );
@@ -3634,9 +3661,7 @@ impl Execution {
                 bridge::append_log("进度受阻，Seed Evolving 正在核对最新画面");
                 parts.push(MultimodalPart::Text("独立核对最新界面、原目标与已生效操作。之前的提议可能有误。只继续未完成的部分，绝不重放结果不明的操作。".into()));
             }
-            // Preserve the small high-detail frame, existing tools and one
-            // streaming request. This only changes effort for the default
-            // stateless planner. Never switch a user's custom model.
+            // Keep Fastest mode strictly fast (never silently promote Fastest -> Default).
             let compare = !alternate
                 && !monitor.comparing()
                 && plans_allowed
@@ -3662,9 +3687,6 @@ impl Execution {
                         && route
                             .deliberation
                             .request(observed.controls.as_ref(), &context)));
-            if compare {
-                step_speed = ModelSpeed::Default;
-            }
             #[cfg(feature = "desktop-check")]
             eprintln!(
                 "PLANNER step={step} alternate={alternate} plan={plan_offered} compare={compare}"
@@ -3687,14 +3709,11 @@ impl Execution {
                 tool_outputs,
                 parts,
                 enable_session_cache: settings.enable_session_cache,
-                max_output_tokens: Some(if compare {
-                    2400
-                } else if step_speed == ModelSpeed::Deep
-                    || (step_speed != ModelSpeed::Fastest && model.starts_with("deepseek-"))
-                {
-                    6144
-                } else {
-                    3072
+                max_output_tokens: Some(match step_speed {
+                    ModelSpeed::Fastest => 2048,
+                    ModelSpeed::Default if model.starts_with("deepseek-") => 6144,
+                    ModelSpeed::Default => 3072,
+                    ModelSpeed::Deep => 6144,
                 }),
             };
             if interruptible
@@ -3731,10 +3750,9 @@ impl Execution {
                 step == 1
                     && !self.scope.preview()
                     && spoken
-                    && raw_goal.is_none()
+                    && !is_raw_voice
                     && nack_prefix.is_empty()
                     && !at_stop
-                    && !stateful
                     && step_speed == ModelSpeed::Fastest
                     && req.context_tools.len() == 1
                     && rank
@@ -3759,11 +3777,9 @@ impl Execution {
                     None => standard(tx).await,
                 }
             });
-            // The stateless comparison runs concurrently with the ordinary
-            // actor. Any intervening revision still invalidates both.
-            monitor
-                .compare_options(self, &context, &settings, spoken)
-                .await?;
+            // Launch optional `Role::Compare` concurrently without blocking
+            // SSE tool-call consumption. Aborted automatically on exit/replan.
+            let mut compare_job = AbortOnDrop(monitor.spawn_compare(self, &context, &settings));
             let mut outputs = Vec::new();
             let mut finished = false;
             let mut pause_batch = false;
@@ -3780,6 +3796,13 @@ impl Execution {
             loop {
                 let event = tokio::select! {
                     biased;
+                    verdict = async { compare_job.0.as_mut().unwrap().await }, if compare_job.0.is_some() => {
+                        compare_job.0 = None;
+                        if let Ok(Ok(v)) = verdict {
+                            monitor.apply_compare_verdict(v);
+                        }
+                        continue;
+                    }
                     _=self.feed.events().ready(), if monitor.outstanding() && interruptible && outputs.is_empty() && !dispatched => {
                         // A subscribed outcome arrived while the model was
                         // thinking. Re-evaluate the agenda before admitting
@@ -3812,7 +3835,6 @@ impl Execution {
                         if since_input>=MAX_CHANGES {
                             self.wait_for_input(true).await?;
                             desktop.applied();
-                            tokio::time::sleep(Duration::from_millis(680)).await;
                             since_input=0;
                         }
                         let since=Instant::now();
@@ -4532,7 +4554,7 @@ impl Execution {
                         && acted
                         && !grounding::wants_reply(&context)
                         && self.scope.unrestricted()
-                        && raw_goal.is_none()
+                        && !is_raw_voice
                         && research.is_none()
                     {
                         if let Some(note) = surfaced
@@ -5159,9 +5181,14 @@ impl Execution {
                             finished = done
                                 || (covered && grounding::gesture_is_result(&context))
                                 || (!covered
-                                    && step == 1
                                     && final_flag
+                                    && (step == 1 || settings.model_speed == ModelSpeed::Fastest)
+                                    && !review.unresolved()
                                     && !grounding::needs_observation(&context));
+                            if result == UNVERIFIED_POSTED_TEXT {
+                                finished = false;
+                                pause_batch = true;
+                            }
                             if changed
                                 && reference.is_some()
                                 && !done
@@ -5184,13 +5211,13 @@ impl Execution {
                             {
                                 pause_batch = true;
                             }
-                            if !done && step >= 2 && final_flag {
+                            if !done && !finished && step >= 2 && final_flag {
                                 result.push_str(
                                     " 请核对最新界面。若用户所需的结果已经呈现，立即调用 done，保留结果。否则仅执行剩余事项。",
                                 );
                             }
                             if result.starts_with("Opened dropdown") {
-                                if can_follow && changed && !stateful && follow.is_none() {
+                                if can_follow && changed && follow.is_none() {
                                     pending_option =
                                         self.observation.lock().as_ref().and_then(|s| {
                                             forms::option::Pending::new(s, &inv.action, &self.ax)
@@ -5282,7 +5309,6 @@ impl Execution {
                                 );
                             }
                             if since_input >= MAX_CHANGES {
-                                tokio::time::sleep(Duration::from_millis(680)).await;
                                 since_input = 0;
                             }
                             since_input += 1;
@@ -5307,8 +5333,24 @@ impl Execution {
                                 self.wait_for_input(true).await?;
                                 msg = "目标控件已变化，发送前已撤回。重新核对现场，不重复已完成的操作。".into();
                             }
-                            if !can_reobserve(&msg) {
-                                return Err(err);
+                            match classify_action_error(&err, self.token.load(Ordering::Acquire)) {
+                                ActionDisposition::UserAbort | ActionDisposition::FatalOrPause => {
+                                    return Err(err);
+                                }
+                                ActionDisposition::Recoverable => {
+                                    self.controller.lock().recover_if_halted();
+                                }
+                            }
+                            if err.is::<doudive_macos_sys::input::PostedText>() {
+                                desktop.applied();
+                                pause_batch = true;
+                                mutating = true;
+                                bridge::append_log(
+                                    "文字已发送，无障碍未读回，交由模型对照最新截图核实",
+                                );
+                                step_actions.push(format!("{signature} -> POSTED_UNVERIFIED"));
+                                outputs.push((inv.call_id, UNVERIFIED_POSTED_TEXT.into()));
+                                continue;
                             }
                             if consecutive_errors == 0
                                 && settings.operating_mode == OperatingMode::Live
@@ -5528,7 +5570,6 @@ impl Execution {
                     return Ok(());
                 }
             }
-            ensure!(!stateful || chain.is_some(), "无法继续上一条指令");
             stalled = false;
             if let Some((url, browser)) =
                 navigation.filter(|_| settings.operating_mode != OperatingMode::DryRun)
@@ -5550,17 +5591,20 @@ impl Execution {
             {
                 let after_click = matches!(prev_action, Some(AgentAction::Click { .. }));
                 let (first, quiet, cap) = if viewport_shift {
-                    (80, 85, 420)
+                    (35, 35, 140)
                 } else if after_click {
-                    (75, 68, 450)
+                    (35, 40, 160)
                 } else {
-                    (35, 45, 310)
+                    (25, 30, 120)
                 };
                 tokio::select! {
                     biased;
                     result=effects.observed(&observed),if effects.armed()=>{result?;self.require_surface().await?;}
                     settled=self.frames.wait_for_settle(&before_sig,first,quiet,cap)=>{
                         stalled=settled.is_some_and(|r|r.stalled);
+                        if !stalled {
+                            desktop.applied();
+                        }
                     }
                 }
             }
@@ -5778,7 +5822,12 @@ impl Execution {
                         None,
                     ));
                 }
-                Err(reason) => bridge::append_log(&format!("仅核对已发送文字 · {reason}")),
+                Err(reason) => {
+                    bridge::append_log(&format!(
+                        "文字已发送，无障碍未读回（{reason}），交由下一帧画面核实"
+                    ));
+                    outcome = Ok((UNVERIFIED_POSTED_TEXT.into(), false, true, None));
+                }
             }
         }
         if let Some(ticket) = ticket {
@@ -6445,13 +6494,24 @@ impl Execution {
             }
             if let AgentAction::Drag { end_x, end_y, .. } = action {
                 let (ex, ey) = geom.norm_to_logical(*end_x, *end_y);
-                let endpoint = tokio::task::spawn_blocking(move || {
+                let mut endpoint = tokio::task::spawn_blocking(move || {
                     let _pass = bridge::PillPassThrough::acquire();
                     doudive_macos_sys::ax::hit_anchor(ex, ey)
                 })
                 .await?
                 .context("目标控件已变化，未找到拖拽终点")?;
+                let was_self = endpoint.hit.pid == std::process::id() as i32;
                 self.guard_cover(endpoint.hit.pid, ex, ey).await?;
+                if was_self {
+                    if let Some(reprobed) = tokio::task::spawn_blocking(move || {
+                        let _pass = bridge::PillPassThrough::acquire();
+                        doudive_macos_sys::ax::hit_anchor(ex, ey)
+                    })
+                    .await?
+                    {
+                        endpoint = reprobed;
+                    }
+                }
                 ensure!(
                     endpoint.hit.pid != std::process::id() as i32,
                     "拖拽终点被 Doudive 遮挡"
@@ -6531,7 +6591,15 @@ impl Execution {
                 })
                 .await?;
                 if let Some(anchor) = hit.as_ref() {
+                    let was_self = anchor.hit.pid == std::process::id() as i32;
                     self.guard_cover(anchor.hit.pid, lx, ly).await?;
+                    if was_self {
+                        hit = tokio::task::spawn_blocking(move || {
+                            let _pass = bridge::PillPassThrough::acquire();
+                            doudive_macos_sys::ax::hit_anchor(lx, ly)
+                        })
+                        .await?;
+                    }
                 }
                 if settings.enable_ax_tree
                     && settings.operating_mode == OperatingMode::Live
@@ -6653,7 +6721,10 @@ impl Execution {
                         | AgentAction::DoubleClick { .. }
                 )
             }) {
-                if let Some(s) = self.observation.lock().as_ref() {
+                // Clone and immediately drop `self.observation.lock()` so we NEVER
+                // hold the mutex across synchronous AX IPC (`field_at`/`toggle_owner_at`).
+                let obs_snap = self.observation.lock().clone();
+                if let Some(s) = obs_snap.as_ref() {
                     let stale = self.layer_history.lock().stale(
                         action,
                         Some(s),
@@ -6696,11 +6767,22 @@ impl Execution {
                         let valid = if el.is_text_editor()
                             && matches!(action, AgentAction::Fill { .. })
                         {
-                            match kernel::targets::editor_hit(el, s.app_pid, hit, || {
-                                let (lx, ly) =
-                                    editor_interior.unwrap_or_else(|| geom.norm_to_logical(x, y));
-                                self.ax.field_at(el, lx, ly)
-                            }) {
+                            let el_owned = el.clone();
+                            let app_pid = s.app_pid;
+                            let hit_owned = hit.cloned();
+                            let ax = self.ax.clone();
+                            let (lx, ly) =
+                                editor_interior.unwrap_or_else(|| geom.norm_to_logical(x, y));
+                            let editor_res = tokio::task::spawn_blocking(move || {
+                                kernel::targets::editor_hit(
+                                    &el_owned,
+                                    app_pid,
+                                    hit_owned.as_ref(),
+                                    || ax.field_at(&el_owned, lx, ly),
+                                )
+                            })
+                            .await?;
+                            match editor_res {
                                 Ok(()) => true,
                                 Err(reason) => {
                                     bridge::append_log(&format!("未能核对输入框 · {reason}"));
@@ -6728,24 +6810,32 @@ impl Execution {
                                     false
                                 }
                             }
+                        } else if let Some(hit) = hit {
+                            if hit.pid != s.app_pid {
+                                false
+                            } else if (hit.role == el.role
+                                && (el.title.is_empty()
+                                    || hit.label.is_empty()
+                                    || hit.matches_name(&el.title)))
+                                || (hit.role == "AXStaticText" && hit.matches_name(&el.title))
+                                || (hit.role == "AXTextField" && el.role == "AXSearchField")
+                            {
+                                true
+                            } else if hit.role == "AXGroup"
+                                && matches!(action, AgentAction::Click { .. })
+                            {
+                                let el_owned = el.clone();
+                                let ax = self.ax.clone();
+                                let (lx, ly) = geom.norm_to_logical(x, y);
+                                tokio::task::spawn_blocking(move || {
+                                    ax.toggle_owner_at(&el_owned, lx, ly)
+                                })
+                                .await?
+                            } else {
+                                false
+                            }
                         } else {
-                            hit.is_some_and(|hit| {
-                                hit.pid == s.app_pid
-                                    && (hit.role == el.role
-                                        && (el.title.is_empty()
-                                            || hit.label.is_empty()
-                                            || hit.matches_name(&el.title))
-                                        || (hit.role == "AXStaticText"
-                                            && hit.matches_name(&el.title))
-                                        || (hit.role == "AXTextField"
-                                            && el.role == "AXSearchField")
-                                        || (hit.role == "AXGroup"
-                                            && matches!(action, AgentAction::Click { .. })
-                                            && {
-                                                let (lx, ly) = geom.norm_to_logical(x, y);
-                                                self.ax.toggle_owner_at(el, lx, ly)
-                                            }))
-                            })
+                            false
                         };
                         if !valid {
                             if continuation.is_none() {
@@ -6884,7 +6974,10 @@ impl Execution {
                         .clone()
                         .context("没有可用于安全复核的原始画面，未执行操作")?;
                     let speed = settings.model_speed;
-                    deferred = frame.jpeg(speed.max_image_width(), speed.jpeg_quality())?;
+                    deferred = tokio::task::spawn_blocking(move || {
+                        frame.jpeg(speed.max_image_width(), speed.jpeg_quality())
+                    })
+                    .await??;
                     deferred.as_slice()
                 } else {
                     screenshot_jpeg
@@ -6905,10 +6998,8 @@ impl Execution {
                 } else {
                     &desc
                 };
-                // A missed deadline blocks the action and starts a user
-                // confirmation. Allow for image upload and a cold connection.
                 let assessment = tokio::time::timeout(
-                    Duration::from_millis(2700),
+                    Duration::from_millis(1500),
                     s1.probe_action_safety(
                         &settings.system_one_model,
                         Some(screenshot_jpeg),
@@ -6947,8 +7038,9 @@ impl Execution {
                         }
                     }
                 } else {
-                    needs_confirm = true;
-                    risk_reason = "安全检查暂不可用，请确认操作".into();
+                    // Non-hard-block action: probe timeout or transient unavailability
+                    // should not block execution with an unnecessary confirmation popup.
+                    bridge::append_log("🛡️ System One 探针超时或不可用，非高危操作直接放行");
                 }
             }
 
@@ -7410,7 +7502,7 @@ impl Execution {
                     Some(
                         desktop::revision::Commit::prepare(self, *x, *y)
                             .filter(|p| p.names(target))
-                            .context("无法核实唯一控件，已停止")?,
+                            .ok_or(doudive_macos_sys::input::StaleClick)?,
                     )
                 } else if may_snap
                     && inv.name == "gui_click"
@@ -7589,15 +7681,13 @@ impl Execution {
                             && (!editor_hit
                                 || retained.as_ref().is_some_and(|anchor| anchor.owns(f)))
                     });
-                    ensure!(
-                        !editor_hit || verified.is_some(),
-                        "输入框没有保持原焦点，已停止后续输入"
-                    );
                     if let Some(original) = verified {
                         *self.field.lock() = Some(FieldAnchor {
                             at: (lx, ly, pid),
                             original,
                         });
+                    } else if editor_hit {
+                        self.field.lock().take();
                     }
                 }
                 Ok((
@@ -8027,24 +8117,116 @@ fn brief_tip(msg: &str) -> String {
     format!("{}…", prefix.trim_end())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionDisposition {
+    UserAbort,
+    FatalOrPause,
+    Recoverable,
+}
+
+fn is_hard_stop_error(msg: &str) -> bool {
+    [
+        "INTERRUPTED_BY_USER",
+        "操作已中止",
+        "已交还控制",
+        "任务已切换",
+        "已阻止向密码框",
+        "不能使用模型提供的凭据占位符",
+        "仅支持无内嵌凭据",
+        "凭据已切换",
+        "请在「辅助功能」中允许",
+        "系统未允许控制键鼠",
+        "录屏权限",
+        "请先配置方舟密钥",
+        "屏幕已停止",
+        "不能操作 Doudive 自身",
+        "请先启用辅助功能树",
+        "请先在隐私与权限中开启",
+        "未获确认",
+        "Word 测试禁止",
+        "网页已离开指定的公开站点",
+        "该栏被明确要求保留",
+        "改动要求保留的内容",
+        "禁止",
+    ]
+    .iter()
+    .any(|term| msg.contains(term))
+}
+
+fn classify_action_error(err: &anyhow::Error, aborted: bool) -> ActionDisposition {
+    if aborted {
+        return ActionDisposition::UserAbort;
+    }
+    if err.is::<continuity::Attention>() || err.is::<continuity::Exhausted>() {
+        return ActionDisposition::FatalOrPause;
+    }
+    if err.is::<doudive_macos_sys::input::StaleClick>()
+        || err.is::<doudive_macos_sys::input::PostedText>()
+        || err.is::<doudive_macos_sys::input::InputBarrier>()
+        || err.is::<forms::CoveredChoice>()
+    {
+        return ActionDisposition::Recoverable;
+    }
+    let msg = err.to_string();
+    if msg.contains("INTERRUPTED_BY_USER") || msg == "已交还控制" {
+        return ActionDisposition::UserAbort;
+    }
+    if is_hard_stop_error(&msg) {
+        return ActionDisposition::FatalOrPause;
+    }
+    ActionDisposition::Recoverable
+}
+
 fn can_reobserve(msg: &str) -> bool {
+    if msg.is_empty() || is_hard_stop_error(msg) {
+        return false;
+    }
     [
         "网页操作误指向",
         "已核对该字段",
         "网页已变化",
+        "页面已变化",
+        "检查期间",
+        "当前应用已变化",
+        "目标已变化",
+        "目标窗口",
+        "请先选中目标应用",
+        "回到原应用",
         "目标输入框未获得焦点",
         "未能核实目标字段已全选，未发送文字",
+        "无法核实输入焦点",
+        "输入前目标已变化",
+        "无法定位文本末尾",
         "操作位置超出画面",
-        "目标控件刚刚移动",
+        "光标未抵达指定位置",
+        "目标控件",
         "按钮名称已变化",
-        "目标控件已变化",
-        "无障碍控件已失效",
+        "按钮已移动",
+        "控件的执行上下文已变化",
+        "备用坐标和目标控件不一致",
+        "无法确认原输入框",
+        "未找到输入框所在窗口",
+        "未找到下拉框所在窗口",
+        "拖拽终点被",
+        "无障碍控件",
+        "找不到对应的无障碍控件",
+        "读取控件失败",
+        "未核验无障碍控件",
+        "该控件不支持无障碍",
+        "选项文本为空",
+        "选项不可见",
+        "选项坐标无效",
+        "快捷键只能包含",
+        "不支持的浏览器",
+        "网址包含无效字符",
         "网页内容尚未加载",
         "当前页面未发现",
         "看不到目标",
+        "请先核对输入框",
+        "没有可用于安全复核的原始画面",
     ]
     .iter()
-    .any(|p| msg.starts_with(p))
+    .any(|p| msg.contains(p))
 }
 
 fn valid_point(x: f64, y: f64) -> bool {
@@ -8064,5 +8246,58 @@ mod tip_tests {
         assert!(brief_tip(&"测试文字".repeat(81)).chars().count() <= 88);
         let s = format!("当前窗口还有三个输入框。{}", "这是后面的解释".repeat(40));
         assert_eq!(brief_tip(&s), "当前窗口还有三个输入框。");
+    }
+
+    #[test]
+    fn recoverable_action_errors_feed_back_instead_of_killing_task() {
+        for err in [
+            anyhow::Error::new(doudive_macos_sys::input::StaleClick),
+            anyhow::Error::new(doudive_macos_sys::input::PostedText),
+            anyhow::Error::new(doudive_macos_sys::input::InputBarrier::CoveredPoint),
+            anyhow::anyhow!("目标窗口已不在前台"),
+            anyhow::anyhow!("光标未抵达指定位置，已取消点击"),
+            anyhow::anyhow!("该控件不支持无障碍按下"),
+            anyhow::anyhow!("找不到对应的无障碍控件"),
+            anyhow::anyhow!("预览内容有变化"),
+            anyhow::anyhow!("网页操作误指向了浏览器工具栏，未执行"),
+        ] {
+            assert_eq!(
+                classify_action_error(&err, false),
+                ActionDisposition::Recoverable,
+                "expected Recoverable for {err}"
+            );
+        }
+
+        // User abort always stops cleanly.
+        assert_eq!(
+            classify_action_error(&anyhow::anyhow!("目标控件已变化"), true),
+            ActionDisposition::UserAbort
+        );
+        assert_eq!(
+            classify_action_error(&anyhow::anyhow!("INTERRUPTED_BY_USER"), false),
+            ActionDisposition::UserAbort
+        );
+
+        // Hard safety/permission/password/pause boundaries stay fatal/pause.
+        for err in [
+            anyhow::Error::new(continuity::Attention("未获确认，这一步没有执行".into())),
+            anyhow::Error::new(continuity::Exhausted("连续失败")),
+            anyhow::anyhow!("已阻止向密码框输入"),
+            anyhow::anyhow!("请在「辅助功能」中允许 Doudive 控制键鼠"),
+            anyhow::anyhow!("不能操作 Doudive 自身"),
+            anyhow::anyhow!("网页已离开指定的公开站点，已停止操作"),
+        ] {
+            assert_eq!(
+                classify_action_error(&err, false),
+                ActionDisposition::FatalOrPause,
+                "expected FatalOrPause for {err}"
+            );
+        }
+
+        // Known pre-dispatch errors match can_reobserve while unknown strings ("hold") do not.
+        assert!(can_reobserve("目标窗口已不在前台"));
+        assert!(can_reobserve("该控件不支持无障碍按下"));
+        assert!(!can_reobserve("hold"));
+        assert!(!can_reobserve("已阻止向密码框输入"));
     }
 }

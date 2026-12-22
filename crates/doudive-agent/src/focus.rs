@@ -1087,11 +1087,32 @@ where
             if recheck().await? {
                 return Err(doudive_macos_sys::input::StaleClick.into());
             }
-            tokio::time::sleep(Duration::from_millis(210)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
     })
     .await
     .unwrap_or_else(|_| Err(doudive_macos_sys::input::InputBarrier::CoveredPoint.into()))
+}
+
+// Moving Doudive's own floating pill (`PillPassThrough::avoid`) only relocates
+// our own overlay out of the click target. Wait briefly (<= 80ms) for WindowServer
+// to apply the frame update and proceed with the click instead of forcing StaleClick.
+async fn await_self_pill_avoid<F, Fut>(budget: Duration, mut recheck: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    let cap = budget.min(Duration::from_millis(80));
+    let _ = tokio::time::timeout(cap, async {
+        loop {
+            if recheck().await? {
+                return Ok::<(), anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    Ok(())
 }
 
 impl Execution {
@@ -1123,7 +1144,7 @@ impl Execution {
         if !surface.current() && !bridge::return_to_native(surface.pid, from) {
             return self.require_surface().await;
         }
-        for _ in 0..25 {
+        for _ in 0..17 {
             self.check()?;
             match bridge::frontmost_app_info() {
                 Some((p, _)) if p == surface.pid => {
@@ -1219,25 +1240,29 @@ impl Execution {
         if observed.is_some_and(|p| s.pid != p) {
             return self.yield_to_user(FocusLoss::StaleObservation);
         }
-        let mut waiting = false;
-        loop {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let last_loss = loop {
             self.check()?;
             let original = s.clone();
-            if tokio::task::spawn_blocking(move || original.current()).await? {
-                break;
+            let loss = match tokio::task::spawn_blocking(move || original.check_focus()).await? {
+                Ok(()) => return self.check(),
+                Err(loss) => loss,
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break loss;
             }
-            if !waiting {
-                waiting = true;
-                bridge::set_waiting(Some("等原窗口回来"));
-                bridge::append_log("原窗口暂时离开前台，独立工作继续");
-                self.interrupt.invalidate_input();
-            }
-            tokio::time::sleep(Duration::from_millis(280)).await;
+            tokio::time::sleep(remaining.min(Duration::from_millis(35))).await;
+        };
+        // Do not call `invalidate_input()` (650ms synthetic cooldown hammer) on transient
+        // focus glitches. If AX was briefly unavailable while the app PID still matches,
+        // proceed smoothly.
+        if last_loss == FocusLoss::Unavailable
+            && bridge::frontmost_app_info().is_some_and(|(pid, _)| pid == s.pid)
+        {
+            return self.check();
         }
-        if waiting {
-            bridge::set_waiting(None);
-        }
-        self.check()
+        self.yield_to_user(last_loss)
     }
 
     pub(super) async fn guard_cover(&self, hit_pid: i32, x: f64, y: f64) -> Result<()> {
@@ -1248,15 +1273,29 @@ impl Execution {
         if hit_pid == s.pid || !s.window.as_ref().is_some_and(|w| w.contains(x, y)) {
             return self.check();
         }
+        if hit_pid == std::process::id() as i32 {
+            self.wait_for_input(true).await?;
+            if tokio::task::spawn_blocking(move || bridge::PillPassThrough::avoid(x, y)).await? {
+                bridge::append_log("已移开悬浮条，继续执行点击");
+            }
+            let own = std::process::id() as i32;
+            await_self_pill_avoid(Duration::from_millis(80), || async {
+                self.check()?;
+                Ok(tokio::task::spawn_blocking(move || {
+                    let _pass = bridge::PillPassThrough::acquire();
+                    doudive_macos_sys::hit_test(x, y).is_none_or(|h| h.pid != own)
+                })
+                .await?)
+            })
+            .await?;
+            return self.check();
+        }
         if previous.is_some_and(|v| {
             v.repeated(&s, hit_pid, (x, y))
                 && !self.interrupt.changed_since(v.since)
                 && !self.watch.away()
         }) {
             bridge::append_log("重新观察后相同位置仍被同一进程遮挡，未重复等待或输入");
-            // Preserve both facts. The task is paused and this invocation
-            // stopped before dispatch. A generic pause alone does not say
-            // whether an earlier write landed.
             self.check()?;
             return Err(
                 anyhow::Error::new(doudive_macos_sys::input::InputBarrier::CoveredPoint).context(
@@ -1264,19 +1303,11 @@ impl Execution {
                 ),
             );
         }
-        if hit_pid == std::process::id() as i32 {
-            self.wait_for_input(true).await?;
-            if tokio::task::spawn_blocking(move || bridge::PillPassThrough::avoid(x, y)).await? {
-                bridge::append_log("已移开悬浮条，重新定位控件");
-            }
-        }
         bridge::set_waiting(Some("等遮挡移开"));
         bridge::append_log("命中其他进程，暂缓本次操作并复查位置");
         let waiting = Instant::now();
-        let result = await_clear_point(Duration::from_millis(1450), || async {
+        let result = await_clear_point(Duration::from_millis(500), || async {
             self.check()?;
-            // Moving the window can leave the old point permanently outside
-            // the target. Reacquire after a real edit or a desktop switch.
             if self.interrupt.changed_since(waiting) || self.watch.away() {
                 return Ok(true);
             }
@@ -1312,7 +1343,7 @@ impl DoudiveRuntime {
     fn await_keyboard_handoff(self: &Arc<Self>, surface: Surface, stamp: Stamp) {
         let weak = Arc::downgrade(self);
         self.rt_handle.spawn(async move {
-            for _ in 0..24 {
+            for _ in 0..17 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let Some(rt) = weak.upgrade() else { return };
                 if rt.stamp() != stamp || rt.editing_command.load(Ordering::Acquire) {
@@ -1502,7 +1533,7 @@ impl DoudiveRuntime {
                     // can beat the owner's cancellation cleanup by one tick.
                     let weak = Arc::downgrade(self);
                     self.rt_handle.spawn(async move {
-                        for _ in 0..80 {
+                        for _ in 0..17 {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                             let Some(rt) = weak.upgrade() else { return };
                             let now = rt.stamp();
@@ -1679,6 +1710,28 @@ mod tests {
         })
         .await;
         assert_eq!(cancelled.unwrap_err().to_string(), "cancelled");
+    }
+    #[tokio::test]
+    async fn self_pill_avoid_proceeds_briefly_without_forcing_stale_click() {
+        let start = Instant::now();
+        let mut checks = 0u32;
+        let cleared = await_self_pill_avoid(Duration::from_millis(80), || {
+            checks += 1;
+            let done = checks >= 2;
+            async move { Ok(done) }
+        })
+        .await;
+        assert!(
+            cleared.is_ok(),
+            "self-pill avoid must proceed, not return StaleClick"
+        );
+        assert!(start.elapsed() <= Duration::from_millis(150));
+
+        // Even if hit_test stays busy, budget is capped <= 80ms and never returns StaleClick.
+        let start2 = Instant::now();
+        let bounded = await_self_pill_avoid(Duration::from_secs(2), || async { Ok(false) }).await;
+        assert!(bounded.is_ok());
+        assert!(start2.elapsed() <= Duration::from_millis(160));
     }
     #[test]
     fn marker_permission_does_not_change_goals() {
