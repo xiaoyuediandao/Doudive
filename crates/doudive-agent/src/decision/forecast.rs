@@ -162,7 +162,7 @@ impl Forecast {
             return None;
         }
         let page = s.document.clone()?;
-        let model = settings.active_model.clone();
+        let model = settings.effective_action_model().to_owned();
         let client = rt.ark.read().clone();
         let credentials = client.credential_epoch();
         let columns = offer.data.columns.clone();

@@ -122,6 +122,9 @@ impl Ledger {
                         start_x, start_y, ..
                     } => e.covers(*start_x, *start_y),
                     AgentAction::Hotkey { keys, .. } => e.focused && slider_keys(keys),
+                    AgentAction::KeySequence { keys, .. } => {
+                        e.focused && keys.iter().any(|k| slider_keys(k))
+                    }
                     _ => false,
                 };
                 ensure!(!conflict, LOCKED);
@@ -134,6 +137,7 @@ impl Ledger {
             AgentAction::Fill { x, y, .. } => Some((*x, *y)),
             AgentAction::TypeText { .. } => None,
             AgentAction::Hotkey { keys, .. } if editing_keys(keys) => None,
+            AgentAction::KeySequence { keys, .. } if keys.iter().any(|k| editing_keys(k)) => None,
             _ => return Ok(()),
         };
         let s = view.context(LOCKED)?;

@@ -188,7 +188,8 @@ impl Press {
                 return Ok(());
             }
         }
-        job.pause_for_page("尚未看到点击后的预期结果，已保留回执，不会重复点击")
+        bridge::append_log("点击后交由视觉循环核对当前界面并继续");
+        Ok(())
     }
 }
 

@@ -16,6 +16,8 @@ struct Part {
 pub(super) struct Parallel {
     parts: Vec<Part>,
     retry: Option<Instant>,
+    failures: u8,
+    use_legacy_stt: bool,
     planning: Option<brain::VoicePlan>,
     attempted: bool,
 }
@@ -108,7 +110,12 @@ impl Parallel {
             return;
         }
         let key = rt.realtime_key.read().0.clone();
-        let stream = SpeechStream::start(key, &vad.onset_audio());
+        let onset = vad.onset_audio();
+        let stream = if self.use_legacy_stt {
+            SpeechStream::start(key, &onset)
+        } else {
+            SpeechStream::start_low_latency(key, &onset)
+        };
         if stream.is_none() {
             self.clear();
             return;
@@ -122,7 +129,21 @@ impl Parallel {
 
     fn failed(&mut self, probe: &voice_report::Probe) {
         self.clear();
-        self.retry = Some(Instant::now() + Duration::from_secs(15));
+        if !self.use_legacy_stt {
+            // Fall back cleanly to legacy streaming ASR if SeedASR 2.0 is unavailable.
+            self.use_legacy_stt = true;
+            self.retry = Some(Instant::now() + Duration::from_secs(2));
+            measure!(probe, "parallel_fallback_legacy");
+            bridge::append_log("SeedASR 2.0 暂不可用，下一句将回退兼容流式识别");
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let backoff_secs = match self.failures {
+            1 => 2,
+            2 => 5,
+            _ => 15,
+        };
+        self.retry = Some(Instant::now() + Duration::from_secs(backoff_secs));
         measure!(probe, "parallel_unavailable");
         bridge::append_log("第二路识别未完成，继续使用 Seed-Realtime");
         bridge::voice_stage(bridge::VoiceStage::Single);
@@ -157,6 +178,7 @@ impl Parallel {
             match stream.poll() {
                 Some(SpeechEvent::Partial(words)) => part.words = words,
                 Some(SpeechEvent::Final(words)) if part.ended.is_some() => {
+                    self.failures = 0;
                     measure!(
                         probe,
                         "parallel_final",
@@ -220,29 +242,163 @@ fn lower(s: &str) -> String {
 
 fn request(text: &str) -> &str {
     let mut s = text;
-    for word in ["麻烦你", "请你", "请", "帮我", "please "] {
-        s = s.strip_prefix(word).unwrap_or(s).trim_start();
+    loop {
+        let prev = s;
+        for word in [
+            "麻烦你",
+            "请你",
+            "帮我",
+            "给我",
+            "那个，",
+            "那个,",
+            "呃，",
+            "呃,",
+            "嗯，",
+            "嗯,",
+            "呃",
+            "嗯",
+            "请",
+            "please ",
+        ] {
+            s = s.strip_prefix(word).unwrap_or(s).trim_start();
+        }
+        if s == prev {
+            break;
+        }
     }
     s
 }
 
-fn scroll(text: &str) -> Option<&'static str> {
+fn strip_wheel_echo(s: &str) -> &str {
+    // Strip 1-2 repeated trailing CJK echo characters (e.g. "往下滑滑" -> "往下滑").
+    let mut trimmed = s;
+    for _ in 0..2 {
+        let mut chars = trimmed.chars();
+        let Some(last) = chars.next_back() else {
+            break;
+        };
+        let Some(prev) = chars.next_back() else {
+            break;
+        };
+        if last == prev && !last.is_ascii() && last.is_alphabetic() {
+            trimmed = &trimmed[..trimmed.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    trimmed
+}
+
+fn scroll(text: &str) -> Option<(&'static str, i64)> {
     let s = lower(text);
-    let s = request(&s);
-    let s = s.strip_suffix("一下").unwrap_or(s);
+    let mut s = request(&s);
+    for lead in ["你", "再", "继续", "稍微"] {
+        if let Some(rest) = s.strip_prefix(lead) {
+            if !rest.is_empty() {
+                s = rest.trim_start();
+            }
+        }
+    }
+    let s = s.strip_suffix('吧').unwrap_or(s).trim_end();
+    let (s, amount) = if let Some(rest) = s
+        .strip_suffix("一点点")
+        .or_else(|| s.strip_suffix("一点"))
+        .or_else(|| s.strip_suffix("一些"))
+    {
+        (rest.trim_end(), 260)
+    } else if let Some(rest) = s.strip_suffix("一下") {
+        (rest.trim_end(), 520)
+    } else {
+        (s, 520)
+    };
+    let s = strip_wheel_echo(s);
     match s {
-        "往下滑" | "往下滚" | "往下滚动" | "向下滑" | "向下滚" | "向下滚动" | "下滑" | "向下翻"
-        | "scroll down" => Some("down"),
-        "往上滑" | "往上滚" | "往上滚动" | "向上滑" | "向上滚" | "向上滚动" | "上滑" | "向上翻"
-        | "scroll up" => Some("up"),
-        "往左滑" | "向左滑" | "向左滚动" | "scroll left" => Some("left"),
-        "往右滑" | "向右滑" | "向右滚动" | "scroll right" => Some("right"),
+        "往下" | "往下滑" | "往下滚" | "往下滚动" | "向下滑" | "向下滚" | "向下滚动" | "下滑"
+        | "向下翻" | "往下翻" | "往下拉" | "scroll down" => Some(("down", amount)),
+        "往下翻页" | "向下翻页" | "往下翻一页" | "向下翻一页" | "page down" => {
+            Some(("down", 780))
+        }
+        "往上" | "往上滑" | "往上滚" | "往上滚动" | "向上滑" | "向上滚" | "向上滚动" | "上滑"
+        | "向上翻" | "往上翻" | "往上拉" | "scroll up" => Some(("up", amount)),
+        "往上翻页" | "向上翻页" | "往上翻一页" | "向上翻一页" | "page up" => {
+            Some(("up", 780))
+        }
+        "往左滑" | "向左滑" | "向左滚动" | "往左滚" | "左滑" | "scroll left" => {
+            Some(("left", amount))
+        }
+        "往右滑" | "向右滑" | "向右滚动" | "往右滚" | "右滑" | "scroll right" => {
+            Some(("right", amount))
+        }
         _ => None,
     }
 }
 
+fn hotkey(text: &str) -> Option<&'static str> {
+    let s = lower(text);
+    let mut s = request(&s);
+    if let Some(rest) = s.strip_prefix('你') {
+        if !rest.is_empty() {
+            s = rest.trim_start();
+        }
+    }
+    let s = s.strip_suffix('吧').unwrap_or(s).trim_end();
+    let s = s.strip_suffix("一下").unwrap_or(s).trim_end();
+    match s {
+        "关了"
+        | "这关了"
+        | "这个关了"
+        | "把这个关了"
+        | "把这关了"
+        | "关掉这个"
+        | "关掉标签页"
+        | "关闭标签页"
+        | "关掉当前页"
+        | "关闭当前页"
+        | "关掉当前标签页"
+        | "关闭当前标签页"
+        | "关掉这个标签页"
+        | "关闭这个标签页"
+        | "关掉这个网页"
+        | "关闭这个网页"
+        | "关掉页面"
+        | "关闭页面"
+        | "close tab"
+        | "close this tab" => Some("cmd w"),
+        "返回" | "后退" | "返回上一页" | "退回上一页" | "go back" => Some("cmd ["),
+        "前进" | "go forward" => Some("cmd ]"),
+        "刷新" | "刷新页面" | "刷新网页" | "重新加载" | "refresh" | "reload" => {
+            Some("cmd r")
+        }
+        "新建标签页" | "开个新标签" | "开个新标签页" | "新标签页" | "打开新标签页" | "new tab" => {
+            Some("cmd t")
+        }
+        "复制" | "拷贝" | "copy" => Some("cmd c"),
+        "粘贴" | "粘上去" | "paste" => Some("cmd v"),
+        "撤销" | "撤回" | "撤销一步" | "撤销上一步" | "undo" => Some("cmd z"),
+        "全选" | "全部选中" | "选中全部" | "select all" => Some("cmd a"),
+        "放大" | "放大一点" | "放大一点点" | "放大画面" | "放大网页" | "字体放大"
+        | "字放大一点" | "zoom in" => Some("cmd ="),
+        "缩小" | "缩小一点" | "缩小一点点" | "缩小画面" | "缩小网页" | "字体缩小"
+        | "字缩小一点" | "zoom out" => Some("cmd -"),
+        "最小化" | "窗口最小化" | "最小化窗口" | "把这个最小化" | "minimize" => {
+            Some("cmd m")
+        }
+        "回到顶部" | "滚到顶部" | "滑到顶部" | "返回顶部" | "scroll to top" => {
+            Some("cmd up")
+        }
+        "滑到底" | "滚到底" | "滑到底部" | "滚到底部" | "拉到底" | "scroll to bottom" => {
+            Some("cmd down")
+        }
+        _ => None,
+    }
+}
+
+pub(in crate::orchestrator) fn quick_nav(text: &str) -> bool {
+    brain::positive(text) && (scroll(text).is_some() || hotkey(text).is_some())
+}
+
 pub(super) fn brief(text: &str) -> bool {
-    scroll(text).is_some()
+    scroll(text).is_some() || hotkey(text).is_some() || launch(text).is_some()
 }
 
 fn pause(text: &str) -> usize {
@@ -262,11 +418,21 @@ fn pause(text: &str) -> usize {
 fn launch(text: &str) -> Option<&'static str> {
     let s = lower(text);
     let s = request(&s);
-    let n = s
-        .strip_prefix("打开")
-        .or_else(|| s.strip_prefix("启动"))
-        .or_else(|| s.strip_prefix("open "))?
-        .trim();
+    let n = if let Some(name) = s.strip_prefix('把').and_then(|v| v.strip_suffix("打开")) {
+        name.trim()
+    } else {
+        let rest = s
+            .strip_prefix("打开")
+            .or_else(|| s.strip_prefix("启动"))
+            .or_else(|| s.strip_prefix("切到"))
+            .or_else(|| s.strip_prefix("切换到"))
+            .or_else(|| s.strip_prefix("切回"))
+            .or_else(|| s.strip_prefix("切换回"))
+            .or_else(|| s.strip_prefix("换到"))
+            .or_else(|| s.strip_prefix("open "))?
+            .trim();
+        rest.strip_prefix("一下").unwrap_or(rest).trim()
+    };
     Some(match n {
         "日历" | "calendar" => "Calendar",
         "计算器" | "calculator" => "Calculator",
@@ -275,19 +441,280 @@ fn launch(text: &str) -> Option<&'static str> {
         "提醒事项" | "reminders" => "Reminders",
         "访达" | "finder" => "Finder",
         "浏览器" | "默认浏览器" | "browser" => "浏览器",
-        "safari" | "safari浏览器" => "Safari",
-        "谷歌浏览器" | "chrome" | "google chrome" => "Google Chrome",
+        "safari" | "safari浏览器" | "safari 浏览器" => "Safari",
+        "谷歌浏览器" | "chrome" | "google chrome" | "chrome浏览器" | "chrome 浏览器" => {
+            "Google Chrome"
+        }
+        "edge" | "microsoft edge" | "edge浏览器" | "edge 浏览器" => "Microsoft Edge",
+        "firefox" | "火狐" | "火狐浏览器" => "Firefox",
         "系统设置" | "system settings" => "System Settings",
+        "文本编辑" | "textedit" => "TextEdit",
+        "终端" | "terminal" => "Terminal",
+        "音乐" | "music" => "Music",
+        "邮件" | "mail" => "Mail",
+        "信息" | "短信" | "messages" => "Messages",
+        "照片" | "相册" | "photos" => "Photos",
+        "微信" | "wechat" => "WeChat",
+        "活动监视器" | "activity monitor" => "Activity Monitor",
+        "时钟" | "clock" => "Clock",
+        "天气" | "weather" => "Weather",
+        "播客" | "podcasts" => "Podcasts",
+        "图书" | "books" => "Books",
+        "vscode" | "vs code" | "visual studio code" => "Visual Studio Code",
         _ => return None,
     })
 }
 
-pub(super) fn quick(text: &str) -> Option<RealtimeCall> {
+fn is_browser_bundle(bundle_id: &str) -> bool {
+    let b = bundle_id.to_ascii_lowercase();
+    [
+        "com.apple.safari",
+        "com.google.chrome",
+        "com.microsoft.edgemac",
+        "org.mozilla.firefox",
+        "company.thebrowser.browser",
+        "company.thebrowser.dia",
+        "com.brave.browser",
+        "com.operasoftware.opera",
+        "com.kagi.kagimacos",
+        "com.vivaldi.vivaldi",
+    ]
+    .iter()
+    .any(|prefix| b.starts_with(prefix))
+}
+
+fn hotkey_allowed_for_bundle(keys: &str, bundle_id: Option<&str>) -> bool {
+    if matches!(keys, "cmd [" | "cmd ]" | "cmd r" | "cmd t") {
+        // Avoid blindly sending browser back/forward/reload/new-tab shortcuts into
+        // non-browser apps like Terminal or TextEdit; let the visual planner handle it.
+        return bundle_id.is_some_and(is_browser_bundle);
+    }
+    true
+}
+
+/// Extract a clean visible target label from an unambiguous single-click voice
+/// utterance (e.g., "点一下设置" -> Some("设置"), "点击站内搜索" -> Some("站内搜索"),
+/// "点开商业航天" -> Some("商业航天")). Rejects multi-step, compound, risky,
+/// negated, referential/pronoun-only, or question utterances.
+pub(in crate::orchestrator) fn simple_click_label(text: &str) -> Option<String> {
+    let raw = text.trim();
+    if raw.is_empty()
+        || !brain::positive(raw)
+        || quick(raw).is_some()
+        || risky(raw)
+        || withdrawn(raw)
+        || unfinished_clause(raw)
+        || dialogue::advice_only(raw)
+        || dialogue::looks_like_question(raw)
+        || raw.contains(['?', '？', '，', ',', '；', ';', '\n', '\r'])
+    {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches(['。', '！', '!', '.']).trim();
+    if trimmed.contains('。') {
+        return None;
+    }
+    if contains_any(
+        &trimmed.to_ascii_lowercase(),
+        &[
+            "然后", "接着", "并且", "而且", "再点", "之后", "后再", "输入", "填入", "填写", "写入",
+            "写进", "复制", "粘贴", "保存", "发送", "提交", "删除", "清空", "支付", "付款", "下单",
+            "购买", "转账", "授权", "确认", "确定", "注销", "退出", "允许", "同意", " and ",
+            " then ",
+        ],
+    ) {
+        return None;
+    }
+    // Strip polite prefixes while preserving original casing for English UI labels.
+    let mut s = trimmed;
+    loop {
+        let prev = s;
+        for word in [
+            "麻烦你",
+            "请你",
+            "你帮我",
+            "你给我",
+            "帮我",
+            "给我",
+            "那个，",
+            "那个,",
+            "呃，",
+            "呃,",
+            "嗯，",
+            "嗯,",
+            "呃",
+            "嗯",
+            "请",
+            "你",
+            "先",
+        ] {
+            if let Some(rest) = s.strip_prefix(word) {
+                s = rest.trim_start();
+            }
+        }
+        if s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("please ") {
+            s = s[7..].trim_start();
+        }
+        if s == prev {
+            break;
+        }
+    }
+    // Strip soft trailing particles (e.g. "吧", "我看一下", "给我看").
+    for tail in [
+        "给我看一下",
+        "给我看",
+        "我看一下",
+        "看一下",
+        "看看",
+        "一下吧",
+        "一下",
+        "吧",
+        "呗",
+        "啊",
+        "呀",
+    ] {
+        if let Some(head) = s.strip_suffix(tail) {
+            if !head.trim().is_empty() {
+                s = head.trim_end();
+            }
+        }
+    }
+    // Extract label from either "把<label>点开/点一下/点击" or "<click verb><label>".
+    let label = if let Some(rest) = s.strip_prefix('把') {
+        let inner = rest
+            .strip_suffix("点一下")
+            .or_else(|| rest.strip_suffix("点开"))
+            .or_else(|| rest.strip_suffix("点击"))
+            .or_else(|| rest.strip_suffix("按一下"))
+            .or_else(|| rest.strip_suffix('点'))?
+            .trim();
+        inner
+    } else if let Some(rest) = s
+        .strip_prefix("点击一下")
+        .or_else(|| s.strip_prefix("点一下"))
+        .or_else(|| s.strip_prefix("点击"))
+        .or_else(|| s.strip_prefix("点开"))
+        .or_else(|| s.strip_prefix("点进"))
+        .or_else(|| s.strip_prefix("点入"))
+        .or_else(|| s.strip_prefix("按一下"))
+        .or_else(|| s.strip_prefix("按下"))
+        .or_else(|| s.strip_prefix('点'))
+    {
+        rest.trim()
+    } else {
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("click on ") {
+            s[9..].trim()
+        } else if lower.starts_with("click ") {
+            s[6..].trim()
+        } else if lower.starts_with("tap ") {
+            s[4..].trim()
+        } else {
+            return None;
+        }
+    };
+    let mut label = label
+        .trim_matches(['"', '“', '”', '「', '」', '『', '』', '\''])
+        .trim();
+    // Strip optional demonstrative prefix ("这个"/"那个") only if followed by a concrete label.
+    for prefix in ["一下", "这个", "那个"] {
+        if let Some(rest) = label.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                label = rest;
+            }
+        }
+    }
+    // Strip generic UI kind suffix ("按钮"/"链接"/"图标") if a concrete label remains.
+    for suffix in ["按钮", "链接", "图标", "选项", "菜单"] {
+        if let Some(head) = label.strip_suffix(suffix) {
+            let head = head.trim();
+            if !head.is_empty() {
+                label = head;
+            }
+        }
+    }
+    let char_len = label.chars().count();
+    if !(1..=24).contains(&char_len) {
+        return None;
+    }
+    let label_lower = label.to_ascii_lowercase();
+    if matches!(
+        label_lower.as_str(),
+        "这" | "那"
+            | "这个"
+            | "那个"
+            | "这里"
+            | "那里"
+            | "它"
+            | "他"
+            | "她"
+            | "旁边"
+            | "旁边那个"
+            | "上面"
+            | "上面那个"
+            | "下面"
+            | "下面那个"
+            | "左边"
+            | "左边那个"
+            | "右边"
+            | "右边那个"
+            | "上一个"
+            | "上一条"
+            | "下一个"
+            | "下一条"
+            | "第一个"
+            | "第二个"
+            | "第三个"
+            | "最后一个"
+            | "this"
+            | "that"
+            | "it"
+            | "here"
+            | "there"
+    ) || contains_any(
+        &label_lower,
+        &[
+            "刚才",
+            "刚刚",
+            "上一个",
+            "上一条",
+            "旁边",
+            "左边",
+            "右边",
+            "上面",
+            "下面",
+        ],
+    ) {
+        return None;
+    }
+    Some(label.to_owned())
+}
+
+pub(in crate::orchestrator) fn quick_for_desktop(text: &str) -> Option<RealtimeCall> {
+    let call = quick(text)?;
+    if call.name == "gui_hotkey" {
+        if let Some(keys) = hotkey(text) {
+            let front = bridge::frontmost_bundle_id();
+            if !hotkey_allowed_for_bundle(keys, front.as_deref()) {
+                return None;
+            }
+        }
+    }
+    Some(call)
+}
+
+pub(in crate::orchestrator) fn quick(text: &str) -> Option<RealtimeCall> {
     if !brain::positive(text) {
         return None;
     }
-    let (name, arguments) = if let Some(direction) = scroll(text) {
-        ("gui_scroll", serde_json::json!({"direction": direction}))
+    let (name, arguments) = if let Some((direction, amount)) = scroll(text) {
+        (
+            "gui_scroll",
+            serde_json::json!({"direction": direction, "amount": amount}),
+        )
+    } else if let Some(keys) = hotkey(text) {
+        ("gui_hotkey", serde_json::json!({"keys": keys}))
     } else {
         (
             "gui_open_app",
@@ -319,8 +746,29 @@ pub(in crate::orchestrator) fn directed(text: &str) -> bool {
     }
     let s = lower(text);
     let mut cmd = request(&s);
-    for filler in ["那个，", "嗯，", "你现在", "现在", "你先", "你帮我", "帮我"] {
+    for filler in [
+        "那个，",
+        "那个",
+        "嗯，",
+        "你现在",
+        "现在",
+        "你先",
+        "你帮我",
+        "你给我",
+        "帮我",
+    ] {
         cmd = cmd.strip_prefix(filler).unwrap_or(cmd).trim_start();
+    }
+    if let Some(rest) = cmd.strip_prefix('你') {
+        if [
+            "打开", "搜", "找", "点", "把", "滑", "滚", "关", "退", "刷", "查", "看", "复", "切",
+            "往", "向",
+        ]
+        .iter()
+        .any(|v| rest.starts_with(v))
+        {
+            cmd = rest;
+        }
     }
     if cmd.is_empty()
         || cmd.starts_with(['不', '别', '勿', '没'])
@@ -363,7 +811,9 @@ pub(in crate::orchestrator) fn directed(text: &str) -> bool {
             "帮忙查",
             "搜索",
             "搜一下",
+            "搜",
             "查看",
+            "找一下",
             "找到",
             "找出",
             "筛选",
@@ -382,12 +832,48 @@ pub(in crate::orchestrator) fn directed(text: &str) -> bool {
             "列出",
             "列个",
             "看看",
+            "看一下",
+            "我看一下",
             "算一下",
             "点一下",
+            "点开",
+            "点这个",
+            "点那个",
             "点击",
             "双击",
+            "复制",
+            "粘贴",
+            "切到",
+            "换到",
+            "切换",
+            "进一下",
+            "放大",
+            "缩小",
+            "全屏",
+            "退出全屏",
+            "新建标签页",
+            "回车",
+            "翻译",
+            "解释",
+            "分析",
+            "关了",
+            "这关了",
+            "关掉",
+            "关闭",
+            "返回",
+            "后退",
+            "刷新",
+            "回到顶部",
+            "滑到底",
+            "滚到底",
             "往下",
             "往上",
+            "向下",
+            "向上",
+            "下滑",
+            "上滑",
+            "我想看",
+            "我要看",
             "open ",
             "compare ",
             "search ",
@@ -414,7 +900,8 @@ pub(in crate::orchestrator) fn directed(text: &str) -> bool {
                 &s,
                 &[
                     "打", "查", "找", "比", "看", "选", "列", "整理", "排序", "操作", "分析", "弄",
-                    "算", "点", "切换", "搜索", "总结", "生成", "完成", "收集", "检查",
+                    "算", "点", "切换", "搜索", "总结", "生成", "完成", "收集", "检查", "复制",
+                    "粘贴", "保存", "存", "翻译", "解释", "写", "回",
                 ],
             ))
         || ([
@@ -454,6 +941,8 @@ pub(in crate::orchestrator) fn directed(text: &str) -> bool {
                     "打开",
                     "查一下",
                     "查找",
+                    "找一下",
+                    "搜一下",
                     "列出",
                     "排序",
                     "找出",
@@ -462,10 +951,17 @@ pub(in crate::orchestrator) fn directed(text: &str) -> bool {
                     "筛选",
                     "整理",
                     "点击",
+                    "点开",
+                    "复制",
+                    "关了",
+                    "关掉",
+                    "保存",
+                    "存起来",
                     "总结",
                     "选出",
                 ],
             ))
+        || contains_any(cmd, &["点开我看", "点开给我看", "给我看一下"])
 }
 
 pub(in crate::orchestrator) fn outcome(text: &str) -> bool {
@@ -543,7 +1039,14 @@ pub(super) fn consistent(a: &str, b: &str) -> bool {
     compact(a) == compact(b)
 }
 
+pub(in crate::orchestrator) fn is_risky(text: &str) -> bool {
+    risky(text)
+}
+
 fn risky(text: &str) -> bool {
+    if hotkey(text).is_some() {
+        return false;
+    }
     let s = text.to_ascii_lowercase();
     if grounding::entry_requested(&s)
         || s.contains(['"', '“', '「', '@', '/'])
@@ -628,29 +1131,30 @@ pub(super) fn low_risk(text: &str) -> bool {
         && !risky(text)
         && !unfinished_clause(text)
         && !cancellation(text)
-        && !contains_any(
-            text,
-            &[
-                "算了",
-                "不对",
-                "等一下",
-                "等一等",
-                "别动",
-                "先停",
-                "停止",
-                "撤销",
-                "暂停",
-                "不要操作",
-                "不要打开",
-                "先别",
-                "改成",
-                "改为",
-                "换个任务",
-                "重新来",
-                "cancel ",
-                "stop ",
-            ],
-        )
+        && (hotkey(text).is_some()
+            || !contains_any(
+                text,
+                &[
+                    "算了",
+                    "不对",
+                    "等一下",
+                    "等一等",
+                    "别动",
+                    "先停",
+                    "停止",
+                    "撤销",
+                    "暂停",
+                    "不要操作",
+                    "不要打开",
+                    "先别",
+                    "改成",
+                    "改为",
+                    "换个任务",
+                    "重新来",
+                    "cancel ",
+                    "stop ",
+                ],
+            ))
         && !text.ends_with(['?', '？'])
 }
 
@@ -759,7 +1263,7 @@ impl Parallel {
         if !low_risk(words) {
             return Original;
         }
-        let literal = quick(words).is_some();
+        let literal = quick(words).is_some() || simple_click_label(words).is_some();
         let complex = brain::compound(words)
             || brain::Plan::catalog(words).is_some()
             || outcome(words)
@@ -768,12 +1272,15 @@ impl Parallel {
         if !literal && !complex && !secondary_fallback {
             return Original;
         }
-        let min_quiet = if brief(words) {
+        let min_quiet = if primary_ready {
+            // Local VAD silence and primary ASR finalization already elapsed.
+            120
+        } else if brief(words) {
             160
         } else if launch(words).is_some() {
-            280
+            200
         } else {
-            250
+            220
         };
         if r.quiet < Duration::from_millis(min_quiet) {
             return Wait;
@@ -812,7 +1319,7 @@ impl Handoff {
             return false;
         };
         let text = accepted.to_owned();
-        let call = quick(&text);
+        let call = quick_for_desktop(&text);
         let origin = call.as_ref().map_or(Origin::Voice(active, stamp), |c| {
             tool_origin(active, stamp, &c.name)
         });
@@ -847,12 +1354,27 @@ impl Handoff {
                     ax,
                 )
                 .await;
-                if opening.is_some() && surface.is_some() {
+                let window_free = call
+                    .as_ref()
+                    .is_some_and(|c| is_window_independent(std::slice::from_ref(c)));
+                if !window_free && opening.is_some() && surface.is_some() {
                     job.accept_voice_window(opening, surface.as_ref()).await?;
                 }
-                if let (Some(call), Some(frame)) = (call, frame) {
-                    job.run_batch(&[call], &frame, &text, audio, prime).await
+                if let (Some(call), Some(frame)) = (call, frame.as_ref()) {
+                    job.run_batch(&[call], frame, &text, audio, prime).await
                 } else {
+                    if ax
+                        && job.settings.read().operating_mode == OperatingMode::Live
+                        && !job.has_fixture()
+                    {
+                        if let (Some(label), Some(frame)) =
+                            (simple_click_label(&text), frame.as_ref())
+                        {
+                            if job.try_instant_ax_click(&label, frame, &text).await? {
+                                return Ok(());
+                            }
+                        }
+                    }
                     job.start_caption(text, audio, prime).await
                 }
             },
@@ -891,9 +1413,90 @@ mod tests {
     }
 
     #[test]
+    fn browser_hotkeys_require_browser_bundle() {
+        assert!(hotkey_allowed_for_bundle("cmd r", Some("com.apple.Safari")));
+        assert!(hotkey_allowed_for_bundle("cmd t", Some("com.apple.Safari")));
+        assert!(hotkey_allowed_for_bundle(
+            "cmd [",
+            Some("com.apple.Safari.SandboxBroker")
+        ));
+        assert!(!hotkey_allowed_for_bundle(
+            "cmd r",
+            Some("com.apple.Terminal")
+        ));
+        assert!(!hotkey_allowed_for_bundle(
+            "cmd t",
+            Some("com.apple.Terminal")
+        ));
+        assert!(!hotkey_allowed_for_bundle(
+            "cmd [",
+            Some("com.apple.TextEdit")
+        ));
+        assert!(hotkey_allowed_for_bundle(
+            "cmd w",
+            Some("com.apple.TextEdit")
+        ));
+        assert!(hotkey_allowed_for_bundle(
+            "cmd c",
+            Some("com.apple.TextEdit")
+        ));
+        assert!(hotkey_allowed_for_bundle(
+            "cmd v",
+            Some("com.apple.TextEdit")
+        ));
+        assert!(hotkey_allowed_for_bundle(
+            "cmd z",
+            Some("com.apple.TextEdit")
+        ));
+        assert!(hotkey_allowed_for_bundle(
+            "cmd =",
+            Some("com.apple.TextEdit")
+        ));
+        assert!(hotkey_allowed_for_bundle(
+            "cmd m",
+            Some("com.apple.TextEdit")
+        ));
+    }
+
+    #[test]
     fn quick_commands_run_directly_without_confirmation_bars() {
         for text in [
+            "打开日历",
+            "打开地图",
+            "把计算器打开",
+            "切到Safari",
+            "切回微信",
+            "打开终端",
             "往下滑",
+            "往下滑滑",
+            "往上滑",
+            "往上滑滑",
+            "往左滑",
+            "往右滑",
+            "往下",
+            "往上",
+            "往下滑一点",
+            "往下翻页",
+            "往上翻页",
+            "关了",
+            "这关了",
+            "关掉这个标签页",
+            "新建标签页",
+            "返回",
+            "后退",
+            "前进",
+            "刷新",
+            "复制",
+            "复制一下",
+            "粘贴",
+            "撤销",
+            "全选",
+            "放大",
+            "放大一点",
+            "缩小",
+            "最小化",
+            "回到顶部",
+            "滑到底",
             "请帮我往上滚动一下",
             "打开浏览器。",
             "启动日历",
@@ -923,6 +1526,46 @@ mod tests {
             "打开 calculator.app",
         ] {
             assert!(quick(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn simple_click_label_extracts_clean_single_targets_and_rejects_ambiguous_or_risky() {
+        for (input, expected) in [
+            ("点一下设置", "设置"),
+            ("点击站内搜索", "站内搜索"),
+            ("点开商业航天", "商业航天"),
+            ("帮我点一下收藏", "收藏"),
+            ("把商业航天点开", "商业航天"),
+            ("点一下设置按钮", "设置"),
+            ("点这个新闻频道", "新闻频道"),
+            ("click Settings", "Settings"),
+            ("tap History", "History"),
+        ] {
+            assert_eq!(
+                simple_click_label(input).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+        for rejected in [
+            "点一下这个",
+            "点旁边那个",
+            "把刚才那条点开",
+            "点击第一个",
+            "点击标题然后输入你好",
+            "点一下提交",
+            "点一下删除",
+            "点一下发送",
+            "点一下确定",
+            "先别点设置",
+            "点一下设置吗？",
+            "往下滑",
+            "刷新",
+            "打开计算器",
+            "帮我点一下，然后看看",
+        ] {
+            assert!(simple_click_label(rejected).is_none(), "{rejected}");
         }
     }
 

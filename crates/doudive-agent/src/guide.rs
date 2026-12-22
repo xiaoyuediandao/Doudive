@@ -727,14 +727,14 @@ impl DoudiveRuntime {
         let mut target = if let Some(t) = local {
             t
         } else {
-            ensure!(!self.api_key.read().0.is_empty(), "请先配置方舟密钥");
+            ensure!(self.has_active_model_key(&settings), "请先配置当前模型密钥");
             let client = self.ark.read().clone();
             let raw = frame.clone();
             let jpeg =
                 tokio::task::spawn_blocking(move || encode_frame_jpeg(&raw, 1560, 82)).await??;
             let result = client
                 .locate(
-                    &settings.active_model,
+                    settings.effective_action_model(),
                     &question,
                     &view.to_prompt_text(150),
                     &jpeg,

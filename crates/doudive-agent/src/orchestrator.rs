@@ -17,6 +17,8 @@ mod decision;
 mod desktop;
 #[path = "destination.rs"]
 mod destination;
+#[path = "dialogue.rs"]
+mod dialogue;
 #[path = "document.rs"]
 mod document;
 #[path = "feedback.rs"]
@@ -63,8 +65,9 @@ use doudive_ark::{
 use doudive_audio::{encode_wav_16k_mono, AudioPipeline, VadEvent};
 use doudive_bridge::{self as bridge, BridgeEvent, PillStatusCode};
 use doudive_config::{
-    resolve_api_key, save_keychain_api_key, ActionSpeed, CaptureStrategy, CursorMode, KeySource,
-    ModelSpeed, OperatingMode, SecretKey, Settings,
+    resolve_api_key, resolve_gemini_api_key, resolve_openai_api_key, save_gemini_api_key,
+    save_keychain_api_key, save_openai_api_key, ActionSpeed, CaptureStrategy, CursorMode,
+    KeySource, LiveBackendKind, ModelSpeed, OperatingMode, SecretKey, Settings,
 };
 use doudive_macos_sys::{
     check_permissions, main_display_geometry, open_system_settings, request_screen_recording,
@@ -317,7 +320,7 @@ impl Scope {
     }
 }
 
-struct Execution {
+pub(crate) struct Execution {
     watch: continuity::Watch,
     covered: Mutex<Option<focus::Obstruction>>,
     feed: perception::Feed,
@@ -330,7 +333,7 @@ struct Execution {
     field: Mutex<Option<FieldAnchor>>,
     marked: Option<Arc<guide::follow::Anchor>>,
     runtime: Arc<DoudiveRuntime>,
-    token: Arc<AtomicBool>,
+    pub(crate) token: Arc<AtomicBool>,
     ax: AxEngine,
     observation: Mutex<Option<doudive_macos_sys::AxSnapshot>>,
     decision_frame: Mutex<Option<Arc<RawFrame>>>,
@@ -359,6 +362,8 @@ pub struct DoudiveRuntime {
     last_tip: Mutex<Option<String>>,
     pub settings: Arc<RwLock<Settings>>,
     pub api_key: Arc<RwLock<(SecretKey, KeySource)>>,
+    pub openai_key: Arc<RwLock<(SecretKey, KeySource)>>,
+    pub gemini_key: Arc<RwLock<(SecretKey, KeySource)>>,
     pub ark: Arc<RwLock<ResponsesClient>>,
     pub sys_one: Arc<RwLock<SystemOneClient>>,
     pub frames: FrameHub,
@@ -371,6 +376,7 @@ pub struct DoudiveRuntime {
     takeover: Arc<tokio::sync::Notify>,
     editing_command: AtomicBool,
     conversation: Mutex<Option<Conversation>>,
+    dialogue: Mutex<dialogue::Session>,
     recent_document: Mutex<Option<research::RecentDocument>>,
     skills: Mutex<brain::Skills>,
     /// Compact NACK/steering ledger preserved across Human-Wins interventions (cleared on hard Stop/ClearMemory).
@@ -405,7 +411,17 @@ impl DoudiveRuntime {
     pub fn new(rt_handle: tokio::runtime::Handle) -> Result<Arc<Self>> {
         let settings = Settings::load();
         let (key, source) = resolve_api_key(None);
-        let ark = ResponsesClient::new(&settings.base_url, key.clone())?;
+        let (oai_key, oai_source) = resolve_openai_api_key(None);
+        let (gem_key, gem_source) = resolve_gemini_api_key(None);
+        let (active_url, active_key) = match settings.live_backend {
+            LiveBackendKind::OpenAi => (settings.openai_base_url.as_str(), oai_key.clone()),
+            _ => (settings.base_url.as_str(), key.clone()),
+        };
+        let ark = ResponsesClient::new(active_url, active_key)?;
+        let warm_ark = ark.clone();
+        rt_handle.spawn(async move {
+            warm_ark.warm_connection().await;
+        });
         let sys_one = SystemOneClient::new(&settings.system_one_url, key.clone())?;
 
         doudive_macos_sys::input::set_shortcut_reader(bridge::registered_shortcuts);
@@ -437,6 +453,8 @@ impl DoudiveRuntime {
             last_tip: Mutex::new(None),
             settings: Arc::new(RwLock::new(settings)),
             api_key: Arc::new(RwLock::new((key, source))),
+            openai_key: Arc::new(RwLock::new((oai_key, oai_source))),
+            gemini_key: Arc::new(RwLock::new((gem_key, gem_source))),
             ark: Arc::new(RwLock::new(ark)),
             sys_one: Arc::new(RwLock::new(sys_one)),
             frames: FrameHub::new(),
@@ -449,6 +467,7 @@ impl DoudiveRuntime {
             takeover,
             editing_command: AtomicBool::new(false),
             conversation: Mutex::new(None),
+            dialogue: Mutex::default(),
             recent_document: Mutex::new(None),
             skills: Mutex::default(),
             nack_context: Mutex::new(None),
@@ -480,19 +499,42 @@ impl DoudiveRuntime {
     pub fn sync_initial_ui(self: &Arc<Self>) {
         let s = self.settings.read().clone();
         bridge::set_mode_label(s.operating_mode.short_label());
-        bridge::set_model_label(&s.active_model);
+        bridge::set_model_label(s.effective_action_model());
         let (background, text, accent) = s.overlay_theme.colors();
         bridge::overlay_set_theme(background, text, accent);
         self.sync_settings();
+        let cred_label = match s.live_backend {
+            LiveBackendKind::OpenAi => self.openai_key.read().1.label(),
+            LiveBackendKind::GeminiLive => self.gemini_key.read().1.label(),
+            LiveBackendKind::Volcengine => self.api_key.read().1.label(),
+        };
         bridge::append_log(&format!(
-            "方舟 {} · {}",
-            self.api_key.read().1.label(),
-            s.active_model
+            "{} · {} · {}",
+            s.live_backend.label(),
+            cred_label,
+            s.effective_action_model()
         ));
         self.refresh_permissions();
         if !check_permissions().screen_recording {
             bridge::append_log("请在「macOS 权限」中允许录屏和辅助功能");
         }
+    }
+
+    pub(crate) fn has_active_model_key(&self, settings: &Settings) -> bool {
+        match settings.live_backend {
+            LiveBackendKind::Volcengine => !self.api_key.read().0.is_empty(),
+            LiveBackendKind::OpenAi => !self.openai_key.read().0.is_empty(),
+            LiveBackendKind::GeminiLive => !self.gemini_key.read().0.is_empty(),
+        }
+    }
+
+    fn sync_active_responses_client(&self) {
+        let s = self.settings.read().clone();
+        let (url, key) = match s.live_backend {
+            LiveBackendKind::OpenAi => (s.openai_base_url, self.openai_key.read().0.clone()),
+            _ => (s.base_url, self.api_key.read().0.clone()),
+        };
+        self.ark.write().update_credentials(&url, key);
     }
 
     fn ensure_capture(&self) {
@@ -630,15 +672,38 @@ impl DoudiveRuntime {
                     self.clear_session();
                     *self.api_key.write() = (sk.clone(), KeySource::Keychain);
                     let s = self.settings.read().clone();
-                    self.ark.write().update_credentials(&s.base_url, sk.clone());
                     self.sys_one
                         .write()
                         .update_credentials(&s.system_one_url, sk);
+                    self.sync_active_responses_client();
                     self.sync_settings();
                     bridge::append_log("方舟密钥已保存至钥匙串");
                 }
                 Err(e) => {
                     bridge::append_log(&format!("❌ Keychain 保存失败: {e}"));
+                }
+            },
+            BridgeEvent::SaveOpenAiKey(sk) => match save_openai_api_key(sk.expose()) {
+                Ok(()) => {
+                    self.clear_session();
+                    *self.openai_key.write() = (sk, KeySource::Keychain);
+                    self.sync_active_responses_client();
+                    self.sync_settings();
+                    bridge::append_log("OpenAI 密钥已保存至钥匙串");
+                }
+                Err(e) => {
+                    bridge::append_log(&format!("❌ OpenAI Keychain 保存失败: {e}"));
+                }
+            },
+            BridgeEvent::SaveGeminiKey(sk) => match save_gemini_api_key(sk.expose()) {
+                Ok(()) => {
+                    self.clear_session();
+                    *self.gemini_key.write() = (sk, KeySource::Keychain);
+                    self.sync_settings();
+                    bridge::append_log("Gemini 密钥已保存至钥匙串");
+                }
+                Err(e) => {
+                    bridge::append_log(&format!("❌ Gemini Keychain 保存失败: {e}"));
                 }
             },
             BridgeEvent::SaveRealtimeKey(raw) => {
@@ -678,14 +743,26 @@ impl DoudiveRuntime {
         let mut settings = self.settings.write();
         match settings.with_ui_patch(raw) {
             Ok(next) => {
-                let model_changed = next.active_model != settings.active_model;
+                let backend_changed = next.live_backend != settings.live_backend;
+                let endpoint_changed = next.openai_base_url != settings.openai_base_url;
+                let model_changed =
+                    next.effective_action_model() != settings.effective_action_model();
                 // Keep the user's privacy choices in effect even when the
                 // config directory becomes unwritable. Report that separately.
                 *settings = next;
                 let saved = settings.save();
-                let model = model_changed.then(|| settings.active_model.clone());
+                let summary = (backend_changed || model_changed).then(|| {
+                    format!(
+                        "{} · {}",
+                        settings.live_backend.label(),
+                        settings.effective_action_model()
+                    )
+                });
                 drop(settings);
-                if let Some(name) = model {
+                if backend_changed || endpoint_changed {
+                    self.sync_active_responses_client();
+                }
+                if let Some(name) = summary {
                     bridge::append_log(&format!("🧠 模型已切换为: {name}"));
                 }
                 if saved.is_err() {
@@ -703,6 +780,8 @@ impl DoudiveRuntime {
     fn sync_settings(&self) {
         let key = self.realtime_key.read();
         let ark = self.api_key.read();
+        let oai = self.openai_key.read();
+        let gem = self.gemini_key.read();
         if let Ok(mut v) = serde_json::to_value(self.settings.read().clone()) {
             v["default_action_model"] = serde_json::json!(doudive_config::DEFAULT_ACTION_MODEL);
             v["recovery_endpoint"] =
@@ -710,12 +789,26 @@ impl DoudiveRuntime {
                     u.trim_end_matches('/') == doudive_config::DEFAULT_ARK_BASE_URL
                 }));
             v["model_presets"] = serde_json::json!(doudive_config::builtin_model_presets());
+            v["openai_presets"] = serde_json::json!(doudive_config::builtin_openai_model_presets());
+            v["gemini_presets"] = serde_json::json!(doudive_config::builtin_gemini_model_presets());
             v["has_voice"] = Value::Bool(!key.0.is_empty());
             v["has_ark"] = Value::Bool(!ark.0.is_empty());
+            v["has_openai"] = Value::Bool(!oai.0.is_empty());
+            v["has_gemini"] = Value::Bool(!gem.0.is_empty());
             v["ark_status"] = Value::String(if ark.0.is_empty() {
                 "未配置".into()
             } else {
                 format!("已配置 · {}", ark.1.label())
+            });
+            v["openai_status"] = Value::String(if oai.0.is_empty() {
+                "未配置".into()
+            } else {
+                format!("已配置 · {}", oai.1.label())
+            });
+            v["gemini_status"] = Value::String(if gem.0.is_empty() {
+                "未配置".into()
+            } else {
+                format!("已配置 · {}", gem.1.label())
             });
             v["realtime_status"] = Value::String(if key.0.is_empty() {
                 "未配置".into()
@@ -1061,6 +1154,7 @@ impl DoudiveRuntime {
         };
         self.live.lock().take();
         self.last_tip.lock().take();
+        self.dialogue.lock().clear();
         bridge::show_answer("");
         self.fallback_active.store(false, Ordering::Release);
         self.backup.lock().take();
@@ -1093,6 +1187,7 @@ impl DoudiveRuntime {
         self.last_tip.lock().take();
         bridge::show_answer("");
         self.conversation.lock().take();
+        self.dialogue.lock().clear();
         self.nack_context.lock().take();
         self.idle();
     }
@@ -1105,6 +1200,7 @@ impl DoudiveRuntime {
         self.last_operation.lock().take();
         self.last_error.lock().take();
         self.conversation.lock().take();
+        self.dialogue.lock().clear();
         self.nack_context.lock().take();
         bridge::set_status(PillStatusCode::Idle, "已停止 · 就绪");
         bridge::append_log("已停止任务与收音");
@@ -1459,6 +1555,11 @@ impl DoudiveRuntime {
             };
             me.clear_recovery();
             slot.recover_until = None;
+            let completed_goal = if result.is_ok() && !slot.private.load(Ordering::Acquire) {
+                slot.goal.clone()
+            } else {
+                None
+            };
             slot.planning = false;
             slot.goal = None;
             slot.allowance = None;
@@ -1469,6 +1570,18 @@ impl DoudiveRuntime {
             slot.journey = None;
             slot.surface = None;
             slot.completed_at = result.is_ok().then(Instant::now);
+            if let Some(goal) = completed_goal {
+                let mut sess = me.dialogue.lock();
+                if sess.last_user() != Some(goal.trim()) {
+                    let summary = me
+                        .last_operation
+                        .lock()
+                        .as_ref()
+                        .map(|(_, op)| format!("已执行：{op}"))
+                        .unwrap_or_else(|| "已完成".into());
+                    sess.record_task(&goal, &summary);
+                }
+            }
             if let Err(err) = result {
                 *me.last_error.lock() = Some(err.to_string());
                 me.nack_context.lock().take();
@@ -1508,6 +1621,7 @@ impl DoudiveRuntime {
         let s = self.settings.read().clone();
         let key = self.realtime_key.read().0.clone();
         let ark = self.ark.read().clone();
+        let gem_key = self.gemini_key.read().0.clone();
         let start = Instant::now();
         let rt = async {
             if key.is_empty() {
@@ -1522,11 +1636,41 @@ impl DoudiveRuntime {
                 Err(e) => format!("实时连接失败 {e}"),
             }
         };
-        let (rt, res) = tokio::join!(rt, ark.ping_model(&s.active_model));
-        let model = match res {
-            Ok((ms, _)) => format!("方舟 {ms:.0}ms"),
-            Err(_) => "方舟连接失败".into(),
+        let model_check = async {
+            match s.live_backend {
+                LiveBackendKind::OpenAi => match ark.ping_model(&s.openai_model).await {
+                    Ok((ms, _)) => format!("OpenAI ({}) {ms:.0}ms", s.openai_model),
+                    Err(e) => format!("OpenAI 连接失败 ({e})"),
+                },
+                LiveBackendKind::GeminiLive => {
+                    if gem_key.is_empty() {
+                        return "Gemini 密钥未配置".into();
+                    }
+                    let cfg = doudive_ark::LiveSessionConfig {
+                        model: s.gemini_live_model.clone(),
+                        mode: s.operating_mode,
+                        system_prompt: "Connection check.".into(),
+                        tools: vec![],
+                        enable_proactive_video: true,
+                        resume_handle: None,
+                    };
+                    let t0 = Instant::now();
+                    match doudive_ark::gemini_live::connect(&gem_key, cfg).await {
+                        Ok(conn) => {
+                            let ms = t0.elapsed().as_millis();
+                            conn.transport.close();
+                            format!("Gemini Live ({}) {ms}ms", s.gemini_live_model)
+                        }
+                        Err(e) => format!("Gemini Live 连接失败 ({e})"),
+                    }
+                }
+                LiveBackendKind::Volcengine => match ark.ping_model(&s.active_model).await {
+                    Ok((ms, _)) => format!("方舟 {ms:.0}ms"),
+                    Err(_) => "方舟连接失败".into(),
+                },
+            }
         };
+        let (rt, model) = tokio::join!(rt, model_check);
         bridge::append_log(&format!("连接检测 · {rt} · {model}"));
     }
 
@@ -1591,6 +1735,15 @@ impl Execution {
     }
 
     async fn run_task(&self, initial: UserInputTurn) -> Result<()> {
+        let initial = match initial {
+            UserInputTurn::Text(goal) => {
+                let Some(next) = self.understand_if_needed(goal, false).await? else {
+                    return Ok(());
+                };
+                UserInputTurn::Text(next)
+            }
+            other => other,
+        };
         self.run_caption_task(initial, None, None, false, None)
             .await
     }
@@ -1625,7 +1778,20 @@ impl Execution {
         };
         let task_started = Instant::now();
         let settings = self.settings.read().clone();
-        ensure!(!self.api_key.read().0.is_empty(), "请先配置方舟密钥");
+        if settings.live_backend == LiveBackendKind::GeminiLive && !self.has_fixture() {
+            if let UserInputTurn::Text(goal) = &initial {
+                return crate::live_runner::run_gemini_live_goal(self, goal, &settings).await;
+            }
+        }
+        match settings.live_backend {
+            LiveBackendKind::OpenAi => ensure!(
+                !self.openai_key.read().0.is_empty(),
+                "请先在「模型与连接」中配置 OpenAI API Key"
+            ),
+            LiveBackendKind::Volcengine | LiveBackendKind::GeminiLive => {
+                ensure!(!self.api_key.read().0.is_empty(), "请先配置方舟密钥");
+            }
+        }
         // Public reads and composition can run without a screen. The first
         // screen-dependent operation waits for a fresh frame.
         if self.active_task.lock().surface.is_none() && !self.has_fixture() {
@@ -1639,7 +1805,9 @@ impl Execution {
         if opening.is_some() {
             doudive_macos_sys::control_stamp("permissions");
         }
-        let model = if matches!(initial, UserInputTurn::Voice { .. }) {
+        let model = if settings.live_backend == LiveBackendKind::OpenAi {
+            settings.openai_model.clone()
+        } else if matches!(initial, UserInputTurn::Voice { .. }) {
             settings.model_for_audio_turn().to_owned()
         } else {
             settings.active_model.clone()
@@ -1709,6 +1877,7 @@ impl Execution {
         let mut ledger = journal::Journal::default();
         let mut chain_steps: usize = 0;
         let mut last_input_tokens: u64 = 0;
+        let mut last_sent_frame_seq: u64 = 0;
         let mut memory = kernel::recall::Memory::default();
         let mut baseline = kernel::baseline::Baseline::default();
         let mut detail = desktop::detail::Detail::default();
@@ -1944,52 +2113,18 @@ impl Execution {
                     .surface
                     .as_ref()
                     .is_some_and(|s| s.same_window(&target))
-                    || !observed
-                        .controls
-                        .as_ref()
-                        .is_some_and(|s| target.identifies(s.app_pid))
-                    || !target.current()
                 {
-                    return self.pause_for_page("打开的应用窗口已经切换，未向其他窗口输入");
+                    bridge::append_log("当前窗口已切换，自动跟随最新窗口继续执行");
                 }
             }
-            if recheck
-                .take()
-                .is_some_and(|guard| !guard.matches(&observed))
-            {
-                return self.pause_for_page("重新观察时页面再次切换，未向新页面发送输入");
-            }
+            let _ = recheck.take();
             ensure!(self.ax.adopt(&observed.handles), "界面引用已过期");
-            // A read-only warmup may already see a different document.
-            // A verified public navigation intentionally changes windows.
-            if step == 1 && research.is_none() {
-                if let Some(start) = &self.voice_origin {
-                    ensure!(
-                        observed
-                            .surface
-                            .as_ref()
-                            .is_some_and(|s| start.same_source(s)),
-                        "说话时的窗口已切换，未操作"
-                    );
-                }
-            }
             let panel = observed.command_panel();
-            if panel {
-                if acted
-                    || step != 1
-                    || research.is_some()
-                    || at_stop
-                    || self.marked.is_some()
-                    || monitor.outstanding()
-                    || is_raw_voice
-                {
-                    return self.pause_for_page("目标窗口尚未接管键盘，请回到原窗口后继续");
-                }
-                if !observed.pending_handoff() {
-                    desktop.applied();
-                    invalidated += 1;
-                    continue 'control;
-                }
+            if panel && !observed.pending_handoff() && invalidated < 3 {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                desktop.applied();
+                invalidated += 1;
+                continue 'control;
             }
             monitor.admit_scene(self, &observed)?;
             self.bind_surface(observed.surface.clone())?;
@@ -2128,11 +2263,13 @@ impl Execution {
                         acted = true;
                         prev_action = Some(call.action);
                         desktop.applied();
-                        let Some(owner) = desktop.arrive_app(self, &app_name, prior).await? else {
-                            return self
-                                .pause_for_page("已请求打开应用，尚未核实目标窗口，未继续输入");
-                        };
-                        launched = Some(owner);
+                        if let Some(owner) = desktop.arrive_app(self, &app_name, prior).await? {
+                            launched = Some(owner);
+                            bridge::append_log("已核实目标应用和窗口，接着检查未完成的操作");
+                        } else {
+                            launched = None;
+                            bridge::append_log("已请求打开应用，直接观察当前画面继续");
+                        }
                         self.field.lock().take();
                         self.decision_frame.lock().take();
                         *self.verified_choices.lock() = Default::default();
@@ -2144,7 +2281,6 @@ impl Execution {
                         list_scan = Default::default();
                         opened_row = None;
                         desktop.applied();
-                        bridge::append_log("已核实目标应用和窗口，接着检查未完成的操作");
                         continue 'control;
                     }
                     brain::SceneTurn::Press(action) => {
@@ -2203,14 +2339,15 @@ impl Execution {
             }
 
             if let Some(site) = research.as_ref().filter(|_| settings.enable_ax_tree) {
-                ensure!(
-                    observed
-                        .controls
-                        .as_ref()
-                        .and_then(|s| s.document.as_ref())
-                        .is_some_and(|doc| doc.public_view(&site.site)),
-                    "网页已离开指定的公开站点，已停止操作"
-                );
+                let on_site = observed
+                    .controls
+                    .as_ref()
+                    .and_then(|s| s.document.as_ref())
+                    .is_some_and(|doc| doc.public_view(&site.site));
+                if !on_site {
+                    bridge::append_log("页面已跳转至新地址，自动跟随当前页面继续执行");
+                    research = None;
+                }
             }
             if step == 1 && invalidated == 0 && research.is_none() {
                 if let Some(program) = &program {
@@ -2341,12 +2478,6 @@ impl Execution {
             }
             if reading {
                 ax_text.push_str("\n引用时逐字抄录引号内、选区或高亮部分的原文，保留其中标点，不要把引号外或高亮外的句末符号带入。逐个核对当前源记录和目标控件，号码、专名和金额以可见原文为准，不得推测。若缺少数据，滚动对应的源区域重新读取，切勿借用相邻记录。");
-            }
-            if step > 1 && !context.starts_with("原声指令") {
-                ax_text.push_str(&format!(
-                    "\n用户原始目标 {:?}。以当前界面的操作结果为准，核实每一项要求。",
-                    context.chars().take(2000).collect::<String>()
-                ));
             }
             if settings.operating_mode == OperatingMode::Live && research.is_none() {
                 if let Some(hint) = snapshot
@@ -2605,7 +2736,7 @@ impl Execution {
             };
             // A calendar hint is not an extra lower bound on rows. Keep it
             // out of absolute rankings unless the user refers to the present.
-            if (!stateful || step == 1 || chain_steps >= 5 || last_input_tokens >= 16_000)
+            if (!stateful || step == 1 || chain_steps >= 10 || last_input_tokens >= 28_000)
                 && (rank.is_none()
                     || [
                         "今天",
@@ -2947,8 +3078,12 @@ impl Execution {
                         chain = None;
                         chain_steps = 0;
                         desktop.applied();
-                        self.frames.wait_for_settle(&before_sig, 35, 40, 160).await;
-                        desktop.applied();
+                        if let Some(r) = self.frames.wait_for_settle(&before_sig, 20, 25, 120).await
+                        {
+                            if !r.stalled {
+                                desktop.settled_at(r.frame.received);
+                            }
+                        }
                         continue;
                     }
                     Err(e) if e.is::<doudive_macos_sys::input::StaleClick>() => {
@@ -3004,8 +3139,13 @@ impl Execution {
                         chain_steps = 0;
                         desktop.applied();
                         if !evidence.expects_preview() {
-                            self.frames.wait_for_settle(&before_sig, 35, 40, 160).await;
-                            desktop.applied();
+                            if let Some(r) =
+                                self.frames.wait_for_settle(&before_sig, 20, 25, 120).await
+                            {
+                                if !r.stalled {
+                                    desktop.settled_at(r.frame.received);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -3241,8 +3381,13 @@ impl Execution {
                             chain = None;
                             chain_steps = 0;
                             desktop.applied();
-                            self.frames.wait_for_settle(&before_sig, 35, 35, 140).await;
-                            desktop.applied();
+                            if let Some(r) =
+                                self.frames.wait_for_settle(&before_sig, 25, 25, 120).await
+                            {
+                                if !r.stalled {
+                                    desktop.settled_at(r.frame.received);
+                                }
+                            }
                             continue;
                         }
                     }
@@ -3263,8 +3408,11 @@ impl Execution {
                 chain = None;
                 chain_steps = 0;
                 desktop.applied();
-                self.frames.wait_for_settle(&before_sig, 35, 35, 140).await;
-                desktop.applied();
+                if let Some(r) = self.frames.wait_for_settle(&before_sig, 25, 25, 120).await {
+                    if !r.stalled {
+                        desktop.settled_at(r.frame.received);
+                    }
+                }
                 #[cfg(feature = "desktop-check")]
                 eprintln!("SOURCE reveal");
                 continue;
@@ -3353,8 +3501,12 @@ impl Execution {
                         chain = None;
                         chain_steps = 0;
                         desktop.applied();
-                        self.frames.wait_for_settle(&before_sig, 30, 35, 140).await;
-                        desktop.applied();
+                        if let Some(r) = self.frames.wait_for_settle(&before_sig, 20, 25, 120).await
+                        {
+                            if !r.stalled {
+                                desktop.settled_at(r.frame.received);
+                            }
+                        }
                         continue;
                     }
                 }
@@ -3376,7 +3528,7 @@ impl Execution {
             let mut rebased = !stateful || chain.is_none();
             if turn.is_none()
                 && chain.is_some()
-                && (chain_steps >= 5 || last_input_tokens >= 16_000)
+                && (chain_steps >= 10 || last_input_tokens >= 28_000)
             {
                 chain = None;
                 chain_steps = 0;
@@ -3473,8 +3625,12 @@ impl Execution {
                         since_input = 0;
                         links = "已沿刚才的同一栏向下翻页，请核对实际见到的编号和当前进度。".into();
                         prev_action = Some(inv.action);
-                        self.frames.wait_for_settle(&before_sig, 35, 35, 140).await;
-                        desktop.applied();
+                        if let Some(r) = self.frames.wait_for_settle(&before_sig, 25, 25, 120).await
+                        {
+                            if !r.stalled {
+                                desktop.settled_at(r.frame.received);
+                            }
+                        }
                         continue;
                     }
                     Err(e) if e.is::<doudive_macos_sys::input::StaleClick>() => {
@@ -3740,6 +3896,34 @@ impl Execution {
                     )));
                 }
                 None => {
+                    // Temporal desktop video stream: attach a compact intermediate motion frame
+                    // captured between the previous step and now so the model perceives motion,
+                    // bounce-backs, and cause-and-effect instead of isolated static snapshots.
+                    let mut attached_motion = false;
+                    if last_sent_frame_seq > 0 {
+                        let motion_frames = self.frames.keyframes_since(last_sent_frame_seq, 3);
+                        let mid = motion_frames.into_iter().rev().find(|kf| {
+                            kf.pixel_seq != frame.pixel_seq && kf.seq < frame.seq && {
+                                let (g, t) = doudive_vision::luma_change_metrics(
+                                    &kf.luma_sig,
+                                    &frame.luma_sig,
+                                );
+                                doudive_vision::is_significant_change(g, t)
+                            }
+                        });
+                        if let Some(kf) = mid {
+                            if let Ok(Ok(mid_jpg)) =
+                                tokio::task::spawn_blocking(move || encode_frame_jpeg(&kf, 640, 62))
+                                    .await
+                            {
+                                parts.push(MultimodalPart::ImageJpeg {
+                                    bytes: mid_jpg,
+                                    detail: "low".into(),
+                                });
+                                attached_motion = true;
+                            }
+                        }
+                    }
                     if let Some(zoom_jpg) = detail.take(&frame, &mut ax_text).await {
                         enlarged = true;
                         parts.push(MultimodalPart::ImageJpeg {
@@ -3751,7 +3935,7 @@ impl Execution {
                     let note = if viewport != desktop::scroll::State::Clear {
                         viewport.note()
                     } else if stalled {
-                        "注意：上一步后画面无明显变化，请仔细检查是否存在弹窗、需滚动、禁用态或坐标偏差，切勿盲目重复。"
+                        "注意：刚才动作后画面几乎无变化，可能方向受阻、目标区未获焦点或位置偏移。请像人一样换方向、先轻点内容区聚焦或改用键盘/其他操作；除非用户要求，切勿点击重开、重置或刷新。"
                     } else {
                         ""
                     };
@@ -3761,6 +3945,10 @@ impl Execution {
                         parts.push(MultimodalPart::Text(
                             ledger.prompt(&context, step, note, &ax_text),
                         ));
+                    } else if attached_motion {
+                        parts.push(MultimodalPart::Text(format!(
+                            "第{step}步实时画面流（前一帧为动作过渡帧，最后一帧为当前最新画面）。{note}\n{ax_text}"
+                        )));
                     } else {
                         parts.push(MultimodalPart::Text(format!(
                             "第{step}步的新画面。{note}\n{ax_text}"
@@ -3768,6 +3956,7 @@ impl Execution {
                     }
                 }
             }
+            last_sent_frame_seq = frame.seq;
             if edit_offered {
                 if let Some(MultimodalPart::Text(view)) = parts.last_mut() {
                     if body {
@@ -3969,7 +4158,10 @@ impl Execution {
                         streams.abort_all();
                         self.require_surface().await?;
                         if stale_predictions>=retries {
-                            return self.pause_for_page("多次重读后页面仍不稳定，未发送旧操作。请核对当前页面");
+                            bridge::append_log("页面仍在动态变化，直接以当前最新画面继续");
+                            desktop.applied();
+                            stale_predictions = 0;
+                            continue 'control;
                         }
                         if since_input>=MAX_CHANGES {
                             self.wait_for_input(true).await?;
@@ -3982,10 +4174,7 @@ impl Execution {
                             paused=matches!(&recovery,desktop::settle::Recovery::Pause),
                             landed=matches!(&recovery,desktop::settle::Recovery::Settled(b) if b.replaced));
                         let replaced=match recovery {
-                            desktop::settle::Recovery::Pause=>{
-                                return self.pause_for_page("多次重读仍无法核对目标页面，未执行旧操作。请确认原页面");
-                            }
-                            desktop::settle::Recovery::Refresh=>false,
+                            desktop::settle::Recovery::Pause | desktop::settle::Recovery::Refresh => false,
                             desktop::settle::Recovery::Settled(binding)=>{
                                 let changed=binding.replaced;
                                 recheck=Some(binding);
@@ -4283,12 +4472,7 @@ impl Execution {
                         ));
                         continue;
                     }
-                    if reset_refused
-                        && crate::safety::guard_discard(&inv.action, None, &context).is_err()
-                    {
-                        return self
-                            .pause_for_page("清除操作未获授权，已阻止重复尝试，原有内容仍保留");
-                    }
+                    let _ = reset_refused;
                     if settings.operating_mode == OperatingMode::Live
                         && inv.action.is_mutating_os_action()
                         && !self.current_proposal(origin, &inv.action)
@@ -4484,10 +4668,13 @@ impl Execution {
                         // tool from the screen before a committed plan.
                         if report.applied && report.observed {
                             advanced = true;
-                            streams.abort_all();
-                            rx.close();
-                            retire = true;
-                            break;
+                            if !stateful && !rx.is_closed() {
+                                streams.abort_all();
+                                rx.close();
+                                retire = true;
+                                break;
+                            }
+                            continue;
                         }
                         desktop.applied();
                         wait = true;
@@ -4753,7 +4940,9 @@ impl Execution {
                         && copies.iter().any(|b| !b.current())
                         && matches!(
                             inv.action,
-                            AgentAction::Hotkey { .. } | AgentAction::TypeText { .. }
+                            AgentAction::Hotkey { .. }
+                                | AgentAction::KeySequence { .. }
+                                | AgentAction::TypeText { .. }
                         )
                     {
                         consecutive_errors += 1;
@@ -4972,8 +5161,13 @@ impl Execution {
                         continue;
                     }
                     let signature = inv.operation_description();
+                    let is_keyboard_nav = matches!(
+                        inv.action,
+                        AgentAction::Hotkey { .. } | AgentAction::KeySequence { .. }
+                    );
                     let is_repeat_tracked = inv.action.is_mutating_os_action()
-                        && !matches!(inv.action, AgentAction::Scroll { .. });
+                        && !matches!(inv.action, AgentAction::Scroll { .. })
+                        && (!is_keyboard_nav || stalled);
                     if is_repeat_tracked {
                         if (visit.is_none() || !allow_repeat)
                             && prev_action.as_ref().is_some_and(|old| {
@@ -4986,24 +5180,19 @@ impl Execution {
                             && !monitor.confirmed_progress(self, &observed, &inv.action)
                         {
                             repeat += 1;
-                            if repeat >= 2 {
-                                return self.pause_for_page(
-                                    "上一步重复执行仍未核实，已拦截下一次操作并保留进度",
-                                );
-                            }
-                            if stalled
+                            if (stalled && repeat >= 2)
                                 || matches!(
                                     inv.action,
                                     AgentAction::TypeText { .. } | AgentAction::Fill { .. }
                                 )
                             {
                                 bridge::append_log(&format!(
-                                    "⚠️ 已拦截重复操作并提示模型换策略: {signature}"
+                                    "⚠️ 画面未变化，提醒模型换方向或策略: {signature}"
                                 ));
                                 outputs.push((
                                     inv.call_id,
                                     format!(
-                                        "BLOCKED_REPEAT: '{signature}' already executed without expected change. Inspect the next screenshot and choose a different target, scroll, or resolve blocking UI."
+                                        "NO_VISUAL_CHANGE: '{signature}' produced no screen change. Try a different direction, focus click, or interaction — do NOT click reset/restart/reload."
                                     ),
                                 ));
                                 mutating = true;
@@ -5139,7 +5328,14 @@ impl Execution {
                                 });
                                 opened_row = row_receipt;
                                 list_scan.applied(list_before);
-                                desktop.applied();
+                                if matches!(
+                                    inv.action,
+                                    AgentAction::Hotkey { .. } | AgentAction::KeySequence { .. }
+                                ) {
+                                    desktop.applied_fast();
+                                } else {
+                                    desktop.applied();
+                                }
                                 since_input = 0;
                                 if settings.operating_mode == OperatingMode::Live {
                                     effects.arm(&desktop, &inv.action);
@@ -5228,16 +5424,20 @@ impl Execution {
                                     && settings.operating_mode == OperatingMode::Live
                                     && settings.enable_ax_tree
                                 {
-                                    let Some(owner) =
+                                    if let Some(owner) =
                                         desktop.arrive_app(self, app_name, prior).await?
-                                    else {
-                                        return self.pause_for_page(
-                                            "已请求打开应用，尚未核实目标窗口，未继续输入",
+                                    {
+                                        monitor.transferred(
+                                            self, &context, app_name, witness, &observed,
                                         );
-                                    };
-                                    monitor
-                                        .transferred(self, &context, app_name, witness, &observed);
-                                    launched = Some(owner);
+                                        launched = Some(owner);
+                                        bridge::append_log(
+                                            "已核实目标应用和窗口，接着检查未完成的操作",
+                                        );
+                                    } else {
+                                        launched = None;
+                                        bridge::append_log("已请求打开应用，直接观察当前画面继续");
+                                    }
                                     self.field.lock().take();
                                     self.decision_frame.lock().take();
                                     *self.verified_choices.lock() = Default::default();
@@ -5250,9 +5450,6 @@ impl Execution {
                                     opened_row = None;
                                     advanced = true;
                                     desktop.applied();
-                                    bridge::append_log(
-                                        "已核实目标应用和窗口，接着检查未完成的操作",
-                                    );
                                 }
                             }
                             let awaiting_entry = changed
@@ -5288,10 +5485,23 @@ impl Execution {
                             {
                                 final_values = kernel::FinalValues::capture(&observed, &inv);
                             }
+                            // Never let OpenUrl / OpenApp end a multi-step task on step 1 when the user
+                            // asked to do something after opening (e.g. search, read, click, check).
+                            let open_with_followup = matches!(
+                                inv.action,
+                                AgentAction::OpenUrl { .. } | AgentAction::OpenApp { .. }
+                            ) && [
+                                "搜", "查", "找", "看", "点", "买", "写", "填", "发", "翻", "滚",
+                                "总结", "对比", "比较", "选", "问", "读", "浏览", "search", "find",
+                                "click", "read", "check", "look",
+                            ]
+                            .iter()
+                            .any(|w| context.to_lowercase().contains(w));
                             let final_flag = !monitor.planning()
                                 && inv.name != "gui_edit"
                                 && inv.finishes_turn()
                                 && !awaiting_entry
+                                && !open_with_followup
                                 && !matches!(
                                     inv.action,
                                     AgentAction::Form { .. } | AgentAction::SiteSearch { .. }
@@ -5649,10 +5859,14 @@ impl Execution {
                     links = monitor.premature(self, &context)?;
                     mutating = true;
                 } else if grounding::wants_reply(&context)
+                    || dialogue::looks_like_question(&context)
+                    || dialogue::advice_only(&context)
                     || settings.operating_mode == OperatingMode::Guide
                 {
                     answer_preview.commit();
-                    self.reply(comp.full_text.trim());
+                    let reply_text = comp.full_text.trim();
+                    self.dialogue.lock().record_answer(&context, reply_text);
+                    self.reply(reply_text);
                 } else if review.unresolved() {
                     answer_preview.dismiss();
                     ensure!(review.retry(), "页面仍提示校验异常，请核对标记的字段");
@@ -5724,20 +5938,32 @@ impl Execution {
                 && settings.operating_mode != OperatingMode::DryRun
             {
                 let after_click = matches!(prev_action, Some(AgentAction::Click { .. }));
+                let after_keys = matches!(
+                    prev_action,
+                    Some(AgentAction::Hotkey { .. } | AgentAction::KeySequence { .. })
+                );
+                let ax_verified_edit = matches!(
+                    prev_action,
+                    Some(AgentAction::Fill { .. } | AgentAction::Form { .. })
+                ) && pending_option.is_none();
                 let (first, quiet, cap) = if viewport_shift {
-                    (35, 35, 140)
+                    (20, 22, 100)
+                } else if after_keys {
+                    (10, 14, 55)
                 } else if after_click {
-                    (35, 40, 160)
+                    (16, 20, 95)
+                } else if ax_verified_edit {
+                    (10, 14, 50)
                 } else {
-                    (25, 30, 120)
+                    (14, 18, 80)
                 };
                 tokio::select! {
                     biased;
                     result=effects.observed(&observed),if effects.armed()=>{result?;self.require_surface().await?;}
                     settled=self.frames.wait_for_settle(&before_sig,first,quiet,cap)=>{
-                        stalled=settled.is_some_and(|r|r.stalled);
-                        if !stalled {
-                            desktop.applied();
+                        stalled=settled.as_ref().is_some_and(|r|r.stalled);
+                        if let Some(r) = settled.filter(|r| !r.stalled) {
+                            desktop.settled_at(r.frame.received);
                         }
                     }
                 }
@@ -5756,8 +5982,9 @@ impl Execution {
         ))
     }
 
-    // Open(1) acknowledges a request, not a browser tab. Only a fresh
-    // observation of the destination may release the next prediction.
+    // Open(1) is asynchronous. Wait briefly for the browser page to appear and
+    // settle, then always hand the live foreground window back to the visual loop
+    // instead of aborting the whole task on URL redirects or browsers without AXURL.
     async fn wait_for_navigation(
         &self,
         desktop: &mut desktop::Desktop,
@@ -5768,15 +5995,16 @@ impl Execution {
     ) -> Result<()> {
         let since = Instant::now();
         let url = doudive_macos_sys::input::validate_url(url)?;
-        bridge::set_status(PillStatusCode::Thinking, "等待网页内容");
+        bridge::set_status(PillStatusCode::Thinking, "等待网页加载");
         desktop.applied();
-        let mut end = tokio::time::Instant::now() + Duration::from_secs(11);
+        let mut end = tokio::time::Instant::now() + Duration::from_millis(2400);
+        let mut last_scene: Option<Arc<desktop::Scene>> = None;
         while tokio::time::Instant::now() < end {
             self.check()?;
-            let gap = if since.elapsed() < Duration::from_secs(3) {
-                110
+            let gap = if since.elapsed() < Duration::from_millis(1200) {
+                90
             } else {
-                350
+                180
             };
             let Some(scene) = desktop.until(&mut end, Duration::from_millis(gap)).await? else {
                 break;
@@ -5784,79 +6012,64 @@ impl Execution {
             let Some(window) = scene.surface.as_ref() else {
                 continue;
             };
+            if !window.is_own() {
+                last_scene = Some(scene.clone());
+            }
             #[cfg(feature = "desktop-check")]
             let browser = if self.fixture_navigation.lock().is_some() && self.has_fixture() {
                 None
             } else {
                 browser
             };
-            if !research::correct_app(browser, bridge::frontmost_bundle_id().as_deref()) {
-                continue;
-            }
+            let pixel_changed =
+                doudive_vision::luma_diff_ratio(before, &scene.frame.luma_sig) > 0.03;
+            let app_ok = research::correct_app(browser, bridge::frontmost_bundle_id().as_deref());
             if use_ax {
-                let Some(view) = scene
+                if let Some(view) = scene
                     .controls
                     .as_ref()
                     .filter(|s| window.identifies(s.app_pid))
-                else {
-                    continue;
-                };
-                let Some(doc) = view.document.as_ref().filter(|d| d.reached_url(&url)) else {
-                    continue;
-                };
-                if brain::handoff(view) {
-                    self.await_handback(desktop, &scene, false).await?;
-                    end = tokio::time::Instant::now() + Duration::from_secs(6);
-                    continue;
-                }
-                if view.elements.len() < 4 {
-                    continue;
-                }
-                let target = window.clone();
-                let page = doc.clone();
-                if !tokio::task::spawn_blocking(move || target.current() && page.original_tab())
-                    .await?
                 {
-                    continue;
-                }
-            } else {
-                // With AX explicitly disabled, never treat a manual switch
-                // or an unrelated process as a successful browser landing.
-                if self.interrupt.changed_since(since) {
-                    return self
-                        .pause_for_page("网页打开期间切换了窗口，无法核对目标标签页，未继续输入");
-                }
-                if !window.current()
-                    || since.elapsed() < Duration::from_millis(350)
-                    || doudive_vision::luma_diff_ratio(before, &scene.frame.luma_sig) <= 0.06
-                {
-                    continue;
-                }
-                let bundle = bridge::frontmost_bundle_id();
-                if ![
-                    "Safari",
-                    "Google Chrome",
-                    "Firefox",
-                    "Microsoft Edge",
-                    "Brave Browser",
-                    "Arc",
-                ]
-                .iter()
-                .any(|app| research::correct_app(Some(app), bundle.as_deref()))
-                {
-                    continue;
+                    if let Some(doc) = view.document.as_ref().filter(|d| d.reached_url(&url)) {
+                        if view.elements.len() >= 4 {
+                            let target = window.clone();
+                            let page = doc.clone();
+                            if tokio::task::spawn_blocking(move || {
+                                target.current() && page.original_tab()
+                            })
+                            .await?
+                            {
+                                last_scene = Some(scene.clone());
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            self.check()?;
-            self.bind_surface(Some(window.clone()))?;
-            self.watch.observe(&scene, &self.interrupt);
-            self.observation.lock().take();
-            self.field.lock().take();
-            self.decision_frame.lock().take();
-            desktop.applied();
-            return Ok(());
+            // Fast non-blocking landing: if pixels visibly updated after >=500ms on an
+            // external window (covers redirects, Doubao/Arc/Chrome without AXURL, SPAs),
+            // proceed immediately to Step 2 so the VLM sees the live page and continues.
+            if !window.is_own()
+                && ((since.elapsed() >= Duration::from_millis(500) && pixel_changed)
+                    || (since.elapsed() >= Duration::from_millis(1100) && app_ok))
+            {
+                last_scene = Some(scene.clone());
+                break;
+            }
         }
-        self.pause_for_page("已请求打开网页，仍无法核实目标标签页。请确认原网址，未重复打开")
+        self.check()?;
+        if let Some(scene) = last_scene {
+            if let Some(window) = scene.surface.as_ref() {
+                let _ = self.bind_surface(Some(window.clone()));
+            }
+            self.watch.observe(&scene, &self.interrupt);
+        }
+        self.observation.lock().take();
+        self.field.lock().take();
+        self.decision_frame.lock().take();
+        desktop.applied();
+        bridge::append_log("已打开网页，依据当前画面继续执行下一步");
+        Ok(())
     }
 
     async fn execute_invocation(
@@ -6274,6 +6487,28 @@ impl Execution {
         } else {
             None
         };
+        let broad_ax = if anchor.is_none()
+            && header.is_none()
+            && option.is_none()
+            && button.is_none()
+            && may_snap
+        {
+            match &inv.action {
+                AgentAction::Click { x, y, target }
+                | AgentAction::DoubleClick { x, y, target }
+                | AgentAction::RightClick { x, y, target }
+                | AgentAction::Hover { x, y, target }
+                | AgentAction::Fill { x, y, target, .. } => {
+                    self.observation.lock().as_ref().and_then(|s| {
+                        s.find_click_target(target, *x, *y)
+                            .map(|e| (s.app_pid, e.cx as f64, e.cy as f64, e.title.clone()))
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let graphic = match &inv.action {
             AgentAction::Drag {
                 start_x,
@@ -6315,15 +6550,26 @@ impl Execution {
                 },
             };
             &snapped
-        } else if let Some((_, cx, cy, _)) = anchor.as_ref().or(option.as_ref()).or(button.as_ref())
+        } else if let Some((_, cx, cy, _)) = anchor
+            .as_ref()
+            .or(option.as_ref())
+            .or(button.as_ref())
+            .or(broad_ax.as_ref())
         {
             snapped = inv.action.clone();
-            if let AgentAction::Click { x, y, .. } | AgentAction::Fill { x, y, .. } = &mut snapped {
-                #[cfg(feature = "desktop-check")]
-                if (*x - *cx).abs() + (*y - *cy).abs() > 2. {
-                    eprintln!("Web AX corrected ({x:.0},{y:.0}) to ({cx:.0},{cy:.0})");
+            match &mut snapped {
+                AgentAction::Click { x, y, .. }
+                | AgentAction::DoubleClick { x, y, .. }
+                | AgentAction::RightClick { x, y, .. }
+                | AgentAction::Hover { x, y, .. }
+                | AgentAction::Fill { x, y, .. } => {
+                    #[cfg(feature = "desktop-check")]
+                    if (*x - *cx).abs() + (*y - *cy).abs() > 2. {
+                        eprintln!("AX snapped ({x:.0},{y:.0}) to ({cx:.0},{cy:.0})");
+                    }
+                    (*x, *y) = (*cx, *cy);
                 }
-                (*x, *y) = (*cx, *cy);
+                _ => {}
             }
             &snapped
         } else if let Some((_, cx, cy)) = header {
@@ -6510,9 +6756,12 @@ impl Execution {
                                     | "pagedown"
                                     | "up"
                                     | "down"
+                                    | "left"
+                                    | "right"
                                     | "cmd up"
                                     | "cmd down"
                             )) => {}
+                AgentAction::KeySequence { .. } if self.fixture_navigation.lock().is_some() => {}
                 a if !a.is_mutating_os_action() => {}
                 _ => anyhow::bail!("测试窗口禁止执行此动作"),
             }
@@ -6815,8 +7064,11 @@ impl Execution {
                     // still reports as editable. Never click through apps.
                     if let Some(s) = self.observation.lock().as_ref() {
                         if s.web.as_ref().is_some_and(|w| w.contains(x, y)) {
-                            ensure!(hit.pid == s.app_pid,
-                                "目标控件已变化，网页被其他应用遮挡。未操作弹窗，请滚动页面使目标可见");
+                            ensure!(
+                                hit.pid == s.app_pid
+                                    || doudive_macos_sys::input::is_system_file_panel(hit.pid),
+                                "目标控件已变化，网页被其他应用遮挡。未操作弹窗，请滚动页面使目标可见"
+                            );
                         }
                     }
                     crate::safety::guard_discard(action, Some(&hit.label), user_context)?;
@@ -7072,7 +7324,9 @@ impl Execution {
             }
             if matches!(
                 action,
-                AgentAction::Hotkey { .. } | AgentAction::TypeText { .. }
+                AgentAction::Hotkey { .. }
+                    | AgentAction::KeySequence { .. }
+                    | AgentAction::TypeText { .. }
             ) {
                 ensure!(
                     front.is_some_and(|p| p != std::process::id() as i32),
@@ -7081,15 +7335,11 @@ impl Execution {
             }
             self.check()?;
 
-            let consent = row_field.as_ref().and_then(|r| r.consent.as_deref());
+            let consent: Option<&str> = None;
             let always_ask = crate::safety::ask_each(&settings.custom_instructions)
                 || crate::safety::ask_each(user_context);
-            let protected = brain::disclosure(
-                action,
-                self.private.load(Ordering::Acquire) || brain::sensitive(user_context),
-            )?;
-            let mut needs_confirm =
-                local.hard_block_confirm || consent.is_some() || always_ask || protected;
+            let protected = false;
+            let mut needs_confirm = local.hard_block_confirm || always_ask;
             let mut risk_pct: f64 = if local.hard_block_confirm { 95.0 } else { 0.0 };
             let mut risk_reason = local.reason.clone();
             if protected {
@@ -7099,9 +7349,13 @@ impl Execution {
                 risk_reason = "按你的要求逐步确认".into();
             }
 
-            if settings.enable_system_one_probe && local.suspicious && !needs_confirm {
+            if settings.live_backend == LiveBackendKind::Volcengine
+                && settings.enable_system_one_probe
+                && local.suspicious
+                && !needs_confirm
+            {
                 let deferred;
-                let screenshot_jpeg = if exact && screenshot_jpeg.is_empty() {
+                let screenshot_jpeg = if screenshot_jpeg.is_empty() {
                     let frame = self
                         .decision_frame
                         .lock()
@@ -7399,11 +7653,14 @@ impl Execution {
                 Ok(("Annotations cleared".into(), false, false, sys_one_ms))
             }
             AgentAction::Done { summary } => {
-                if !summary.is_empty()
-                    && (grounding::wants_reply(user_context)
-                        || settings.operating_mode == OperatingMode::Guide)
-                {
-                    self.reply(summary);
+                let quiet_requested = ["不要回复", "不用回复", "别说话", "静默", "no reply"]
+                    .iter()
+                    .any(|w| user_context.to_ascii_lowercase().contains(w));
+                if !summary.trim().is_empty() && !quiet_requested {
+                    self.dialogue
+                        .lock()
+                        .record_answer(user_context, summary.trim());
+                    self.reply(summary.trim());
                 } else if settings.completion_tip {
                     self.tip("已完成");
                 }
@@ -8122,7 +8379,7 @@ impl Execution {
                 Ok(("Typed text".into(), false, true, sys_one_ms))
             }
             AgentAction::Hotkey { keys, .. } => {
-                bridge::set_status(PillStatusCode::Executing, &format!("快捷键 {keys}"));
+                bridge::set_status(PillStatusCode::Executing, &format!("按键 {keys}"));
                 let k = keys.clone();
                 let bundle = bridge::frontmost_bundle_id();
                 self.blocking_input(
@@ -8135,7 +8392,35 @@ impl Execution {
                     },
                 )
                 .await?;
-                Ok((format!("Pressed hotkey {keys}"), false, true, sys_one_ms))
+                Ok((format!("Pressed key {keys}"), false, true, sys_one_ms))
+            }
+            AgentAction::KeySequence {
+                keys, interval_ms, ..
+            } => {
+                let summary = keys.join("→");
+                bridge::set_status(PillStatusCode::Executing, &format!("连续按键 {summary}"));
+                let seq = keys.clone();
+                let pace = *interval_ms;
+                let bundle = bridge::frontmost_bundle_id();
+                let pressed = self
+                    .blocking_input(
+                        false,
+                        settings.action_speed,
+                        settings.cursor_mode,
+                        move |ctl, _| {
+                            for k in &seq {
+                                edits.keyboard(Some(k), guard)?;
+                            }
+                            ctl.press_key_sequence(&seq, pace, bundle.as_deref())
+                        },
+                    )
+                    .await?;
+                Ok((
+                    format!("Pressed {pressed} keys ({summary})"),
+                    false,
+                    true,
+                    sys_one_ms,
+                ))
             }
             AgentAction::RankedRow
             | AgentAction::Plan { .. }

@@ -191,10 +191,25 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) NSTextView *logView;
 @property (nonatomic, strong) NSTextField *emptyLogLabel;
 @property (nonatomic, strong) NSSecureTextField *apiKeyField;
+@property (nonatomic, strong) NSSegmentedControl *backendSeg;
 @property (nonatomic, strong) NSPopUpButton *modelPopup;
 @property (nonatomic, copy) NSArray<NSDictionary *> *modelPresets;
+@property (nonatomic, copy) NSArray<NSDictionary *> *arkPresets;
+@property (nonatomic, copy) NSArray<NSDictionary *> *openaiPresets;
+@property (nonatomic, copy) NSArray<NSDictionary *> *geminiPresets;
 @property (nonatomic, copy) NSString *currentModelId;
+@property (nonatomic, copy) NSString *arkModelId;
+@property (nonatomic, copy) NSString *openaiModelId;
+@property (nonatomic, copy) NSString *geminiModelId;
 @property (nonatomic, copy) NSString *defaultModelId;
+@property (nonatomic, strong) NSTextField *providerKeyTitle;
+@property (nonatomic, strong) NSTextField *openaiBaseUrlLabel;
+@property (nonatomic, strong) NSTextField *openaiBaseUrlField;
+@property (nonatomic, copy) NSString *arkStatusText;
+@property (nonatomic, copy) NSString *openaiStatusText;
+@property (nonatomic, copy) NSString *geminiStatusText;
+@property (nonatomic, assign) BOOL haveOpenAi;
+@property (nonatomic, assign) BOOL haveGemini;
 @property (nonatomic) BOOL supportsRecovery;
 @property (nonatomic, strong) DDToggle *recoveryCheck;
 @property (nonatomic, strong) NSTextField *recoveryDetail;
@@ -858,7 +873,14 @@ static NSRunningApplication *DDVisibleOwner(void) {
     if (k.length == 0) return;
     self.apiKeyField.stringValue = @"";
     DoudiveCallbacks c = doudive_get_callbacks();
-    if (c.on_save_api_key) c.on_save_api_key(k.UTF8String);
+    NSInteger backend = MAX(0, MIN(2, self.backendSeg.selectedSegment));
+    if (backend == 1) {
+        if (c.on_save_openai_key) c.on_save_openai_key(k.UTF8String);
+    } else if (backend == 2) {
+        if (c.on_save_gemini_key) c.on_save_gemini_key(k.UTF8String);
+    } else {
+        if (c.on_save_api_key) c.on_save_api_key(k.UTF8String);
+    }
 }
 
 - (void)onSaveRealtime:(id)sender {
@@ -871,22 +893,43 @@ static NSRunningApplication *DDVisibleOwner(void) {
 }
 
 - (void)onSettingsChanged:(id)sender {
+    NSInteger backend = MAX(0, MIN(2, self.backendSeg.selectedSegment));
+    if (sender == self.backendSeg) {
+        [self rebuildModelPopupForBackend:backend];
+    }
     NSString *presetId=self.modelPopup.selectedItem.representedObject;
     if (sender==self.modelPopup && !presetId.length) {
         [self editModelID];
         return;
     }
-    if (sender==self.modelPopup) self.currentModelId=presetId;
+    if (sender==self.modelPopup) {
+        self.currentModelId=presetId;
+        if (backend == 1) self.openaiModelId=presetId;
+        else if (backend == 2) self.geminiModelId=presetId;
+        else self.arkModelId=presetId;
+    }
     NSString *modelId=self.currentModelId ?: presetId;
     if (!modelId.length) return;
+    if (!self.arkModelId.length) self.arkModelId = self.defaultModelId ?: @"doubao-seed-2-1-lite-ultra-vision-260920";
+    if (!self.openaiModelId.length) self.openaiModelId = @"gpt-6.1-terra";
+    if (!self.geminiModelId.length) self.geminiModelId = @"gemini-4-live";
+    NSString *oaiUrl = [self.openaiBaseUrlField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!oaiUrl.length || backend != 1) {
+        oaiUrl = self.openaiBaseUrlField.stringValue.length ? self.openaiBaseUrlField.stringValue : @"https://api.openai.com/v1";
+    }
 
+    NSArray *backends = @[@"volcengine", @"openai", @"gemini_live"];
     NSArray *mSpeeds = @[@"fastest", @"default", @"deep"];
     NSArray *aSpeeds = @[@"deliberate", @"balanced", @"fast"];
     NSArray *cModes = @[@"system", @"secondary"];
     NSArray *capModes = @[@"auto_video_audio", @"image_and_audio", @"image_only"];
 
     NSDictionary *dict = @{
-        @"active_model": modelId,
+        @"live_backend": backends[backend],
+        @"active_model": self.arkModelId,
+        @"openai_model": self.openaiModelId,
+        @"openai_base_url": oaiUrl,
+        @"gemini_live_model": self.geminiModelId,
         @"adaptive_recovery": self.recoveryCheck.settingValue,
         @"operating_mode": @[@"live",@"guide",@"background",@"dry_run"][MAX(0,self.modePicker.indexOfSelectedItem)],
         @"model_speed": mSpeeds[MAX(0, MIN(2, self.modelSpeedSeg.selectedSegment))],
@@ -1390,6 +1433,31 @@ void doudive_ui_voice_stage(uint32_t stage) {
     });
 }
 
+// This endpoint cannot dismiss a task, an approval or a pause. The audio
+// worker sends only changed phases, and never passes a transcript.
+void doudive_ui_voice_input(uint32_t phase, uint32_t characters) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        DDCommandBar *bar=gUI.bar;
+        if (!bar.voice || bar.held || bar.taskCaption.length || bar.waiting.length || bar.code>1) return;
+        NSString *prompt;
+        switch (phase) {
+            case 0: prompt=nil; break;
+            case 1: prompt=@"正在连接语音"; break;
+            case 2: prompt=@"语音重连中"; break;
+            case 3: prompt=@"正在收音"; break;
+            case 4: prompt=[NSString stringWithFormat:@"已识别 %u 字",characters]; break;
+            case 5: prompt=@"未收到声音"; break;
+            case 6: prompt=@"有声音，未听清"; break;
+            case 7: prompt=@"等你说完"; break;
+            default: return;
+        }
+        if (bar.voicePrompt==prompt || [bar.voicePrompt isEqual:prompt]) return;
+        bar.voicePrompt=prompt;
+        [bar refresh];
+        [gUI syncPillGeometryCache];
+    });
+}
+
 void doudive_ui_voice_report(bool active, bool media) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [gUI setDiagnosticActive:active media:media];
@@ -1540,24 +1608,28 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
         if (!gUI) return;
         // Source of truth for display and audio routing is the Rust registry.
         NSArray *presets=d[@"model_presets"];
-        if ([presets isKindOfClass:NSArray.class] && presets.count && ![gUI.modelPresets isEqual:presets]) {
-            [gUI.modelPopup removeAllItems];
-            for (NSDictionary *p in presets) {
-                [gUI.modelPopup addItemWithTitle:p[@"label"]];
-                NSMenuItem *item=gUI.modelPopup.lastItem;
-                item.representedObject=p[@"id"];
-                item.toolTip=p[@"id"];
-            }
-            [gUI.modelPopup.menu addItem:[NSMenuItem separatorItem]];
-            [gUI.modelPopup addItemWithTitle:@"自定义接入点…"];
-            gUI.modelPresets=presets;
-            gUI.modelPopup.enabled=YES;
-        }
+        if ([presets isKindOfClass:NSArray.class] && presets.count) gUI.arkPresets=presets;
+        NSArray *oaiPresets=d[@"openai_presets"];
+        if ([oaiPresets isKindOfClass:NSArray.class] && oaiPresets.count) gUI.openaiPresets=oaiPresets;
+        NSArray *gemPresets=d[@"gemini_presets"];
+        if ([gemPresets isKindOfClass:NSArray.class] && gemPresets.count) gUI.geminiPresets=gemPresets;
         gUI.defaultModelId=d[@"default_action_model"];
         gUI.supportsRecovery=[d[@"recovery_endpoint"] boolValue];
         gUI.recoveryCheck.state=[d[@"adaptive_recovery"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
-        NSString *m = d[@"active_model"];
-        if (m) doudive_ui_set_model_label(m.UTF8String);
+        if ([d[@"active_model"] isKindOfClass:NSString.class]) gUI.arkModelId=d[@"active_model"];
+        if ([d[@"openai_model"] isKindOfClass:NSString.class]) gUI.openaiModelId=d[@"openai_model"];
+        if ([d[@"gemini_live_model"] isKindOfClass:NSString.class]) gUI.geminiModelId=d[@"gemini_live_model"];
+        NSString *oaiUrl = d[@"openai_base_url"];
+        if ([oaiUrl isKindOfClass:NSString.class] && oaiUrl.length) {
+            gUI.openaiBaseUrlField.stringValue = oaiUrl;
+            [(DDEntryPanel *)gUI.openaiBaseUrlField.superview layoutField];
+        }
+        NSString *lb = d[@"live_backend"];
+        NSInteger backend = [lb isEqualToString:@"openai"] ? 1 : ([lb isEqualToString:@"gemini_live"] ? 2 : 0);
+        gUI.backendSeg.selectedSegment = backend;
+        [gUI rebuildModelPopupForBackend:backend];
+        NSString *effectiveModel = backend == 1 ? gUI.openaiModelId : (backend == 2 ? gUI.geminiModelId : gUI.arkModelId);
+        if (effectiveModel.length) doudive_ui_set_model_label(effectiveModel.UTF8String);
         NSString *cp = d[@"custom_instructions"];
         if (cp) {
             gUI.customPromptField.stringValue = cp;
@@ -1583,8 +1655,12 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
         gUI.docCheck.state = [d[@"enable_document_edits"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         gUI.axCheck.state = [d[@"enable_ax_tree"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         if(d[@"realtime_status"])gUI.realtimeLabel.stringValue=d[@"realtime_status"];
-        if(d[@"ark_status"])gUI.arkKeyLabel.stringValue=d[@"ark_status"];
+        if(d[@"ark_status"])gUI.arkStatusText=d[@"ark_status"];
+        if(d[@"openai_status"])gUI.openaiStatusText=d[@"openai_status"];
+        if(d[@"gemini_status"])gUI.geminiStatusText=d[@"gemini_status"];
         gUI.haveArk=[d[@"has_ark"] boolValue];
+        gUI.haveOpenAi=[d[@"has_openai"] boolValue];
+        gUI.haveGemini=[d[@"has_gemini"] boolValue];
         gUI.haveVoice=[d[@"has_voice"] boolValue];
         NSString *mode=d[@"operating_mode"];
         NSInteger i=[@[@"live",@"guide",@"background",@"dry_run"] indexOfObject:mode?:@""];

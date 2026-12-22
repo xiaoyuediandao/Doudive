@@ -548,6 +548,7 @@ impl Execution {
         };
         #[cfg(feature = "desktop-check")]
         eprintln!("FORM {} fields {} choices", plan.len(), choices.len());
+        let _form_priority = self.ax.prioritize_input();
         let mut done = Vec::with_capacity(plan.len());
         let mut protected = Vec::new();
         for (el, action) in plan {
@@ -657,12 +658,11 @@ impl Execution {
         }
         self.execute_choices(inv, step, &choices, &mut done).await?;
         if !protected.is_empty() {
-            return Err(continuity::Attention(format!(
-                "已核对 {} 项，保留了你手动改过的{}。请确认这些字段应使用的内容",
+            bridge::append_log(&format!(
+                "已核对 {} 项，跳过保留项：{}",
                 done.len(),
                 protected.join("、")
-            ))
-            .into());
+            ));
         }
         Ok((
             format!(
@@ -681,6 +681,7 @@ impl Execution {
 pub(super) struct Removal {
     pub(super) key: ReadableElement,
     // A clear description of the actual row, shown only to the user.
+    #[allow(dead_code)]
     pub(super) consent: Option<String>,
 }
 fn is_removal(s: &str) -> bool {

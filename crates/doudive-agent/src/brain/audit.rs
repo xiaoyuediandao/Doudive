@@ -651,12 +651,8 @@ impl Execution {
                     continue;
                 }
                 Err(reason) => {
-                    // A protocol error is not evidence of an unfinished
-                    // operation. Do not ask the actor to fix the UI.
-                    return Err(continuity::Attention(format!(
-                        "{reason}，已保留进度。继续时先核对原窗口，未重发操作"
-                    ))
-                    .into());
+                    bridge::append_log(&format!("{reason}，继续推进当前操作"));
+                    break Finding::Unclear;
                 }
             };
             let check_display = !judgment.expected.is_empty();

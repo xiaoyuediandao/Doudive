@@ -25,6 +25,8 @@ struct RawCallbacks {
     on_settings_json: extern "C" fn(*const c_char),
     on_save_api_key: extern "C" fn(*const c_char),
     on_save_realtime_key: extern "C" fn(*const c_char),
+    on_save_openai_key: extern "C" fn(*const c_char),
+    on_save_gemini_key: extern "C" fn(*const c_char),
     on_open_permission: extern "C" fn(i32),
     on_refresh_permissions: extern "C" fn(),
     on_capture_stopped: extern "C" fn(),
@@ -81,6 +83,7 @@ extern "C" {
     fn doudive_registered_shortcuts() -> u64;
     fn doudive_ui_set_held(paused: bool);
     fn doudive_ui_set_waiting(message: *const c_char);
+    fn doudive_ui_voice_input(phase: u32, characters: u32);
     fn doudive_ui_set_voice_mode(voice_mode: bool);
     fn doudive_ui_set_mode_label(mode_short_label: *const c_char);
     fn doudive_ui_set_model_label(model_id: *const c_char);
@@ -158,6 +161,8 @@ pub enum BridgeEvent {
     SettingsPatchJson(String),
     SaveApiKey(SecretKey),
     SaveRealtimeKey(SecretKey),
+    SaveOpenAiKey(SecretKey),
+    SaveGeminiKey(SecretKey),
     OpenPermission(i32),
     RefreshPermissions,
     UiReady,
@@ -286,6 +291,16 @@ extern "C" fn cb_realtime_key(s: *const c_char) {
         cstr_to_string(s),
     )));
 }
+extern "C" fn cb_openai_key(s: *const c_char) {
+    emit(BridgeEvent::SaveOpenAiKey(SecretKey::new(cstr_to_string(
+        s,
+    ))));
+}
+extern "C" fn cb_gemini_key(s: *const c_char) {
+    emit(BridgeEvent::SaveGeminiKey(SecretKey::new(cstr_to_string(
+        s,
+    ))));
+}
 extern "C" fn cb_open_perm(kind: i32) {
     emit(BridgeEvent::OpenPermission(kind));
 }
@@ -325,6 +340,8 @@ where
         on_settings_json: cb_settings,
         on_save_api_key: cb_save_key,
         on_save_realtime_key: cb_realtime_key,
+        on_save_openai_key: cb_openai_key,
+        on_save_gemini_key: cb_gemini_key,
         on_open_permission: cb_open_perm,
         on_refresh_permissions: cb_refresh_perm,
         on_capture_stopped: cb_capture_stopped,
@@ -664,6 +681,34 @@ pub fn voice_stage(stage: VoiceStage) {
     unsafe { doudive_ui_voice_stage(stage as u32) }
 }
 
+/// Live input feedback is independent of task state. Only a fixed phase
+/// and a bounded character count can cross this boundary, never speech.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VoiceInput {
+    Connecting,
+    Reconnecting,
+    Ready,
+    Receiving,
+    Recognized(usize),
+    NoAudio,
+    NoWords,
+    AwaitingPause,
+}
+
+pub fn voice_input(input: VoiceInput) {
+    let (phase, characters) = match input {
+        VoiceInput::Ready => (0, 0),
+        VoiceInput::Connecting => (1, 0),
+        VoiceInput::Reconnecting => (2, 0),
+        VoiceInput::Receiving => (3, 0),
+        VoiceInput::Recognized(n) => (4, n.min(4096) as u32),
+        VoiceInput::NoAudio => (5, 0),
+        VoiceInput::NoWords => (6, 0),
+        VoiceInput::AwaitingPause => (7, 0),
+    };
+    unsafe { doudive_ui_voice_input(phase, characters) }
+}
+
 pub fn set_waveform(bars: &[f32; 16]) {
     unsafe { doudive_ui_set_waveform(bars.as_ptr()) };
 }
@@ -930,7 +975,9 @@ mod credential_tests {
         let key = SecretKey::new(value);
         for event in [
             BridgeEvent::SaveApiKey(key.clone()),
-            BridgeEvent::SaveRealtimeKey(key),
+            BridgeEvent::SaveRealtimeKey(key.clone()),
+            BridgeEvent::SaveOpenAiKey(key.clone()),
+            BridgeEvent::SaveGeminiKey(key),
         ] {
             let rendered = format!("{event:?}");
             assert!(rendered.contains("[REDACTED]"));

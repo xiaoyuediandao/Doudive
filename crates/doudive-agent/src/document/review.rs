@@ -34,7 +34,7 @@ impl Execution {
         mut input: Value,
         pid: i32,
     ) -> Result<Revision> {
-        let mut model = settings.active_model.as_str();
+        let mut model = settings.effective_action_model();
         loop {
             self.check()?;
             let raw = client

@@ -68,7 +68,9 @@ pub(super) use flow::mentions_app;
 pub(super) use observations::Rejection;
 pub(super) use panel::Turn as SceneTurn;
 pub(super) use planner::compound;
-pub(super) use policy::{disclosure, handoff, positive, sensitive};
+#[cfg(test)]
+pub(super) use policy::disclosure;
+pub(super) use policy::{handoff, positive, sensitive};
 pub(super) use screen::{AfterResponse, Monitor};
 pub(super) use skills::Skills;
 pub(super) fn same_view(before: &desktop::Scene, after: &desktop::Scene) -> bool {

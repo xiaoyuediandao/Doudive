@@ -17,6 +17,8 @@ pub use graphic::Graphic;
 pub use span::local_change;
 mod anchor;
 pub use anchor::{hit_anchor, PointAnchor};
+mod freshness;
+pub use freshness::AxFreshness;
 mod documents;
 pub use documents::{open_documents, OpenDocument};
 mod literal;
@@ -209,8 +211,20 @@ impl AxSnapshot {
 // Use the model's requested control name, never the user's utterance, to
 // resolve a stale point. No fuzzy/substring search or text-field values.
 fn normalized_control_label(label: &str) -> String {
-    let lowered = label.trim().to_lowercase();
-    for suffix in ["按钮", "输入框", "文本框", " button", " text field"] {
+    let lowered: String = label
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '，' => ',',
+            '：' => ':',
+            '（' => '(',
+            '）' => ')',
+            '；' => ';',
+            other => other,
+        })
+        .collect();
+    for suffix in ["按钮", "输入框", "文本框", "链接", " button", " text field"] {
         if let Some(name) = lowered.strip_suffix(suffix).map(str::trim_end) {
             if name.chars().count() >= 2 {
                 return name.to_owned();
@@ -235,6 +249,127 @@ impl HitTarget {
         !self.label.is_empty()
             && normalized_control_label(&self.label) == normalized_control_label(target)
     }
+}
+
+fn parse_explicit_element_id(target: &str) -> (Option<&str>, &str) {
+    let trimmed = target.trim();
+    let is_el_id = |token: &str| {
+        token
+            .strip_prefix('e')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if let Some((head, rest)) = trimmed.split_once(char::is_whitespace) {
+        let id = head.trim_matches(['[', ']', ':', '：']);
+        if is_el_id(id) {
+            return (Some(id), rest.trim());
+        }
+    } else {
+        let id = trimmed.trim_matches(['[', ']', ':', '：']);
+        if is_el_id(id) {
+            return (Some(id), "");
+        }
+    }
+    (None, trimmed)
+}
+
+fn normalize_click_query(label: &str) -> String {
+    let base = normalized_control_label(label);
+    for suffix in [
+        "标签",
+        "选项",
+        "菜单",
+        "图标",
+        "复选框",
+        "单选框",
+        "开关",
+        " tab",
+        " link",
+        " item",
+        " icon",
+        " checkbox",
+        " switch",
+    ] {
+        if let Some(name) = base.strip_suffix(suffix).map(str::trim_end) {
+            if name.chars().count() >= 2 {
+                return name.to_owned();
+            }
+        }
+    }
+    base
+}
+
+fn interactive_click_role(role: &str) -> bool {
+    editable_role(role)
+        || matches!(
+            role,
+            "AXButton"
+                | "AXCheckBox"
+                | "AXRadioButton"
+                | "AXSwitch"
+                | "AXLink"
+                | "AXMenuButton"
+                | "AXPopUpButton"
+                | "AXTab"
+                | "AXMenuItem"
+                | "AXOption"
+                | "AXListBoxOption"
+                | "AXDisclosureTriangle"
+        )
+}
+
+fn click_target_role_eligible(role: &str) -> bool {
+    interactive_click_role(role) || matches!(role, "AXRow" | "AXCell" | "AXStaticText")
+}
+
+fn label_overlap_score(query: &str, candidate: &str) -> f64 {
+    if query.is_empty() || candidate.is_empty() {
+        return 0.0;
+    }
+    if query == candidate {
+        return 1.0;
+    }
+    let q_chars = query.chars().count();
+    let c_chars = candidate.chars().count();
+    let min_chars = q_chars.min(c_chars);
+    if min_chars >= 2 && (candidate.contains(query) || query.contains(candidate)) {
+        let ratio = min_chars as f64 / q_chars.max(c_chars) as f64;
+        return 0.6 + 0.4 * ratio;
+    }
+    // Word-level overlap (ASCII / space-delimited words >= 2 chars)
+    fn split_words(s: &str) -> Vec<&str> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 2)
+            .collect()
+    }
+    let q_words = split_words(query);
+    let c_words = split_words(candidate);
+    if !q_words.is_empty() && !c_words.is_empty() {
+        let matched = q_words
+            .iter()
+            .filter(|qw| c_words.iter().any(|cw| cw == *qw || cw.contains(*qw)))
+            .count();
+        if matched > 0 {
+            let ratio = matched as f64 / q_words.len() as f64;
+            if ratio >= 0.5 {
+                return 0.45 + 0.35 * ratio;
+            }
+        }
+    }
+    // CJK character overlap for queries of length >= 2 (e.g. "系统偏好" vs "系统设置")
+    let q_cjk: Vec<char> = query
+        .chars()
+        .filter(|c| !c.is_ascii() && c.is_alphanumeric())
+        .collect();
+    if q_cjk.len() >= 2 {
+        let matched = q_cjk.iter().filter(|&&ch| candidate.contains(ch)).count();
+        if matched >= 2 {
+            let ratio = matched as f64 / q_cjk.len() as f64;
+            if ratio >= 0.5 {
+                return 0.45 + 0.30 * ratio;
+            }
+        }
+    }
+    0.0
 }
 
 impl AxSnapshot {
@@ -264,6 +399,196 @@ impl AxSnapshot {
         let one = matches.next()?;
         matches.next().is_none().then_some(one)
     }
+
+    /// Broad AX target snapping to correct VLM click coordinate offsets using 4 priority tiers:
+    /// 1. Explicit element ID (`e12`, `e12 保存`)
+    /// 2. Normalized exact title match (nearest within 220 normalized units)
+    /// 3. Substring / word overlap match within 160 normalized units
+    /// 4. Expanded bounding box (`+18/1000`) containing `(nx, ny)` with label overlap
+    ///    (or smallest strictly containing interactive control if target is empty).
+    pub fn find_click_target(&self, target: &str, nx: f64, ny: f64) -> Option<&ReadableElement> {
+        if !nx.is_finite() || !ny.is_finite() {
+            return None;
+        }
+        let (explicit_id, raw_label) = parse_explicit_element_id(target);
+        let norm_query = normalize_click_query(raw_label);
+        let dist = |el: &ReadableElement| (el.cx as f64 - nx).hypot(el.cy as f64 - ny);
+        let eligible = |el: &&ReadableElement| {
+            el.enabled
+                && !el.occluded
+                && click_target_role_eligible(&el.role)
+                && el.cx >= 0
+                && el.cy >= 0
+        };
+
+        // Tier 1: Explicit element ID (e.g. "e12" or "e12 保存")
+        if let Some(id) = explicit_id {
+            if let Some(el) = self.elements.iter().filter(eligible).find(|e| e.id == id) {
+                let candidate = normalize_click_query(&el.title);
+                let label_ok = norm_query.is_empty()
+                    || candidate.is_empty()
+                    || label_overlap_score(&norm_query, &candidate) >= 0.45
+                    || dist(el) <= 260.0;
+                if label_ok {
+                    return Some(el);
+                }
+            }
+        }
+
+        // Tier 2: Normalized exact title match, nearest within 220 normalized units
+        if !norm_query.is_empty() {
+            let mut best: Option<(&ReadableElement, bool, f64)> = None;
+            for el in self.elements.iter().filter(eligible) {
+                if el.title.is_empty() || normalize_click_query(&el.title) != norm_query {
+                    continue;
+                }
+                let d = dist(el);
+                if d > 220.0 {
+                    continue;
+                }
+                let inter = interactive_click_role(&el.role);
+                let better = match best {
+                    None => true,
+                    Some((_, best_inter, best_d)) => {
+                        (inter && !best_inter) || (inter == best_inter && d < best_d)
+                    }
+                };
+                if better {
+                    best = Some((el, inter, d));
+                }
+            }
+            if let Some((el, _, _)) = best {
+                return Some(el);
+            }
+        }
+
+        // Tier 3: Substring / word overlap match within 160 normalized units
+        if norm_query.chars().count() >= 2 {
+            let mut best: Option<(&ReadableElement, bool, f64, f64)> = None;
+            for el in self.elements.iter().filter(eligible) {
+                if el.title.is_empty() {
+                    continue;
+                }
+                let d = dist(el);
+                if d > 160.0 {
+                    continue;
+                }
+                let score = label_overlap_score(&norm_query, &normalize_click_query(&el.title));
+                if score < 0.45 {
+                    continue;
+                }
+                let inter = interactive_click_role(&el.role);
+                let better = match best {
+                    None => true,
+                    Some((_, bi, bs, bd)) => {
+                        (inter && !bi)
+                            || (inter == bi
+                                && (score > bs + 0.05 || ((score - bs).abs() <= 0.05 && d < bd)))
+                    }
+                };
+                if better {
+                    best = Some((el, inter, score, d));
+                }
+            }
+            if let Some((el, _, _, _)) = best {
+                return Some(el);
+            }
+        }
+
+        // Tier 4: Expanded bounding box (+18/1000) containing (nx, ny) + word overlap
+        let pad = 18.0;
+        let mut best: Option<(&ReadableElement, bool, f64, f64)> = None;
+        for el in self.elements.iter().filter(eligible) {
+            if el.x2 <= el.x1 || el.y2 <= el.y1 {
+                continue;
+            }
+            if norm_query.is_empty() {
+                if !interactive_click_role(&el.role) {
+                    continue;
+                }
+                if nx < el.x1 as f64 || nx > el.x2 as f64 || ny < el.y1 as f64 || ny > el.y2 as f64
+                {
+                    continue;
+                }
+                let area = ((el.x2 - el.x1) as f64) * ((el.y2 - el.y1) as f64);
+                let better = match best {
+                    None => true,
+                    Some((_, _, _, best_area)) => area < best_area,
+                };
+                if better {
+                    best = Some((el, true, 1.0, area));
+                }
+                continue;
+            }
+            if nx < el.x1 as f64 - pad
+                || nx > el.x2 as f64 + pad
+                || ny < el.y1 as f64 - pad
+                || ny > el.y2 as f64 + pad
+            {
+                continue;
+            }
+            let title_score = label_overlap_score(&norm_query, &normalize_click_query(&el.title));
+            let val_score = if el.value.is_empty() || el.value == "[secure]" {
+                0.0
+            } else {
+                label_overlap_score(&norm_query, &normalize_click_query(&el.value))
+            };
+            let score = title_score.max(val_score);
+            if score <= 0.0 {
+                continue;
+            }
+            let inter = interactive_click_role(&el.role);
+            let d = dist(el);
+            let better = match best {
+                None => true,
+                Some((_, bi, bs, bd)) => {
+                    (inter && !bi) || (inter == bi && (score > bs || (score == bs && d < bd)))
+                }
+            };
+            if better {
+                best = Some((el, inter, score, d));
+            }
+        }
+        best.map(|(el, _, _, _)| el)
+    }
+
+    /// Strict, unique high-confidence AX control lookup for zero-VLM instant voice clicks.
+    /// Returns `Some(el)` only when a single visible, enabled interactive control uniquely
+    /// matches `label` (exact normalized match first, then unique substring match for >=2 chars).
+    pub fn instant_voice_target(&self, label: &str) -> Option<&ReadableElement> {
+        let (_, raw_label) = parse_explicit_element_id(label);
+        let norm = normalize_click_query(raw_label);
+        if norm.chars().count() < 2 {
+            return None;
+        }
+        let interactive = |el: &&ReadableElement| {
+            el.enabled
+                && !el.occluded
+                && interactive_click_role(&el.role)
+                && !el.title.is_empty()
+                && el.cx >= 0
+                && el.cy >= 0
+        };
+
+        // Pass 1: exact normalized title match (must be strictly unique).
+        let mut exact = self
+            .elements
+            .iter()
+            .filter(interactive)
+            .filter(|el| normalize_click_query(&el.title) == norm);
+        if let Some(first) = exact.next() {
+            return exact.next().is_none().then_some(first);
+        }
+
+        // Pass 2: unique substring containment match (e.g. voice names a distinct headline/item).
+        let mut contains = self
+            .elements
+            .iter()
+            .filter(interactive)
+            .filter(|el| normalize_click_query(&el.title).contains(&norm));
+        let first = contains.next()?;
+        contains.next().is_none().then_some(first)
+    }
 }
 
 struct RetainedAx(AXUIElementRef);
@@ -287,7 +612,7 @@ pub struct FocusWindow {
 }
 
 impl FocusWindow {
-    fn window(pid: i32) -> Option<RetainedAx> {
+    fn window_with_timeout(pid: i32, timeout_secs: f32) -> Option<RetainedAx> {
         if pid <= 0 || pid == std::process::id() as i32 {
             return None;
         }
@@ -296,16 +621,19 @@ impl FocusWindow {
             if app.0.is_null() {
                 return None;
             }
-            AXUIElementSetMessagingTimeout(app.0, 0.040);
+            AXUIElementSetMessagingTimeout(app.0, timeout_secs);
             copy_ax_attr(app.0, "AXFocusedWindow")
                 .or_else(|| copy_ax_attr(app.0, "AXMainWindow"))
                 .map(RetainedAx)
         }
     }
+    fn window(pid: i32) -> Option<RetainedAx> {
+        Self::window_with_timeout(pid, 0.040)
+    }
     pub fn capture(pid: i32) -> Option<Arc<Self>> {
-        let window = Self::window(pid)?;
+        let window = Self::window(pid).or_else(|| Self::window_with_timeout(pid, 0.140))?;
         let bounds = unsafe {
-            AXUIElementSetMessagingTimeout(window.0, 0.040);
+            AXUIElementSetMessagingTimeout(window.0, 0.080);
             copy_frame_attrs(window.0)
         };
         Some(Arc::new(Self {
@@ -325,26 +653,80 @@ impl FocusWindow {
             b.floor() as i32,
         ])
     }
+    pub(super) fn is_sheet_or_dialog(el: AXUIElementRef) -> bool {
+        unsafe {
+            AXUIElementSetMessagingTimeout(el, 0.080);
+            let role = copy_string_attr(el, "AXRole").unwrap_or_default();
+            if role == "AXSheet" {
+                return true;
+            }
+            let subrole = copy_string_attr(el, "AXSubrole").unwrap_or_default();
+            matches!(
+                subrole.as_str(),
+                "AXDialog" | "AXSystemDialog" | "AXFloatingWindow"
+            )
+        }
+    }
+    /// True when `candidate` is an attached modal sheet/dialog (such as macOS
+    /// NSSavePanel after Cmd+S) belonging to `owner` inside `pid`.
+    pub(super) fn attached_dialog_of(
+        pid: i32,
+        candidate: AXUIElementRef,
+        owner: AXUIElementRef,
+    ) -> bool {
+        if !Self::is_sheet_or_dialog(candidate) {
+            return false;
+        }
+        unsafe {
+            if copy_ax_attr(candidate, "AXParent")
+                .map(RetainedAx)
+                .is_some_and(|parent| CFEqual(parent.0, owner))
+            {
+                return true;
+            }
+            let app = RetainedAx(AXUIElementCreateApplication(pid));
+            if !app.0.is_null() {
+                AXUIElementSetMessagingTimeout(app.0, 0.100);
+                if copy_ax_attr(app.0, "AXMainWindow")
+                    .map(RetainedAx)
+                    .is_some_and(|main| CFEqual(main.0, owner))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
     /// A process can show multiple windows with identical names and geometry.
     pub fn same_window(&self, other: &Self) -> bool {
-        self.pid == other.pid && unsafe { CFEqual(self.window.0, other.window.0) }
+        self.pid == other.pid
+            && (unsafe { CFEqual(self.window.0, other.window.0) }
+                || Self::attached_dialog_of(self.pid, other.window.0, self.window.0)
+                || Self::attached_dialog_of(self.pid, self.window.0, other.window.0))
     }
     /// None means the process did not answer. A positive mismatch is a
     /// different window and must not be retried as a transient error.
     pub fn matches_focus(&self) -> Option<bool> {
-        // Rendering a busy WebKit window can temporarily exhaust the
-        // AX message budget. Retry only the unavailable read, never a
-        // positive mismatch or an app switch. Compare retained objects.
+        // Rendering a busy WebKit window or spawning an out-of-process AppKit
+        // Save/Open sheet can temporarily exhaust the 40ms AX budget. Retry
+        // only the unavailable read with a wider budget (matching Document),
+        // never a positive mismatch or an app switch. Compare retained objects.
         let current = Self::window(self.pid).or_else(|| {
             #[cfg(feature = "desktop-check")]
             eprintln!("SURFACE retry unavailable attribute");
             std::thread::sleep(std::time::Duration::from_millis(14));
-            Self::window(self.pid)
+            Self::window_with_timeout(self.pid, 0.140)
         });
-        current.map(|other| unsafe { CFEqual(other.0, self.window.0) })
+        current.map(|other| {
+            let exact = unsafe { CFEqual(other.0, self.window.0) };
+            exact || Self::attached_dialog_of(self.pid, other.0, self.window.0)
+        })
     }
     pub fn still_focused(&self) -> bool {
         self.matches_focus() == Some(true)
+    }
+    pub fn is_dialog(&self) -> bool {
+        Self::is_sheet_or_dialog(self.window.0)
     }
     pub fn contains(&self, x: f64, y: f64) -> bool {
         self.bounds
@@ -399,6 +781,11 @@ fn interpret_press_error(err: AXError) -> Result<bool> {
     }
     if err == INVALID_ELEMENT {
         anyhow::bail!("无障碍控件已失效，请改用坐标点击 (AX {err})");
+    }
+    if err == kAXErrorCannotComplete {
+        anyhow::bail!(
+            "目标控件已变化或可能已触发弹窗/阻塞主线程，无障碍按下未确认，请先重新观察画面勿盲目重试 (AX {err})"
+        );
     }
     anyhow::bail!("目标控件已变化，无障碍按下未确认，请改用坐标点击 (AX {err})")
 }
@@ -1037,8 +1424,27 @@ impl AxEngine {
             }
 
             // Phase 2: Native apps (no AXWebArea) walk full window up to depth 18;
+            // Prioritize `AXToolbar` first so long native lists (Mail/Finder) never starve toolbar actions.
             // Browser windows skip redundant extension/bookmark toolbars when web content was found.
             if !has_web && elements.len() < max_elements && Instant::now() < deadline {
+                if let Some(toolbar) = copy_ax_attr(root_el, "AXToolbar") {
+                    walk_ax_tree(
+                        toolbar,
+                        &buttons,
+                        1,
+                        6,
+                        geom,
+                        win_clip,
+                        max_elements,
+                        false,
+                        false,
+                        &mut elements,
+                        &mut new_handles,
+                        &mut graphics,
+                        deadline,
+                    );
+                    CFRelease(toolbar as CFTypeRef);
+                }
                 walk_ax_tree(
                     root_el,
                     &buttons,
@@ -1245,17 +1651,47 @@ impl AxEngine {
                 });
             }
             AXUIElementSetMessagingTimeout(actual.0, 0.09);
-            if copy_string_attr(actual.0, "AXRole").as_ref() != Some(&expected.role) {
+            let meta = target_meta(actual.0);
+            let actual_role = meta
+                .as_ref()
+                .map(|m| m.role.clone())
+                .or_else(|| copy_string_attr(actual.0, "AXRole"));
+            if actual_role.as_ref() != Some(&expected.role) {
                 return Err("角色不符");
             }
-            if !expected.enabled
-                || copy_bool_attr(actual.0, "AXEnabled") == Some(false)
-                || copy_string_attr(actual.0, "AXSubrole").as_deref() == Some("AXSecureTextField")
-                || protected_content(actual.0)
-            {
+            let enabled_ok = meta
+                .as_ref()
+                .and_then(|m| m.enabled)
+                .or_else(|| copy_bool_attr(actual.0, "AXEnabled"))
+                != Some(false);
+            let subrole_secure = meta
+                .as_ref()
+                .and_then(|m| m.subrole.as_deref())
+                .map_or_else(
+                    || {
+                        copy_string_attr(actual.0, "AXSubrole").as_deref()
+                            == Some("AXSecureTextField")
+                    },
+                    |s| s == "AXSecureTextField",
+                );
+            let is_protected = meta
+                .as_ref()
+                .and_then(|m| m.protected)
+                .unwrap_or_else(|| protected_content(actual.0));
+            if !expected.enabled || !enabled_ok || subrole_secure || is_protected {
                 return Err("控件不可写");
             }
-            if control_name(actual.0).trim() != expected.title {
+            let name = match meta {
+                Some(m) => m.title.unwrap_or_else(|| {
+                    if m.title_complete {
+                        title_from_label_element(actual.0)
+                    } else {
+                        control_name(actual.0)
+                    }
+                }),
+                None => control_name(actual.0),
+            };
+            if name.trim() != expected.title {
                 return Err("名称不符");
             }
             let value = copy_value_as_string(actual.0)
@@ -2342,6 +2778,10 @@ unsafe fn walk_ax_tree(
     if matches!(role.as_str(), "AXSplitter" | "AXScrollBar" | "AXUnknown") {
         return;
     }
+    // Prune closed 0x0 menus so large native/Electron menu bars don't burn AX walk budget.
+    if role == "AXMenu" && bounds().is_some_and(|(_, _, pw, ph)| pw < 2.0 || ph < 2.0) {
+        return;
+    }
 
     let subrole = if matches!(
         role.as_str(),
@@ -2638,22 +3078,24 @@ unsafe fn walk_ax_tree(
                 valid
             })
         };
-        let rows = if inside_web && role == "AXTable" {
-            list("AXVisibleRows").or_else(|| {
-                list("AXRows").filter(|v| {
-                    // For a long table below the fold prefer visible children
-                    // over an unbounded list starting at row zero.
-                    if CFArrayGetCount(*v as CFArrayRef) <= 120 {
-                        true
-                    } else {
-                        CFRelease(*v);
-                        false
-                    }
+        // Prefer `AXVisibleRows` on both web and native `AXTable`/`AXOutline` so
+        // huge native lists (e.g. Mail 2700+ rows, Finder) never exhaust the AX budget.
+        let rows = list("AXVisibleRows").or_else(|| {
+            (inside_web && role == "AXTable")
+                .then(|| {
+                    list("AXRows").filter(|v| {
+                        // For a long table below the fold prefer visible children
+                        // over an unbounded list starting at row zero.
+                        if CFArrayGetCount(*v as CFArrayRef) <= 120 {
+                            true
+                        } else {
+                            CFRelease(*v);
+                            false
+                        }
+                    })
                 })
-            })
-        } else {
-            None
-        };
+                .flatten()
+        });
         rows.or_else(|| list("AXVisibleChildren"))
             .or_else(|| copy_raw_attr(el, "AXChildren"))
     } else {
@@ -3230,7 +3672,15 @@ impl FocusedText {
         }
         unsafe {
             // Revalidate role and protection before requesting the value.
-            if copy_string_attr(handle.0, "AXRole").as_ref() != Some(&self.role)
+            if let Some(meta) = target_meta(handle.0) {
+                let secure = meta.subrole.as_deref() == Some("AXSecureTextField")
+                    || meta
+                        .protected
+                        .unwrap_or_else(|| protected_content(handle.0));
+                if meta.role != self.role || secure {
+                    return false;
+                }
+            } else if copy_string_attr(handle.0, "AXRole").as_ref() != Some(&self.role)
                 || copy_string_attr(handle.0, "AXSubrole").as_deref() == Some("AXSecureTextField")
                 || protected_content(handle.0)
             {
@@ -3309,9 +3759,23 @@ pub(crate) fn read_focused_text(retry: bool) -> Option<FocusedText> {
         AXUIElementSetMessagingTimeout(el.0, if retry { 0.09 } else { 0.045 });
         let mut pid = 0;
         AXUIElementGetPid(el.0, &mut pid);
-        let role = copy_string_attr(el.0, "AXRole")?;
-        let secure = copy_string_attr(el.0, "AXSubrole").as_deref() == Some("AXSecureTextField")
-            || protected_content(el.0);
+        let meta = focused_meta(el.0);
+        let role = match meta.as_ref() {
+            Some(m) => m.role.clone(),
+            None => copy_string_attr(el.0, "AXRole")?,
+        };
+        let subrole_secure = meta
+            .as_ref()
+            .and_then(|m| m.subrole.as_deref())
+            .map_or_else(
+                || copy_string_attr(el.0, "AXSubrole").as_deref() == Some("AXSecureTextField"),
+                |s| s == "AXSecureTextField",
+            );
+        let secure = subrole_secure
+            || meta
+                .as_ref()
+                .and_then(|m| m.protected)
+                .unwrap_or_else(|| protected_content(el.0));
         let mut selection = None;
         if !secure {
             if let Some(val) = copy_raw_attr(el.0, "AXSelectedTextRange") {
@@ -3325,13 +3789,20 @@ pub(crate) fn read_focused_text(retry: bool) -> Option<FocusedText> {
             }
         }
         let editable = editable_role(&role)
-            || copy_bool_attr(el.0, "AXEditable") == Some(true)
+            || meta
+                .as_ref()
+                .and_then(|m| m.editable)
+                .or_else(|| copy_bool_attr(el.0, "AXEditable"))
+                == Some(true)
             || (selection.is_some() && matches!(role.as_str(), "AXWebArea" | "AXGroup"));
         let value = if editable && !secure {
             copy_value_as_string(el.0)
         } else {
             None
         };
+        let frame = meta
+            .and_then(|m| m.frame)
+            .or_else(|| copy_frame_attrs(el.0));
         Some(FocusedText {
             pid,
             role,
@@ -3339,7 +3810,7 @@ pub(crate) fn read_focused_text(retry: bool) -> Option<FocusedText> {
             editable,
             value,
             selection,
-            frame: copy_frame_attrs(el.0),
+            frame,
             owner: Some(el),
         })
     }
@@ -3462,6 +3933,31 @@ unsafe fn inspect_target_with_timeout(el: AXUIElementRef, timeout: f32) -> Optio
         });
     }
     // Do not request a field value when identifying a target.
+    if let Some(meta) = target_meta(el) {
+        let role = if meta.subrole.as_deref() == Some("AXSwitch") {
+            "AXSwitch".into()
+        } else {
+            meta.role
+        };
+        let mut label = meta.title.unwrap_or_else(|| {
+            if meta.title_complete {
+                title_from_label_element(el)
+            } else {
+                control_name(el)
+            }
+        });
+        if label.is_empty()
+            && matches!(role.as_str(), "AXStaticText" | "AXLink" | "AXCell")
+            && !meta.protected.unwrap_or_else(|| protected_content(el))
+        {
+            label = copy_string_attr(el, "AXValue").unwrap_or_default();
+        }
+        return Some(HitTarget {
+            pid,
+            role,
+            label: truncate(&label, 112),
+        });
+    }
     let role = if copy_string_attr(el, "AXSubrole").as_deref() == Some("AXSwitch") {
         "AXSwitch".into()
     } else {
@@ -4374,4 +4870,96 @@ fn press_error_mapping_allows_clean_coordinate_fallback() {
     assert!(other.starts_with("目标控件已变化"));
     assert!(!other.contains("已停止"));
     const { assert!(AX_VALUE_READBACK_TIMEOUT_MS <= 140) };
+}
+
+#[cfg(test)]
+mod click_target_tests {
+    use super::*;
+
+    fn mk(id: &str, role: &str, title: &str, cx: i32, cy: i32) -> ReadableElement {
+        ReadableElement {
+            id: id.into(),
+            role: role.into(),
+            title: title.into(),
+            value: String::new(),
+            focused: false,
+            enabled: true,
+            occluded: false,
+            checked: None,
+            cx,
+            cy,
+            x1: cx - 30,
+            y1: cy - 12,
+            x2: cx + 30,
+            y2: cy + 12,
+        }
+    }
+
+    fn snap(elements: Vec<ReadableElement>) -> AxSnapshot {
+        AxSnapshot {
+            incomplete: false,
+            app_name: "Safari".into(),
+            app_pid: 100,
+            elements,
+            web: None,
+            document: None,
+            elapsed_ms: 10.0,
+        }
+    }
+
+    #[test]
+    fn find_click_target_resolves_all_four_priority_tiers() {
+        let s = snap(vec![
+            mk("e1", "AXButton", "提交", 200, 300),
+            mk("e2", "AXButton", "提交", 700, 300),
+            mk("e3", "AXLink", "商业航天产业链迎来新突破", 400, 500),
+            mk("e4", "AXButton", "Save Draft", 600, 600),
+            mk("e5", "AXButton", "", 900, 100),
+        ]);
+        // Tier 1: explicit element ID
+        assert_eq!(
+            s.find_click_target("e2 提交", 210.0, 305.0).unwrap().id,
+            "e2"
+        );
+        assert_eq!(s.find_click_target("e5", 890.0, 105.0).unwrap().id, "e5");
+        // Tier 2: exact normalized match picks nearest within 220
+        assert_eq!(
+            s.find_click_target("提交按钮", 230.0, 310.0).unwrap().id,
+            "e1"
+        );
+        assert_eq!(s.find_click_target("提交", 660.0, 290.0).unwrap().id, "e2");
+        // Outside 220 for Tier 2 should not blindly jump across screen
+        assert!(s.find_click_target("提交", 450.0, 900.0).is_none());
+        // Tier 3: substring / word overlap within 160
+        assert_eq!(
+            s.find_click_target("商业航天", 450.0, 540.0).unwrap().id,
+            "e3"
+        );
+        assert_eq!(s.find_click_target("Draft", 580.0, 620.0).unwrap().id, "e4");
+        // Tier 4: expanded bbox (+18) with overlap, or empty target strictly inside
+        assert_eq!(s.find_click_target("Save", 642.0, 600.0).unwrap().id, "e4");
+        assert_eq!(s.find_click_target("", 905.0, 102.0).unwrap().id, "e5");
+    }
+
+    #[test]
+    fn instant_voice_target_requires_strict_uniqueness_and_interactive_role() {
+        let mut s = snap(vec![
+            mk("e1", "AXButton", "系统设置", 200, 200),
+            mk("e2", "AXButton", "取消", 300, 200),
+            mk("e3", "AXButton", "取消", 400, 200),
+            mk("e4", "AXLink", "商业航天产业链迎来新突破", 500, 400),
+            mk("e5", "AXStaticText", "仅文本标题", 500, 500),
+        ]);
+        assert_eq!(s.instant_voice_target("系统设置").unwrap().id, "e1");
+        assert_eq!(s.instant_voice_target("系统设置按钮").unwrap().id, "e1");
+        // Duplicate exact label is ambiguous -> None
+        assert!(s.instant_voice_target("取消").is_none());
+        // Unique substring match on interactive link -> Some
+        assert_eq!(s.instant_voice_target("商业航天").unwrap().id, "e4");
+        // Plain static text is never an instant voice click target
+        assert!(s.instant_voice_target("仅文本标题").is_none());
+        // Occluded / disabled element is ignored
+        s.elements[0].occluded = true;
+        assert!(s.instant_voice_target("系统设置").is_none());
+    }
 }

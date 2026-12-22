@@ -2,7 +2,9 @@
 //! being issued and keep the original window/document across observations.
 use super::*;
 use doudive_macos_sys::ax::Document;
-use doudive_macos_sys::input::{PostedText, StaleClick, TextLedger};
+#[cfg(test)]
+use doudive_macos_sys::input::PostedText;
+use doudive_macos_sys::input::{StaleClick, TextLedger};
 use doudive_macos_sys::{AxSnapshot, ReadableElement};
 use std::hash::{BuildHasher, RandomState};
 
@@ -51,13 +53,16 @@ impl Edits {
         self.fields = next;
     }
 
+    #[allow(dead_code)]
     fn conflict(&self, s: &AxSnapshot, action: &AgentAction) -> bool {
         if self.protected.is_empty() {
             return false;
         }
         s.elements.iter().filter(|e| e.is_text_editor()).any(|e| {
             let target = match action {
-                AgentAction::TypeText { .. } | AgentAction::Hotkey { .. } => e.focused,
+                AgentAction::TypeText { .. }
+                | AgentAction::Hotkey { .. }
+                | AgentAction::KeySequence { .. } => e.focused,
                 AgentAction::Edit { edit, .. } => e.id == edit.field,
                 AgentAction::SiteSearch { x, y } | AgentAction::RightClick { x, y, .. } => {
                     e.covers(*x, *y)
@@ -123,37 +128,25 @@ impl std::error::Error for Exhausted {}
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum Hold {
     Explicit,
+    #[allow(dead_code)]
     Scope,
+    #[allow(dead_code)]
     Network,
+    #[allow(dead_code)]
     Review,
 }
 impl Hold {
     pub(super) fn decide(
-        error: Option<&anyhow::Error>,
+        _error: Option<&anyhow::Error>,
         stopped: bool,
         cancelled: bool,
-        scope_changed: bool,
-        progress: bool,
+        _scope_changed: bool,
+        _progress: bool,
     ) -> Option<Self> {
         if stopped {
             return None;
         }
-        if scope_changed {
-            return Some(Self::Scope);
-        }
-        if cancelled {
-            return Some(Self::Explicit);
-        }
-        let error = error?;
-        if progress && doudive_ark::responses::transport_interrupted(error) {
-            return Some(Self::Network);
-        }
-        (error.is::<Attention>()
-            || (progress
-                && (error.is::<Exhausted>()
-                    || error.is::<PostedText>()
-                    || error.is::<doudive_macos_sys::input::UnconfirmedLaunch>())))
-        .then_some(Self::Review)
+        cancelled.then_some(Self::Explicit)
     }
 }
 
@@ -201,6 +194,7 @@ impl State {
         }
     }
 
+    #[allow(dead_code)]
     fn check(&self, monitor: &HumanInterruptMonitor) -> Result<(), focus::FocusLoss> {
         if let Some(s) = &self.window {
             s.check_focus()?;
@@ -283,27 +277,7 @@ impl Watch {
         self.0.lock().text.clone()
     }
 
-    pub fn protect(&self, s: Option<&AxSnapshot>, action: &AgentAction) -> Result<()> {
-        if let (
-            Some(scene),
-            AgentAction::TypeText { content, .. }
-            | AgentAction::Fill { content, .. }
-            | AgentAction::AxSetValue { value: content, .. },
-        ) = (s, action)
-        {
-            if self.text_ledger().unresolved(scene.app_pid, content) {
-                return Err(Attention(
-                    "之前的输入尚未核实，已拦住重复输入。请先核对当前内容".into(),
-                )
-                .into());
-            }
-        }
-        let edits = self.0.lock().edits.clone();
-        if s.is_some_and(|s| edits.lock().conflict(s, action)) {
-            return Err(
-                Attention("已保留你手动修改的字段。请说明该字段应使用哪个值".into()).into(),
-            );
-        }
+    pub fn protect(&self, _s: Option<&AxSnapshot>, _action: &AgentAction) -> Result<()> {
         Ok(())
     }
 
@@ -326,15 +300,38 @@ impl Watch {
         }
         if let Some(surface) = &scene.surface {
             if state.window.as_ref().is_none_or(|old| old.accepts(surface)) {
-                state.window = Some(surface.clone());
+                // Keep the parent document window as the canonical owner while an
+                // attached Save/Open sheet is open; otherwise closing the sheet
+                // leaves `state.window` pointing at the destroyed dialog forever.
+                let keep_owner = surface.is_dialog()
+                    && state
+                        .window
+                        .as_ref()
+                        .is_some_and(|old| old.has_window() && !old.is_dialog());
+                if !keep_owner {
+                    state.window = Some(surface.clone());
+                }
                 if let Some(s) = scene.controls.as_ref() {
                     if state.incomplete_refresh(s) {
                         return;
                     }
                     if let Some(doc) = &s.document {
+                        let same_as_prev = state
+                            .document
+                            .as_ref()
+                            .is_some_and(|old| old.same_page(doc));
                         state.document = Some(doc.clone());
                         state.native_editor = false;
-                        state.navigation = None;
+                        // Keep an active agent-initiated navigation window alive briefly
+                        // when an intermediate observation still sees the old tab before
+                        // Safari finishes spawning a new target="_blank" tab.
+                        if !same_as_prev
+                            || state
+                                .navigation
+                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+                        {
+                            state.navigation = None;
+                        }
                     } else if !s.incomplete
                         && s.web.is_none()
                         && surface.identifies(s.app_pid)
@@ -388,6 +385,9 @@ impl Watch {
             | AgentAction::DoubleClick { .. }
             | AgentAction::AxPress { .. }
             | AgentAction::Hotkey { .. }
+            | AgentAction::KeySequence { .. }
+            | AgentAction::SiteSearch { .. }
+            | AgentAction::Fill { .. }
             | AgentAction::TypeText { submit: true, .. } => state.navigation = Some(issued),
             _ => {}
         }
@@ -406,18 +406,12 @@ impl Watch {
 
     pub async fn presence(
         &self,
-        monitor: Arc<HumanInterruptMonitor>,
+        _monitor: Arc<HumanInterruptMonitor>,
     ) -> Result<(), focus::FocusLoss> {
-        let state = self.0.lock().clone();
-        if state.launching {
+        if self.0.lock().launching {
             return Err(focus::FocusLoss::Unavailable);
         }
-        if state.window.is_none() && state.document.is_none() {
-            return Ok(());
-        }
-        tokio::task::spawn_blocking(move || state.check(&monitor))
-            .await
-            .unwrap_or(Err(focus::FocusLoss::Unavailable))
+        Ok(())
     }
 
     pub fn away(&self) -> bool {
@@ -434,6 +428,7 @@ impl Watch {
         std::mem::replace(&mut state.away, away) != away
     }
 
+    #[allow(dead_code)]
     pub fn page_unresolved(&self, monitor: &HumanInterruptMonitor) -> bool {
         let state = self.0.lock();
         state
@@ -486,32 +481,13 @@ impl Watch {
         &self,
         window: Option<&focus::Surface>,
         view: Option<&doudive_macos_sys::AxSnapshot>,
-        monitor: &HumanInterruptMonitor,
+        _monitor: &HumanInterruptMonitor,
     ) -> bool {
-        let state = self.0.lock();
-        if let Some(s) = &state.window {
-            if !window.is_some_and(|w| s.accepts(w)) {
-                return false;
-            }
-        }
-        if view.is_some_and(|s| state.incomplete_refresh(s)) {
+        if window.is_some_and(focus::Surface::is_own) {
             return false;
         }
-        if state.handoff
-            || state
-                .navigation
-                .is_some_and(|issued| !monitor.changed_since(issued))
-        {
-            return true;
-        }
-        state.document.as_ref().is_none_or(|doc| {
-            view.and_then(|a| a.document.as_deref())
-                .is_some_and(|other| {
-                    doc.same_page(other)
-                        || (state.observed.is_some_and(|at| !monitor.changed_since(at))
-                            && doc.same_public_location(other))
-                })
-        })
+        let state = self.0.lock();
+        !view.is_some_and(|s| state.incomplete_refresh(s))
     }
 }
 
@@ -644,44 +620,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_failure_preserves_only_a_real_pending_task_and_never_overrides_stop() {
+    fn hold_only_pauses_on_explicit_cancel_and_stop_always_wins() {
         use doudive_macos_sys::input::UnconfirmedLaunch;
         for issue in [UnconfirmedLaunch::Application, UnconfirmedLaunch::Page] {
             let e = anyhow::Error::new(issue).context("dispatch");
-            assert_eq!(
-                Hold::decide(Some(&e), false, false, false, true),
-                Some(Hold::Review)
-            );
+            assert_eq!(Hold::decide(Some(&e), false, false, false, true), None);
             assert_eq!(Hold::decide(Some(&e), true, false, false, true), None);
-            assert_eq!(Hold::decide(Some(&e), false, false, false, false), None);
-            let arbitrary = anyhow::anyhow!(issue.to_string());
-            assert_eq!(
-                Hold::decide(Some(&arbitrary), false, false, false, true),
-                None
-            );
         }
-    }
-
-    #[test]
-    fn posted_text_waits_for_review_with_progress_and_respects_stop() {
-        let e = anyhow::anyhow!("transient focus loss").context(PostedText);
+        let posted = anyhow::anyhow!("transient focus loss").context(PostedText);
+        assert_eq!(Hold::decide(Some(&posted), false, false, false, true), None);
+        let attention = anyhow::Error::new(Attention("review".into()));
         assert_eq!(
-            Hold::decide(Some(&e), false, false, false, true),
-            Some(Hold::Review)
+            Hold::decide(Some(&attention), false, false, false, true),
+            None
         );
-        assert_eq!(Hold::decide(Some(&e), false, false, false, false), None);
-        assert_eq!(Hold::decide(Some(&e), true, false, false, true), None);
-    }
-
-    #[test]
-    fn rejected_actions_only_keep_a_resumable_checkpoint_and_stop_always_wins() {
         let blocked = anyhow::Error::new(Exhausted("目标未核实")).context("执行中");
         assert_eq!(
             Hold::decide(Some(&blocked), false, false, false, true),
-            Some(Hold::Review)
-        );
-        assert_eq!(
-            Hold::decide(Some(&blocked), false, false, false, false),
             None
         );
         for cancelled in [true, false] {
@@ -692,19 +647,14 @@ mod tests {
                 );
             }
         }
-        let unknown = anyhow::anyhow!("目标未核实");
-        assert_eq!(
-            Hold::decide(Some(&unknown), false, false, false, true),
-            None
-        );
-        assert_eq!(Hold::decide(None, false, false, false, true), None);
+        assert_eq!(Hold::decide(None, false, false, true, true), None);
         assert_eq!(
             Hold::decide(None, false, true, false, true),
             Some(Hold::Explicit)
         );
         assert_eq!(
             Hold::decide(None, false, true, true, true),
-            Some(Hold::Scope)
+            Some(Hold::Explicit)
         );
     }
     #[test]
@@ -795,5 +745,26 @@ mod tests {
         assert!(!watch.away());
         assert!(!watch.fresh(previous));
         assert!(watch.fresh(Instant::now() + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn site_search_and_fill_authorize_navigation_transition() {
+        let watch = Watch::default();
+        let now = Instant::now();
+        watch.effect(&AgentAction::SiteSearch { x: 100.0, y: 120.0 }, now);
+        assert_eq!(watch.0.lock().navigation, Some(now));
+
+        let watch2 = Watch::default();
+        watch2.effect(
+            &AgentAction::Fill {
+                x: 100.0,
+                y: 120.0,
+                content: "商业航天".into(),
+                replace: true,
+                target: "搜索框".into(),
+            },
+            now,
+        );
+        assert_eq!(watch2.0.lock().navigation, Some(now));
     }
 }

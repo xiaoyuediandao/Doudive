@@ -486,8 +486,8 @@ static const CGFloat DDParagraphInset=12;
 - (void)setVoiceStage:(uint32_t)stage {
     if(!self.voice)return;
     NSArray<NSString *> *labels=@[@"", @"接着听上一句", @"正在核对整句", @"已收到，正在规划",
-        @"已收到，正在操作", @"已收音，未识别", @"前一句未执行，正在听", @"执行中，说「换个任务」",
-        @"已暂停，请说「继续」", @"第二路暂不可用", @"没听全，未操作", @"未识别到操作指令"];
+        @"已收到，正在操作", @"已收音，未识别", @"前一句未执行，正在听", @"执行中，可直接说新指令",
+        @"已暂停，说「继续」或新指令", @"第二路暂不可用", @"没听全，未操作", @"未识别到操作指令"];
     if(!stage || stage>=labels.count)return;
     NSUInteger notice=++self.voiceNoticeID;
     self.voiceNotice=labels[stage];

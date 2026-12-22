@@ -7,6 +7,8 @@ mod control;
 mod coverage;
 #[path = "voice_final.rs"]
 mod final_input;
+#[path = "voice_feedback.rs"]
+mod input_feedback;
 #[path = "voice_join.rs"]
 mod joined;
 #[path = "voice_prompt.rs"]
@@ -18,7 +20,11 @@ mod short;
 #[path = "voice_stream.rs"]
 mod streaming;
 pub(super) use streaming::directed as directed_speech;
+pub(super) use streaming::is_risky as risky_speech;
 pub(super) use streaming::outcome as spoken_outcome;
+pub(super) use streaming::quick as quick_call;
+pub(super) use streaming::quick_for_desktop as quick_desktop_call;
+pub(super) use streaming::quick_nav as quick_command;
 #[path = "voice_tail.rs"]
 mod tail;
 #[path = "voice_watch.rs"]
@@ -96,6 +102,9 @@ fn unfinished_clause(text: &str) -> bool {
         "输入",
         "依次",
         "把",
+        "那个",
+        "就是",
+        "帮我",
         "替换为",
         " and",
         " then",
@@ -137,15 +146,18 @@ fn brief_pointer_caption(text: &str) -> bool {
     let request = lower
         .trim_start_matches("请")
         .trim_start_matches("帮我")
+        .trim_start_matches("给我")
         .trim_start_matches("please ")
         .trim_start();
-    [
+    let short_pointer = [
         "点击",
         "点一下",
         "单击",
         "双击",
         "右键点",
         "点开",
+        "点这个",
+        "点那个",
         "click ",
         "tap ",
         "double click ",
@@ -155,12 +167,47 @@ fn brief_pointer_caption(text: &str) -> bool {
         request
             .strip_prefix(start)
             .is_some_and(|rest| rest.trim().chars().count() >= 1)
-    }) && ![
-        "然后", "接着", "再", "输入", "填写", "替换", "提交", "删除", "发送", "付款", " and ",
-        " then ", " if ", "send ", "submit", "delete", "pay ",
-    ]
-    .iter()
-    .any(|part| request.contains(part))
+    });
+    let short_open = raw.chars().count() <= 14
+        && ["打开", "启动", "切到", "切换到", "open "]
+            .iter()
+            .any(|start| {
+                request
+                    .strip_prefix(start)
+                    .is_some_and(|rest| rest.trim().chars().count() >= 2)
+            });
+    (short_pointer || short_open)
+        && ![
+            "然后",
+            "接着",
+            "再",
+            "并",
+            "顺便",
+            "输入",
+            "填写",
+            "替换",
+            "提交",
+            "删除",
+            "发送",
+            "付款",
+            "搜索",
+            "搜一下",
+            "查一下",
+            "查找",
+            "筛选",
+            "比较",
+            "总结",
+            " and ",
+            " then ",
+            " if ",
+            "send ",
+            "submit",
+            "delete",
+            "pay ",
+            "search ",
+        ]
+        .iter()
+        .any(|part| request.contains(part))
 }
 
 /// Bounded PCM queue that drops the oldest chunk on overflow instead of
@@ -315,11 +362,84 @@ async fn wait_for_observation(
     }
 }
 
+fn is_window_independent(calls: &[RealtimeCall]) -> bool {
+    !calls.is_empty()
+        && calls
+            .iter()
+            .all(|c| matches!(c.name.as_str(), "gui_open_url" | "gui_open_app"))
+}
+
+/// Choose a reliable scroll point inside the foreground window's scrollable
+/// content area. Keep the user's hovered cursor when it is already inside the
+/// active window's content area (so inner sidebars/lists scroll naturally),
+/// and fall back to the window content center when the cursor is parked on
+/// browser chrome, menu bar, Dock, another app, or Doudive's floating pill.
+async fn resolve_scroll_point(
+    pointer: (f64, f64),
+    geom: DisplayGeometry,
+    surface: Option<&focus::Surface>,
+) -> (f64, f64) {
+    let bounds = surface.and_then(|s| s.bounds(geom));
+    let (min_x, max_x, min_y, max_y, center) = if let Some([l, t, r, b]) = bounds {
+        let w = (r - l).max(1) as f64;
+        let h = (b - t).max(1) as f64;
+        let pad_x = (w * 0.04).min(24.0);
+        let top_chrome = (h * 0.16).clamp(80.0, 145.0).min(h * 0.35);
+        let min_x = (l as f64 + pad_x).min(r as f64);
+        let max_x = (r as f64 - pad_x).max(min_x);
+        let min_y = (t as f64 + top_chrome).min(b as f64 - 20.0);
+        let max_y = (b as f64 - (h * 0.04).min(24.0)).max(min_y);
+        let center = ((min_x + max_x) * 0.5, min_y + (max_y - min_y) * 0.48);
+        (min_x, max_x, min_y, max_y, center)
+    } else {
+        (80.0, 920.0, 145.0, 920.0, (500.0, 540.0))
+    };
+    let in_content = (min_x..=max_x).contains(&pointer.0) && (min_y..=max_y).contains(&pointer.1);
+    let own = std::process::id() as i32;
+    let target_pid = surface.and_then(|s| (!s.is_own()).then_some(s.pid_value()));
+    let mut candidates = Vec::with_capacity(5);
+    if in_content {
+        candidates.push(pointer);
+    }
+    let w = (max_x - min_x).max(1.0);
+    let h = (max_y - min_y).max(1.0);
+    candidates.extend([
+        center,
+        (min_x + w * 0.22, min_y + h * 0.65),
+        (min_x + w * 0.78, min_y + h * 0.65),
+        (min_x + w * 0.50, min_y + h * 0.80),
+    ]);
+    let logical: Vec<(f64, f64)> = candidates
+        .iter()
+        .map(|&(nx, ny)| geom.norm_to_logical(nx, ny))
+        .collect();
+    let chosen = tokio::task::spawn_blocking(move || {
+        let _pass = bridge::PillPassThrough::acquire();
+        for (idx, &(lx, ly)) in logical.iter().enumerate() {
+            let ok = match doudive_macos_sys::hit_test(lx, ly) {
+                Some(hit) if hit.pid == own => false,
+                Some(hit) if target_pid.is_some_and(|p| hit.pid != p) => false,
+                _ => true,
+            };
+            if ok {
+                return Some(idx);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    chosen.map_or(center, |idx| candidates[idx])
+}
+
 async fn resolve_voice_surfaces(
     opening: Option<focus::Surface>,
     sent: Option<focus::Surface>,
     ax: bool,
 ) -> (Option<focus::Surface>, Option<focus::Surface>) {
+    let opening = opening.and_then(focus::Surface::external);
+    let sent = sent.and_then(focus::Surface::external);
     match (opening, sent) {
         (Some(o), Some(s)) => (Some(o), Some(s)),
         (Some(o), None) => (Some(o.clone()), Some(o)),
@@ -328,7 +448,8 @@ async fn resolve_voice_surfaces(
             let captured = tokio::task::spawn_blocking(move || focus::Surface::capture(ax))
                 .await
                 .ok()
-                .flatten();
+                .flatten()
+                .and_then(focus::Surface::external);
             (captured.clone(), captured)
         }
     }
@@ -417,8 +538,16 @@ async fn camera(
             return Ok(());
         }
         if stamp != rt.stamp() {
+            let same_front = previous
+                .as_ref()
+                .and_then(|p| p.surface.as_ref())
+                .is_some_and(|s| {
+                    bridge::frontmost_app_info().is_some_and(|(pid, _)| pid == s.pid_value())
+                });
+            if !same_front {
+                output.send_replace(None);
+            }
             previous = None;
-            output.send_replace(None);
             continue;
         }
         if let Some(watch) = &guard {
@@ -510,6 +639,63 @@ fn tool_origin<'a>(session: &'a AtomicBool, stamp: focus::Stamp, name: &str) -> 
     Origin::Pointer(session, stamp, family)
 }
 
+/// Compact, privacy-safe post-action screen state appended to Seed-Realtime
+/// tool results so consecutive spoken turns never suffer the ~2.4s video lag.
+fn realtime_tool_summary(job: &Execution, refreshed_obs: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let front = bridge::frontmost_app_info();
+    if let Some((_, ref app)) = front {
+        let app = app.trim();
+        if !app.is_empty() && app != "Doudive" {
+            parts.push(format!("当前应用：{app}"));
+        }
+    }
+    if refreshed_obs {
+        if let Some(snap) = job.observation.lock().as_ref() {
+            let same_app = front.as_ref().is_none_or(|(pid, _)| *pid == snap.app_pid);
+            let has_secure = snap.elements.iter().any(|e| e.value == "[secure]");
+            if same_app && !has_secure {
+                if let Some(title) = snap
+                    .web
+                    .as_ref()
+                    .map(|w| w.title.trim())
+                    .filter(|t| !t.is_empty())
+                {
+                    let short: String = title.chars().take(32).collect();
+                    parts.push(format!("页面：{short}"));
+                }
+                let mut cues: Vec<String> = Vec::new();
+                for el in &snap.elements {
+                    if cues.len() >= 3 {
+                        break;
+                    }
+                    if el.is_text_editor() || el.value == "[secure]" {
+                        continue;
+                    }
+                    let label = el.title.trim();
+                    if label.is_empty()
+                        || label.chars().count() > 24
+                        || cues.iter().any(|c| c == label)
+                    {
+                        continue;
+                    }
+                    if matches!(el.role.as_str(), "AXStaticText" | "AXButton" | "AXTab") {
+                        cues.push(label.to_owned());
+                    }
+                }
+                if !cues.is_empty() {
+                    parts.push(format!("可见：{}", cues.join(" / ")));
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        "已执行，结束本轮。".to_owned()
+    } else {
+        format!("已执行，结束本轮。{}", parts.join("｜"))
+    }
+}
+
 type BatchResult = (u64, Vec<(String, String)>, Option<FieldAnchor>);
 
 // The turn arbiter performs no socket writes and awaits no desktop operations.
@@ -541,6 +727,7 @@ impl DoudiveRuntime {
         let key = self.realtime_key.read().0.clone();
         let s = self.settings.read().clone();
         bridge::set_status(PillStatusCode::Listening, "正在连接实时语音…");
+        bridge::voice_input(bridge::VoiceInput::Connecting);
         self.rt_handle.spawn(async move {
             let mut failures = 0;
             loop {
@@ -659,6 +846,7 @@ impl DoudiveRuntime {
                     return;
                 }
                 bridge::set_status(PillStatusCode::Listening, "实时语音重连中…");
+                bridge::voice_input(bridge::VoiceInput::Reconnecting);
                 tokio::select! {
                     _ = &mut stopped => return,
                     _ = tokio::time::sleep(Duration::from_millis(180 * failures)) => {}
@@ -679,6 +867,9 @@ impl DoudiveRuntime {
             .context("麦克风没有数据")?;
         measure!(probe, "first_pcm", samples = first.len());
         bridge::append_log("已收到麦克风音频数据");
+        bridge::voice_input(bridge::VoiceInput::Ready);
+        let mut feedback = input_feedback::Feedback::default();
+        let mut no_audio = false;
         let mut initial_peak = 0f32;
         let mut heard_voice = false;
         let mut tasks = tokio::task::JoinSet::new();
@@ -707,6 +898,7 @@ impl DoudiveRuntime {
         let mut channel = channel::Channel::default();
         let mut turn = 0u64;
         let mut response = false;
+        let mut empty_response_in_speech = false;
         let mut gate = TurnGate::default();
         let mut transcript = final_input::FinalInput::default();
         let mut parallel = streaming::Parallel::default();
@@ -766,7 +958,13 @@ impl DoudiveRuntime {
             match incoming {
                 StreamInput::AudioTick => {
                     input_pending = false;
-                    transcript.release_if_stale(Duration::from_millis(600));
+                    // Once local VAD already confirmed silence, cap lagging final-ASR
+                    // buffering to 320ms instead of burning a full 600ms dead wait.
+                    transcript.release_if_stale(if vad.is_in_speech() {
+                        Duration::from_millis(600)
+                    } else {
+                        Duration::from_millis(320)
+                    });
                     while let Some(samples) = queue.try_pop() {
                         #[cfg(feature = "desktop-check")]
                         if samples.is_empty() && self.has_fixture() {
@@ -825,10 +1023,13 @@ impl DoudiveRuntime {
                         }
                     }
                     sync_barge_in_strict(&vad, self.is_task_running(), &mut barge_in_strict);
+                    let fast_command = brief
+                        || streaming::brief(parallel.partial())
+                        || focus::session_control(&caption, require_address).is_some();
                     let event = vad.push_streaming(
                         &block,
-                        brief || streaming::brief(parallel.partial()),
-                        require_address || at_onset.occupied || at_onset.paused,
+                        fast_command,
+                        !fast_command && (require_address || at_onset.occupied || at_onset.paused),
                         unfinished || browser_lead || unfinished_clause(parallel.partial()),
                         if at_onset.paused || at_onset.occupied {
                             0
@@ -936,11 +1137,34 @@ impl DoudiveRuntime {
                             committed = committed
                         );
                     }
+                    if event.is_some() {
+                        feedback = input_feedback::Feedback::default();
+                    } else if count.is_multiple_of(5)
+                        && gate.armed
+                        && !require_address
+                        && !busy
+                        && !response
+                        && !at_onset.occupied
+                        && !at_onset.paused
+                        && vad.is_in_speech()
+                    {
+                        let chars =
+                            recognized_chars(&caption).max(recognized_chars(parallel.partial()));
+                        if let Some(phase) = feedback.observe(chars) {
+                            bridge::voice_input(phase);
+                        }
+                    }
+                    if no_audio && vad.current_rms() > 1. / 32768. {
+                        no_audio = false;
+                        bridge::voice_input(bridge::VoiceInput::Ready);
+                    }
                     if !heard_voice && count <= 200 {
                         heard_voice = vad.is_in_speech();
                         initial_peak = initial_peak.max(vad.current_rms());
                         if !heard_voice && count == 200 {
                             if initial_peak <= 1. / 32768. {
+                                no_audio = true;
+                                bridge::voice_input(bridge::VoiceInput::NoAudio);
                                 bridge::append_log(
                                     "麦克风连续 4 秒几乎无声，请检查系统的声音输入设备和输入音量",
                                 );
@@ -1037,6 +1261,7 @@ impl DoudiveRuntime {
                             browser_lead = false;
                             busy = false;
                             response = false;
+                            empty_response_in_speech = false;
                             if !at_onset.occupied && !at_onset.paused {
                                 let carried = clauses.total_chars("");
                                 bridge::set_voice_progress(carried, false);
@@ -1051,7 +1276,9 @@ impl DoudiveRuntime {
                             pcm16,
                             duration_ms,
                             peak_rms,
-                        }) if gate.armed && !response => {
+                        }) if (gate.armed && !response) || empty_response_in_speech => {
+                            transcript.mark_speech_ended();
+                            let early_empty = std::mem::take(&mut empty_response_in_speech);
                             gate.final_wait = None;
                             parallel.end(duration_ms, probe);
                             if !require_address {
@@ -1076,12 +1303,45 @@ impl DoudiveRuntime {
                             }
                             #[cfg(feature = "desktop-check")]
                             eprintln!(
-                                "endpoint tail_ms={:?} queue_ms={} fast={brief} open={unfinished} caption_chars={}",
+                                "endpoint tail_ms={:?} queue_ms={} fast={brief} open={unfinished} caption_chars={} early_empty={early_empty}",
                                 last_voiced.map(|t| t.elapsed().as_millis()),
                                 buffer.len() / 16,
                                 caption.chars().count()
                             );
+                            if early_empty
+                                && !busy
+                                && !acted
+                                && !at_onset.occupied
+                                && !at_onset.paused
+                                && !self.editing_command.load(Ordering::Acquire)
+                                && !caption.trim().is_empty()
+                                && (!self.api_key.read().0.is_empty()
+                                    || streaming::quick(&caption).is_some())
+                            {
+                                let merged = clauses.join(&caption);
+                                let audio = clauses.take_audio(&mut recording);
+                                let prefetch = prime.take();
+                                gate.discard();
+                                transcript.clear();
+                                parallel.clear();
+                                caption.clear();
+                                let handoff = streaming::Handoff {
+                                    words: merged,
+                                    stamp: at_onset,
+                                    audio,
+                                    original: opening.get(),
+                                    frame: latest.borrow().clone(),
+                                    latest: latest.clone(),
+                                    prime: prefetch,
+                                    plan: None,
+                                };
+                                if handoff.start(self, active) {
+                                    turn += 1;
+                                    continue;
+                                }
+                            }
                             let grace = !committed
+                                && !early_empty
                                 && (unfinished
                                     || browser_lead
                                     || needs_tail_grace(
@@ -1127,6 +1387,9 @@ impl DoudiveRuntime {
                                 recording = None;
                                 self.idle_if_free();
                             }
+                        }
+                        Some(VadEvent::SpeechEnded { .. }) if response => {
+                            transcript.mark_speech_ended();
                         }
                         _ => {}
                     }
@@ -1260,11 +1523,15 @@ impl DoudiveRuntime {
                                     }
                                     let audio = clauses.take_audio(&mut recording);
                                     let plan = parallel.claim(&words);
+                                    if response {
+                                        let _ = socket.cancel();
+                                    }
                                     gate.discard();
                                     transcript.clear();
                                     parallel.clear();
                                     ahead.revoke();
                                     response = false;
+                                    empty_response_in_speech = false;
                                     field = None;
                                     waiting_since = None;
                                     let original = opening.get();
@@ -1311,15 +1578,17 @@ impl DoudiveRuntime {
                             self.idle_if_free();
                             continue;
                         }
-                        // Direct concatenation for split utterances within ~400ms pause window.
+                        // Adaptive clause-join window measured from VAD endpoint (`waiting_since`):
+                        // 120ms fast-pass for complete utterances, 650ms only when trailing off mid-thought.
                         if clauses.needed() {
                             if let Some(since) = waiting_since {
-                                let ready_wait = if gate.final_matched() {
-                                    Duration::from_millis(400)
+                                let preview = clauses.join(&caption);
+                                let remaining = if unfinished || browser_lead {
+                                    Duration::from_millis(650).saturating_sub(since.elapsed())
                                 } else {
-                                    Duration::from_millis(650)
+                                    joined::adaptive_pause(&preview, since.elapsed())
                                 };
-                                if since.elapsed() < ready_wait {
+                                if !remaining.is_zero() {
                                     continue;
                                 }
                                 if !committed {
@@ -1503,7 +1772,7 @@ impl DoudiveRuntime {
                         && vad.is_in_speech();
                     if provisional && prime.is_none() {
                         if let Some((len, 100..120)) = vad.pending_pause() {
-                            if len >= 1400 && focus::plain_request(&caption) {
+                            if len >= 400 && focus::plain_request(&caption) {
                                 prime = desktop::Prime::arm(
                                     self,
                                     latest.borrow().as_ref().and_then(|f| f.surface.clone()),
@@ -1532,11 +1801,11 @@ impl DoudiveRuntime {
                         prime = None;
                     }
                     // Timeout fallback: if we ALREADY have a valid non-empty caption,
-                    // immediately execute it via start_caption() instead of bailing "请重说"!
+                    // immediately execute it via start_caption() instead of waiting long.
                     let wait_limit = if gate.final_matched() && !response {
-                        Duration::from_millis(1600)
+                        Duration::from_millis(750)
                     } else {
-                        Duration::from_millis(2800)
+                        Duration::from_millis(2400)
                     };
                     if waiting_since.is_some_and(|t| t.elapsed() >= wait_limit) {
                         let merged = clauses.join(&caption);
@@ -1964,7 +2233,8 @@ impl DoudiveRuntime {
                             let wait_for_final = gate.complete.as_ref() != Some(&id)
                                 && !at_onset.occupied
                                 && !at_onset.paused
-                                && !gate.split;
+                                && !gate.split
+                                && !(!vad.is_in_speech() && streaming::brief(&caption));
                             // Accept valid server responses smoothly even if local VAD hangover
                             // has not ended yet (`vad.is_in_speech()` or `last_voiced < 120ms`).
                             if !gate.claim(&id) {
@@ -1986,7 +2256,7 @@ impl DoudiveRuntime {
                             );
                             turn += 1;
                             if wait_for_final {
-                                transcript.begin(&id, &caption);
+                                transcript.begin_settled(&id, &caption, !vad.is_in_speech());
                                 response = true;
                                 acted = false;
                                 field = None;
@@ -2030,6 +2300,9 @@ impl DoudiveRuntime {
                                 && !at_onset.occupied
                                 && !at_onset.paused
                                 && !self.editing_command.load(Ordering::Acquire);
+                            if response && !acted && !busy && !gate.armed && vad.is_in_speech() {
+                                empty_response_in_speech = true;
+                            }
                             response = false;
                             if should_fallback {
                                 let merged = clauses.join(&caption);
@@ -2141,6 +2414,7 @@ impl DoudiveRuntime {
                                 ensure!(seen.insert(call.call_id.clone()), "同一批次包含重复调用");
                             }
                             acted = true;
+                            empty_response_in_speech = false;
                             waiting_since = None;
                             busy = true;
                             let context = caption.clone();
@@ -2188,6 +2462,7 @@ impl DoudiveRuntime {
                                         let _ = connect.send((job.feed.clone(), job.token.clone()));
                                     }
                                     *job.field.lock() = continuation;
+                                    let is_compound = brain::compound(&context);
                                     let result = async {
                                         let frame = match initial_frame {
                                             Some(obs) => Some(obs),
@@ -2202,6 +2477,37 @@ impl DoudiveRuntime {
                                             }
                                         };
                                         if revised {
+                                            if let (Some(quick), Some(frame)) = (
+                                                streaming::quick_for_desktop(&context),
+                                                frame.as_ref(),
+                                            ) {
+                                                let (open_s, sent_s) = resolve_voice_surfaces(
+                                                    original,
+                                                    frame.surface.clone(),
+                                                    track_window,
+                                                )
+                                                .await;
+                                                if !is_window_independent(std::slice::from_ref(
+                                                    &quick,
+                                                )) && open_s.is_some()
+                                                    && sent_s.is_some()
+                                                {
+                                                    job.accept_voice_window(
+                                                        open_s,
+                                                        sent_s.as_ref(),
+                                                    )
+                                                    .await?;
+                                                }
+                                                return job
+                                                    .run_batch(
+                                                        &[quick],
+                                                        frame,
+                                                        &context,
+                                                        audio,
+                                                        prefetch,
+                                                    )
+                                                    .await;
+                                            }
                                             let (open_s, sent_s) = resolve_voice_surfaces(
                                                 original,
                                                 frame.as_ref().and_then(|f| f.surface.clone()),
@@ -2228,7 +2534,10 @@ impl DoudiveRuntime {
                                             track_window,
                                         )
                                         .await;
-                                        if open_s.is_some() && sent_s.is_some() {
+                                        if !is_window_independent(&calls)
+                                            && open_s.is_some()
+                                            && sent_s.is_some()
+                                        {
                                             job.accept_voice_window(open_s, sent_s.as_ref())
                                                 .await?;
                                         }
@@ -2247,15 +2556,18 @@ impl DoudiveRuntime {
                                         None
                                     };
                                     let status = if result.is_err() {
-                                        "本轮未能完成，已交回主流程处理。"
+                                        "本轮未能完成，已交回主流程处理。".to_owned()
                                     } else if anchor.is_some() {
-                                        "输入框已获得焦点。如果用户要求填写内容，只调用 gui_type 输入原文，否则结束。"
+                                        "输入框已获得焦点。如果用户要求填写内容，只调用 gui_type 输入原文，否则结束。".to_owned()
                                     } else {
-                                        "已执行，结束本轮。"
+                                        let refreshed_obs = revised
+                                            || calls.iter().any(|c| c.name == "gui_task")
+                                            || is_compound;
+                                        realtime_tool_summary(&job, refreshed_obs)
                                     };
                                     let outputs = calls
                                         .iter()
-                                        .map(|c| (c.call_id.clone(), status.to_string()))
+                                        .map(|c| (c.call_id.clone(), status.clone()))
                                         .collect();
                                     let elapsed = at.elapsed().as_millis();
                                     #[cfg(feature = "desktop-check")]
@@ -2316,6 +2628,10 @@ impl DoudiveRuntime {
                                 && (revised
                                     || brain::compound(&caption)
                                     || brain::Plan::catalog(&caption).is_some()
+                                    || dialogue::should_understand(
+                                        &caption,
+                                        self.dialogue.lock().engaged(),
+                                    )
                                     || !grounding::wants_reply(&caption)
                                     || grounding::needs_observation(&caption))
                                 && !self.api_key.read().0.is_empty()
@@ -2367,6 +2683,9 @@ impl DoudiveRuntime {
                             } else if !acted && !text.trim().is_empty() {
                                 acted = true;
                                 if grounding::wants_reply(&caption) || caption.trim().is_empty() {
+                                    if !caption.trim().is_empty() {
+                                        self.dialogue.lock().record_answer(&caption, &text);
+                                    }
                                     self.reply(&text);
                                 }
                                 self.idle_if_free();
@@ -2591,7 +2910,8 @@ impl Execution {
             | AgentAction::Fill { x, y, target, .. } => (x, y, target.to_owned()),
             _ => return Ok(AlignOutcome::Keep),
         };
-        let (lx, ly) = geom.norm_to_logical(*x, *y);
+        let (nx, ny) = (*x, *y);
+        let (lx, ly) = geom.norm_to_logical(nx, ny);
         #[cfg(feature = "desktop-check")]
         let fixture = *self.fixture_pid.lock();
         let ax = self.ax.isolated_read();
@@ -2615,10 +2935,25 @@ impl Execution {
                 "测试窗口失去焦点"
             );
             let snapshot = ax.capture_frontmost_with_hint(Some(pid), Some(&app), geom, 80);
-            let Some(target) = snapshot.unique_control(&name, field) else {
+            let matched = if field {
+                snapshot
+                    .unique_control(&name, true)
+                    .or_else(|| snapshot.find_click_target(&name, nx, ny))
+            } else {
+                snapshot
+                    .find_click_target(&name, nx, ny)
+                    .or_else(|| snapshot.unique_control(&name, false))
+            };
+            let Some(target) = matched else {
                 let explicit_button =
                     name.ends_with("按钮") || name.to_lowercase().ends_with(" button");
-                if explicit_button && hit.role == "AXButton" && !hit.label.is_empty() {
+                let empty_bg = hit.label.is_empty()
+                    && matches!(
+                        hit.role.as_str(),
+                        "AXGroup" | "AXWebArea" | "AXScrollArea" | "AXWindow" | "AXSheet"
+                    );
+                if empty_bg || (explicit_button && hit.role == "AXButton" && !hit.label.is_empty())
+                {
                     return Ok(AlignOutcome::Reobserve);
                 }
                 return Ok(AlignOutcome::Keep);
@@ -2626,7 +2961,7 @@ impl Execution {
             let center = (target.cx as f64, target.cy as f64);
             let (new_x, new_y) = geom.norm_to_logical(center.0, center.1);
             let actual = doudive_macos_sys::hit_test(new_x, new_y);
-            if actual.is_some_and(|h| h.pid == pid && h.matches_name(&name)) {
+            if actual.is_some_and(|h| h.pid == pid && h.pid != std::process::id() as i32) {
                 Ok(AlignOutcome::Moved(center.0, center.1))
             } else {
                 Ok(AlignOutcome::Reobserve)
@@ -2640,6 +2975,76 @@ impl Execution {
             *y = new_y;
         }
         Ok(outcome)
+    }
+
+    /// Skyfall-inspired Tier-1 0ms local AX click: if an unambiguous single-click
+    /// voice utterance uniquely matches one visible enabled interactive control in
+    /// the frontmost window, click its exact AX center directly without a cloud VLM hop.
+    async fn try_instant_ax_click(
+        &mut self,
+        label: &str,
+        frame: &Observation,
+        context: &str,
+    ) -> Result<bool> {
+        self.check()?;
+        let settings = self.settings.read().clone();
+        if !settings.enable_ax_tree
+            || settings.operating_mode != OperatingMode::Live
+            || self.has_fixture()
+        {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let geom = frame.geom;
+        let ax = self.ax.clone();
+        let label_owned = label.to_owned();
+        let front = bridge::frontmost_app_info();
+        let hit = tokio::task::spawn_blocking(move || {
+            let (pid, app) = front?;
+            if pid == std::process::id() as i32 {
+                return None;
+            }
+            let snapshot = ax.capture_frontmost_with_hint(Some(pid), Some(&app), geom, 120);
+            let el = snapshot.instant_voice_target(&label_owned)?.clone();
+            Some((snapshot, el))
+        })
+        .await?;
+        let Some((snapshot, el)) = hit else {
+            return Ok(false);
+        };
+        self.check()?;
+        let title = if el.title.is_empty() {
+            label.to_owned()
+        } else {
+            el.title.clone()
+        };
+        let action = AgentAction::Click {
+            x: el.cx as f64,
+            y: el.cy as f64,
+            target: title.clone(),
+        };
+        self.adopt_observation(Some(snapshot));
+        let inv = ToolInvocation {
+            call_id: format!("local-ax-{}", started.elapsed().as_micros()),
+            name: "gui_click".into(),
+            arguments_raw: String::new(),
+            action,
+        };
+        match self
+            .execute_invocation(&inv, geom, &frame.jpeg, None, context, &settings)
+            .await
+        {
+            Ok(_) => {
+                let elapsed = started.elapsed().as_millis();
+                bridge::append_log(&format!(
+                    "⚡ 本地 AX 精确直击「{title}」@({},{}) · {elapsed}ms",
+                    el.cx, el.cy
+                ));
+                bridge::set_telemetry(&format!("本地 AX 直击 · {elapsed}ms"));
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
     }
 
     async fn start_caption(
@@ -2664,8 +3069,43 @@ impl Execution {
         };
         let text = self.verify_coverage(text, audio.as_ref()).await?;
         let text = self.complete_tail(text, audio.as_ref()).await?;
+        let Some(text) = self.understand_if_needed(text, true).await? else {
+            return Ok(());
+        };
+        if let Some(label) = streaming::simple_click_label(&text) {
+            if let Some(raw) = self.frames.latest() {
+                let ax_enabled = self.settings.read().enable_ax_tree;
+                if let Ok(obs) = Observation::encode(raw, ax_enabled).await {
+                    if self.try_instant_ax_click(&label, &obs, &text).await? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         self.run_caption_task(UserInputTurn::Text(text), audio, opening, true, navigation)
             .await
+    }
+
+    pub(super) async fn run_quick_call(
+        &mut self,
+        call: RealtimeCall,
+        context: String,
+    ) -> Result<()> {
+        self.check()?;
+        let ax = self.settings.read().enable_ax_tree;
+        let raw = match self.frames.latest() {
+            Some(frame) => frame,
+            None => self.grab_frame().await?.0,
+        };
+        let frame = Observation::encode(raw, ax).await?;
+        let (open_s, sent_s) = resolve_voice_surfaces(None, frame.surface.clone(), ax).await;
+        if !is_window_independent(std::slice::from_ref(&call))
+            && open_s.is_some()
+            && sent_s.is_some()
+        {
+            self.accept_voice_window(open_s, sent_s.as_ref()).await?;
+        }
+        self.run_batch(&[call], &frame, &context, None, None).await
     }
 
     async fn run_batch(
@@ -2679,13 +3119,26 @@ impl Execution {
         self.check()?;
         let geom = frame.geom;
         let (x, y) = doudive_macos_sys::current_mouse_location();
-        let pointer = geom.logical_to_norm(x, y);
+        let raw_pointer = geom.logical_to_norm(x, y);
+        let pointer = if calls.iter().any(|c| c.name == "gui_scroll") {
+            let live_surface = self
+                .active_task
+                .lock()
+                .surface
+                .clone()
+                .or_else(|| frame.surface.clone());
+            resolve_scroll_point(raw_pointer, geom, live_surface.as_ref()).await
+        } else {
+            raw_pointer
+        };
         let settings = self.settings.read().clone();
         let can_replan = !context.trim().is_empty() && !self.api_key.read().0.is_empty();
         if (brain::compound(context)
             || brain::Plan::catalog(context).is_some()
             || sequence::Sequence::read(context, &settings).is_some()
             || grounding::needs_observation(context)
+            || (streaming::quick_for_desktop(context).is_none()
+                && dialogue::should_understand(context, self.dialogue.lock().engaged()))
             || (document::requested(context)
                 && bridge::frontmost_bundle_id().as_deref() == Some("com.microsoft.Word")))
             && !self.api_key.read().0.is_empty()

@@ -325,7 +325,8 @@ fn describe(a: &AgentAction) -> Option<String> {
         }
         AgentAction::Select { .. } => "操作了下拉列表".into(),
         AgentAction::OpenUrl { .. } => "打开了网页".into(),
-        AgentAction::Hotkey { .. } => "按下了快捷键".into(),
+        AgentAction::Hotkey { .. } => "按下了按键".into(),
+        AgentAction::KeySequence { keys, .. } => format!("连续按下了 {} 个键", keys.len()),
         AgentAction::OpenApp { app_name } => format!("打开了{}", control(app_name)),
         _ => return None,
     })

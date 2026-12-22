@@ -4,7 +4,10 @@ use doudive_agent::{evaluate_local_risk, DoudiveRuntime, UserInputTurn};
 use doudive_ark::{MultimodalPart, ResponsesClient, ResponsesTurnRequest, SystemOneClient};
 use doudive_audio::encode_wav_16k_mono;
 use doudive_bridge as bridge;
-use doudive_config::{builtin_model_presets, resolve_api_key, ModelSpeed, OperatingMode, Settings};
+use doudive_config::{
+    builtin_model_presets, resolve_api_key, resolve_gemini_api_key, resolve_openai_api_key,
+    save_gemini_api_key, save_openai_api_key, LiveBackendKind, ModelSpeed, OperatingMode, Settings,
+};
 use doudive_macos_sys::{
     capture_display_cg, check_permissions, list_displays, main_display_geometry, AxEngine,
     InputController,
@@ -68,6 +71,27 @@ enum Commands {
         #[arg(long, default_value_t = 180)]
         timeout_secs: u64,
     },
+    /// Inspect or switch live streaming backend (`volcengine` | `openai` | `gemini`)
+    Backend {
+        /// Target backend: `volcengine`, `openai`, or `gemini` (omit to print current status)
+        target: Option<String>,
+        /// Optional model override (e.g. gpt-6.1-terra, gemini-4-live)
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional OpenAI-compatible base URL override (default: https://api.openai.com/v1)
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+    /// Save OpenAI API key securely into macOS Keychain for GPT-6.1 Terra / Responses API
+    SetOpenaiKey {
+        /// API key (if omitted, reads one line from stdin)
+        key: Option<String>,
+    },
+    /// Save Gemini API key securely into macOS Keychain for native full-duplex Gemini Live streaming
+    SetGeminiKey {
+        /// API key (if omitted, reads one line from stdin)
+        key: Option<String>,
+    },
     /// Run stdio JSON-RPC 2.0 MCP server exposing Doudive's safe desktop observation & action tools
     Mcp,
 }
@@ -101,11 +125,105 @@ fn main() -> Result<()> {
             max_steps,
             timeout_secs,
         } => run_headless_prompt(prompt, model, mode, speed, max_steps, timeout_secs),
+        Commands::Backend {
+            target,
+            model,
+            base_url,
+        } => run_backend_cmd(target, model, base_url),
+        Commands::SetOpenaiKey { key } => run_set_openai_key(key),
+        Commands::SetGeminiKey { key } => run_set_gemini_key(key),
         Commands::Mcp => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(run_mcp_server())
         }
     }
+}
+
+fn run_backend_cmd(
+    target: Option<String>,
+    model: Option<String>,
+    base_url: Option<String>,
+) -> Result<()> {
+    let mut settings = Settings::load();
+    if let Some(raw) = target {
+        settings.live_backend = match raw.trim().to_ascii_lowercase().as_str() {
+            "volcengine" | "ark" | "volc" => LiveBackendKind::Volcengine,
+            "openai" | "oai" | "gpt" => LiveBackendKind::OpenAi,
+            "gemini" | "gemini-live" | "gemini_live" => LiveBackendKind::GeminiLive,
+            other => anyhow::bail!("不支持的后端 `{other}`，可选: volcengine | openai | gemini"),
+        };
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            let trimmed = m.trim().to_owned();
+            match settings.live_backend {
+                LiveBackendKind::Volcengine => settings.active_model = trimmed,
+                LiveBackendKind::OpenAi => settings.openai_model = trimmed,
+                LiveBackendKind::GeminiLive => settings.gemini_live_model = trimmed,
+            }
+        }
+        if let Some(u) = base_url.filter(|s| !s.trim().is_empty()) {
+            settings.openai_base_url = u.trim().trim_end_matches('/').to_owned();
+        }
+        settings.save()?;
+        println!(
+            "已切换后端 -> {} (effective_model={})",
+            settings.live_backend.label(),
+            settings.effective_action_model()
+        );
+    } else {
+        let (_, asrc) = resolve_api_key(None);
+        let (_, osrc) = resolve_openai_api_key(None);
+        let (_, gsrc) = resolve_gemini_api_key(None);
+        println!("Live Backend   : {}", settings.live_backend.label());
+        println!(
+            "Volcengine     : {} (credential: {})",
+            settings.active_model,
+            asrc.label()
+        );
+        println!(
+            "OpenAI         : {} @ {} (credential: {})",
+            settings.openai_model,
+            settings.openai_base_url,
+            osrc.label()
+        );
+        println!(
+            "Gemini Live    : {} (credential: {})",
+            settings.gemini_live_model,
+            gsrc.label()
+        );
+    }
+    Ok(())
+}
+
+fn run_set_openai_key(key: Option<String>) -> Result<()> {
+    let raw = match key {
+        Some(k) => k,
+        None => {
+            print!("请输入 OPENAI_API_KEY: ");
+            io::stdout().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            line
+        }
+    };
+    save_openai_api_key(&raw)?;
+    println!("✅ 已安全保存 OPENAI_API_KEY 到 macOS Keychain（可在设置「模型与连接」或 `doudive backend openai` 切换 OpenAI / GPT-6.1 Terra）");
+    Ok(())
+}
+
+fn run_set_gemini_key(key: Option<String>) -> Result<()> {
+    let raw = match key {
+        Some(k) => k,
+        None => {
+            print!("请输入 GEMINI_API_KEY: ");
+            io::stdout().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            line
+        }
+    };
+    save_gemini_api_key(&raw)?;
+    println!("✅ 已安全保存 GEMINI_API_KEY 到 macOS Keychain（可用 `doudive backend gemini` 切换全双工实时视频流后端）");
+    Ok(())
 }
 
 fn run_gui() -> Result<()> {
@@ -253,10 +371,28 @@ async fn run_doctor() -> Result<()> {
     println!("=== Doudive Doctor (Rust Native) ===");
     println!("Config Path    : {}", Settings::config_path().display());
     println!(
+        "Live Backend   : {} (effective_model={})",
+        settings.live_backend.label(),
+        settings.effective_action_model()
+    );
+    println!(
         "Active Model   : {} (speed={:?}, mode={:?})",
         settings.active_model, settings.model_speed, settings.operating_mode
     );
     println!("Ark credential : {}", src.label());
+    let (openai_key, openai_src) = resolve_openai_api_key(None);
+    println!(
+        "OpenAI cred    : {} ({} @ {})",
+        openai_src.label(),
+        settings.openai_model,
+        settings.openai_base_url
+    );
+    let (gemini_key, gemini_src) = resolve_gemini_api_key(None);
+    println!(
+        "Gemini cred    : {} ({})",
+        gemini_src.label(),
+        settings.gemini_live_model
+    );
     println!("Displays ({})   : {:?}", displays.len(), displays);
     println!("\n--- macOS Permissions ---");
     println!(
@@ -301,6 +437,49 @@ async fn run_doctor() -> Result<()> {
             Err(e) => println!("Seed-Realtime handshake failed: {e}"),
         }
     }
+    if !gemini_key.is_empty() {
+        let start = Instant::now();
+        let cfg = doudive_ark::LiveSessionConfig {
+            model: settings.gemini_live_model.clone(),
+            mode: settings.operating_mode,
+            system_prompt: "Doctor connectivity handshake.".into(),
+            tools: vec![],
+            enable_proactive_video: true,
+            resume_handle: None,
+        };
+        match doudive_ark::gemini_live::connect(&gemini_key, cfg).await {
+            Ok(conn) => {
+                println!(
+                    "✅ Gemini Live handshake ({}) : OK ({}ms)",
+                    settings.gemini_live_model,
+                    start.elapsed().as_millis()
+                );
+                conn.transport.close();
+            }
+            Err(e) => println!(
+                "❌ Gemini Live handshake ({}) : {e}",
+                settings.gemini_live_model
+            ),
+        }
+    }
+    if settings.live_backend == LiveBackendKind::OpenAi {
+        if openai_key.is_empty() {
+            println!("\n[!] OPENAI_API_KEY 未配置，跳过 OpenAI 在线连通性检查。");
+            return Ok(());
+        }
+        println!("\n--- Live OpenAI Responses Connectivity ---");
+        let oai = ResponsesClient::new(&settings.openai_base_url, openai_key)?;
+        match oai.ping_model(&settings.openai_model).await {
+            Ok((ms, txt)) => println!(
+                "✅ OpenAI Responses ({}) : {:.1}ms (reply: {})",
+                settings.openai_model,
+                ms,
+                txt.trim()
+            ),
+            Err(e) => println!("❌ OpenAI Responses ({}) : {e}", settings.openai_model),
+        }
+        return Ok(());
+    }
     if key.is_empty() {
         println!("\n[!] ARK_API_KEY 未配置，跳过在线连通性检查。");
         return Ok(());
@@ -344,13 +523,39 @@ async fn run_doctor() -> Result<()> {
 
 async fn run_bench(only_model: Option<String>) -> Result<()> {
     let settings = Settings::load();
-    let (key, src) = resolve_api_key(None);
-    if key.is_empty() {
-        anyhow::bail!("ARK_API_KEY not found (checked Keychain, env, .env)");
-    }
+    let use_openai = only_model.as_deref().is_some_and(|m| {
+        let l = m.to_ascii_lowercase();
+        l.starts_with("gpt-") || l.starts_with("o1") || l.starts_with("o3") || l.starts_with("o4")
+    }) || (only_model.is_none()
+        && settings.live_backend == LiveBackendKind::OpenAi);
 
-    println!("=== Doudive Rust Performance & Ark Multimodal Benchmark ===");
-    println!("Key source: {}\n", src.label());
+    let (key, src, base_url, grounding_model) = if use_openai {
+        let (k, s) = resolve_openai_api_key(None);
+        anyhow::ensure!(
+            !k.is_empty(),
+            "OPENAI_API_KEY not found (checked Keychain, env, .env)"
+        );
+        let gm = only_model
+            .clone()
+            .unwrap_or_else(|| settings.openai_model.clone());
+        (k, s, settings.openai_base_url.clone(), gm)
+    } else {
+        let (k, s) = resolve_api_key(None);
+        anyhow::ensure!(
+            !k.is_empty(),
+            "ARK_API_KEY not found (checked Keychain, env, .env)"
+        );
+        let gm = only_model
+            .clone()
+            .unwrap_or_else(|| settings.active_model.clone());
+        (k, s, settings.base_url.clone(), gm)
+    };
+
+    println!(
+        "=== Doudive Rust Performance & {} Multimodal Benchmark ===",
+        if use_openai { "OpenAI" } else { "Ark" }
+    );
+    println!("Key source: {} | Endpoint: {}\n", src.label(), base_url);
 
     // 1. Local Rust SIMD/chunked frame diff & JPEG benchmark
     let w = 1280u32;
@@ -388,18 +593,23 @@ async fn run_bench(only_model: Option<String>) -> Result<()> {
         wav_us
     );
 
-    // 2. Concurrent Ark model ping benchmark
-    let ark = ResponsesClient::new(&settings.base_url, key.clone())?;
+    // 2. Concurrent model ping benchmark
+    let client = ResponsesClient::new(&base_url, key.clone())?;
     let targets: Vec<String> = if let Some(m) = only_model {
         vec![m]
+    } else if use_openai {
+        vec![settings.openai_model.clone()]
     } else {
         builtin_model_presets().into_iter().map(|p| p.id).collect()
     };
 
-    println!("\n[Ark Responses API Latency]");
+    println!(
+        "\n[{} Responses API Latency]",
+        if use_openai { "OpenAI" } else { "Ark" }
+    );
     let mut handles = Vec::new();
     for m in targets {
-        let c = ark.clone();
+        let c = client.clone();
         handles.push(tokio::spawn(
             async move { (m.clone(), c.ping_model(&m).await) },
         ));
@@ -412,18 +622,15 @@ async fn run_bench(only_model: Option<String>) -> Result<()> {
         }
     }
 
-    // 3. GUI Grounding + Cache Auto-Fallback test on default model
-    println!(
-        "\n[GUI Grounding + SSE Stream Test: {}]",
-        settings.active_model
-    );
+    // 3. GUI Grounding + SSE Stream test
+    println!("\n[GUI Grounding + SSE Stream Test: {}]", grounding_model);
     let req = ResponsesTurnRequest {
         read_only: false,
         review_viewport: false,
         revision_only: false,
         allow_zoom: true,
         context_tools: vec![],
-        model: settings.active_model.clone(),
+        model: grounding_model,
         mode: OperatingMode::Live,
         speed: ModelSpeed::Fastest,
         custom_instructions: "Respond immediately with gui_click.".into(),
@@ -442,15 +649,21 @@ async fn run_bench(only_model: Option<String>) -> Result<()> {
         ],
         max_output_tokens: Some(256),
     };
-    let comp = ark.stream_turn(req, None).await?;
+    let comp = client.stream_turn(req, None).await?;
     println!(
-        "  TTFT: {:.1}ms | Total: {:.1}ms | ToolCalls: {} | CachedTokens: {} | FirstCall: {:?}",
+        "  TTFT: {:.1}ms | Total: {:.1}ms | ToolCalls: {} | InTokens: {} | OutTokens: {} | CachedTokens: {} | FirstCall: {:?}",
         comp.ttft_ms,
         comp.total_ms,
         comp.tool_calls.len(),
+        comp.usage.input_tokens,
+        comp.usage.output_tokens,
         comp.usage.cached_tokens,
         comp.tool_calls.first().map(|c| &c.action)
     );
+
+    if use_openai {
+        return Ok(());
+    }
 
     // 4. System One API live safety probe test
     let s1 = SystemOneClient::new(&settings.system_one_url, key)?;

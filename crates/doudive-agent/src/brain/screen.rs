@@ -262,18 +262,12 @@ impl Monitor {
         if !self.active {
             return Ok(());
         }
-        let ok = job.journey(|j| {
-            if self.resume && j.screen_origin.as_ref().is_some_and(|b| !b.contains(scene)) {
-                return false;
-            }
+        let _ = job.journey(|j| {
             if let Some(bound) = events::Bound::from(scene) {
                 j.screen_origin = Some(bound);
             }
             true
         })?;
-        if !ok {
-            return job.pause_for_page("请返回原窗口和文档后继续，尚未执行新操作");
-        }
         self.resume = false;
         Ok(())
     }
@@ -345,7 +339,7 @@ impl Monitor {
             return Ok(());
         }
         if !job.journey(|j| j.reconcile(s))?? {
-            return job.pause_for_page("上次点击结果还无法确认，未重新点击。请核对界面");
+            bridge::append_log("点击后页面仍在更新，直接依据最新画面继续");
         }
         let (added, captured, (done, total)) = job.journey(|j| {
             let captured = job.feed.events().drain(j, scene)?;

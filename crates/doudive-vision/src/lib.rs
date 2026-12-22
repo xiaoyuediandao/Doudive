@@ -5,6 +5,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::ColorType;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -271,7 +272,7 @@ pub fn luma_change_metrics(a: &[u8], b: &[u8]) -> (f32, f32) {
 }
 
 #[inline]
-fn is_significant_change(global_ratio: f32, peak_tile_ratio: f32) -> bool {
+pub fn is_significant_change(global_ratio: f32, peak_tile_ratio: f32) -> bool {
     global_ratio >= GLOBAL_CHANGE_THRESHOLD || peak_tile_ratio >= LOCAL_TILE_CHANGE_THRESHOLD
 }
 
@@ -303,27 +304,53 @@ pub fn encode_frame_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -> Resul
         for y in 0..src_h {
             let src_row = &frame.bgra[y * stride..y * stride + src_w * 4];
             let dst_row = &mut rgb[y * dst_w * 3..(y + 1) * dst_w * 3];
-            for x in 0..src_w {
-                let s = x * 4;
-                let d = x * 3;
-                dst_row[d] = src_row[s + 2];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s];
+            for (dst_px, src_px) in dst_row
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
             }
         }
     } else {
-        // Fast nearest/box-sampled resize in one pass (2x Retina -> 1280/1536 is crisp and <3ms).
+        // Precompute centered 2x2 bilinear LUTs (8-bit fixed-point weights in 0..=256)
+        // to eliminate nearest-neighbor coordinate shift and preserve crisp thin UI edges.
+        let scale_x = src_w as f64 / dst_w as f64;
+        let scale_y = src_h as f64 / dst_h as f64;
+        let max_sx = src_w - 1;
+        let max_sy = src_h - 1;
+        let x_lut: Vec<(usize, usize, u32)> = (0..dst_w)
+            .map(|dx| {
+                let fx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx as f64);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(max_sx);
+                let wx = ((fx - x0 as f64) * 256.0).round() as u32;
+                (x0 * 4, x1 * 4, wx)
+            })
+            .collect();
         for dy in 0..dst_h {
-            let sy = (dy * src_h) / dst_h;
-            let src_row = &frame.bgra[sy * stride..sy * stride + src_w * 4];
+            let fy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy as f64);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(max_sy);
+            let wy = ((fy - y0 as f64) * 256.0).round() as u32;
+            let inv_wy = 256 - wy;
+            let row0 = &frame.bgra[y0 * stride..y0 * stride + src_w * 4];
+            let row1 = &frame.bgra[y1 * stride..y1 * stride + src_w * 4];
             let dst_row = &mut rgb[dy * dst_w * 3..(dy + 1) * dst_w * 3];
-            for dx in 0..dst_w {
-                let sx = (dx * src_w) / dst_w;
-                let s = sx * 4;
-                let d = dx * 3;
-                dst_row[d] = src_row[s + 2];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s];
+            for (dst_px, &(x0, x1, wx)) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(&x_lut) {
+                let inv_wx = 256 - wx;
+                let r0 = row0[x0 + 2] as u32 * inv_wx + row0[x1 + 2] as u32 * wx;
+                let r1 = row1[x0 + 2] as u32 * inv_wx + row1[x1 + 2] as u32 * wx;
+                let g0 = row0[x0 + 1] as u32 * inv_wx + row0[x1 + 1] as u32 * wx;
+                let g1 = row1[x0 + 1] as u32 * inv_wx + row1[x1 + 1] as u32 * wx;
+                let b0 = row0[x0] as u32 * inv_wx + row0[x1] as u32 * wx;
+                let b1 = row1[x0] as u32 * inv_wx + row1[x1] as u32 * wx;
+                dst_px[0] = ((r0 * inv_wy + r1 * wy + 32768) >> 16) as u8;
+                dst_px[1] = ((g0 * inv_wy + g1 * wy + 32768) >> 16) as u8;
+                dst_px[2] = ((b0 * inv_wy + b1 * wy + 32768) >> 16) as u8;
             }
         }
     }
@@ -400,9 +427,13 @@ pub struct FrameHub {
     changed: Arc<tokio::sync::Notify>,
 }
 
+const MAX_KEYFRAME_HISTORY: usize = 8;
+const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(60);
+
 #[derive(Default)]
 struct FrameHubState {
     latest: Option<Arc<RawFrame>>,
+    history: VecDeque<Arc<RawFrame>>,
     next_seq: u64,
 }
 
@@ -435,6 +466,21 @@ impl FrameHub {
         ));
         let mut guard = self.inner.write();
         if guard.next_seq == seq {
+            let record_keyframe = match guard.history.back() {
+                None => true,
+                Some(prev) => {
+                    let spaced = frame.received.saturating_duration_since(prev.received)
+                        >= MIN_KEYFRAME_INTERVAL;
+                    let (global, peak_tile) = luma_change_metrics(&prev.luma_sig, &frame.luma_sig);
+                    spaced && is_significant_change(global, peak_tile)
+                }
+            };
+            if record_keyframe {
+                guard.history.push_back(frame.clone());
+                while guard.history.len() > MAX_KEYFRAME_HISTORY {
+                    guard.history.pop_front();
+                }
+            }
             guard.latest = Some(frame);
             drop(guard);
             self.changed.notify_waiters();
@@ -465,12 +511,41 @@ impl FrameHub {
         let mut guard = self.inner.write();
         guard.next_seq += 1;
         guard.latest = None;
+        guard.history.clear();
         drop(guard);
         self.changed.notify_waiters();
     }
 
     pub fn latest(&self) -> Option<Arc<RawFrame>> {
         self.inner.read().latest.clone()
+    }
+
+    /// Returns up to `max_frames` distinct changed keyframes captured after `after_seq`
+    /// (oldest-to-newest) from the zero-copy ScreenCaptureKit ring buffer.
+    pub fn keyframes_since(&self, after_seq: u64, max_frames: usize) -> Vec<Arc<RawFrame>> {
+        if max_frames == 0 {
+            return Vec::new();
+        }
+        let guard = self.inner.read();
+        let candidates: Vec<Arc<RawFrame>> = guard
+            .history
+            .iter()
+            .filter(|f| f.seq > after_seq)
+            .cloned()
+            .collect();
+        if candidates.len() <= max_frames {
+            return candidates;
+        }
+        if max_frames == 1 {
+            return vec![candidates.last().unwrap().clone()];
+        }
+        let last_idx = candidates.len() - 1;
+        let mut out = Vec::with_capacity(max_frames);
+        for i in 0..max_frames {
+            let idx = (i * last_idx) / (max_frames - 1);
+            out.push(candidates[idx].clone());
+        }
+        out
     }
 
     /// Latest-only subscription. Install the waiter before checking the
@@ -790,5 +865,78 @@ mod tests {
         );
         let noise = hub.wait_for_settle(&before, 5, 5, 18).await.unwrap();
         assert!(noise.stalled);
+    }
+
+    #[test]
+    fn bilinear_downscale_preserves_thin_vertical_edge_and_exact_solids() {
+        // 40x20 image with a 1px bright line at x=19 (where nearest-neighbor 2:1 drops odd columns)
+        let (w, h) = (40usize, 20usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                let v = if x == 19 { 255 } else { 20 };
+                bgra[idx] = v;
+                bgra[idx + 1] = v;
+                bgra[idx + 2] = v;
+                bgra[idx + 3] = 255;
+            }
+        }
+        let frame = RawFrame::from_bgra(
+            1,
+            w as u32,
+            h as u32,
+            (w * 4) as u32,
+            DisplayGeometry::default(),
+            bgra,
+        );
+        let jpeg = encode_frame_jpeg(&frame, 20, 95).unwrap();
+        let img = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (20, 10));
+        // Centered bilinear blends x=18 and x=19 into dx=9 (must be noticeably brighter than 20)
+        let center_luma = img.get_pixel(9, 5)[0];
+        let bg_luma = img.get_pixel(2, 5)[0];
+        assert!(
+            center_luma > bg_luma + 50,
+            "1px feature should survive bilinear 2x downscale: center={center_luma}, bg={bg_luma}"
+        );
+    }
+
+    #[test]
+    fn keyframe_history_tracks_distinct_motion_frames() {
+        let hub = FrameHub::new();
+        let push = |v: u8| {
+            hub.push_bgra(
+                SIG_W as u32,
+                SIG_H as u32,
+                (SIG_W * 4) as u32,
+                DisplayGeometry::default(),
+                vec![v; SIG_W * SIG_H * 4],
+            );
+        };
+        push(10);
+        let first_seq = hub.latest().unwrap().seq;
+        // Identical or immediate push within MIN_KEYFRAME_INTERVAL does not flood ring.
+        push(10);
+        assert!(hub.keyframes_since(first_seq, 4).is_empty());
+
+        std::thread::sleep(Duration::from_millis(65));
+        push(80);
+        std::thread::sleep(Duration::from_millis(65));
+        push(160);
+        std::thread::sleep(Duration::from_millis(65));
+        push(230);
+
+        let all = hub.keyframes_since(first_seq, 4);
+        assert_eq!(all.len(), 3);
+        assert!(all[0].seq < all[1].seq && all[1].seq < all[2].seq);
+
+        let sampled = hub.keyframes_since(first_seq, 2);
+        assert_eq!(sampled.len(), 2);
+        assert_eq!(sampled[0].seq, all[0].seq);
+        assert_eq!(sampled[1].seq, all[2].seq);
+
+        hub.clear();
+        assert!(hub.keyframes_since(0, 4).is_empty());
     }
 }

@@ -29,8 +29,15 @@ pub type CGDataProviderRef = *const c_void;
 pub type CFDataRef = *const c_void;
 
 pub type AXUIElementRef = *mut c_void;
+pub type AXObserverRef = *mut c_void;
 pub type AXValueRef = *const c_void;
 pub type AXError = i32;
+pub type AXObserverCallback = extern "C" fn(
+    observer: AXObserverRef,
+    element: AXUIElementRef,
+    notification: CFStringRef,
+    refcon: *mut c_void,
+);
 
 pub const kCFStringEncodingUTF8: CFStringEncoding = 0x0800_0100;
 
@@ -111,6 +118,7 @@ extern "C" {
     // CoreFoundation
     pub static kCFBooleanTrue: CFBooleanRef;
     pub static kCFRunLoopCommonModes: CFStringRef;
+    pub static kCFRunLoopDefaultMode: CFStringRef;
 
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFRelease(cf: CFTypeRef);
@@ -162,8 +170,15 @@ extern "C" {
     ) -> CFRunLoopSourceRef;
     pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    pub fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     pub fn CFRunLoopRun();
+    pub fn CFRunLoopRunInMode(
+        mode: CFStringRef,
+        seconds: f64,
+        return_after_source_handled: bool,
+    ) -> i32;
     pub fn CFRunLoopStop(rl: CFRunLoopRef);
+    pub fn CFRunLoopWakeUp(rl: CFRunLoopRef);
 
     // CoreGraphics Displays & Capture
     pub fn CGMainDisplayID() -> CGDirectDisplayID;
@@ -197,6 +212,7 @@ extern "C" {
     pub fn CGEventSourceFlagsState(state: i32) -> CGEventFlags;
     pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     pub fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    pub fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     pub fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: u32,
@@ -271,6 +287,23 @@ extern "C" {
         value: CFTypeRef,
     ) -> AXError;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
+    pub fn AXObserverCreate(
+        application: c_int,
+        callback: AXObserverCallback,
+        out_observer: *mut AXObserverRef,
+    ) -> AXError;
+    pub fn AXObserverAddNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+        refcon: *mut c_void,
+    ) -> AXError;
+    pub fn AXObserverRemoveNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+    ) -> AXError;
+    pub fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> CFRunLoopSourceRef;
     pub fn AXValueGetTypeID() -> usize;
     pub fn AXValueCreate(value_type: u32, value_ptr: *const c_void) -> AXValueRef;
     pub fn AXValueGetValue(value: AXValueRef, value_type: u32, value_ptr: *mut c_void) -> bool;

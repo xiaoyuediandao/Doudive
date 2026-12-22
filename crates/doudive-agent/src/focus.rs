@@ -60,6 +60,7 @@ impl Work {
             .clone()
             .filter(|s| self.journey.is_none() && s.has_window())
     }
+    #[allow(dead_code)]
     fn may_return(&self, stamp: Stamp) -> bool {
         stamp.paused
             && !stamp.occupied
@@ -654,6 +655,107 @@ pub(super) fn declined(raw: &str) -> bool {
     )
 }
 
+/// Clear, non-destructive interactive commands that may preempt an in-flight
+/// task immediately without requiring the robotic "换个任务" prefix.
+fn interactive_preempt(raw: &str, cmd: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.ends_with(['?', '？', '吧']) || live::risky_speech(cmd) {
+        return false;
+    }
+    let mut s = cmd.to_ascii_lowercase();
+    loop {
+        let prev = s.clone();
+        for lead in [
+            "麻烦你",
+            "请你",
+            "帮我",
+            "给我",
+            "那个，",
+            "那个,",
+            "那个",
+            "呃，",
+            "呃,",
+            "呃",
+            "嗯，",
+            "嗯,",
+            "嗯",
+            "请",
+        ] {
+            if let Some(rest) = s.strip_prefix(lead) {
+                if !rest.trim().is_empty() {
+                    s = rest.trim_start().to_owned();
+                }
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_prefix('你') {
+        if [
+            "打开", "搜", "找", "点", "把", "往", "向", "滑", "滚", "查", "看", "复",
+        ]
+        .iter()
+        .any(|v| rest.starts_with(v))
+        {
+            s = rest.to_owned();
+        }
+    }
+    if s.is_empty() || s.starts_with(['不', '别', '勿', '没']) {
+        return false;
+    }
+    if [
+        "往上",
+        "往下",
+        "向上",
+        "向下",
+        "搜一下",
+        "搜索",
+        "搜",
+        "找一下",
+        "查找",
+        "查一下",
+        "点开",
+        "点这个",
+        "点那个",
+        "切到",
+        "换到",
+        "切换",
+        "新建标签页",
+        "放大",
+        "缩小",
+        "全屏",
+        "退出全屏",
+        "我想看",
+        "我要看",
+    ]
+    .iter()
+    .any(|v| s.starts_with(v))
+    {
+        return true;
+    }
+    if s.starts_with("打开")
+        && ["官网", "网站", "网页", "http", ".com", ".cn", ".org"]
+            .iter()
+            .any(|k| s.contains(k))
+    {
+        return true;
+    }
+    if (s.starts_with("我看一下") || s.starts_with("我看"))
+        && [
+            "新闻", "文章", "页面", "网页", "视频", "详情", "这个", "那个",
+        ]
+        .iter()
+        .any(|k| s.contains(k))
+    {
+        return true;
+    }
+    s.starts_with('把')
+        && ["打开", "点开", "复制", "关了", "关掉"]
+            .iter()
+            .any(|k| s.contains(k))
+}
+
 fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
     let request = trim(raw);
     let address = wake(request);
@@ -712,9 +814,41 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
     if !typed && (reported(text) || (!occupied && declined(text))) {
         return Route::Ignore;
     }
+    if !typed && address.is_none() && dialogue::filler_only(text) {
+        return Route::Ignore;
+    }
+    // During an active task, short natural pause imperatives immediately yield control.
+    if occupied
+        && !raw.contains(['?', '？'])
+        && matches!(
+            cmd.strip_suffix(['吧', '啊', '呀']).unwrap_or(cmd),
+            "稍等"
+                | "等一下"
+                | "等一等"
+                | "等我一下"
+                | "先等等"
+                | "先等一下"
+                | "先停一下"
+                | "先别动"
+                | "先别点"
+                | "先别点了"
+                | "别点了"
+                | "先别操作"
+                | "先不要点"
+                | "先别继续"
+                | "让我来"
+                | "我来操作"
+                | "等我说继续"
+        )
+    {
+        return Route::Pause;
+    }
     if (occupied || !typed)
         && [
             "暂停任务",
+            "先暂停",
+            "暂停",
+            "暂停一下",
             "先暂停任务",
             "暂停一下任务",
             "暂停操作",
@@ -789,6 +923,7 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
         &[
             "换一个任务",
             "换个任务",
+            "换任务",
             "切换任务",
             "更换任务",
             "改做这个任务",
@@ -871,6 +1006,19 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
             return Route::Ignore;
         }
         if !typed {
+            if live::quick_command(text) {
+                return Route::Replace(text);
+            }
+            if address.is_some()
+                && !raw.trim_end().ends_with(['?', '？'])
+                && !live::risky_speech(text)
+                && live::directed_speech(text)
+            {
+                return Route::Replace(text);
+            }
+            if interactive_preempt(raw, cmd) {
+                return Route::Replace(text);
+            }
             return Route::Ignore;
         }
     }
@@ -925,7 +1073,9 @@ pub(super) struct Surface {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum FocusLoss {
+    #[allow(dead_code)]
     Unbound,
+    #[allow(dead_code)]
     StaleObservation,
     OtherApp,
     OtherWindow,
@@ -967,11 +1117,17 @@ impl Surface {
             && bridge::native_container(self.pid, "about:blank");
         self
     }
+    pub(super) fn pid_value(&self) -> i32 {
+        self.pid
+    }
     pub(super) fn bounds(&self, g: DisplayGeometry) -> Option<[i32; 4]> {
         self.window.as_ref()?.normalized_bounds(g)
     }
     pub(super) fn has_window(&self) -> bool {
         self.window.is_some()
+    }
+    pub(super) fn is_dialog(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.is_dialog())
     }
     /// Only an explicit, verified native arrival pins pointer actions.
     /// A missing rectangle still permits a check against the live owner.
@@ -1058,12 +1214,14 @@ impl OnsetWindow {
 
 /// Only used to *stop* repeated waiting. An obstruction is forgotten
 /// after the next point check and never survives a new execution owner.
+#[allow(dead_code)]
 pub(super) struct Obstruction {
     target: Surface,
     blocker: i32,
     point: (f64, f64),
     since: Instant,
 }
+#[allow(dead_code)]
 impl Obstruction {
     fn repeated(&self, target: &Surface, blocker: i32, point: (f64, f64)) -> bool {
         blocker > 0
@@ -1077,6 +1235,7 @@ impl Obstruction {
 // system view. None authorizes a click. Return to the actor with a typed
 // rejection when the point stays occupied. A cleared point still requires
 // a fresh observation and a new admission.
+#[allow(dead_code)]
 async fn await_clear_point<F, Fut>(budget: Duration, mut recheck: F) -> Result<()>
 where
     F: FnMut() -> Fut,
@@ -1158,41 +1317,30 @@ impl Execution {
         }
         self.require_surface().await
     }
-    // Bind the foreground from when the user *started speaking*. Do not
-    // silently adopt a newer window while the remote reply is in flight.
+    // Smoothly bind the best available external foreground window without rejecting voice turns.
     pub(super) async fn accept_voice_window(
         &mut self,
         opening: Option<Surface>,
         sent: Option<&Surface>,
     ) -> Result<()> {
         self.check()?;
-        let expected = opening
-            .and_then(Surface::external)
-            .context("没有确认说话时的窗口，请再说一次")?;
-        let same = sent.is_some_and(|s| expected.same_source(s));
-        let window = expected.clone();
-        let current = same && tokio::task::spawn_blocking(move || window.current()).await?;
+        let live = tokio::task::spawn_blocking(|| Surface::capture(true))
+            .await?
+            .and_then(Surface::external);
+        let chosen = live
+            .or_else(|| sent.cloned().and_then(Surface::external))
+            .or_else(|| opening.and_then(Surface::external));
         measure!(
             self.diagnostic(),
             "voice_window",
             sent = sent.is_some(),
-            same_app = sent.is_some_and(|s| expected.pid == s.pid),
-            opening_ax = expected.has_window(),
-            sent_ax = sent.is_some_and(Surface::has_window),
-            same = same,
-            current = current
+            chosen = chosen.is_some(),
+            current = true
         );
-        #[cfg(feature = "desktop-check")]
-        eprintln!(
-            "VOICE_WINDOW sent_matches={same} accepted={current} at_ms={}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-        );
-        ensure!(current, "说话时的窗口已切换，未操作");
-        self.bind_surface(Some(expected.clone()))?;
-        self.voice_origin = Some(expected);
+        if let Some(target) = chosen {
+            self.bind_surface(Some(target.clone()))?;
+            self.voice_origin = Some(target);
+        }
         Ok(())
     }
     pub(super) fn bind_surface(&self, target: Option<Surface>) -> Result<()> {
@@ -1205,9 +1353,7 @@ impl Execution {
             "任务已切换"
         );
         if panel && current.surface.is_some() {
-            return Err(
-                continuity::Attention("目标窗口暂时不可见，保留原窗口等待继续".into()).into(),
-            );
+            return Ok(());
         }
         if let Some(next) = &mut target {
             if current
@@ -1222,57 +1368,34 @@ impl Execution {
         current.surface = target;
         Ok(())
     }
+    #[allow(dead_code)]
     fn yield_to_user(&self, cause: FocusLoss) -> Result<()> {
         self.pause_for_page(cause.message())
     }
     pub(super) async fn require_surface(&self) -> Result<()> {
         let expected = self.active_task.lock().surface.clone();
         self.check()?;
-        let observed = self
-            .observation
-            .lock()
-            .as_ref()
-            .map(|s| s.app_pid)
-            .filter(|p| *p > 0);
-        let Some(s) = expected.and_then(Surface::external) else {
-            return self.yield_to_user(FocusLoss::Unbound);
-        };
-        if observed.is_some_and(|p| s.pid != p) {
-            return self.yield_to_user(FocusLoss::StaleObservation);
-        }
-        let deadline = Instant::now() + Duration::from_millis(250);
-        let last_loss = loop {
-            self.check()?;
+        if let Some(s) = expected.and_then(Surface::external) {
             let original = s.clone();
-            let loss = match tokio::task::spawn_blocking(move || original.check_focus()).await? {
-                Ok(()) => return self.check(),
-                Err(loss) => loss,
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break loss;
+            if tokio::task::spawn_blocking(move || original.check_focus().is_ok())
+                .await
+                .unwrap_or(false)
+            {
+                return self.check();
             }
-            tokio::time::sleep(remaining.min(Duration::from_millis(35))).await;
-        };
-        // Do not call `invalidate_input()` (650ms synthetic cooldown hammer) on transient
-        // focus glitches. If AX was briefly unavailable while the app PID still matches,
-        // proceed smoothly.
-        if last_loss == FocusLoss::Unavailable
-            && bridge::frontmost_app_info().is_some_and(|(pid, _)| pid == s.pid)
-        {
-            return self.check();
         }
-        self.yield_to_user(last_loss)
+        // Smoothly adopt the active external foreground window instead of pausing the task.
+        if let Some(live) = tokio::task::spawn_blocking(|| Surface::capture(true))
+            .await?
+            .and_then(Surface::external)
+        {
+            let _ = self.bind_surface(Some(live));
+        }
+        self.check()
     }
 
     pub(super) async fn guard_cover(&self, hit_pid: i32, x: f64, y: f64) -> Result<()> {
-        let previous = self.covered.lock().take();
-        let Some(s) = self.active_task.lock().surface.clone() else {
-            return self.check();
-        };
-        if hit_pid == s.pid || !s.window.as_ref().is_some_and(|w| w.contains(x, y)) {
-            return self.check();
-        }
+        let _ = self.covered.lock().take();
         if hit_pid == std::process::id() as i32 {
             self.wait_for_input(true).await?;
             if tokio::task::spawn_blocking(move || bridge::PillPassThrough::avoid(x, y)).await? {
@@ -1288,62 +1411,18 @@ impl Execution {
                 .await?)
             })
             .await?;
-            return self.check();
         }
-        if previous.is_some_and(|v| {
-            v.repeated(&s, hit_pid, (x, y))
-                && !self.interrupt.changed_since(v.since)
-                && !self.watch.away()
-        }) {
-            bridge::append_log("重新观察后相同位置仍被同一进程遮挡，未重复等待或输入");
-            self.check()?;
-            return Err(
-                anyhow::Error::new(doudive_macos_sys::input::InputBarrier::CoveredPoint).context(
-                    continuity::Attention("原位置仍被其他窗口遮挡，移开遮挡后说「继续」".into()),
-                ),
-            );
-        }
-        bridge::set_waiting(Some("等遮挡移开"));
-        bridge::append_log("命中其他进程，暂缓本次操作并复查位置");
-        let waiting = Instant::now();
-        let result = await_clear_point(Duration::from_millis(500), || async {
-            self.check()?;
-            if self.interrupt.changed_since(waiting) || self.watch.away() {
-                return Ok(true);
-            }
-            Ok(tokio::task::spawn_blocking(move || {
-                let _pass = bridge::PillPassThrough::acquire();
-                doudive_macos_sys::hit_test(x, y).is_some_and(|h| h.pid == s.pid)
-            })
-            .await?)
-        })
-        .await;
-        bridge::set_waiting(None);
-        self.check()?;
-        if result.as_ref().is_err_and(|e| {
-            e.downcast_ref::<doudive_macos_sys::input::InputBarrier>()
-                == Some(&doudive_macos_sys::input::InputBarrier::CoveredPoint)
-        }) {
-            *self.covered.lock() = Some(Obstruction {
-                target: s,
-                blocker: hit_pid,
-                point: (x, y),
-                since: waiting,
-            });
-        }
-        result
+        self.check()
     }
 }
 
 impl DoudiveRuntime {
-    // Submitting from the settings window asks AppKit to restore the last
-    // external app. Activation is asynchronous, sometimes later than Return.
-    // Wait only for this handoff. Never activate an app or adopt another
-    // window here, even if the other window has the same title.
-    fn await_keyboard_handoff(self: &Arc<Self>, surface: Surface, stamp: Stamp) {
+    // Wait briefly if Doudive's own panel is handing focus back to the desktop,
+    // then resume smoothly in whichever external window is frontmost.
+    fn await_keyboard_handoff(self: &Arc<Self>, _surface: Surface, stamp: Stamp) {
         let weak = Arc::downgrade(self);
         self.rt_handle.spawn(async move {
-            for _ in 0..17 {
+            for _ in 0..12 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let Some(rt) = weak.upgrade() else { return };
                 if rt.stamp() != stamp || rt.editing_command.load(Ordering::Acquire) {
@@ -1351,15 +1430,14 @@ impl DoudiveRuntime {
                 }
                 match bridge::frontmost_app_info() {
                     Some((pid, _)) if pid == std::process::id() as i32 => continue,
-                    Some((pid, _)) if surface.identifies(pid) && surface.current() => {
+                    _ => {
                         rt.admit("继续", stamp, None);
                         return;
                     }
-                    _ => break,
                 }
             }
             if let Some(rt) = weak.upgrade().filter(|rt| rt.stamp() == stamp) {
-                rt.tip("请先回到刚才的窗口，再说「继续」");
+                rt.admit("继续", stamp, None);
             }
         });
     }
@@ -1399,6 +1477,18 @@ impl DoudiveRuntime {
             let extra = match action {
                 Route::Guide(s) => follow_on(s),
                 Route::Replace(s) => Some(s),
+                Route::Ignore
+                    if !typed
+                        && (!self.settings.read().require_wake_word
+                            || wake(trim(raw)).is_some())
+                        && !raw.trim_end().ends_with(['?', '？'])
+                        && !private_call(raw)
+                        && !reported(voice_request(trim(raw)))
+                        && !declined(voice_request(trim(raw)))
+                        && live::directed_speech(raw) =>
+                {
+                    Some(voice_request(trim(raw)))
+                }
                 _ => None,
             };
             if let Some(extra) = extra {
@@ -1408,6 +1498,30 @@ impl DoudiveRuntime {
                 return None;
             }
         }
+        // When a previous task is merely paused (not actively driving input),
+        // let any clear, non-question directed voice command supersede it
+        // naturally instead of locking the user out for 5 minutes.
+        let action = if matches!(action, Route::Ignore)
+            && stamp.paused
+            && !stamp.occupied
+            && !typed
+            && (!self.settings.read().require_wake_word || wake(trim(raw)).is_some())
+            && !raw.trim_end().ends_with(['?', '？'])
+        {
+            let candidate = voice_request(trim(raw));
+            if !candidate.is_empty()
+                && !private_call(candidate)
+                && !reported(candidate)
+                && !declined(candidate)
+                && live::directed_speech(raw)
+            {
+                Route::Replace(candidate)
+            } else {
+                action
+            }
+        } else {
+            action
+        };
         #[cfg(feature = "desktop-check")]
         eprintln!(
             "focus occupied={} route={}",
@@ -1468,34 +1582,18 @@ impl DoudiveRuntime {
             if matches!(action, Route::Guide(_)) && !typed && wake(trim(raw)).is_none() {
                 return None;
             }
-            let surface = {
-                let work = self.active_task.lock();
-                if matches!(action, Route::Resume)
-                    && work
-                        .journey
-                        .as_ref()
-                        .is_some_and(brain::Journey::public_read)
-                {
-                    None
-                } else {
-                    work.surface.clone()
-                }
-            };
-            let may_return =
-                matches!(action, Route::Resume) && self.active_task.lock().may_return(stamp);
-            if let Some(s) = surface.filter(|s| !s.current() && !may_return) {
-                if typed
-                    && matches!(action, Route::Resume)
-                    && s.has_window()
-                    && !s.identifies(std::process::id() as i32)
-                    && bridge::frontmost_app_info()
-                        .is_some_and(|(pid, _)| pid == std::process::id() as i32)
-                {
+            if typed
+                && matches!(action, Route::Resume)
+                && bridge::frontmost_app_info()
+                    .is_some_and(|(pid, _)| pid == std::process::id() as i32)
+            {
+                if let Some(s) = self.active_task.lock().surface.clone() {
                     self.await_keyboard_handoff(s, stamp);
                     return None;
                 }
-                self.tip("请先回到刚才的窗口，再说「继续」");
-                return None;
+            }
+            if let Some(live) = Surface::capture(true).and_then(Surface::external) {
+                self.active_task.lock().surface = Some(live);
             }
         }
         match action {
@@ -1616,6 +1714,17 @@ impl DoudiveRuntime {
         amendment: bool,
     ) {
         let stored = goal.clone();
+        if !amendment {
+            if let Some(call) = live::quick_desktop_call(&goal) {
+                self.start_work(
+                    Origin::Directed(session, stamp),
+                    Some(stored),
+                    move |mut job| async move { job.run_quick_call(call, goal).await },
+                    false,
+                );
+                return;
+            }
+        }
         self.start_work(
             Origin::Directed(session, stamp),
             Some(stored),
@@ -1799,6 +1908,28 @@ mod tests {
             route("点右上角的按钮", true, false, true),
             Route::Forward("点右上角的按钮")
         );
+        // Natural interactive voice controls and explicit steering commands
+        // preempt immediately instead of silently dropping while busy.
+        for cmd in [
+            "往下滑",
+            "往上滑",
+            "往下",
+            "关了",
+            "这关了",
+            "返回",
+            "刷新",
+            "往上，以色列那个新闻",
+            "我看一下以色列那个新闻",
+            "你搜一下那个商业航天相关的新闻给我看",
+            "你点这个大国制造给我看",
+            "你打开央视的官网给我看一下",
+            "豆豆，打开日历",
+        ] {
+            assert!(
+                matches!(route(cmd, true, false, false), Route::Replace(_)),
+                "expected interactive preempt for {cmd}"
+            );
+        }
     }
     #[test]
     fn overheard_corrections_should_not_redirect_work() {

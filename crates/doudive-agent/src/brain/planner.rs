@@ -537,7 +537,12 @@ impl Execution {
             Some(result) => result,
             None => {
                 client
-                    .suggest(role, &settings.active_model, settings.model_speed, &payload)
+                    .suggest(
+                        role,
+                        settings.effective_action_model(),
+                        settings.model_speed,
+                        &payload,
+                    )
                     .await
             }
         };
@@ -589,11 +594,7 @@ impl Execution {
                 Ok(_) => "收到结果",
                 Err(_) => "未得到有效结果",
             };
-            let model = if settings.active_model == doudive_config::DEFAULT_ACTION_MODEL {
-                "DeepSeek V4.1 Flash"
-            } else {
-                "当前模型"
-            };
+            let model = settings.effective_action_model();
             bridge::append_log(&format!(
                 "{model} · {phase} · {status} · {} ms",
                 started.elapsed().as_millis()

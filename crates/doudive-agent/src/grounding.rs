@@ -18,7 +18,6 @@ pub(super) fn asks_for_information(goal: &str) -> bool {
             "发布了什么",
             "发布了哪些",
             "查查",
-            "看看",
             "了解",
             "搜一下",
             "查找",
@@ -35,12 +34,13 @@ pub(super) fn asks_for_information(goal: &str) -> bool {
             "对比",
             "列出",
             "有哪些",
+            "有几",
+            "有没有",
             "是什么",
             "哪个",
             "多少钱",
             "告诉我",
             "帮我查",
-            "看一下",
             "检索",
             "look up",
             "find out",
@@ -119,10 +119,39 @@ pub(super) fn wants_reply(goal: &str) -> bool {
             "给我个结论",
             "向我说明",
             "请解释",
+            "解释一下",
             "总结给我",
+            "总结一下",
+            "概括一下",
+            "介绍一下",
+            "讲一下",
+            "讲讲",
+            "给个建议",
+            "怎么操作",
+            "怎么填",
+            "先别动",
+            "先别点",
+            "只看看",
+            "讲了什么",
+            "讲了啥",
+            "写了什么",
+            "写了啥",
+            "说了什么",
+            "说了啥",
+            "什么意思",
+            "是什么意思",
+            "干嘛的",
+            "做什么的",
+            "合理吗",
+            "翻译一下",
+            "翻译成",
+            "帮我分析",
+            "分析一下",
             "tell me",
             "answer me",
             "explain why",
+            "explain ",
+            "summarize",
             "what happened",
         ],
     ) {
@@ -191,12 +220,25 @@ pub(super) fn wants_reply(goal: &str) -> bool {
             "你是不是",
             "对不对",
             "说说",
+            "进展",
             "进度如何",
             "多少",
+            "几个",
+            "有几个",
             "有哪些",
+            "有啥",
             "是什么",
+            "什么",
+            "怎么",
+            "哪",
             "能不能",
             "怎么做",
+            "总结",
+            "概括",
+            "分析",
+            "推荐",
+            "建议",
+            "区别",
             "请问",
             "how ",
             "what ",
@@ -208,7 +250,7 @@ pub(super) fn wants_reply(goal: &str) -> bool {
         ],
     ) || request
         .trim_end_matches(['。', '！', '!'])
-        .ends_with(['吗', '么', '呢'])
+        .ends_with(['吗', '么', '呢', '啥'])
 }
 
 #[path = "gesture.rs"]
@@ -1331,6 +1373,13 @@ mod tests {
             "发布了哪些？",
             "我想知道这次火山引擎发布了什么的额内容。",
             "这次发布了什么新模型",
+            "帮我看看这个新闻讲了什么",
+            "看看这页写了啥",
+            "看看这个报价合理吗",
+            "总结一下这页内容",
+            "哪条是商业航天",
+            "怎么设置代理",
+            "先别点，讲讲这个按钮",
             "What happened?",
         ] {
             assert!(wants_reply(q), "{q}");
@@ -1360,5 +1409,16 @@ mod tests {
         assert!(!needs_observation(
             "点击输入框然后输入这段文字让所有的句子连续显示在同一个输入框里并换行"
         ));
+        // Casual colloquial "我看一下" / "给我看" on direct homepage open or
+        // visible link click must stay on the fast direct path.
+        assert!(!needs_observation("呃，打开央视的官网，我看一下新闻"));
+        assert!(!public_request("呃，打开央视的官网，我看一下新闻"));
+        assert!(!needs_observation("你打开央视的官网给我看一下"));
+        assert!(!public_request("你打开央视的官网给我看一下"));
+        assert!(!needs_observation("那个以色列那个新闻点开我看一下"));
+        assert!(!needs_observation("我看一下以色列那个新闻"));
+        assert!(!needs_observation("你点这个大国制造给我看"));
+        // Explicit site search still goes through full observation.
+        assert!(needs_observation("你搜一下那个商业航天相关的新闻给我看"));
     }
 }

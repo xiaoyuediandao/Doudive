@@ -17,9 +17,147 @@ pub(super) struct Clauses {
 }
 
 const LIMIT: usize = 30 * 16_000;
-/// Short pause window (~400ms) for joining a single utterance split across
-/// consecutive local VAD endpoints or server items.
-pub(super) const PAUSE: Duration = Duration::from_millis(450);
+/// Natural pause window (~850ms) for joining a single utterance split across
+/// consecutive local VAD endpoints or server items while the user thinks.
+pub(super) const PAUSE: Duration = Duration::from_millis(850);
+const COMPLETE_PAUSE: Duration = Duration::from_millis(120);
+const THINKING_PAUSE: Duration = Duration::from_millis(650);
+
+fn has_unclosed_delimiters(text: &str) -> bool {
+    let pairs = [
+        ('“', '”'),
+        ('「', '」'),
+        ('『', '』'),
+        ('（', '）'),
+        ('(', ')'),
+        ('[', ']'),
+        ('【', '】'),
+    ];
+    for (open, close) in pairs {
+        let mut depth: i32 = 0;
+        for c in text.chars() {
+            if c == open {
+                depth += 1;
+            } else if c == close && depth > 0 {
+                depth -= 1;
+            }
+        }
+        if depth > 0 {
+            return true;
+        }
+    }
+    text.chars().filter(|&c| c == '"').count() % 2 == 1
+}
+
+fn is_dangling_utterance(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || has_unclosed_delimiters(trimmed) {
+        return true;
+    }
+    if trimmed.ends_with(['，', ',', '、', '；', ';', '…']) {
+        return true;
+    }
+    let core = trimmed
+        .trim_end_matches(['。', '！', '？', '!', '?', '.'])
+        .trim();
+    if core.is_empty() {
+        return true;
+    }
+    let lower = core.to_ascii_lowercase();
+    // Always-dangling connectors, prepositions, or intent openers.
+    if [
+        "然后", "并且", "而且", "如果", "接着", "或者", "以及", "但是", "不过", "因为", "所以",
+        "还有", "帮我", "给我", "我想", "我要", "把", "先", "再", "在", "用", "从",
+    ]
+    .iter()
+    .any(|w| lower.ends_with(w))
+    {
+        return true;
+    }
+    if ["and", "then", "or", "but", "if", "to", "for", "with"]
+        .iter()
+        .any(|w| lower == *w || lower.ends_with(&format!(" {w}")))
+    {
+        return true;
+    }
+    // Check the tail clause (after the last comma/separator) for bare fillers or
+    // objectless verbs like "打开" / "帮我打开" / "再去" / "点", without falsely
+    // flagging complete commands such as "把计算器打开" or "点旁边那个".
+    let last_clause = lower
+        .rsplit(['，', ',', '、', '；', ';', '。'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut stripped = last_clause;
+    loop {
+        let prev = stripped;
+        for lead in [
+            "麻烦你",
+            "请你",
+            "你先",
+            "你帮我",
+            "你给我",
+            "帮我",
+            "给我",
+            "我想",
+            "我要",
+            "然后",
+            "接着",
+            "再",
+            "先",
+            "去",
+            "请",
+            "你",
+            "呃",
+            "嗯",
+            "啊",
+        ] {
+            stripped = stripped.strip_prefix(lead).unwrap_or(stripped).trim_start();
+        }
+        if stripped == prev {
+            break;
+        }
+    }
+    matches!(
+        stripped,
+        "" | "那个"
+            | "就是"
+            | "打开"
+            | "点"
+            | "点击"
+            | "点开"
+            | "去"
+            | "搜"
+            | "搜索"
+            | "搜一下"
+            | "查找"
+            | "查一下"
+            | "找一下"
+            | "输入"
+            | "填写"
+            | "切到"
+            | "切换到"
+            | "换到"
+            | "open"
+            | "click"
+            | "search"
+    )
+}
+
+/// Adaptive clause-join wait budget:
+/// - Complete standalone command/question -> 120ms budget
+/// - Dangling/incomplete utterance -> 650ms thinking budget
+///
+/// Subtracts already-elapsed silence (`since_speech_end`) so fast ASR/VAD
+/// completions dispatch immediately with zero redundant delay.
+pub(in crate::orchestrator) fn adaptive_pause(text: &str, since_speech_end: Duration) -> Duration {
+    let budget = if is_dangling_utterance(text) {
+        THINKING_PAUSE
+    } else {
+        COMPLETE_PAUSE
+    };
+    budget.saturating_sub(since_speech_end)
+}
 
 fn ends_with_sep(s: &str) -> bool {
     s.ends_with([
@@ -254,7 +392,7 @@ mod tests {
         let mut clauses = Clauses::default();
         let mut rec = Some((vec![1i16; 1600], 100));
         assert!(!clauses.resume(
-            Some(Duration::from_millis(900)),
+            Some(Duration::from_millis(1100)),
             "打开计算器",
             Some("a"),
             true,
@@ -272,5 +410,67 @@ mod tests {
             clauses.join("then search news"),
             "Open Safari then search news"
         );
+    }
+
+    #[test]
+    fn adaptive_pause_fast_tracks_complete_commands_and_waits_for_dangling_clauses() {
+        for complete in [
+            "往下滑",
+            "打开计算器",
+            "把计算器打开",
+            "点一下设置",
+            "把刚才那条点开",
+            "点旁边那个",
+            "帮我看看这个新闻讲了什么",
+            "这是干嘛的？",
+            "Open Safari",
+        ] {
+            assert_eq!(
+                adaptive_pause(complete, Duration::ZERO),
+                Duration::from_millis(120),
+                "{complete}"
+            );
+            assert_eq!(
+                adaptive_pause(complete, Duration::from_millis(80)),
+                Duration::from_millis(40),
+                "{complete}"
+            );
+            assert_eq!(
+                adaptive_pause(complete, Duration::from_millis(180)),
+                Duration::ZERO,
+                "{complete}"
+            );
+        }
+
+        for dangling in [
+            "",
+            "打开",
+            "帮我打开",
+            "打开 Safari，然后",
+            "打开浏览器，再点",
+            "帮我把",
+            "我想去",
+            "那个",
+            "如果",
+            "输入“你好",
+            "帮我查一下，",
+            "Open Safari and",
+        ] {
+            assert_eq!(
+                adaptive_pause(dangling, Duration::ZERO),
+                Duration::from_millis(650),
+                "{dangling}"
+            );
+            assert_eq!(
+                adaptive_pause(dangling, Duration::from_millis(200)),
+                Duration::from_millis(450),
+                "{dangling}"
+            );
+            assert_eq!(
+                adaptive_pause(dangling, Duration::from_millis(700)),
+                Duration::ZERO,
+                "{dangling}"
+            );
+        }
     }
 }

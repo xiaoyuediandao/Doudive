@@ -171,7 +171,7 @@ impl Execution {
                     let next = tokio::time::timeout(
                         remaining,
                         desktop.on_change(
-                            Duration::from_millis(if probes == 0 { 18 } else { 58 }),
+                            Duration::from_millis(if probes == 0 { 12 } else { 35 }),
                             probes > 1,
                         ),
                     )
@@ -258,10 +258,8 @@ impl Execution {
                         call_id: String::new(),
                         arguments_raw: String::new(),
                     };
-                    let image = scene.frame.jpeg(
-                        settings.model_speed.max_image_width(),
-                        settings.model_speed.jpeg_quality(),
-                    )?;
+                    // `safe_targets` already verified low-risk steps; defer JPEG
+                    // encoding lazily inside `perform_invocation` if ever needed.
                     #[cfg(feature = "desktop-check")]
                     let serial = self.controller.lock().serial();
                     let sent = self.controller.lock().delivered();
@@ -273,7 +271,7 @@ impl Execution {
                             forms::Observation {
                                 desktop: Some(desktop),
                                 geom,
-                                jpeg: &image,
+                                jpeg: &[],
                                 audio: None,
                                 context,
                                 settings,

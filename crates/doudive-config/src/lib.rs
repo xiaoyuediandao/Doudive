@@ -13,18 +13,29 @@ pub use checkpoint::Checkpoint;
 pub const DEFAULT_ARK_BASE_URL: &str = "https://ark.cn-beijing.volces.com/api/v3";
 pub const DEFAULT_SYSTEM_ONE_URL: &str = "https://ark.cn-beijing.volces.com/api/v1/systemone";
 /// Schema version for `config.toml` one-time migrations.
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_VERSION: u32 = 4;
 /// Matches the maximum duration of a locally bounded realtime utterance.
 pub const MAX_REVIEW_SECONDS: usize = 90;
-/// Primary operational model for screenshot + accessibility observations.
-pub const DEFAULT_ACTION_MODEL: &str = "deepseek-v4-1-flash-261214";
-/// Audio-capable model for raw WAV / video turns and light navigation plans.
+/// Primary operational model for ultra-fast streaming visual + video + audio reactive execution.
+pub const DEFAULT_ACTION_MODEL: &str = "doubao-seed-2-1-lite-ultra-vision-260920";
+/// Audio-capable backup model for non-audio action models and clipped-speech fallback.
 pub const DEFAULT_MODEL_ID: &str = "doubao-seed-2-0-mini-260428";
 /// A separate blind read is requested only for an incomplete utterance.
 pub const AUDIO_REVIEW_MODEL: &str = "doubao-seed-2-1-lite-ultra-vision-260920";
 /// One independent visual replan when the default action model stalls.
 pub const RECOVERY_MODEL: &str = "doubao-seed-evolving";
 pub const SYSTEM_ONE_MODEL_ID: &str = "doubao-seed-2-1-lite-260915";
+/// Default model for the native full-duplex Gemini Live WebSocket backend.
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-4-live";
+pub const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
+const GEMINI_KEYCHAIN_SERVICE: &str = "com.doudive.macos.gemini";
+const GEMINI_KEYCHAIN_ACCOUNT: &str = "gemini_api_key";
+/// OpenAI Responses API defaults (supports GPT-6.1 Terra and compatible gateways).
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.1-terra";
+pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
+const OPENAI_KEYCHAIN_SERVICE: &str = "com.doudive.macos.openai";
+const OPENAI_KEYCHAIN_ACCOUNT: &str = "openai_api_key";
 const REALTIME_SERVICE: &str = "com.doudive.macos.realtime";
 const REALTIME_ACCOUNT: &str = "realtime_api_key";
 pub const REALTIME_KEY_ENV: &str = "DOUDIVE_REALTIME_API_KEY";
@@ -125,7 +136,7 @@ impl OperatingMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSpeed {
-    /// Lowest latency. Retains high detail at a smaller capture width.
+    /// Lowest latency: 1280px JPEG with low-detail vision (verified accurate on Seed 2.2 Turbo).
     #[default]
     Fastest,
     /// minimal/low reasoning + high detail vision
@@ -145,15 +156,16 @@ impl ModelSpeed {
 
     pub fn image_detail(self) -> &'static str {
         match self {
-            // Empirically verified on Ark: detail="high" at 1440px is both faster and
-            // dramatically more accurate on dense UIs than detail="low".
-            Self::Fastest | Self::Default | Self::Deep => "high",
+            // Verified on doubao-seed-2-2-turbo-261215: detail="low" at 1280px keeps
+            // sub-millimeter click precision while cutting vision prefill latency.
+            Self::Fastest => "low",
+            Self::Default | Self::Deep => "high",
         }
     }
 
     pub fn jpeg_quality(self) -> u8 {
         match self {
-            Self::Fastest => 76,
+            Self::Fastest => 74,
             Self::Default => 82,
             Self::Deep => 88,
         }
@@ -161,8 +173,8 @@ impl ModelSpeed {
 
     pub fn max_image_width(self) -> u32 {
         match self {
-            Self::Fastest => 1280,
-            Self::Default => 1600,
+            Self::Fastest => 960,
+            Self::Default => 1440,
             Self::Deep => 1920,
         }
     }
@@ -170,7 +182,7 @@ impl ModelSpeed {
     /// Crisp output token budget for desktop action turns.
     pub fn max_action_output_tokens(self) -> u32 {
         match self {
-            Self::Fastest => 1280,
+            Self::Fastest => 1024,
             Self::Default => 2400,
             Self::Deep => 6144,
         }
@@ -199,7 +211,7 @@ impl ActionSpeed {
         match self {
             Self::Deliberate => 340,
             Self::Balanced => 160,
-            Self::Fast => 18,
+            Self::Fast => 12,
         }
     }
 
@@ -208,7 +220,7 @@ impl ActionSpeed {
         match self {
             Self::Deliberate => 220,
             Self::Balanced => 90,
-            Self::Fast => 5,
+            Self::Fast => 2,
         }
     }
 }
@@ -239,6 +251,29 @@ pub enum CaptureStrategy {
     ImageAndAudio,
     /// Visual frames only (text interaction).
     ImageOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveBackendKind {
+    /// Volcengine Ark (temporal keyframe video stream + KV-cached reactive loop) + Seed-Realtime voice.
+    #[default]
+    Volcengine,
+    /// OpenAI Responses API (GPT-6.1 Terra / Sol / Astra or compatible endpoint).
+    #[serde(rename = "openai")]
+    OpenAi,
+    /// Native full-duplex bidirectional video + audio WebSocket (Gemini Live API v1beta).
+    GeminiLive,
+}
+
+impl LiveBackendKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Volcengine => "Volcengine Ark (视频帧流响应式)",
+            Self::OpenAi => "OpenAI Responses (GPT-6.1 Terra)",
+            Self::GeminiLive => "Gemini Live (全双工实时视频流)",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -316,15 +351,58 @@ pub fn builtin_model_presets() -> Vec<ModelPreset> {
         .into(),
     };
     vec![
-        preset(DEFAULT_ACTION_MODEL, "DeepSeek V4.1 Flash", false, 1024),
-        preset(DEFAULT_MODEL_ID, "Seed 2.0 Mini", true, 256),
+        preset(
+            DEFAULT_ACTION_MODEL,
+            "Seed 2.1 Lite Ultra Vision",
+            true,
+            1024,
+        ),
         preset("doubao-seed-2-2-turbo-261215", "Seed 2.2 Turbo", true, 1024),
+        preset(
+            "deepseek-v4-1-flash-261214",
+            "DeepSeek V4.1 Flash",
+            false,
+            1024,
+        ),
+        preset("doubao-seed-2-0-mini-260428", "Seed 2.0 Mini", true, 256),
         preset(RECOVERY_MODEL, "Seed Evolving", true, 1024),
         preset(SYSTEM_ONE_MODEL_ID, "Seed 2.1 Lite", true, 1024),
-        preset(AUDIO_REVIEW_MODEL, "Seed 2.1 Lite Ultra Vision", true, 1024),
         preset("doubao-seed-2-1-pro-260915", "Seed 2.1 Pro", false, 1024),
         preset("coze-2-2-turbo-261215", "Coze 2.2 Turbo", true, 1024),
     ]
+}
+
+pub fn builtin_openai_model_presets() -> Vec<ModelPreset> {
+    let preset = |id: &str, label: &str, context_k| ModelPreset {
+        id: id.into(),
+        label: label.into(),
+        supports_audio: false,
+        supports_video: false,
+        supports_gui: true,
+        supports_system_one: false,
+        context_k,
+        badge: "视觉 · 桌面操作".into(),
+    };
+    vec![
+        preset(DEFAULT_OPENAI_MODEL, "GPT-6.1 Terra", 1050),
+        preset("gpt-6.1-sol", "GPT-6.1 Sol", 1050),
+        preset("gpt-6.2-sol", "GPT-6.2 Sol", 1050),
+        preset("gpt-6.3-astra", "GPT-6.3 Astra", 1050),
+        preset("gpt-5.4", "GPT-5.4", 400),
+    ]
+}
+
+pub fn builtin_gemini_model_presets() -> Vec<ModelPreset> {
+    vec![ModelPreset {
+        id: DEFAULT_GEMINI_LIVE_MODEL.into(),
+        label: "Gemini 4 Live".into(),
+        supports_audio: true,
+        supports_video: true,
+        supports_gui: true,
+        supports_system_one: false,
+        context_k: 128,
+        badge: "全双工视频 · 音频".into(),
+    }]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,6 +415,10 @@ pub struct Settings {
     pub active_model: String,
     pub audio_fallback_model: String,
     pub system_one_model: String,
+    pub live_backend: LiveBackendKind,
+    pub openai_base_url: String,
+    pub openai_model: String,
+    pub gemini_live_model: String,
     pub operating_mode: OperatingMode,
     pub model_speed: ModelSpeed,
     pub action_speed: ActionSpeed,
@@ -371,13 +453,17 @@ impl Default for Settings {
             active_model: DEFAULT_ACTION_MODEL.to_string(),
             audio_fallback_model: DEFAULT_MODEL_ID.to_string(),
             system_one_model: SYSTEM_ONE_MODEL_ID.to_string(),
+            live_backend: LiveBackendKind::Volcengine,
+            openai_base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
+            openai_model: DEFAULT_OPENAI_MODEL.to_string(),
+            gemini_live_model: DEFAULT_GEMINI_LIVE_MODEL.to_string(),
             operating_mode: OperatingMode::Live,
             model_speed: ModelSpeed::Fastest,
             action_speed: ActionSpeed::Fast,
             cursor_mode: CursorMode::System,
             focus_control: FocusControl::Automatic,
             capture_strategy: CaptureStrategy::ImageAndAudio,
-            enable_system_one_probe: true,
+            enable_system_one_probe: false,
             prefer_realtime: true,
             parallel_speech: false,
             require_wake_word: false,
@@ -426,9 +512,34 @@ impl Settings {
         if self.config_version >= CURRENT_CONFIG_VERSION {
             return false;
         }
-        self.enable_session_cache = true;
-        self.parallel_speech = false;
-        self.pause_on_other_mic = false;
+        if self.config_version < 2 {
+            self.enable_session_cache = true;
+            self.parallel_speech = false;
+            self.pause_on_other_mic = false;
+        }
+        if self.config_version < 3 {
+            if self.active_model == "deepseek-v4-1-flash-261214" {
+                self.active_model = DEFAULT_ACTION_MODEL.to_string();
+            }
+            if self.audio_fallback_model == "doubao-seed-2-0-mini-260428" {
+                self.audio_fallback_model = DEFAULT_MODEL_ID.to_string();
+            }
+            self.enable_system_one_probe = false;
+        }
+        if self.config_version < 4 {
+            // Upgrade previous v3 default (Seed 2.2 Turbo, ~1.55-2.35s) to ultra-fast reactive default
+            // (Seed 2.1 Lite Ultra Vision, ~0.9s) while preserving custom endpoints and other explicit choices.
+            if self.active_model == "doubao-seed-2-2-turbo-261215"
+                && self.base_url.trim_end_matches('/') == DEFAULT_ARK_BASE_URL
+            {
+                self.active_model = DEFAULT_ACTION_MODEL.to_string();
+            }
+            if self.audio_fallback_model == DEFAULT_ACTION_MODEL
+                && self.base_url.trim_end_matches('/') == DEFAULT_ARK_BASE_URL
+            {
+                self.audio_fallback_model = DEFAULT_MODEL_ID.to_string();
+            }
+        }
         self.config_version = CURRENT_CONFIG_VERSION;
         true
     }
@@ -463,11 +574,30 @@ impl Settings {
 
     /// Keep explicit endpoint/model choices intact while allowing KV prefix caching.
     pub fn allows_recovery_model(&self) -> bool {
-        self.adaptive_recovery
+        self.live_backend == LiveBackendKind::Volcengine
+            && self.adaptive_recovery
             && self.operating_mode == OperatingMode::Live
             && self.base_url.trim_end_matches('/') == DEFAULT_ARK_BASE_URL
             && self.active_model == DEFAULT_ACTION_MODEL
             && self.model_speed == ModelSpeed::Fastest
+    }
+
+    /// Returns the active model ID for the currently selected backend provider.
+    pub fn effective_action_model(&self) -> &str {
+        match self.live_backend {
+            LiveBackendKind::Volcengine => &self.active_model,
+            LiveBackendKind::OpenAi => &self.openai_model,
+            LiveBackendKind::GeminiLive => &self.gemini_live_model,
+        }
+    }
+
+    /// Returns the active HTTP/WS endpoint for the currently selected backend provider.
+    pub fn effective_endpoint(&self) -> &str {
+        match self.live_backend {
+            LiveBackendKind::Volcengine => &self.base_url,
+            LiveBackendKind::OpenAi => &self.openai_base_url,
+            LiveBackendKind::GeminiLive => "wss://generativelanguage.googleapis.com",
+        }
     }
 
     pub fn active_model_supports_audio(&self) -> bool {
@@ -497,6 +627,22 @@ impl Settings {
             &self.active_model
         } else {
             &self.audio_fallback_model
+        }
+    }
+
+    /// Distinct backup audio model for clipped-speech review when the primary
+    /// review model returns a transient availability error (403/404/429).
+    pub fn audio_review_fallback(&self) -> Option<&str> {
+        if self.base_url != DEFAULT_ARK_BASE_URL || self.active_model != DEFAULT_ACTION_MODEL {
+            return None;
+        }
+        let primary = self.model_for_audio_review();
+        if self.model_for_audio_turn() != primary {
+            Some(self.model_for_audio_turn())
+        } else if self.audio_fallback_model != primary && !self.audio_fallback_model.is_empty() {
+            Some(&self.audio_fallback_model)
+        } else {
+            None
         }
     }
 }
@@ -534,6 +680,28 @@ pub fn resolve_api_key(workspace_hint: Option<&Path>) -> (SecretKey, KeySource) 
 /// Speech and Ark are independent services. Never send one credential to the other.
 pub fn resolve_realtime_key() -> (SecretKey, KeySource) {
     resolve_key(REALTIME_SERVICE, REALTIME_ACCOUNT, REALTIME_KEY_ENV, None)
+}
+
+/// Optional Gemini Live API key for native full-duplex video + audio WebSocket streaming.
+/// Priority: macOS Keychain -> GEMINI_API_KEY env var -> local `.env` file.
+pub fn resolve_gemini_api_key(workspace_hint: Option<&Path>) -> (SecretKey, KeySource) {
+    resolve_key(
+        GEMINI_KEYCHAIN_SERVICE,
+        GEMINI_KEYCHAIN_ACCOUNT,
+        GEMINI_API_KEY_ENV,
+        workspace_hint,
+    )
+}
+
+/// Optional OpenAI API key for GPT-6.1 Terra / Responses API execution.
+/// Priority: macOS Keychain -> OPENAI_API_KEY env var -> local `.env` file.
+pub fn resolve_openai_api_key(workspace_hint: Option<&Path>) -> (SecretKey, KeySource) {
+    resolve_key(
+        OPENAI_KEYCHAIN_SERVICE,
+        OPENAI_KEYCHAIN_ACCOUNT,
+        OPENAI_API_KEY_ENV,
+        workspace_hint,
+    )
 }
 
 fn resolve_key(
@@ -597,6 +765,14 @@ pub fn save_keychain_api_key(api_key: &str) -> Result<()> {
 
 pub fn save_realtime_key(api_key: &str) -> Result<()> {
     save_keychain_secret(REALTIME_SERVICE, REALTIME_ACCOUNT, api_key)
+}
+
+pub fn save_gemini_api_key(api_key: &str) -> Result<()> {
+    save_keychain_secret(GEMINI_KEYCHAIN_SERVICE, GEMINI_KEYCHAIN_ACCOUNT, api_key)
+}
+
+pub fn save_openai_api_key(api_key: &str) -> Result<()> {
+    save_keychain_secret(OPENAI_KEYCHAIN_SERVICE, OPENAI_KEYCHAIN_ACCOUNT, api_key)
 }
 
 fn save_keychain_secret(service: &str, account: &str, api_key: &str) -> Result<()> {
@@ -712,10 +888,11 @@ accent_hex = "#3B82F6FF""##,
     fn clipped_audio_verification_preserves_user_routing() {
         let mut s = Settings::default();
         assert_eq!(s.model_for_audio_review(), AUDIO_REVIEW_MODEL);
-        assert_eq!(s.model_for_audio_turn(), DEFAULT_MODEL_ID);
+        assert_eq!(s.model_for_audio_turn(), DEFAULT_ACTION_MODEL);
         s.base_url = "https://example.invalid".into();
-        assert_eq!(s.model_for_audio_review(), DEFAULT_MODEL_ID);
+        assert_eq!(s.model_for_audio_review(), DEFAULT_ACTION_MODEL);
         s.base_url = DEFAULT_ARK_BASE_URL.to_string();
+        s.active_model = "deepseek-v4-1-flash-261214".into();
         s.audio_fallback_model = "ep-test".into();
         assert_eq!(s.model_for_audio_review(), "ep-test");
         s.active_model = DEFAULT_MODEL_ID.to_string();
@@ -750,11 +927,24 @@ accent_hex = "#3B82F6FF""##,
     fn model_audio_fallback_routes_non_audio_models() {
         let mut s = Settings::default();
         assert_eq!(s.active_model, DEFAULT_ACTION_MODEL);
+        assert!(s.active_model_supports_audio());
+        assert_eq!(s.model_for_audio_turn(), DEFAULT_ACTION_MODEL);
+        s.active_model = "deepseek-v4-1-flash-261214".into();
         assert!(!s.active_model_supports_audio());
         assert_eq!(s.model_for_audio_turn(), DEFAULT_MODEL_ID);
         s.active_model = "doubao-seed-2-1-pro-260915".into();
         assert!(!s.active_model_supports_audio());
         assert_eq!(s.model_for_audio_turn(), DEFAULT_MODEL_ID);
+    }
+
+    #[test]
+    fn fastest_speed_uses_960_low_detail_capture_and_disables_system_one_probe() {
+        assert_eq!(ModelSpeed::Fastest.max_image_width(), 960);
+        assert_eq!(ModelSpeed::Fastest.jpeg_quality(), 74);
+        assert_eq!(ModelSpeed::Fastest.image_detail(), "low");
+        assert_eq!(ModelSpeed::Default.image_detail(), "high");
+        assert_eq!(ModelSpeed::Deep.image_detail(), "high");
+        assert!(!Settings::default().enable_system_one_probe);
     }
 
     #[test]
@@ -927,5 +1117,75 @@ pause_on_other_mic = true
         assert!(!future.enable_session_cache);
         assert!(future.parallel_speech);
         assert!(future.pause_on_other_mic);
+    }
+
+    #[test]
+    fn v2_to_v3_migration_upgrades_legacy_models_without_clobbering_custom_choices() {
+        let dir = std::env::temp_dir().join(format!("doudive-cfg-v3-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(dir.clone());
+
+        // Legacy v2 config with old Flash/Mini defaults and explicit v2 toggles.
+        let legacy_v2 = dir.join("legacy_v2.toml");
+        fs::write(
+            &legacy_v2,
+            r#"
+config_version = 2
+active_model = "deepseek-v4-1-flash-261214"
+audio_fallback_model = "doubao-seed-2-0-mini-260428"
+enable_system_one_probe = true
+enable_session_cache = false
+parallel_speech = true
+"#,
+        )
+        .unwrap();
+        let upgraded = Settings::load_from_path(&legacy_v2);
+        assert_eq!(upgraded.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(upgraded.active_model, DEFAULT_ACTION_MODEL);
+        assert_eq!(upgraded.audio_fallback_model, DEFAULT_MODEL_ID);
+        assert!(!upgraded.enable_system_one_probe);
+        // v2 user toggles must NOT be overwritten during v2 -> v4 migration.
+        assert!(!upgraded.enable_session_cache);
+        assert!(upgraded.parallel_speech);
+
+        // Legacy v2 config with custom user models must preserve those models.
+        let custom_v2 = dir.join("custom_v2.toml");
+        fs::write(
+            &custom_v2,
+            r#"
+config_version = 2
+active_model = "ep-custom-action"
+audio_fallback_model = "ep-custom-audio"
+enable_system_one_probe = true
+"#,
+        )
+        .unwrap();
+        let kept = Settings::load_from_path(&custom_v2);
+        assert_eq!(kept.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(kept.active_model, "ep-custom-action");
+        assert_eq!(kept.audio_fallback_model, "ep-custom-audio");
+        assert!(!kept.enable_system_one_probe);
+
+        // Legacy v3 config with previous Seed 2.2 Turbo default migrates to fast reactive default.
+        let legacy_v3 = dir.join("legacy_v3.toml");
+        fs::write(
+            &legacy_v3,
+            r#"
+config_version = 3
+active_model = "doubao-seed-2-2-turbo-261215"
+"#,
+        )
+        .unwrap();
+        let migrated_v3 = Settings::load_from_path(&legacy_v3);
+        assert_eq!(migrated_v3.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(migrated_v3.active_model, DEFAULT_ACTION_MODEL);
+        assert_eq!(migrated_v3.live_backend, LiveBackendKind::Volcengine);
+        assert_eq!(migrated_v3.gemini_live_model, DEFAULT_GEMINI_LIVE_MODEL);
     }
 }

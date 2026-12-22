@@ -294,7 +294,7 @@ impl screen::Monitor {
             return None;
         }
         let client = job.ark.read().clone();
-        let model = settings.active_model.clone();
+        let model = settings.effective_action_model().to_owned();
         let speed = settings.model_speed;
         let payload = json!({"goal": goal, "rows": self.options.current});
         let count = self.options.current.len();

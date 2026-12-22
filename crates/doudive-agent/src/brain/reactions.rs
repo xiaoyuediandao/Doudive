@@ -183,17 +183,11 @@ impl Execution {
                     since = Instant::now();
                     continue;
                 }
-                let bound = self.journey(|j| {
-                    if j.screen_origin.is_none() {
-                        j.screen_origin = events.opening().or_else(|| events::Bound::from(&scene));
+                self.journey(|j| {
+                    if let Some(bound) = events.opening().or_else(|| events::Bound::from(&scene)) {
+                        j.screen_origin = Some(bound);
                     }
-                    j.screen_origin
-                        .as_ref()
-                        .is_some_and(|origin| origin.contains(&scene))
                 })?;
-                if !bound {
-                    return self.pause_for_page("原窗口或文档已切换，未继续点击");
-                }
                 self.bind_surface(scene.surface.clone())?;
                 let (decision, captured, (done, total)) = self.journey(|j| {
                     let captured = events.drain(j, &scene)?;

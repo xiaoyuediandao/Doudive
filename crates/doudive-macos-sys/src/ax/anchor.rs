@@ -184,9 +184,175 @@ impl ControlIdentity {
                 || copy_ax_attr(now.0, "AXParent")
                     .map(RetainedAx)
                     .is_some_and(|p| CFEqual(obj, p.0));
-            same && copy_string_attr(obj, "AXRole").as_deref() == Some(role)
+            if !same {
+                return false;
+            }
+            if let Some(meta) = target_meta(obj) {
+                let name = meta.title.unwrap_or_else(|| {
+                    if meta.title_complete {
+                        title_from_label_element(obj)
+                    } else {
+                        control_name(obj)
+                    }
+                });
+                return meta.role == role
+                    && meta.enabled.or_else(|| copy_bool_attr(obj, "AXEnabled")) != Some(false)
+                    && name.trim() == label;
+            }
+            copy_string_attr(obj, "AXRole").as_deref() == Some(role)
                 && copy_bool_attr(obj, "AXEnabled") != Some(false)
                 && control_name(obj).trim() == label
+        }
+    }
+
+    /// O(1) live check of a retained option element at `(x, y)` before clicking,
+    /// avoiding a full-window AX tree walk while catching DOM swaps/reorders.
+    pub fn matches_option_hit(&self, x: f64, y: f64, pid: i32, option_label: &str) -> bool {
+        let Some(now) = element_at(x, y) else {
+            return false;
+        };
+        let obj = self.element.0;
+        unsafe {
+            let same = CFEqual(obj, now.0)
+                || copy_ax_attr(now.0, "AXParent")
+                    .map(RetainedAx)
+                    .is_some_and(|p| CFEqual(obj, p.0))
+                || copy_ax_attr(obj, "AXParent")
+                    .map(RetainedAx)
+                    .is_some_and(|p| CFEqual(p.0, now.0));
+            if !same {
+                return false;
+            }
+            let mut actual_pid = 0;
+            if AXUIElementGetPid(obj, &mut actual_pid) != kAXErrorSuccess || actual_pid != pid {
+                return false;
+            }
+            let (enabled_ok, is_protected, title) = if let Some(meta) = target_meta(obj) {
+                let enabled_ok =
+                    meta.enabled.or_else(|| copy_bool_attr(obj, "AXEnabled")) != Some(false);
+                let is_protected = meta.protected.unwrap_or_else(|| protected_content(obj));
+                let title = meta.title.unwrap_or_else(|| {
+                    if meta.title_complete {
+                        title_from_label_element(obj)
+                    } else {
+                        control_name(obj)
+                    }
+                });
+                (enabled_ok, is_protected, title)
+            } else {
+                (
+                    copy_bool_attr(obj, "AXEnabled") != Some(false),
+                    protected_content(obj),
+                    control_name(obj),
+                )
+            };
+            if !enabled_ok || is_protected {
+                return false;
+            }
+            let value = if title.trim().is_empty() {
+                copy_value_as_string(obj).unwrap_or_default()
+            } else {
+                title
+            };
+            norm_opt(&value) == norm_opt(option_label)
+        }
+    }
+
+    /// O(1) live check that a retained trigger/control handle still has its
+    /// expected role, enabled state, title, value, and toggle state.
+    pub fn verify_live(
+        &self,
+        role: &str,
+        title: &str,
+        value: &str,
+        checked: Option<bool>,
+        exact_text: bool,
+    ) -> bool {
+        let obj = self.element.0;
+        unsafe {
+            AXUIElementSetMessagingTimeout(obj, 0.05);
+            let meta = target_meta(obj);
+            let raw_role = meta
+                .as_ref()
+                .map(|m| m.role.clone())
+                .or_else(|| copy_string_attr(obj, "AXRole"));
+            let subrole = meta
+                .as_ref()
+                .and_then(|m| m.subrole.clone())
+                .or_else(|| copy_string_attr(obj, "AXSubrole"));
+            let role_ok = if role == "AXSwitch" {
+                raw_role.as_deref() == Some("AXSwitch") || subrole.as_deref() == Some("AXSwitch")
+            } else {
+                raw_role.as_deref() == Some(role)
+            };
+            let enabled_ok = meta
+                .as_ref()
+                .and_then(|m| m.enabled)
+                .or_else(|| copy_bool_attr(obj, "AXEnabled"))
+                != Some(false);
+            let hidden = meta
+                .as_ref()
+                .and_then(|m| m.hidden)
+                .or_else(|| copy_bool_attr(obj, "AXHidden"))
+                == Some(true);
+            let is_protected = meta
+                .as_ref()
+                .and_then(|m| m.protected)
+                .unwrap_or_else(|| protected_content(obj));
+            if !role_ok
+                || !enabled_ok
+                || hidden
+                || subrole.as_deref() == Some("AXSecureTextField")
+                || is_protected
+            {
+                return false;
+            }
+            let name = match meta {
+                Some(m) => m.title.unwrap_or_else(|| {
+                    if m.title_complete {
+                        title_from_label_element(obj)
+                    } else {
+                        control_name(obj)
+                    }
+                }),
+                None => control_name(obj),
+            };
+            if name.trim() != title {
+                return false;
+            }
+            if let Some(want_checked) = checked {
+                let actual = if role == "AXTab" {
+                    copy_bool_attr(obj, "AXSelected")
+                        .or_else(|| copy_int_attr(obj, "AXValue").map(|v| v != 0))
+                } else {
+                    match copy_int_attr(obj, "AXValue") {
+                        Some(0) => Some(false),
+                        Some(1) => Some(true),
+                        _ => None,
+                    }
+                };
+                if actual != Some(want_checked) {
+                    return false;
+                }
+            }
+            if exact_text || matches!(role, "AXPopUpButton" | "AXDateField" | "AXSlider") {
+                let actual_val = copy_value_as_string(obj)
+                    .or_else(|| {
+                        (role == "AXPopUpButton")
+                            .then(|| copy_string_attr(obj, "AXTitle"))
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                let matches = if exact_text {
+                    actual_val == value
+                } else {
+                    actual_val.trim() == value
+                };
+                if !matches {
+                    return false;
+                }
+            }
+            true
         }
     }
 }

@@ -101,7 +101,12 @@ pub(super) async fn send(
     let deadline = start + budget;
     let backup = available.then(|| request.try_clone()).flatten();
     let first = if backup.is_some() {
-        start + if fast { budget / 2 } else { budget * 2 / 3 }
+        start
+            + if fast {
+                (budget / 2).min(Duration::from_millis(2400))
+            } else {
+                budget * 2 / 3
+            }
     } else {
         deadline
     };

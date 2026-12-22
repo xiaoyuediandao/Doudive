@@ -982,10 +982,8 @@ impl screen::Monitor {
             && !read.proof.has_revision()
             && job.audit.lock().edits.needs_revision(read.scene)
         {
-            return Err(continuity::Attention(
-                "原编辑区或内容已变化，无法确认修订结果。已保留进度，未再次写入".into(),
-            )
-            .into());
+            self.changed_during_review();
+            return Ok(false);
         }
         if read.proof.has_revision() && !read.proof.matches(read.scene) {
             self.changed_during_review();

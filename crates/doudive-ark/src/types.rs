@@ -296,6 +296,13 @@ pub enum AgentAction {
         #[serde(default)]
         description: String,
     },
+    KeySequence {
+        keys: Vec<String>,
+        #[serde(default = "default_key_interval_ms")]
+        interval_ms: u64,
+        #[serde(default)]
+        description: String,
+    },
     OpenApp {
         app_name: String,
     },
@@ -398,6 +405,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_key_interval_ms() -> u64 {
+    45
+}
+
 impl AgentAction {
     pub fn is_mutating_os_action(&self) -> bool {
         matches!(
@@ -418,6 +429,7 @@ impl AgentAction {
                 | Self::Select { .. }
                 | Self::TypeText { .. }
                 | Self::Hotkey { .. }
+                | Self::KeySequence { .. }
                 | Self::OpenApp { .. }
                 | Self::OpenUrl { .. }
                 | Self::AxPress { .. }
@@ -475,7 +487,10 @@ impl AgentAction {
                     format!("输入「{}」", preview)
                 }
             }
-            Self::Hotkey { keys, .. } => format!("快捷键 {}", keys),
+            Self::Hotkey { keys, .. } => format!("按键 {}", keys),
+            Self::KeySequence {
+                keys, interval_ms, ..
+            } => format!("连续按键 {} ({}ms)", keys.join("→"), interval_ms),
             Self::OpenUrl { url, .. } => format!("浏览网页 {url}"),
             Self::OpenApp { app_name } => format!("打开应用 {}", app_name),
             Self::AxPress {
@@ -557,6 +572,20 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
     #[derive(Deserialize)]
     struct HotkeyArgs {
         keys: String,
+        #[serde(default)]
+        description: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum KeyListInput {
+        Array(Vec<String>),
+        Text(String),
+    }
+    #[derive(Deserialize)]
+    struct KeySequenceArgs {
+        keys: KeyListInput,
+        #[serde(default)]
+        interval_ms: Option<FlexI64>,
         #[serde(default)]
         description: String,
     }
@@ -830,6 +859,41 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
                 description: a.description,
             }
         }
+        "gui_keys" | "key_sequence" => {
+            let a: KeySequenceArgs = serde_json::from_str(args_json)?;
+            let raw_keys: Vec<String> = match a.keys {
+                KeyListInput::Array(items) => items,
+                KeyListInput::Text(text) => {
+                    if text.contains(',') || text.contains('，') {
+                        text.split([',', '，'])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    } else {
+                        text.split_whitespace().map(str::to_owned).collect()
+                    }
+                }
+            };
+            let keys: Vec<String> = raw_keys
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            anyhow::ensure!(
+                !keys.is_empty() && keys.len() <= 24,
+                "gui_keys 需要 1 到 24 个按键"
+            );
+            let interval_ms = a
+                .interval_ms
+                .map(|v| v.0.clamp(15, 500) as u64)
+                .unwrap_or_else(default_key_interval_ms);
+            AgentAction::KeySequence {
+                keys,
+                interval_ms,
+                description: a.description,
+            }
+        }
         "gui_open_app" | "open_app" => {
             let a: OpenAppArgs = serde_json::from_str(args_json)?;
             AgentAction::OpenApp {
@@ -1065,5 +1129,34 @@ mod tests {
             }
             _ => panic!("expected Click"),
         }
+    }
+
+    #[test]
+    fn parses_gui_keys_array_and_string_forms() {
+        let a = parse_tool_call(
+            "gui_keys",
+            r#"{"keys": ["ArrowLeft", "down", "left"], "interval_ms": "60"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            a,
+            AgentAction::KeySequence {
+                keys: vec!["ArrowLeft".into(), "down".into(), "left".into()],
+                interval_ms: 60,
+                description: String::new(),
+            }
+        );
+
+        let b = parse_tool_call("gui_keys", r#"{"keys": "left, down, right"}"#).unwrap();
+        assert_eq!(
+            b,
+            AgentAction::KeySequence {
+                keys: vec!["left".into(), "down".into(), "right".into()],
+                interval_ms: 45,
+                description: String::new(),
+            }
+        );
+
+        assert!(parse_tool_call("gui_keys", r#"{"keys": []}"#).is_err());
     }
 }

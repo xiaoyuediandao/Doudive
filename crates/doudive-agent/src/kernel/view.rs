@@ -26,6 +26,20 @@ impl Surface {
         })
     }
 
+    pub fn capture_for_values(scene: &desktop::Scene) -> Option<Self> {
+        let s = scene.controls.as_ref()?;
+        if !eligible_for_values(s) {
+            return None;
+        }
+        let window = scene.surface.clone().filter(|w| w.identifies(s.app_pid))?;
+        Some(Self {
+            window,
+            document: s.document.clone(),
+            dialog: s.web.as_ref().map(|p| p.in_dialog),
+            geometry: scene.frame.geometry,
+        })
+    }
+
     pub fn contains(&self, scene: &desktop::Scene) -> bool {
         let g = scene.frame.geometry;
         if g.display_id != self.geometry.display_id
@@ -59,6 +73,20 @@ pub fn eligible(s: &AxSnapshot) -> bool {
     !s.incomplete
         && s.app_pid > 0
         && s.document.is_some() == s.web.is_some()
+        && !s
+            .elements
+            .iter()
+            .any(|e| matches!(e.role.as_str(), "AXOption" | "AXMenuItem"))
+}
+
+/// Embedded local web views (e.g. `about:blank` WKWebView) may omit `AXURL`.
+/// `FinalValues` still pins the exact retained window and every control handle
+/// via `CFEqual`, so a blank-origin view can safely complete value readback.
+fn eligible_for_values(s: &AxSnapshot) -> bool {
+    !s.incomplete
+        && s.app_pid > 0
+        && (s.document.is_some() == s.web.is_some()
+            || (s.document.is_none() && s.web.as_ref().is_some_and(|w| w.origin.is_empty())))
         && !s
             .elements
             .iter()
@@ -213,6 +241,19 @@ impl Dependency {
                 && Self::value(ax, e).as_ref() == Some(&self.value)
         })
     }
+    fn is_live_current(&self) -> bool {
+        let exact_text = matches!(
+            self.role.as_str(),
+            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXEditableText"
+        );
+        self.handle.verify_live(
+            &self.role,
+            &self.title,
+            &self.value,
+            self.checked,
+            exact_text,
+        )
+    }
 }
 
 /// A planner may say that a write is the entire task. This statement
@@ -245,7 +286,7 @@ impl FinalValues {
         scene: &desktop::Scene,
         inv: &ToolInvocation,
     ) -> Option<Self> {
-        let surface = Surface::capture(scene)?;
+        let surface = Surface::capture_for_values(scene)?;
         let view = scene.controls.as_ref()?;
         let ax = &scene.handles;
         let mut expected = Vec::new();
@@ -310,7 +351,7 @@ impl FinalValues {
             return false;
         }
         scene.controls.as_ref().is_some_and(|s| {
-            eligible(s)
+            eligible_for_values(s)
                 && !s.elements.iter().any(|e| e.value == "[secure]")
                 && s.elements
                     .iter()
@@ -328,7 +369,6 @@ pub(super) struct Press {
     scope: Arc<Surface>,
     button: ReadableElement,
     identity: ControlIdentity,
-    baseline: AxSnapshot,
     dependencies: Vec<Dependency>,
 }
 impl Press {
@@ -370,61 +410,45 @@ impl Press {
             dependencies,
             button: e.clone(),
             identity: ax.control_identity(e)?,
-            baseline: s.clone(),
         })
     }
 }
 impl BoundClick for Press {
     fn validates(
         &self,
-        ax: &AxEngine,
+        _ax: &AxEngine,
         surface: &focus::Surface,
-        g: DisplayGeometry,
+        _g: DisplayGeometry,
         lx: f64,
         ly: f64,
     ) -> bool {
         if !surface.same_window(&self.scope.window) || !surface.current() {
             return false;
         }
-        let s = ax.retry_frontmost_with_hint(Some(self.baseline.app_pid), None, g, 168);
-        if !eligible(&s) || !self.scope.same_page(&s) {
+        if self.scope.document.is_some() && !self.dependencies.is_empty() {
+            // Give WebKit's main thread a full frame after pointer arrival to
+            // dispatch `pointerenter` handlers before reading dependent values.
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let e = &self.button;
+        let current = surface.current() && self.identity.matches_hit(lx, ly, &e.role, &e.title);
+        if !current {
             #[cfg(feature = "desktop-check")]
-            eprintln!(
-                "KERNEL ambiguous incomplete={} page={} count={} ms={:.1}",
-                s.incomplete,
-                self.scope.same_page(&s),
-                s.elements.len(),
-                s.elapsed_ms
-            );
+            eprintln!("KERNEL hover changed");
             return false;
         }
-        if desktop::revision::compare(&self.baseline, &s).is_some()
-            || !self.dependencies.iter().all(|d| d.current(ax, &s))
-        {
+        if let Some(doc) = &self.scope.document {
+            if !doc.is_current() {
+                #[cfg(feature = "desktop-check")]
+                eprintln!("KERNEL document changed");
+                return false;
+            }
+        }
+        if !self.dependencies.iter().all(Dependency::is_live_current) {
             #[cfg(feature = "desktop-check")]
             eprintln!("KERNEL state changed");
             return false;
         }
-        let (x, y) = g.logical_to_norm(lx, ly);
-        let e = &self.button;
-        let mut same = s
-            .elements
-            .iter()
-            .filter(|f| f.role == e.role && f.title == e.title);
-        if !same
-            .next()
-            .is_some_and(|f| inside(&s, f) && f.covers(x, y) && self.identity.matches(ax, f))
-            || same.next().is_some()
-        {
-            #[cfg(feature = "desktop-check")]
-            eprintln!("KERNEL target changed");
-            return false;
-        }
-        let current = surface.current() && self.identity.matches_hit(lx, ly, &e.role, &e.title);
-        #[cfg(feature = "desktop-check")]
-        if !current {
-            eprintln!("KERNEL hover changed");
-        }
-        current
+        true
     }
 }

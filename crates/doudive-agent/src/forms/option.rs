@@ -443,9 +443,9 @@ impl BoundClick for Verified {
     }
     fn validates(
         &self,
-        ax: &AxEngine,
+        _ax: &AxEngine,
         surface: &focus::Surface,
-        g: DisplayGeometry,
+        _g: DisplayGeometry,
         lx: f64,
         ly: f64,
     ) -> bool {
@@ -453,14 +453,17 @@ impl BoundClick for Verified {
         if !surface.identifies(request.pid) || !surface.current() {
             return false;
         }
-        let fresh = ax.capture_frontmost_with_hint(Some(request.pid), None, g, 180);
-        let Some(row) = request.locate(&fresh, ax) else {
-            return false;
-        };
-        let (x, y) = g.norm_to_logical(row.cx as f64, row.cy as f64);
-        self.identity.matches(ax, row)
-            && (x - lx).hypot(y - ly) < 4.
-            && request.page.is_current()
+        request.page.is_current()
+            && request.identity.verify_live(
+                &request.trigger.role,
+                &request.trigger.title,
+                &request.trigger.value,
+                request.trigger.checked,
+                false,
+            )
+            && self
+                .identity
+                .matches_option_hit(lx, ly, request.pid, &request.requested)
             && surface.current()
     }
 }

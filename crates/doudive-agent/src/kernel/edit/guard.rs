@@ -47,6 +47,7 @@ impl Guard {
             AgentAction::Fill { x, y, .. } => Some((*x, *y)),
             AgentAction::TypeText { .. } => None,
             AgentAction::Hotkey { keys, .. } if editing_keys(keys) => None,
+            AgentAction::KeySequence { keys, .. } if keys.iter().any(|k| editing_keys(k)) => None,
             _ => return false,
         };
         s.elements.iter().any(|e| {

@@ -17,8 +17,8 @@ impl ScopeKey {
     pub fn new(s: &Settings) -> Self {
         Self {
             mode: s.operating_mode,
-            model: s.active_model.clone(),
-            endpoint: s.base_url.clone(),
+            model: s.effective_action_model().to_owned(),
+            endpoint: s.effective_endpoint().to_owned(),
             custom: s.custom_instructions.clone(),
             tree: s.enable_ax_tree,
             address: s.require_wake_word,
@@ -382,6 +382,7 @@ pub(in crate::orchestrator) fn handoff(s: &AxSnapshot) -> bool {
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::orchestrator) fn disclosure(action: &AgentAction, private: bool) -> Result<bool> {
     use AgentAction::*;
     // Inspect every literal, including those in a batch. Never resolve a

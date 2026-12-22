@@ -102,9 +102,8 @@ impl Execution {
                 continue;
             }
             if landed.as_ref().is_some_and(|w| !w.same_window(window)) {
-                return self
-                    .pause_for_page("已离开刚才的浏览器窗口，已保留进度")
-                    .map(|_| (false, None));
+                bridge::append_log("浏览器窗口已切换，转为视觉观察继续");
+                return Ok((false, None));
             }
             if policy::handoff(snapshot) {
                 if !snapshot
@@ -137,9 +136,8 @@ impl Execution {
             problem = "当前页面地址、搜索词或对话框状态不匹配";
             if !doc.public_view(&site) || !matches || web.in_dialog {
                 if landed.is_some() {
-                    return self
-                        .pause_for_page("页面已离开核实过的地址或出现弹窗，已保留进度")
-                        .map(|_| (false, None));
+                    bridge::append_log("页面已跳转或出现弹窗，转为视觉观察继续");
+                    return Ok((false, None));
                 }
                 continue;
             }

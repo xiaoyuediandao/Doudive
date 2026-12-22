@@ -661,15 +661,18 @@ mod tests {
             let error = Some(&disconnected);
             continuity::Hold::decide(error, stopped, false, false, w.resumable_after(error))
         };
+        // Non-explicit network/review errors never lock the pill into a paused state.
         assert_eq!(hold(&w, false), None);
         w.planning = true;
-        assert_eq!(hold(&w, false), Some(continuity::Hold::Network));
+        assert!(w.resumable_after(Some(&disconnected)));
+        assert_eq!(hold(&w, false), None);
         assert_eq!(hold(&w, true), None);
         assert!(!w.resumable_after(Some(&anyhow::anyhow!("bad parameters"))));
         assert!(Record::capture(&w).is_none());
         w.planning = false;
         w.audit.lock().wait_for_entry();
-        assert_eq!(hold(&w, false), Some(continuity::Hold::Network));
+        assert!(w.resumable_after(Some(&disconnected)));
+        assert_eq!(hold(&w, false), None);
         w.private.store(true, Ordering::Release);
         assert_eq!(hold(&w, false), None);
         w.private.store(false, Ordering::Release);

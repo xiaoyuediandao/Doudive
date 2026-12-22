@@ -7,6 +7,7 @@ use doudive_macos_sys::ax::Document;
 pub(in crate::orchestrator) enum Recovery {
     Refresh,
     Settled(Binding),
+    #[allow(dead_code)]
     Pause,
 }
 
@@ -49,11 +50,11 @@ impl Quiet {
         if changed {
             self.since = Some(now);
         }
-        now.saturating_duration_since(*self.since.get_or_insert(now)) >= Duration::from_millis(145)
+        now.saturating_duration_since(*self.since.get_or_insert(now)) >= Duration::from_millis(65)
     }
 }
 
-pub(in crate::orchestrator) const MAX_SETTLE_WAIT: Duration = Duration::from_millis(650);
+pub(in crate::orchestrator) const MAX_SETTLE_WAIT: Duration = Duration::from_millis(380);
 
 async fn bounded_settle<F>(budget: Duration, work: F) -> Result<Recovery>
 where
@@ -86,7 +87,7 @@ impl Desktop {
         loop {
             task.check()?;
             let Ok(next) =
-                tokio::time::timeout_at(deadline, self.on_change(Duration::from_millis(45), false))
+                tokio::time::timeout_at(deadline, self.on_change(Duration::from_millis(15), false))
                     .await
             else {
                 return Ok(if previous.is_some() {
@@ -102,7 +103,7 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|w| !window.same_window(w))
             {
-                return Ok(Recovery::Pause);
+                return Ok(Recovery::Refresh);
             }
             let Some(now) = next
                 .controls
@@ -113,18 +114,8 @@ impl Desktop {
                 continue;
             };
             if !binding.matches(&next) {
-                // A native host can acquire a web document while loading.
-                // Re-enter normal observation, with no retained action.
-                return Ok(
-                    if now.web.is_some()
-                        && window.identifies(now.app_pid)
-                        && next.surface.as_ref().is_some_and(|w| window.same_window(w))
-                    {
-                        Recovery::Refresh
-                    } else {
-                        Recovery::Pause
-                    },
-                );
+                // Re-enter normal observation smoothly without locking into a pause.
+                return Ok(Recovery::Refresh);
             }
             let changed = previous.as_ref().is_none_or(|p| {
                 p.controls
@@ -132,7 +123,11 @@ impl Desktop {
                     .is_none_or(|v| revision::compare(v, now).is_some())
                     || visual::new_pixels(&p.frame, &next)
             });
-            if quiet.ready(Instant::now(), changed) {
+            let ax_quiet = !changed
+                && self
+                    .freshness
+                    .quiet_for(now.app_pid, Duration::from_millis(65));
+            if ax_quiet || quiet.ready(Instant::now(), changed) {
                 task.check()?;
                 return Ok(Recovery::Settled(binding));
             }
@@ -147,8 +142,8 @@ impl Desktop {
         change: revision::Change,
         last: Option<&AgentAction>,
     ) -> Result<Recovery> {
-        // Hard-cap total revision settle wait to <= 650ms (no multi-pass 5-8s retry loop).
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(580);
+        // Hard-cap total revision settle wait to <= 380ms for snappy interactive feel.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(340);
         bounded_settle(
             MAX_SETTLE_WAIT,
             self.settle_once(task, old, change, last, deadline),
@@ -171,15 +166,11 @@ impl Desktop {
             .zip(old.controls.as_ref())
             .filter(|(w, s)| w.identifies(s.app_pid))
         else {
-            return Ok(if replaced {
-                Recovery::Pause
-            } else {
-                Recovery::Refresh
-            });
+            return Ok(Recovery::Refresh);
         };
         if snapshot.web.is_none() {
             return if replaced || snapshot.document.is_some() {
-                Ok(Recovery::Pause)
+                Ok(Recovery::Refresh)
             } else {
                 self.settle_native(task, old, window, deadline).await
             };
@@ -205,13 +196,13 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|s| !s.same_source(window))
             {
-                return Ok(Recovery::Pause);
+                return Ok(Recovery::Refresh);
             }
             let Some((owner, new)) = sample.surface.as_ref().zip(sample.controls.as_ref()) else {
                 continue;
             };
             if !window.same_window(owner) || !owner.identifies(new.app_pid) {
-                return Ok(Recovery::Pause);
+                return Ok(Recovery::Refresh);
             }
             let Some(doc) = new.document.as_ref() else {
                 continue;
@@ -239,9 +230,13 @@ impl Desktop {
                 .as_ref()
                 .and_then(|v| v.controls.as_ref())
                 .is_none_or(|p| revision::compare(p, new).is_some());
-            let ready = quiet.ready(Instant::now(), changed);
+            let ax_quiet = !changed
+                && self
+                    .freshness
+                    .quiet_for(new.app_pid, Duration::from_millis(65));
+            let ready = ax_quiet || quiet.ready(Instant::now(), changed);
             if ready
-                || (!changed && tokio::time::Instant::now() + Duration::from_millis(80) >= deadline)
+                || (!changed && tokio::time::Instant::now() + Duration::from_millis(60) >= deadline)
             {
                 let current = owner.clone();
                 let page = doc.clone();
@@ -257,7 +252,7 @@ impl Desktop {
                 }
             }
             previous = Some(sample);
-            tokio::time::sleep(Duration::from_millis(35)).await;
+            tokio::time::sleep(Duration::from_millis(12)).await;
         }
     }
 }
@@ -269,16 +264,16 @@ mod tests {
     fn a_render_burst_consumes_one_retry_after_it_stops() {
         let mut quiet = Quiet::default();
         let t = Instant::now();
-        for ms in [0, 110, 200, 310, 450] {
+        for ms in [0, 50, 100, 160, 220] {
             assert!(!quiet.ready(t + Duration::from_millis(ms), true));
         }
-        assert!(!quiet.ready(t + Duration::from_millis(540), false));
-        assert!(quiet.ready(t + Duration::from_millis(610), false));
+        assert!(!quiet.ready(t + Duration::from_millis(260), false));
+        assert!(quiet.ready(t + Duration::from_millis(295), false));
     }
 
     #[tokio::test]
-    async fn settle_revision_budget_is_strictly_bounded_to_650ms() {
-        assert!(MAX_SETTLE_WAIT <= Duration::from_millis(650));
+    async fn settle_revision_budget_is_strictly_bounded_to_380ms() {
+        assert!(MAX_SETTLE_WAIT <= Duration::from_millis(380));
         let start = Instant::now();
         let outcome = bounded_settle(Duration::from_secs(5), std::future::pending())
             .await
@@ -286,7 +281,7 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(matches!(outcome, Recovery::Refresh));
         assert!(
-            elapsed <= Duration::from_millis(750),
+            elapsed <= Duration::from_millis(480),
             "bounded_settle took {elapsed:?}"
         );
     }

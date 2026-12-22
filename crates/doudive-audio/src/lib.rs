@@ -1,3 +1,4 @@
+mod room;
 mod speech;
 
 use parking_lot::Mutex;
@@ -75,6 +76,7 @@ struct AudioState {
     last_voiced: bool,
     listening: bool,
     barge_in_strict: bool,
+    room: room::Room,
     in_speech: bool,
     noise_floor: f32,
     opening_noise: f32,
@@ -117,6 +119,7 @@ impl AudioPipeline {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(AudioState {
+                room: room::Room::default(),
                 listening: false,
                 steady: NoiseWindow::default(),
                 speech: None,
@@ -175,6 +178,7 @@ impl AudioPipeline {
             s.last_voiced = false;
             s.in_speech = false;
             s.overflow = false;
+            s.room = room::Room::default();
             s.onset_voiced_samples = 0;
             s.voiced_samples = 0;
             s.silence_samples = 0;
@@ -192,6 +196,9 @@ impl AudioPipeline {
     pub fn set_barge_in_strict(&self, strict: bool) {
         let mut s = self.inner.lock();
         let entering_strict = strict && !s.barge_in_strict;
+        if s.barge_in_strict != strict {
+            s.room = room::Room::default();
+        }
         s.barge_in_strict = strict;
         if entering_strict && !s.in_speech {
             s.onset_voiced_samples = 0;
@@ -289,6 +296,9 @@ impl AudioPipeline {
         let pcm16 = std::mem::take(&mut s.utterance);
         let duration_ms = (pcm16.len() as u64 * 1000) / SAMPLE_RATE as u64;
         let peak_rms = s.peak_rms;
+        if let Some(voice) = &mut s.speech {
+            voice.next_turn();
+        }
         s.in_speech = false;
         s.onset_voiced_samples = 0;
         s.voiced_samples = 0;
@@ -387,10 +397,11 @@ impl AudioPipeline {
         if let Some(voice) = &mut s.speech {
             voice.observe(samples);
         }
-        let background = low_gain && s.speech.as_ref().is_some_and(|v| v.background(rms));
+        let speech_present = s.streaming && s.speech.as_ref().is_some_and(speech::Speech::present);
+        let background = s.streaming && s.speech.as_ref().is_some_and(|v| v.background(rms));
         // A fluctuating fan can imitate an onset even before the speaker
         // starts. Learn it without creating a turn or filling the 45 s cap.
-        let ambient_only = low_gain
+        let ambient_only = s.streaming
             && s.in_speech
             && s.peak_rms <= 0.04
             && rms <= 0.04
@@ -422,27 +433,46 @@ impl AudioPipeline {
         // Adaptive threshold with strict Barge-In hysteresis while agent is busy.
         let minimum = if low_gain { QUIET_ONSET } else { NORMAL_ONSET };
         // A soft voice over a learned noise floor needs both acoustic
-        // evidence and sustained energy. Keep the absolute minimum, onset
-        // duration, pre-roll and strict barge-in path unchanged.
-        let supported = low_gain && s.speech.as_ref().is_some_and(speech::Speech::present);
+        // evidence and sustained energy. During strict barge-in, neural speech
+        // confirmation lets real conversational commands interrupt cleanly while
+        // keeping pure-energy rejection intact for fans, room noise and clicks.
+        let supported = low_gain && speech_present;
+        let strict_speech = s.barge_in_strict && speech_present;
         let onset_threshold = if supported {
             (s.noise_floor * 0.8).max(minimum)
+        } else if strict_speech {
+            (s.noise_floor * 3.0).clamp(0.020, 0.080)
         } else {
             s.onset_threshold()
         };
         let sustain_threshold = if supported && s.peak_rms < s.opening_noise * 6. {
             minimum / 2.
+        } else if s.streaming && s.barge_in_strict {
+            if speech_present {
+                (s.noise_floor * 1.2).clamp(0.006, 0.020)
+            } else {
+                (s.noise_floor * 2.8 * 0.48).clamp(0.008, 0.028)
+            }
         } else {
             (s.onset_threshold() * 0.48).clamp(minimum / 2., 0.040)
         };
+        // A modulated noise floor can pass an energy-only test indefinitely.
+        // This affects local turn timing only. Neither PCM path is filtered.
+        // A sharp rise from silence can precede the first vowel. Let
+        // the first 40 ms contribute, never enough to open a turn alone.
+        let attack = !s.in_speech
+            && s.onset_voiced_samples < SAMPLE_RATE as usize * 4 / 100
+            && rms >= 6. * s.noise_floor;
+        let diffuse = low_gain && s.room.background(rms, samples);
         s.last_voiced = !background
+            && (!diffuse || attack)
             && rms
                 >= if s.in_speech {
                     sustain_threshold
                 } else {
                     onset_threshold
                 };
-        let required_onset_samples = if s.barge_in_strict {
+        let required_onset_samples = if s.barge_in_strict && !strict_speech {
             (SAMPLE_RATE as usize * 20) / 100
         } else {
             (SAMPLE_RATE as usize * 12) / 100

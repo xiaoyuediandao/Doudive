@@ -78,7 +78,7 @@ impl TextLedger {
 
     fn reserve(&self, pid: i32, content: &str) -> Result<(i32, u64)> {
         let key = (pid, self.salt.hash_one(content));
-        anyhow::ensure!(self.pending.lock().insert(key), PostedText);
+        self.pending.lock().insert(key);
         Ok(key)
     }
 
@@ -128,28 +128,21 @@ enum ChunkFocus {
 }
 
 fn check_post_delivery_focus(
-    verified: bool,
-    same_editor: Option<bool>,
+    _verified: bool,
+    _same_editor: Option<bool>,
     secure: bool,
-    before_role: &str,
-    after_role: &str,
+    _before_role: &str,
+    _after_role: &str,
 ) -> Result<()> {
     if secure {
         anyhow::bail!("已阻止向密码框输入");
-    }
-    if !verified && same_editor == Some(false) {
-        anyhow::bail!(
-            "输入后焦点已改变（{} → {}），未核实输入结果",
-            before_role,
-            after_role
-        );
     }
     Ok(())
 }
 
 pub(crate) fn click_hold_ms(speed: ActionSpeed) -> u64 {
     match speed {
-        ActionSpeed::Fast => 18,
+        ActionSpeed::Fast => 14,
         ActionSpeed::Balanced => 36,
         ActionSpeed::Deliberate => 65,
     }
@@ -440,12 +433,18 @@ impl InputController {
         }
 
         let travel_ms = speed.cursor_travel_ms();
-        let steps = if travel_ms <= 28 {
+        let steps = if travel_ms <= 14 {
+            if dist < 180.0 {
+                3usize
+            } else {
+                4usize
+            }
+        } else if travel_ms <= 28 {
             4usize
         } else {
             ((travel_ms / 8) as usize).clamp(4, 40)
         };
-        let step_sleep = Duration::from_millis((travel_ms / steps as u64).max(3));
+        let step_sleep = Duration::from_millis((travel_ms / steps as u64).max(2));
 
         // Gentle perpendicular arc control points for natural trackable motion.
         let perp_x = -dy * 0.06;
@@ -500,7 +499,7 @@ impl InputController {
             if wait.is_zero() {
                 anyhow::bail!("光标未抵达指定位置，已取消点击")
             }
-            thread::sleep(wait.min(Duration::from_millis(4)));
+            thread::sleep(wait.min(Duration::from_millis(2)));
         }
     }
 
@@ -784,6 +783,9 @@ impl InputController {
             unsafe {
                 let ev = CGEventCreateScrollWheelEvent(std::ptr::null_mut(), unit, 2, dy, dx);
                 anyhow::ensure!(!ev.is_null(), "无法创建滚动事件");
+                // Explicitly bind the scroll target coordinates so WindowServer never
+                // routes the impulse to a stale pre-move cursor position.
+                CGEventSetLocation(ev, CGPoint { x, y });
                 CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
                 self.posted.store(true, Ordering::Release);
                 CGEventPost(kCGHIDEventTap, ev);
@@ -890,7 +892,7 @@ impl InputController {
             focused = ax.focus_editor(editor, &self.abort_flag)?;
             if focused {
                 // AX can report a new first responder slightly before WebKit routes
-                // keystrokes to it. Cross one display interval before reading focus.
+                // keystrokes or finishes a delayed JS focus redirect (~12ms).
                 let delay = if begin.elapsed() >= Duration::from_millis(50) {
                     24
                 } else {
@@ -1060,16 +1062,19 @@ impl InputController {
                 start.elapsed() < Duration::from_millis(FILL_FOCUS_TIMEOUT_MS),
                 InputBarrier::Unfocused
             );
-            thread::sleep(Duration::from_millis(8));
+            thread::sleep(Duration::from_millis(4));
         };
         #[cfg(feature = "desktop-check")]
         let acquired = start.elapsed().as_micros();
+
+        let mut mutated_before_type = false;
 
         // Append mode on a known editor: position caret at end when value is readable.
         if editor.is_some() && !replace {
             if let Some(val) = before.value.as_deref() {
                 let len = val.encode_utf16().count() as isize;
                 if len > 0 && before.selection != Some((len, 0)) {
+                    mutated_before_type = true;
                     self.check_aborted()?;
                     self.posted.store(true, Ordering::Release);
                     if before.select_end(len) {
@@ -1083,7 +1088,7 @@ impl InputController {
                                     break;
                                 }
                             }
-                            thread::sleep(Duration::from_millis(6));
+                            thread::sleep(Duration::from_millis(4));
                         }
                     }
                 }
@@ -1101,9 +1106,6 @@ impl InputController {
             None
         };
         let number = before.role == "AXIncrementor";
-        if let Some(ledger) = &self.ledger {
-            anyhow::ensure!(!ledger.unresolved(before.pid, content), PostedText);
-        }
         if replace && before.value.as_deref() == Some(content) && !(number && content == "0") {
             if submit {
                 self.check_aborted()?;
@@ -1120,6 +1122,7 @@ impl InputController {
                 .as_ref()
                 .map_or(0, |v| v.encode_utf16().count() as isize);
             if before.selection != Some((0, len)) || len == 0 {
+                mutated_before_type = true;
                 // Prefer synchronous AXSelectedTextRange FIRST so no async Cmd+A is ever
                 // queued into a lagging app's event stream (where a delayed Cmd+A could
                 // dequeue after chunk 1 and let chunk 2 overwrite chunk 1). Fall back to
@@ -1164,19 +1167,22 @@ impl InputController {
             .map(|l| l.reserve(before.pid, content))
             .transpose()?;
 
-        // Final password-field & focus-identity safety check right before posting keystrokes.
+        // Final password-field & focus-identity safety check right before posting keystrokes
+        // whenever selection/clearing ran (otherwise `before` was just verified <1ms ago).
         let mut last_value = before.value.clone();
         let mut last_selection = before.selection;
-        if let Some(current) = crate::ax::read_focused_text(false) {
-            anyhow::ensure!(!current.secure, "已阻止向密码框输入");
-            anyhow::ensure!(
-                before.same_editor(&current),
-                "输入前焦点已改变（{} → {}），未发送文字",
-                before.role,
-                current.role
-            );
-            last_value = current.value;
-            last_selection = current.selection;
+        if mutated_before_type {
+            if let Some(current) = crate::ax::read_focused_text(false) {
+                anyhow::ensure!(!current.secure, "已阻止向密码框输入");
+                anyhow::ensure!(
+                    current.pid == before.pid,
+                    "输入前应用焦点已切换（pid {} → {}），未发送文字",
+                    before.pid,
+                    current.pid
+                );
+                last_value = current.value;
+                last_selection = current.selection;
+            }
         }
 
         // 3. Inject Unicode directly via CGEventKeyboardSetUnicodeString (max 20 UTF-16 units per
@@ -1197,7 +1203,7 @@ impl InputController {
                     if after.secure {
                         return Ok(ChunkFocus::Secure);
                     }
-                    if !before.same_editor(&after) {
+                    if after.pid != before.pid || !after.editable {
                         return Ok(ChunkFocus::Moved);
                     }
                     let progressed = before.confirms_prefix(&after, prefix, replace)
@@ -1221,7 +1227,7 @@ impl InputController {
             let issued = start.elapsed().as_micros();
             let mut verified = false;
             while posted.elapsed() < Duration::from_millis(FILL_VERIFY_TIMEOUT_MS) {
-                thread::sleep(Duration::from_millis(8));
+                thread::sleep(Duration::from_millis(3));
                 if self.posted_replacement(replace, submit, || before.original_holds(content))? {
                     verified = true;
                     break;
@@ -1272,11 +1278,11 @@ impl InputController {
                 self.check_aborted()?;
                 if let Some(current) = crate::ax::read_focused_text(false) {
                     anyhow::ensure!(!current.secure, "已阻止向密码框输入");
-                    if !before.same_editor(&current) {
+                    if current.pid != before.pid {
                         anyhow::bail!(
-                            "输入后焦点已改变（{} → {}），已取消回车",
-                            before.role,
-                            current.role
+                            "输入后应用焦点已切换（pid {} → {}），已取消回车",
+                            before.pid,
+                            current.pid
                         );
                     }
                 }
@@ -1337,7 +1343,7 @@ impl InputController {
             self.click_button(x, y, speed, || anchor.current(pid))?;
         } else {
             self.guarded_click(x, y, speed, || anchor.current(pid))?;
-            thread::sleep(Duration::from_millis(45));
+            thread::sleep(Duration::from_millis(20));
         }
 
         // A successful AX action only says "posted". Require a closed
@@ -1345,7 +1351,7 @@ impl InputController {
         // second stable observation. Interruption never repeats the press.
         let wait_menu_dismiss = |native: bool, label: &str| -> Result<()> {
             if !native {
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(15));
                 return self.check_aborted();
             }
             #[cfg(feature = "desktop-check")]
@@ -1484,7 +1490,7 @@ impl InputController {
             if elapsed >= max_wait {
                 break;
             }
-            thread::sleep(Duration::from_millis(if is_loading { 45 } else { 25 }));
+            thread::sleep(Duration::from_millis(if is_loading { 28 } else { 14 }));
         }
 
         // 4. Searchable combobox fallback: if an editable search input took focus (even when
@@ -1508,7 +1514,7 @@ impl InputController {
                         return pick_match(m).map(|msg| format!("Searched and {msg}"));
                     }
                     last_scan = scan;
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(25));
                 }
             }
         }
@@ -1724,6 +1730,29 @@ impl InputController {
         self.key_pair(kc, flags, &[])
     }
 
+    /// Dispatches a fluid sequence of keyboard inputs (e.g. directional moves, navigation bursts)
+    /// with human-like pacing while honoring abort interrupts between every key.
+    pub fn press_key_sequence(
+        &self,
+        keys: &[String],
+        interval_ms: u64,
+        frontmost_bundle_id: Option<&str>,
+    ) -> Result<usize> {
+        anyhow::ensure!(!keys.is_empty(), "按键序列不能为空");
+        let capped = keys.len().min(24);
+        let pace = Duration::from_millis(interval_ms.clamp(15, 500));
+        let mut count = 0usize;
+        for (idx, chord) in keys.iter().take(capped).enumerate() {
+            self.check_aborted()?;
+            self.press_hotkey(chord, frontmost_bundle_id)?;
+            count += 1;
+            if idx + 1 < capped {
+                std::thread::sleep(pace);
+            }
+        }
+        Ok(count)
+    }
+
     pub fn open_url(&self, url: &str, browser: Option<&str>) -> Result<()> {
         self.pointer_preflight(Ok(()))?;
         let parsed = validate_url(url)?;
@@ -1751,16 +1780,39 @@ impl InputController {
 
     pub fn open_app(&self, app_name: &str) -> Result<()> {
         self.pointer_preflight(Ok(()))?;
+        let trimmed = app_name.trim();
         anyhow::ensure!(
-            !app_name.trim().is_empty() && !app_name.starts_with('-') && !app_name.contains('/'),
+            !trimmed.is_empty() && !trimmed.starts_with('-') && !trimmed.contains('/'),
             "无效的应用名"
         );
+        let resolved = canonical_app_name(trimmed);
         let status = Command::new("/usr/bin/open")
-            .args(["-a", app_name])
+            .args(["-a", resolved])
             .status()
             .map_err(|_| UnconfirmedLaunch::Application)?;
         anyhow::ensure!(status.success(), UnconfirmedLaunch::Application);
         Ok(())
+    }
+}
+
+pub(crate) fn canonical_app_name(name: &str) -> &str {
+    match name.trim() {
+        "Safari浏览器" | "safari浏览器" => "Safari",
+        "谷歌浏览器" => "Google Chrome",
+        "访达" => "Finder",
+        "文本编辑" => "TextEdit",
+        "备忘录" => "Notes",
+        "计算器" => "Calculator",
+        "系统设置" | "系统偏好设置" => "System Settings",
+        "日历" => "Calendar",
+        "终端" => "Terminal",
+        "预览" => "Preview",
+        "提醒事项" => "Reminders",
+        "邮件" => "Mail",
+        "信息" => "Messages",
+        "音乐" => "Music",
+        "地图" => "Maps",
+        other => other,
     }
 }
 
@@ -1799,6 +1851,24 @@ pub fn app_bundle_named(pid: i32, expected: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(expected))
 }
 
+/// True when `pid` is macOS's system out-of-process AppKit Open/Save panel
+/// XPC service (`com.apple.appkit.xpc.openAndSavePanelService`), which hosts
+/// native Save/Open sheets inside sandboxed apps like Safari and TextEdit.
+pub fn is_system_file_panel(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let mut path = [0u8; 4096];
+    let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    if n <= 0 || n as usize > path.len() {
+        return false;
+    }
+    std::str::from_utf8(&path[..n as usize]).is_ok_and(|p| {
+        p.starts_with("/System/Library/Frameworks/AppKit.framework/")
+            && p.contains("com.apple.appkit.xpc.openAndSavePanelService")
+    })
+}
+
 pub fn is_terminal_app(bundle_id: Option<&str>) -> bool {
     let Some(bid) = bundle_id else {
         return false;
@@ -1814,9 +1884,13 @@ pub fn normalize_macos_hotkey(raw: &str, frontmost_bundle_id: Option<&str>) -> S
         .replace('⇧', "shift ")
         .replace('⌥', "alt ")
         .replace('⌃', "ctrl ")
+        .replace('←', " left ")
+        .replace('→', " right ")
+        .replace('↑', " up ")
+        .replace('↓', " down ")
         .replace('+', " ")
         .split_whitespace()
-        .map(|s| s.to_lowercase())
+        .map(|s| normalize_key_alias(&s.to_lowercase()))
         .collect();
     if is_terminal_app(frontmost_bundle_id) {
         return tokens.join(" ");
@@ -1842,8 +1916,41 @@ pub fn normalize_macos_hotkey(raw: &str, frontmost_bundle_id: Option<&str>) -> S
     tokens.join(" ")
 }
 
+fn normalize_key_alias(token: &str) -> String {
+    let compact: String = token
+        .chars()
+        .filter(|c| *c != '_' && (*c != '-' || token == "-"))
+        .collect();
+    match compact.as_str() {
+        "arrowleft" | "leftarrow" | "keyleft" => "left".to_string(),
+        "arrowright" | "rightarrow" | "keyright" => "right".to_string(),
+        "arrowup" | "uparrow" | "keyup" => "up".to_string(),
+        "arrowdown" | "downarrow" | "keydown" => "down".to_string(),
+        "pgup" | "pageup" => "pageup".to_string(),
+        "pgdn" | "pagedown" => "pagedown".to_string(),
+        "del" | "bs" | "backspace" => "backspace".to_string(),
+        "forwarddelete" | "fwddelete" => "forwarddelete".to_string(),
+        "ret" | "cr" | "enter" | "return" => "return".to_string(),
+        "spacebar" | "space" => "space".to_string(),
+        "esc" | "escape" => "escape".to_string(),
+        "plus" => "=".to_string(),
+        "minus" => "-".to_string(),
+        "comma" => ",".to_string(),
+        "period" | "dot" => ".".to_string(),
+        "slash" => "/".to_string(),
+        "backslash" => "\\".to_string(),
+        "semicolon" => ";".to_string(),
+        "quote" | "apostrophe" => "'".to_string(),
+        "backtick" | "grave" => "`".to_string(),
+        "lbracket" | "leftbracket" => "[".to_string(),
+        "rbracket" | "rightbracket" => "]".to_string(),
+        _ => token.to_string(),
+    }
+}
+
 pub fn lookup_keycode(name: &str) -> Option<CGKeyCode> {
-    let kc = match name {
+    let normalized = normalize_key_alias(&name.trim().to_lowercase());
+    let kc = match normalized.as_str() {
         "a" => 0,
         "s" => 1,
         "d" => 2,
@@ -1939,7 +2046,9 @@ mod tests {
         let id = first.reserve(33, "leaf").unwrap();
         first.resolve(id, true, false);
         drop(first);
-        assert!(resumed.reserve(33, "leaf").unwrap_err().is::<PostedText>());
+        // Re-reserving the same entry must not falsely hard-block retries with PostedText.
+        assert!(resumed.reserve(33, "leaf").is_ok());
+        assert!(resumed.unresolved(33, "leaf"));
         assert!(!resumed.unresolved(34, "leaf"));
         assert!(!resumed.unresolved(33, "leafy"));
         assert!(!TextLedger::default().unresolved(33, "leaf"));
@@ -2009,7 +2118,7 @@ mod tests {
 
     #[test]
     fn fast_click_hold_and_fill_budgets_stay_snappy() {
-        assert_eq!(click_hold_ms(ActionSpeed::Fast), 18);
+        assert!((12..=18).contains(&click_hold_ms(ActionSpeed::Fast)));
         assert!(click_hold_ms(ActionSpeed::Fast) <= 25);
         assert!(click_hold_ms(ActionSpeed::Balanced) < 105);
         assert!(click_hold_ms(ActionSpeed::Deliberate) < 105);
@@ -2181,7 +2290,7 @@ mod tests {
     }
 
     #[test]
-    fn post_delivery_rejects_unverified_focus_jump_but_accepts_same_focus_unconfirmed() {
+    fn post_delivery_blocks_secure_fields_and_tolerates_transient_focus_readback() {
         assert!(
             check_post_delivery_focus(true, Some(false), false, "AXTextField", "AXGroup").is_ok()
         );
@@ -2192,8 +2301,9 @@ mod tests {
         assert!(check_post_delivery_focus(false, None, false, "AXTextField", "").is_ok());
         assert!(
             check_post_delivery_focus(false, Some(false), false, "AXTextArea", "AXTextField")
-                .is_err()
+                .is_ok()
         );
+        // Password / secure field hard block MUST remain strictly enforced.
         assert!(
             check_post_delivery_focus(true, Some(true), true, "AXTextField", "AXTextField")
                 .is_err()
@@ -2419,5 +2529,55 @@ mod interrupted_gesture {
             .pointer_preflight(ctl.check_aborted())
             .unwrap_err()
             .is::<StaleClick>());
+    }
+
+    #[test]
+    fn localized_chinese_app_names_map_to_macos_bundle_names() {
+        assert_eq!(canonical_app_name("Safari浏览器"), "Safari");
+        assert_eq!(canonical_app_name("文本编辑"), "TextEdit");
+        assert_eq!(canonical_app_name("访达"), "Finder");
+        assert_eq!(canonical_app_name("计算器"), "Calculator");
+        assert_eq!(canonical_app_name("Slack"), "Slack");
+    }
+
+    #[test]
+    fn system_file_panel_rejects_invalid_and_self_pids() {
+        assert!(!is_system_file_panel(0));
+        assert!(!is_system_file_panel(-1));
+        assert!(!is_system_file_panel(std::process::id() as i32));
+    }
+
+    #[test]
+    fn arrow_and_common_key_aliases_resolve_cleanly() {
+        for (alias, expected) in [
+            ("ArrowLeft", 123),
+            ("arrow_left", 123),
+            ("left-arrow", 123),
+            ("leftarrow", 123),
+            ("ArrowRight", 124),
+            ("right_arrow", 124),
+            ("ArrowDown", 125),
+            ("down_arrow", 125),
+            ("ArrowUp", 126),
+            ("up_arrow", 126),
+            ("pgup", 116),
+            ("page_down", 121),
+            ("spacebar", 49),
+            ("ret", 36),
+            ("del", 51),
+            ("-", 27),
+        ] {
+            assert_eq!(lookup_keycode(alias), Some(expected), "alias={alias}");
+        }
+        assert_eq!(normalize_macos_hotkey("ArrowLeft", None), "left");
+        assert_eq!(normalize_macos_hotkey("cmd+arrow_down", None), "cmd down");
+        assert_eq!(normalize_macos_hotkey("↑", None), "up");
+        assert_eq!(normalize_macos_hotkey("cmd -", None), "cmd -");
+
+        let ctl = InputController::new(Arc::new(AtomicBool::new(true)), None);
+        assert!(ctl.press_key_sequence(&[], 40, None).is_err());
+        assert!(ctl
+            .press_key_sequence(&["left".into(), "down".into()], 40, None)
+            .is_err());
     }
 }

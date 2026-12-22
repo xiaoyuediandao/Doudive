@@ -81,7 +81,7 @@ impl VoicePlan {
             let result = client
                 .suggest(
                     Role::Plan,
-                    &settings.active_model,
+                    settings.effective_action_model(),
                     settings.model_speed,
                     &input,
                 )

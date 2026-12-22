@@ -32,7 +32,7 @@ impl Opening {
     }
 }
 
-const BEGIN: Duration = Duration::from_millis(120);
+const BEGIN: Duration = Duration::from_millis(0);
 const REFRESH: Duration = Duration::from_millis(185);
 const EXPIRE: Duration = Duration::from_millis(1450);
 
@@ -72,7 +72,7 @@ impl Prime {
     ) -> Option<Self> {
         // Do not read private windows in the background while waiting
         // for an address, for a call to finish or for a user to resume.
-        if ms < 1400
+        if ms < 220
             || stamp.occupied
             || stamp.paused
             || runtime.stamp() != stamp

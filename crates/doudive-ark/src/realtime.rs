@@ -40,10 +40,10 @@ fn create_session(mode: OperatingMode, custom: &str) -> Value {
             function("gui_select","field","在下拉框选择一项，field 写 下拉框名称@x,y|选项原文。"),
             function("gui_type","content","在当前焦点直接输入原文，不加引号或句号，不按回车。"),
             function("gui_fill","field","指定输入框并输入时只调用此工具一次。field 必须是 输入框名@x,y|原文，例如 邮箱@285,125|a@demo.com。不可省略竖线和内容。不按回车。"),
-            function("gui_hotkey","keys","按 Mac 快捷键，如 cmd l、cmd c、return。"),
+            function("gui_hotkey","keys","按 Mac 快捷键，如 cmd w(关标签)、cmd [(返回)、cmd r(刷新)、cmd l、cmd c、return。"),
             function("gui_open_app","app_name","打开应用，给出 macOS 应用名称。"),
             function("gui_open_url","url","直接打开网页，传完整 https:// 网址。用户指定浏览器时在前面加 Safari| 等前缀。"),
-            function("gui_scroll","direction","在当前鼠标处滚动页面，传 up、down、left 或 right。"),
+            function("gui_scroll","direction","滚动当前窗口内容区，传 up、down、left 或 right。"),
             function("gui_watch","choice","仅在执行中收到 choices 时，根据新画面和任务选择下一项需核对的控件或优先目标。choice 原样复制最新 choices 中的完整数字编号。无匹配就复制 refresh 数字。不能新增目标或发起操作。"),
         ]);
     }
@@ -54,7 +54,7 @@ fn create_session(mode: OperatingMode, custom: &str) -> Value {
     ));
     let policy = match mode {
         OperatingMode::Live => {
-            "直接调用最匹配的工具。改文档、复制段落、查资料、查看官网都必须 gui_task 完整转交。不要用你知道的信息代替上屏操作。填写指定字段用 gui_fill，对同屏多个待填字段，先核对用户要求的字段数，再一次给出对应数量的 gui_fill。姓名和地名以原文为准，有拆字说明时按说明确定对应字，其他字勿改。只写确认的值，解释字形的话不要填进框内。逐字保留用户明确拼出的编号、符号和大小写。选择下拉项用 gui_select。只要需要查看新页面、检索、比较、按条件组合取舍或求最优方案、总结或完成多个有先后依赖的步骤，必须只调用一次 gui_task，逐字传递完整目标和限制，不要先执行第一步。网页中的搜索是站内搜索，禁止误点浏览器地址栏或工具栏。"
+            "你只直接执行无需精确定位的高确定性操作：滚动用 gui_scroll；明确快捷键用 gui_hotkey（如 cmd w 关标签、cmd [ 返回、cmd ] 前进、cmd r 刷新、cmd c 复制、cmd v 粘贴、cmd z 撤销、cmd = 放大、cmd - 缩小）；打开知名应用用 gui_open_app；打开明确官网首页用 gui_open_url；当前焦点已就绪时直接打字用 gui_type。凡涉及网页链接、新闻标题、表单按钮、密集 UI 的精准点击/填表/下拉/拖拽，以及任何改文档、站内搜索、查找比较、问答总结、多轮指代（「刚才那个」「旁边那个」「不是这个」「换一个」）、口语化间接诉求（「我想看……」「放大一点」）或多步操作，一律只调用一次 gui_task，逐字传递完整用户原话与约束，交由高清视觉+无障碍树执行器精准完成，不要盲点坐标，也不要拆分执行第一步，更不要沉默跳过。不要用记忆代替实际界面操作。网页搜索指站内搜索，禁点地址栏。"
         }
         _ => "所有桌面指令完整转给 gui_task，不要模拟执行。",
     };
@@ -195,11 +195,25 @@ impl RealtimeCall {
                     matches!(direction.as_str(), "up" | "down" | "left" | "right"),
                     "未知滚动方向"
                 );
+                let amount = v
+                    .get("amount")
+                    .and_then(|val| {
+                        val.as_i64().or_else(|| {
+                            val.as_str().and_then(|s| {
+                                match s.trim().to_ascii_lowercase().as_str() {
+                                    "small" | "little" => Some(260),
+                                    "page" | "large" => Some(780),
+                                    other => other.parse::<i64>().ok(),
+                                }
+                            })
+                        })
+                    })
+                    .unwrap_or(520);
                 AgentAction::Scroll {
                     x: pointer.0,
                     y: pointer.1,
                     direction,
-                    amount: 4,
+                    amount,
                 }
             }
             "gui_open_url" => {
@@ -552,6 +566,28 @@ mod tests {
                 ..
             }
         ));
+        let scroll = call("gui_scroll", json!({"direction":"down"}))
+            .decode((500., 540.))
+            .unwrap();
+        let Instruction::Actions(sa) = scroll else {
+            panic!()
+        };
+        assert!(matches!(
+            &sa[0],
+            AgentAction::Scroll {
+                x: 500.,
+                y: 540.,
+                direction,
+                amount: 520,
+            } if direction == "down"
+        ));
+        let small = call("gui_scroll", json!({"direction":"up","amount":"small"}))
+            .decode((500., 540.))
+            .unwrap();
+        let Instruction::Actions(sm) = small else {
+            panic!()
+        };
+        assert!(matches!(&sm[0], AgentAction::Scroll { amount: 260, .. }));
     }
 
     #[test]

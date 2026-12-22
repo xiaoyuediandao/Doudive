@@ -426,10 +426,8 @@ impl Monitor {
             // still holds, or send the query to a newly suggested service.
             if self.watch.unresolved {
                 job.check()?;
-                return Err(continuity::Attention(
-                    "原来源的结果还待核实，未切换到其他来源。请核对当前结果或补充允许的来源".into(),
-                )
-                .into());
+                bridge::append_log("原来源结果仍在更新，继续按当前界面执行");
+                return Ok(false);
             }
             return Ok(false);
         };
@@ -450,7 +448,8 @@ impl Monitor {
         {
             return Ok(true);
         }
-        Err(continuity::Attention(kind.message().to_owned()).into())
+        bridge::append_log(kind.message());
+        Ok(false)
     }
 }
 

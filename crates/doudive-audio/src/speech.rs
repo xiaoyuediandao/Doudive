@@ -8,6 +8,7 @@ pub(super) struct Speech {
     used: usize,
     votes: u8,
     quiet_frames: u16,
+    unheard_frames: u16,
     heard: bool,
     score: f32,
 }
@@ -20,6 +21,7 @@ impl Default for Speech {
             used: 0,
             votes: 0,
             quiet_frames: 0,
+            unheard_frames: 0,
             heard: false,
             score: 0.,
         }
@@ -52,6 +54,11 @@ impl Speech {
         } else {
             0
         };
+        self.unheard_frames = if self.heard {
+            0
+        } else {
+            self.unheard_frames.saturating_add(1)
+        };
     }
 
     // A high RMS on its own is not continued speech: an open mic can stay
@@ -66,13 +73,14 @@ impl Speech {
     }
 
     pub(super) fn unvoiced(&self) -> bool {
-        !self.heard && self.quiet_frames >= 80
+        !self.heard && (self.quiet_frames >= 80 || self.unheard_frames >= 110)
     }
 
     pub(super) fn next_turn(&mut self) {
         // Keep the continuous stream and its partial frame, never a vote
         // from the preceding instruction.
         self.votes = 0;
+        self.unheard_frames = 0;
         self.heard = false;
     }
 
@@ -131,5 +139,16 @@ mod tests {
         assert!(!s.background(0.009));
         s.next_turn();
         assert!(!s.present());
+    }
+
+    #[test]
+    fn flickering_mid_score_room_noise_eventually_counts_as_unvoiced() {
+        let mut s = Speech::default();
+        for i in 0..120 {
+            // Room noise oscillating around 0.55 never hits speech >= 0.65
+            s.vote(if i % 3 == 0 { 0.55 } else { 0.35 });
+        }
+        assert!(!s.present());
+        assert!(s.unvoiced());
     }
 }

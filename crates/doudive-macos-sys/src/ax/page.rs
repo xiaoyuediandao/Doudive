@@ -128,7 +128,9 @@ impl Document {
             let timeout = if retry { 0.140 } else { 0.035 };
             AXUIElementSetMessagingTimeout(app.0, timeout);
             let window = RetainedAx(copy_ax_attr(app.0, "AXFocusedWindow")?);
-            if !CFEqual(window.0 as _, self.window.0 as _) {
+            if !CFEqual(window.0 as _, self.window.0 as _)
+                && !FocusWindow::attached_dialog_of(self.pid, window.0, self.window.0)
+            {
                 return Some(false);
             }
             // The handle from the tree walk carries the walker's strict

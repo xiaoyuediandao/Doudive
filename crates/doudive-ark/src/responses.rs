@@ -1,3 +1,5 @@
+#[path = "conversation.rs"]
+mod conversation;
 #[path = "preflight.rs"]
 mod preflight;
 use crate::tools::{scoped_system_prompt, skydive_tools_schema};
@@ -7,6 +9,7 @@ use crate::types::{
 use anyhow::{Context, Result};
 use base64::Engine;
 use bytes::BytesMut;
+pub use conversation::DialogueReply;
 use doudive_config::{ModelSpeed, OperatingMode, SecretKey};
 use futures_util::StreamExt;
 pub use preflight::read_backoff;
@@ -125,7 +128,11 @@ pub struct InferenceOptions {
 }
 
 impl InferenceOptions {
-    fn apply(&self, body: &mut Value, model: &str, speed: ModelSpeed) {
+    fn apply(&self, body: &mut Value, base_url: &str, model: &str, speed: ModelSpeed) {
+        if is_openai_model_or_url(base_url, model) {
+            set_speed_for_url(body, base_url, model, speed);
+            return;
+        }
         if self.disable_thinking {
             body["thinking"] = json!({"type":"disabled"});
         } else {
@@ -408,7 +415,7 @@ impl ResponsesClient {
     pub fn accepts_compact_review(&self, settings: &doudive_config::Settings) -> bool {
         self.base_url == doudive_config::DEFAULT_ARK_BASE_URL
             && settings.model_for_audio_review() == doudive_config::AUDIO_REVIEW_MODEL
-            && settings.model_for_audio_turn() != settings.model_for_audio_review()
+            && settings.audio_review_fallback().is_some()
     }
 
     pub async fn review_recording(
@@ -418,13 +425,14 @@ impl ResponsesClient {
         aac: Option<&[u8]>,
     ) -> Result<String> {
         let model = settings.model_for_audio_review();
+        let fallback = settings.audio_review_fallback();
         let audio = aac
             .filter(|v| !v.is_empty() && self.accepts_compact_review(settings))
             .map_or(ReviewAudio::Wav(wav), ReviewAudio::Aac);
         let start = Instant::now();
         const BUDGET: Duration = CLIP_LIMIT;
         let mut retry = self.base_url == doudive_config::DEFAULT_ARK_BASE_URL
-            && model != settings.model_for_audio_turn();
+            && fallback.is_some_and(|fb| fb != model);
         let first = tokio::time::timeout(
             BUDGET,
             self.transcribe_once(model, audio, None, &mut retry, BUDGET),
@@ -438,7 +446,7 @@ impl ResponsesClient {
             .and_then(reqwest::Error::status)
             .map(|s| s.as_u16());
         let next = if can_retry_clip(&self.base_url, settings, status) {
-            Some(settings.model_for_audio_turn())
+            fallback
         } else if matches!(audio, ReviewAudio::Aac(_)) && matches!(status, Some(400 | 415)) {
             Some(model)
         } else {
@@ -726,6 +734,20 @@ impl ResponsesClient {
         })
     }
 
+    /// Pre-warm the TLS + HTTP/2 connection pool on startup without sending
+    /// credentials or billing tokens, avoiding a ~350-450ms cold handshake on turn 1.
+    pub async fn warm_connection(&self) {
+        if !self.base_url.starts_with("https://") || self.api_key.is_empty() {
+            return;
+        }
+        let _ = self
+            .http
+            .head(&self.base_url)
+            .timeout(Duration::from_millis(2500))
+            .send()
+            .await;
+    }
+
     /// Ephemeral identity for in-flight planning. Never hash, log,
     /// compare or propagate a key to identify a client configuration.
     pub fn credential_epoch(&self) -> std::sync::Weak<()> {
@@ -749,19 +771,19 @@ impl ResponsesClient {
             "max_output_tokens": 16,
             "input": "Reply OK only."
         });
-        set_speed(&mut payload, model, ModelSpeed::Fastest);
+        set_speed_for_url(&mut payload, &self.base_url, model, ModelSpeed::Fastest);
         let t0 = Instant::now();
         let resp = self
             .http
             .post(&url)
             .bearer_auth(self.api_key.expose())
             .json(&payload)
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(12))
             .send()
             .await
-            .context("send Ark ping request")?;
+            .context("send Responses ping request")?;
         let status = resp.status();
-        let body: Value = resp.json().await.context("parse Ark ping JSON")?;
+        let body: Value = resp.json().await.context("parse Responses ping JSON")?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if !status.is_success() {
             anyhow::bail!("HTTP {} ({})", status.as_u16(), error_code(&body));
@@ -824,6 +846,7 @@ impl ResponsesClient {
             }));
         }
 
+        let openai_mode = is_openai_model_or_url(&self.base_url, &req.model);
         let mut user_content: Vec<Value> = Vec::new();
         for part in &req.parts {
             match part {
@@ -839,19 +862,23 @@ impl ResponsesClient {
                     }));
                 }
                 MultimodalPart::AudioWav { bytes } => {
-                    let encoded = b64.encode(bytes);
-                    user_content.push(json!({
-                        "type": "input_audio",
-                        "audio_url": format!("data:audio/wav;base64,{encoded}"),
-                    }));
+                    if !openai_mode {
+                        let encoded = b64.encode(bytes);
+                        user_content.push(json!({
+                            "type": "input_audio",
+                            "audio_url": format!("data:audio/wav;base64,{encoded}"),
+                        }));
+                    }
                 }
                 MultimodalPart::VideoMp4 { bytes, fps } => {
-                    let encoded = b64.encode(bytes);
-                    user_content.push(json!({
-                        "type": "input_video",
-                        "video_url": format!("data:video/mp4;base64,{encoded}"),
-                        "fps": fps,
-                    }));
+                    if !openai_mode {
+                        let encoded = b64.encode(bytes);
+                        user_content.push(json!({
+                            "type": "input_video",
+                            "video_url": format!("data:video/mp4;base64,{encoded}"),
+                            "fps": fps,
+                        }));
+                    }
                 }
             }
         }
@@ -910,19 +937,9 @@ impl ResponsesClient {
         if req.read_only {
             tools.retain(|t| matches!(t["name"].as_str(), Some("done" | "gui_zoom")));
         } else {
-            // Page-local programs are more specific than coordinate
-            // tools. Prefer the scoped program without disabling fallback
-            // when an action cannot be safely represented by it.
-            if let Some(index) = ["gui_edit", "gui_plan"]
-                .iter()
-                .find_map(|name| req.context_tools.iter().position(|t| t["name"] == *name))
-            {
-                let mut scoped = req.context_tools;
-                tools.insert(0, scoped.remove(index));
-                tools.extend(scoped);
-            } else {
-                tools.extend(req.context_tools);
-            }
+            // Always append page-local context tools at the END so the base tool
+            // prefix remains byte-identical across turns and hits Ark's KV prefix cache.
+            tools.extend(req.context_tools);
         }
         let mut body = json!({
             "model": req.model,
@@ -932,12 +949,12 @@ impl ResponsesClient {
             "input": input_items,
         });
 
-        options.apply(&mut body, &req.model, req.speed);
+        options.apply(&mut body, &self.base_url, &req.model, req.speed);
         if let Some(prev) = &req.previous_response_id {
             body["previous_response_id"] = Value::String(prev.clone());
         }
-        let use_explicit_cache =
-            should_send_explicit_cache(req.enable_session_cache, explicit_cache_requested());
+        let use_explicit_cache = !openai_mode
+            && should_send_explicit_cache(req.enable_session_cache, explicit_cache_requested());
         if use_explicit_cache {
             body["caching"] = json!({ "type": "enabled" });
         }
@@ -1224,7 +1241,39 @@ fn parse_usage(val: Option<&Value>) -> TokenUsage {
 fn can_retry_clip(base: &str, settings: &doudive_config::Settings, status: Option<u16>) -> bool {
     matches!(status, Some(403 | 404 | 429))
         && base == doudive_config::DEFAULT_ARK_BASE_URL
-        && settings.model_for_audio_review() != settings.model_for_audio_turn()
+        && settings.audio_review_fallback().is_some()
+}
+
+fn is_openai_model_or_url(base_url: &str, model: &str) -> bool {
+    let url = base_url.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase();
+    url.contains("openai.com")
+        || m.starts_with("gpt-")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("chatgpt-")
+}
+
+fn set_speed_for_url(body: &mut Value, base_url: &str, model: &str, speed: ModelSpeed) {
+    if is_openai_model_or_url(base_url, model) {
+        let lower = model.to_ascii_lowercase();
+        let is_reasoning_family = lower.starts_with("gpt-5")
+            || lower.starts_with("gpt-6")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4");
+        if is_reasoning_family {
+            let effort = match speed {
+                ModelSpeed::Fastest => "low",
+                ModelSpeed::Default => "medium",
+                ModelSpeed::Deep => "high",
+            };
+            body["reasoning"] = json!({ "effort": effort });
+        }
+        return;
+    }
+    set_speed(body, model, speed);
 }
 
 fn set_speed(body: &mut Value, model: &str, speed: ModelSpeed) {
@@ -1330,7 +1379,7 @@ mod tests {
         )
         .unwrap();
         assert!(!other.accepts_compact_review(&s));
-        s.active_model = doudive_config::AUDIO_REVIEW_MODEL.into();
+        s.active_model = "doubao-seed-2-1-pro-260915".into();
         assert!(!client.accepts_compact_review(&s));
         s.active_model = "ep-custom".into();
         assert!(!client.accepts_compact_review(&s));
@@ -1346,7 +1395,7 @@ mod tests {
         assert!(!can_retry_clip("http://localhost", &settings, Some(403)));
         settings.active_model = "ep-own".into();
         assert!(!can_retry_clip(BASE, &settings, Some(429)));
-        settings.active_model = doudive_config::AUDIO_REVIEW_MODEL.into();
+        settings.active_model = "doubao-seed-2-1-pro-260915".into();
         assert!(!can_retry_clip(BASE, &settings, Some(404)));
     }
     #[test]
@@ -1360,6 +1409,7 @@ mod tests {
                 }
                 .apply(
                     &mut body,
+                    doudive_config::DEFAULT_ARK_BASE_URL,
                     "doubao-seed-2-0-mini-260428",
                     ModelSpeed::Fastest,
                 );
@@ -1371,10 +1421,27 @@ mod tests {
         let mut body = json!({});
         InferenceOptions::default().apply(
             &mut body,
+            doudive_config::DEFAULT_ARK_BASE_URL,
             "doubao-seed-2-0-mini-260428",
             ModelSpeed::Fastest,
         );
         assert_eq!(body, json!({"reasoning":{"effort":"minimal"}}));
+
+        // OpenAI endpoints & GPT-6.1 models must never emit Ark-only `thinking` or `service_tier`.
+        let mut oai_body = json!({});
+        InferenceOptions {
+            fast_tier: true,
+            disable_thinking: true,
+        }
+        .apply(
+            &mut oai_body,
+            doudive_config::DEFAULT_OPENAI_BASE_URL,
+            doudive_config::DEFAULT_OPENAI_MODEL,
+            ModelSpeed::Fastest,
+        );
+        assert!(oai_body.get("thinking").is_none());
+        assert!(oai_body.get("service_tier").is_none());
+        assert_eq!(oai_body["reasoning"], json!({"effort": "low"}));
     }
     #[test]
     fn fast_flash_disables_thinking_only_for_fastest() {

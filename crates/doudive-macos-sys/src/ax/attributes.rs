@@ -365,6 +365,94 @@ pub(super) unsafe fn control_details(el: AXUIElementRef) -> Option<Details> {
     KEYS.with(|keys| metadata::<7, _>(el, keys, |items| details(&items)))
 }
 
+/// Batched metadata for a focused responder — never includes `AXValue` or
+/// `AXSelectedTextRange`, which may only be read after `!secure` is confirmed.
+pub(super) struct FocusedMeta {
+    pub role: String,
+    pub subrole: Option<String>,
+    pub protected: Option<bool>,
+    pub editable: Option<bool>,
+    pub frame: Option<(f64, f64, f64, f64)>,
+}
+
+pub(super) unsafe fn focused_meta(el: AXUIElementRef) -> Option<FocusedMeta> {
+    thread_local! {
+        static KEYS: OwnedValue = unsafe {
+            names(["AXRole", "AXSubrole", "AXProtectedContent", "AXEditable", "AXPosition", "AXSize"])
+        };
+    }
+    KEYS.with(|keys| {
+        metadata::<6, _>(
+            el,
+            keys,
+            |[role, subrole, protected, editable, pos, size]| {
+                Some(FocusedMeta {
+                    role: cfstring_to_rust(role)?,
+                    subrole: cfstring_to_rust(subrole)
+                        .or_else(|| absent(subrole).then(String::new)),
+                    protected: flag(protected, false),
+                    editable: flag(editable, false),
+                    frame: rect(pos, size),
+                })
+            },
+        )
+        .flatten()
+    })
+}
+
+/// Batched metadata for hit/control verification — collapses up to 9 Mach IPCs
+/// into 1 while keeping `AXValue` strictly outside the batch.
+pub(super) struct TargetMeta {
+    pub role: String,
+    pub subrole: Option<String>,
+    pub title: Option<String>,
+    pub title_complete: bool,
+    pub enabled: Option<bool>,
+    pub protected: Option<bool>,
+    pub hidden: Option<bool>,
+}
+
+pub(super) unsafe fn target_meta(el: AXUIElementRef) -> Option<TargetMeta> {
+    thread_local! {
+        static KEYS: OwnedValue = unsafe {
+            names([
+                "AXRole",
+                "AXSubrole",
+                "AXTitle",
+                "AXDescription",
+                "AXPlaceholderValue",
+                "AXHelp",
+                "AXEnabled",
+                "AXProtectedContent",
+                "AXHidden",
+            ])
+        };
+    }
+    KEYS.with(|keys| {
+        metadata::<9, _>(el, keys, |items| {
+            let role = cfstring_to_rust(items[0])?;
+            let subrole = cfstring_to_rust(items[1]).or_else(|| absent(items[1]).then(String::new));
+            let title = items[2..6]
+                .iter()
+                .find_map(|v| cfstring_to_rust(*v).filter(|s| !s.trim().is_empty()));
+            let title_complete = title.is_some()
+                || items[2..6].iter().all(|v| {
+                    (!v.is_null() && CFGetTypeID(*v) == CFStringGetTypeID()) || absent(*v)
+                });
+            Some(TargetMeta {
+                role,
+                subrole,
+                title,
+                title_complete,
+                enabled: flag(items[6], true),
+                protected: flag(items[7], false),
+                hidden: flag(items[8], false),
+            })
+        })
+        .flatten()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,6 +527,10 @@ mod tests {
             assert!(control_details(system.0).is_none());
             assert!(button_layout(system.0).is_none());
             assert!(layout(system.0).is_none());
+            assert!(focused_meta(std::ptr::null_mut()).is_none());
+            assert!(focused_meta(system.0).is_none());
+            assert!(target_meta(std::ptr::null_mut()).is_none());
+            assert!(target_meta(system.0).is_none());
         }
     }
     #[test]

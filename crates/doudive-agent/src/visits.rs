@@ -19,6 +19,9 @@ pub(super) fn same_input(previous: &AgentAction, next: &AgentAction) -> bool {
             .split_whitespace()
             .map(str::to_ascii_lowercase)
             .eq(b.split_whitespace().map(str::to_ascii_lowercase)),
+        (AgentAction::KeySequence { keys: a, .. }, AgentAction::KeySequence { keys: b, .. }) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+        }
         _ => previous == next,
     }
 }

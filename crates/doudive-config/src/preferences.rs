@@ -6,6 +6,10 @@ use serde_json::{Map, Value};
 // endpoints, caches and limits must never be set by a UI message.
 const EDITABLE: &[&str] = &[
     "active_model",
+    "live_backend",
+    "openai_model",
+    "openai_base_url",
+    "gemini_live_model",
     "operating_mode",
     "model_speed",
     "action_speed",
@@ -36,7 +40,21 @@ impl Settings {
         }
         let mut next: Self = serde_json::from_value(merged)?;
         next.active_model = next.active_model.trim().to_owned();
+        next.openai_model = next.openai_model.trim().to_owned();
+        next.gemini_live_model = next.gemini_live_model.trim().to_owned();
+        next.openai_base_url = next.openai_base_url.trim().trim_end_matches('/').to_owned();
+        if next.openai_base_url.is_empty() {
+            next.openai_base_url = super::DEFAULT_OPENAI_BASE_URL.to_owned();
+        }
+        ensure!(
+            next.openai_base_url.starts_with("https://")
+                || next.openai_base_url.starts_with("http://127.0.0.1")
+                || next.openai_base_url.starts_with("http://localhost"),
+            "invalid openai_base_url"
+        );
         ensure!(!next.active_model.is_empty(), "empty model");
+        ensure!(!next.openai_model.is_empty(), "empty openai model");
+        ensure!(!next.gemini_live_model.is_empty(), "empty gemini model");
         Ok(next)
     }
 }

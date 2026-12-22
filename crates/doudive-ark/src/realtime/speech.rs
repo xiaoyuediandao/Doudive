@@ -7,6 +7,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+#[path = "speech_low.rs"]
+mod low;
+
 const URL: &str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
 const BYTES_PER_MS: usize = 32;
 const FRAME: usize = 100 * BYTES_PER_MS;
@@ -23,6 +26,7 @@ pub struct SpeechStream {
     tx: Option<mpsc::Sender<Vec<u8>>>,
     rx: watch::Receiver<Option<SpeechEvent>>,
     chunk: Vec<u8>,
+    frame_bytes: usize,
     worker: JoinHandle<()>,
 }
 
@@ -36,23 +40,42 @@ impl SpeechStream {
     /// Caller supplies the exact onset (including the pre-roll and this
     /// tick). A late handshake never blocks the original media clock.
     pub fn start(key: SecretKey, onset: &[i16]) -> Option<Self> {
+        Self::open(key, onset, false)
+    }
+
+    /// One local utterance, one independent SeedASR 2.0 low-latency connection.
+    pub fn start_low_latency(key: SecretKey, onset: &[i16]) -> Option<Self> {
+        Self::open(key, onset, true)
+    }
+
+    fn open(key: SecretKey, onset: &[i16], low_latency: bool) -> Option<Self> {
         if key.is_empty() || onset.is_empty() || onset.len() > 16_000 * 2 {
             return None;
         }
-        let (tx, input) = mpsc::channel(32);
+        let frame_bytes = if low_latency {
+            PACKET_SAMPLES * 2
+        } else {
+            FRAME
+        };
+        let (tx, input) = mpsc::channel(32 * FRAME / frame_bytes);
         let (output, rx) = watch::channel(None);
         let worker = tokio::spawn(async move {
-            if !matches!(
-                timeout(Duration::from_secs(100), run(key, input, &output)).await,
-                Ok(Ok(()))
-            ) {
+            let receive = async {
+                if low_latency {
+                    low::run(key, input, &output, None).await
+                } else {
+                    run(key, input, &output).await
+                }
+            };
+            if !matches!(timeout(Duration::from_secs(100), receive).await, Ok(Ok(()))) {
                 output.send_replace(Some(SpeechEvent::Unavailable));
             }
         });
         let mut stream = Self {
             tx: Some(tx),
             rx,
-            chunk: Vec::with_capacity(FRAME),
+            chunk: Vec::with_capacity(frame_bytes),
+            frame_bytes,
             worker,
         };
         let bytes = onset
@@ -70,10 +93,10 @@ impl SpeechStream {
 
     fn feed(&mut self, mut bytes: &[u8]) -> bool {
         while !bytes.is_empty() {
-            let n = bytes.len().min(FRAME - self.chunk.len());
+            let n = bytes.len().min(self.frame_bytes - self.chunk.len());
             self.chunk.extend_from_slice(&bytes[..n]);
             bytes = &bytes[n..];
-            if self.chunk.len() == FRAME && !self.flush() {
+            if self.chunk.len() == self.frame_bytes && !self.flush() {
                 return false;
             }
         }
@@ -81,7 +104,7 @@ impl SpeechStream {
     }
 
     fn flush(&mut self) -> bool {
-        let data = std::mem::replace(&mut self.chunk, Vec::with_capacity(FRAME));
+        let data = std::mem::replace(&mut self.chunk, Vec::with_capacity(self.frame_bytes));
         self.tx.as_ref().is_some_and(|tx| tx.try_send(data).is_ok())
     }
 
@@ -281,6 +304,7 @@ mod stream_tests {
                 tx: Some(tx),
                 rx,
                 chunk: Vec::new(),
+                frame_bytes: FRAME,
                 worker: tokio::spawn(std::future::pending()),
             },
             input,

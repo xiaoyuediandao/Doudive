@@ -114,7 +114,7 @@
 - (void)controlTextDidEndEditing:(NSNotification *)note {
     DDEntryPanel *border=(DDEntryPanel *)[note.object superview];
     border.stroke=DDColor(DDBorder); [border setNeedsDisplay:YES];
-    if (note.object==self.customPromptField) [self onSettingsChanged:note.object];
+    if (note.object==self.customPromptField || note.object==self.openaiBaseUrlField) [self onSettingsChanged:note.object];
 }
 
 - (void)buildGeneralPage {
@@ -153,13 +153,46 @@
     }
 }
 
+- (void)rebuildModelPopupForBackend:(NSInteger)backend {
+    NSArray<NSDictionary *> *presets = backend == 1 ? self.openaiPresets : (backend == 2 ? self.geminiPresets : self.arkPresets);
+    if (!presets.count) return;
+    [self.modelPopup removeAllItems];
+    for (NSDictionary *p in presets) {
+        [self.modelPopup addItemWithTitle:p[@"label"]];
+        NSMenuItem *item=self.modelPopup.lastItem;
+        item.representedObject=p[@"id"];
+        item.toolTip=p[@"id"];
+    }
+    [self.modelPopup.menu addItem:[NSMenuItem separatorItem]];
+    [self.modelPopup addItemWithTitle:(backend == 0 ? @"自定义接入点…" : @"自定义模型 ID…")];
+    self.modelPresets=presets;
+    self.modelPopup.enabled=YES;
+    NSString *target = backend == 1 ? self.openaiModelId : (backend == 2 ? self.geminiModelId : self.arkModelId);
+    if (!target.length) target = presets.firstObject[@"id"];
+    self.currentModelId = target;
+    BOOL matched = NO;
+    for (NSMenuItem *item in self.modelPopup.itemArray) {
+        if ([target isEqual:item.representedObject]) {
+            [self.modelPopup selectItem:item];
+            matched = YES;
+            break;
+        }
+    }
+    if (!matched) [self.modelPopup selectItem:self.modelPopup.lastItem];
+}
+
 - (void)editModelID {
+    NSInteger backend = MAX(0, MIN(2, self.backendSeg.selectedSegment));
     NSAlert *sheet=[NSAlert new];
-    sheet.messageText=@"自定义接入点";
-    sheet.informativeText=@"请输入方舟的模型 ID 或推理接入点 ID。使用自定义模型时，自动推理调整与复核会暂停。";
+    sheet.messageText = backend == 1 ? @"自定义 OpenAI 模型" : (backend == 2 ? @"自定义 Gemini Live 模型" : @"自定义接入点");
+    sheet.informativeText = backend == 1
+        ? @"请输入 OpenAI Responses API 模型 ID（例如 gpt-6.1-terra、gpt-6.1-sol、gpt-6.2-sol）。"
+        : (backend == 2
+            ? @"请输入 Gemini Live API 模型 ID（例如 gemini-4-live）。"
+            : @"请输入方舟的模型 ID 或推理接入点 ID。使用自定义模型时，自动推理调整与复核会暂停。");
     NSTextField *entry=[NSTextField textFieldWithString:self.currentModelId ?: @""];
     entry.frame=NSMakeRect(0,0,345,26);
-    entry.placeholderString=@"模型 ID 或 ep-…";
+    entry.placeholderString = backend == 1 ? @"例如 gpt-6.1-terra" : (backend == 2 ? @"例如 gemini-4-live" : @"模型 ID 或 ep-…");
     [entry setAccessibilityLabel:@"自定义模型 ID"];
     sheet.accessoryView=entry;
     [sheet addButtonWithTitle:@"使用"];
@@ -169,6 +202,9 @@
         NSString *value=[entry.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (choice==NSAlertFirstButtonReturn && value.length) {
             self.currentModelId=value;
+            if (backend == 1) self.openaiModelId=value;
+            else if (backend == 2) self.geminiModelId=value;
+            else self.arkModelId=value;
             [self onSettingsChanged:nil];
         } else {
             doudive_ui_set_model_label(self.currentModelId.UTF8String);
@@ -181,30 +217,36 @@
     self.testConnectionButton=[self button:@"测试连接" in:page frame:NSMakeRect(496,34.5,108,31) action:@selector(onTestConnClicked:)];
     self.testConnectionButton.image=DDSymbol(@"bolt.horizontal",12,NSFontWeightMedium);
     self.testConnectionButton.imagePosition=NSImageLeft;
-    DDPane *model=DDCard(page,109,193);
-    DDText(model,@"执行模型",NSMakeRect(18,11,230,22),13,NSFontWeightMedium,nil);
-    self.modelHelp=DDText(model,@"",NSMakeRect(18,32,292,20),11.5,NSFontWeightRegular,DDMuted());
-    self.modelPopup=[self picker:@[@"正在读取…"] label:@"执行模型" in:model y:17];
+    DDPane *model=DDCard(page,104,206);
+    DDText(model,@"服务提供商",NSMakeRect(18,15,180,22),13,NSFontWeightMedium,nil);
+    self.backendSeg=[self segments:@[@"火山方舟",@"OpenAI",@"Gemini Live"] label:@"服务提供商" in:model frame:NSMakeRect(268,11,292,30)];
+    DDDivider(model,52);
+    DDText(model,@"执行模型",NSMakeRect(18,60,230,22),13,NSFontWeightMedium,nil);
+    self.modelHelp=DDText(model,@"",NSMakeRect(18,81,292,19),11.5,NSFontWeightRegular,DDMuted());
+    self.modelPopup=[self picker:@[@"正在读取…"] label:@"执行模型" in:model y:65];
     self.modelPopup.enabled=NO;
-    DDDivider(model,64);
-    DDRow(model,65,@"推理深度",@"更深入的推理需要更长时间");
-    self.modelSpeedSeg=[self segments:@[@"快速",@"标准",@"深入"] label:@"推理深度" in:model frame:NSMakeRect(307,81.5,253,30)];
-    DDDivider(model,128);
-    self.recoveryCheck=[self toggle:@"按需增加推理与复核" detail:@"" in:model y:129];
-    self.recoveryDetail=DDText(model,@"",NSMakeRect(18,162,486,19),11.5,NSFontWeightRegular,DDMuted());
-    DDPane *key=DDCard(page,316,107);
-    DDText(key,@"方舟连接",NSMakeRect(18,15,262,23),13,NSFontWeightMedium,nil);
-    self.arkKeyLabel=DDText(key,@"未配置",NSMakeRect(262,15,292,22),12,NSFontWeightMedium,DDMuted());
+    DDDivider(model,107);
+    DDRow(model,103,@"推理深度",@"更深入的推理需要更长时间");
+    self.modelSpeedSeg=[self segments:@[@"快速",@"标准",@"深入"] label:@"推理深度" in:model frame:NSMakeRect(307,118,253,30)];
+    DDDivider(model,154);
+    self.recoveryCheck=[self toggle:@"按需增加推理与复核" detail:@"" in:model y:149];
+    self.recoveryDetail=DDText(model,@"",NSMakeRect(18,181,486,19),11.5,NSFontWeightRegular,DDMuted());
+    DDPane *key=DDCard(page,318,124);
+    self.providerKeyTitle=DDText(key,@"方舟连接",NSMakeRect(18,10,240,22),13,NSFontWeightMedium,nil);
+    self.arkKeyLabel=DDText(key,@"未配置",NSMakeRect(262,10,292,22),12,NSFontWeightMedium,DDMuted());
     self.arkKeyLabel.alignment=NSTextAlignmentRight;
-    self.apiKeyField=(NSSecureTextField*)[self entry:@"输入新的方舟 API Key" label:@"方舟密钥" in:key frame:NSMakeRect(18,53,434,36) secret:YES];
+    self.openaiBaseUrlLabel=DDText(key,@"Base URL",NSMakeRect(18,43,72,22),12,NSFontWeightMedium,DDMuted());
+    self.openaiBaseUrlField=[self entry:@"https://api.openai.com/v1" label:@"OpenAI Base URL" in:key frame:NSMakeRect(92,38,465,30) secret:NO];
+    self.openaiBaseUrlField.action=@selector(onSettingsChanged:);
+    self.apiKeyField=(NSSecureTextField*)[self entry:@"输入新的方舟 API Key" label:@"模型密钥" in:key frame:NSMakeRect(18,78,434,34) secret:YES];
     self.apiKeyField.action=@selector(onSaveKeyClicked:);
-    [self button:@"保存" in:key frame:NSMakeRect(465,55,92,32) action:@selector(onSaveKeyClicked:)];
-    self.connectionStatus=DDText(page,@"新密钥保存在本机钥匙串中。留空会沿用现有配置。",NSMakeRect(34,435,568,21),12,NSFontWeightRegular,DDMuted());
+    [self button:@"保存" in:key frame:NSMakeRect(465,79,92,32) action:@selector(onSaveKeyClicked:)];
+    self.connectionStatus=DDText(page,@"新密钥保存在本机钥匙串中。留空会沿用现有配置。",NSMakeRect(34,449,568,20),12,NSFontWeightRegular,DDMuted());
     self.connectionStatus.selectable=YES;
-    DDText(page,@"自定义指令",NSMakeRect(34,464,406,22),14,NSFontWeightSemibold,nil);
-    self.customPromptField=[self entry:@"例如，优先使用当前窗口，回答尽量简洁。" label:@"自定义指令" in:page frame:NSMakeRect(32,491,572,57) secret:NO];
+    DDText(page,@"自定义指令",NSMakeRect(34,473,406,22),14,NSFontWeightSemibold,nil);
+    self.customPromptField=[self entry:@"例如，优先使用当前窗口，回答尽量简洁。" label:@"自定义指令" in:page frame:NSMakeRect(32,498,572,54) secret:NO];
     self.customPromptField.usesSingleLineMode=NO;self.customPromptField.cell.scrollable=NO;
-    self.customPromptField.cell.wraps=YES;self.customPromptField.maximumNumberOfLines=3;
+    self.customPromptField.cell.wraps=YES;self.customPromptField.maximumNumberOfLines=2;
     self.customPromptField.lineBreakMode=NSLineBreakByWordWrapping;
     [(DDEntryPanel *)self.customPromptField.superview layoutField];
     self.modelStatus=DDWrap(page,@"",NSMakeRect(32,72,568,22),12.5);
@@ -377,29 +419,51 @@
     NSInteger i=MAX(0,self.modePicker.indexOfSelectedItem);
     self.modeMenu.title=[NSString stringWithFormat:@"切换模式  ·  %@",self.modePicker.titleOfSelectedItem];
     self.modeExplanation.stringValue=@[@"根据指令点击、输入和滚动",@"只在屏幕上标注操作位置",@"优先操作控件，必要时使用鼠标",@"只显示计划的操作位置"][i];
+    NSInteger backend = MAX(0, MIN(2, self.backendSeg.selectedSegment));
     BOOL custom=self.currentModelId.length && !self.modelPopup.selectedItem.representedObject;
     NSString *name=custom?@"自定义模型":self.modelPopup.titleOfSelectedItem;
     self.modelMenu.title=[NSString stringWithFormat:@"模型  ·  %@…",name];
     self.bar.menu=[self.statusItem.menu copy];
     NSString *idText=self.currentModelId ?: self.modelPopup.selectedItem.representedObject;
-    BOOL primary=[idText isEqual:self.defaultModelId];
-    self.modelHelp.stringValue=custom?idText:(primary?@"默认 · 桌面操作与文档编辑":@"识别画面并决定下一步");
+    BOOL primary=backend==0 && [idText isEqual:self.defaultModelId];
+    self.modelHelp.stringValue=custom?idText:(backend==1?@"OpenAI Responses API · 支持 GPT-6.1 Terra":(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步")));
     self.modelHelp.toolTip=idText;self.modelPopup.toolTip=idText;
     BOOL enabled=primary && self.supportsRecovery && i==0 && self.modelSpeedSeg.selectedSegment==0;
     self.recoveryCheck.enabled=enabled;
-    self.recoveryDetail.stringValue=enabled?@"比较多个选项时增加推理。遇阻时由 Seed Evolving 复核一次。":@"仅用于默认模型的快速执行模式，需要关闭会话缓存。";
+    self.recoveryDetail.stringValue=enabled?@"比较多个选项时增加推理。遇阻时由 Seed Evolving 复核一次。":(backend==0?@"仅用于默认模型的快速执行模式。":@"仅适用于火山方舟默认模型。");
     [self.recoveryCheck setAccessibilityHelp:self.recoveryDetail.stringValue];
     BOOL audio=NO;
     for (NSDictionary *p in self.modelPresets) {
         if ([idText isEqual:p[@"id"]]) { audio=[p[@"supports_audio"] boolValue]; break; }
     }
-    self.modelStatus.stringValue=audio?@"处理画面和文字，也能直接接收分段语音。":@"处理画面和文字。分段语音由备用模型接收。";
+    self.modelStatus.stringValue = backend == 1
+        ? @"使用 OpenAI Responses API（如 GPT-6.1 Terra）分析桌面连续画面并操控键鼠。"
+        : (backend == 2
+            ? @"使用 Gemini 4 Live 全双工 WebSocket 持续推送桌面视频流并异步调用键鼠。"
+            : (audio?@"处理画面和文字，也能直接接收分段语音。":@"处理画面和文字。分段语音由备用模型接收。"));
     self.modelHelp.lineBreakMode=NSLineBreakByTruncatingMiddle;
     BOOL muted=self.captureModeSeg.selectedSegment==2;
     BOOL real=self.realtimeCheck.state==NSControlStateValueOn && self.haveVoice;
-    if (custom) self.modelStatus.stringValue=@"分段语音会直接发给自定义模型，请确认它支持音频输入。";
-    if (muted) self.modelStatus.stringValue=@"根据画面和文字指令执行操作。";
-    else if (real) self.modelStatus.stringValue=@"此模型负责执行和编辑，实时音视频由 Seed-Realtime 接收。";
+    if (backend == 0) {
+        if (custom) self.modelStatus.stringValue=@"分段语音会直接发给自定义模型，请确认它支持音频输入。";
+        if (muted) self.modelStatus.stringValue=@"根据画面和文字指令执行操作。";
+        else if (real) self.modelStatus.stringValue=@"此模型负责执行和编辑，实时音视频由 Seed-Realtime 接收。";
+    }
+    self.providerKeyTitle.stringValue = backend == 1 ? @"OpenAI 连接" : (backend == 2 ? @"Gemini Live 连接" : @"方舟连接");
+    self.apiKeyField.placeholderString = backend == 1 ? @"输入 OpenAI API Key (sk-...)" : (backend == 2 ? @"输入 Gemini API Key" : @"输入新的方舟 API Key");
+    BOOL isOpenAi = backend == 1;
+    self.openaiBaseUrlField.enabled = isOpenAi;
+    self.openaiBaseUrlField.superview.alphaValue = isOpenAi ? 1.0 : 0.48;
+    self.openaiBaseUrlLabel.alphaValue = isOpenAi ? 1.0 : 0.48;
+    if (!isOpenAi) {
+        self.openaiBaseUrlLabel.stringValue = @"服务协议";
+        self.openaiBaseUrlField.placeholderString = backend == 2
+            ? @"wss://generativelanguage.googleapis.com (v1beta)"
+            : @"https://ark.cn-beijing.volces.com/api/v3";
+    } else {
+        self.openaiBaseUrlLabel.stringValue = @"Base URL";
+        self.openaiBaseUrlField.placeholderString = @"https://api.openai.com/v1";
+    }
     self.speechStatus.stringValue=muted?@"语音已关闭。可以在悬浮条中输入文字指令。":(real?@"当前使用实时音视频。连接中断后会先重连，必要时再切换到方舟。":@"当前使用方舟分段语音。说完一条指令后，原声和画面会一起发出。");
     if (!muted && self.wakeCheck.state==NSControlStateValueOn) {
         self.speechStatus.stringValue=real?@"以「豆豆」开头，例如「豆豆，圈出搜索框」。实时连接断开时会关闭麦克风。":@"需要开启 Seed-Realtime 并配置密钥，或先关闭唤醒词。";
@@ -421,10 +485,15 @@
         }
     }
     self.realtimeLabel.textColor=self.haveVoice?DDColor(DDSuccess):DDMuted();
-    self.arkKeyLabel.textColor=self.haveArk?DDColor(DDSuccess):DDMuted();
+    BOOL activeKeyOk = backend == 1 ? self.haveOpenAi : (backend == 2 ? self.haveGemini : self.haveArk);
+    NSString *activeStatus = backend == 1
+        ? (self.openaiStatusText ?: @"未配置")
+        : (backend == 2 ? (self.geminiStatusText ?: @"未配置") : (self.arkStatusText ?: @"未配置"));
+    self.arkKeyLabel.stringValue = activeStatus;
+    self.arkKeyLabel.textColor=activeKeyOk?DDColor(DDSuccess):DDMuted();
     BOOL needsInput=i==0||i==2;
     BOOL allowed=self.canSee&&(!needsInput||self.canAct);
-    BOOL ready=allowed && self.haveArk;
+    BOOL ready=allowed && activeKeyOk;
     self.readyLabel.stringValue=ready?@"已就绪":(!allowed?@"需要系统权限":@"需要模型密钥");
     self.readyDot.contentTintColor=ready?DDColor(DDSuccess):DDColor(DDWarning);
 }
