@@ -5,7 +5,7 @@
     if (!panel) return;
     NSRect safe=NSInsetRect((self.floatingPanel.screen ?: NSScreen.mainScreen).visibleFrame,12,12);
     CGFloat w=NSWidth(panel.frame),h=NSHeight(panel.frame);
-    CGFloat gap=4;
+    CGFloat gap=self.bar.active?38:4;
     CGFloat x=MIN(MAX(NSMinX(safe),round(NSMidX(bar)-w/2)),NSMaxX(safe)-w);
     CGFloat below=NSMinY(bar)-gap-h, above=NSMaxY(bar)+gap;
     CGFloat y=below;

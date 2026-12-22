@@ -60,6 +60,24 @@ static CGFloat measuredInk(NSBitmapImageRep *rep, NSRect box, BOOL dark, BOOL wh
 static CGFloat inkCenter(NSBitmapImageRep *rep, NSRect box, BOOL dark) {
     return measuredInk(rep,box,dark,NO);
 }
+// Measure exact painted vertical height (top-most to bottom-most non-background pixel)
+// inside a sample box to guarantee buttons, popups, segments and inputs match height.
+static CGFloat paintedHeight(NSBitmapImageRep *rep, NSRect box, NSColor *bg) {
+    CGFloat scale=rep.pixelsWide/rep.size.width;
+    NSColor *srgb=[bg colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    NSInteger bgR=lround(srgb.redComponent*255), bgG=lround(srgb.greenComponent*255), bgB=lround(srgb.blueComponent*255);
+    NSInteger lo=rep.pixelsHigh, hi=-1;
+    for (NSInteger y=ceil(NSMinY(box)*scale);y<NSMaxY(box)*scale;y++) {
+        for (NSInteger x=ceil(NSMinX(box)*scale);x<NSMaxX(box)*scale;x++) {
+            NSUInteger rgba[4]; [rep getPixel:rgba atX:x y:y];
+            NSInteger d=MAX(labs((NSInteger)rgba[0]-bgR),MAX(labs((NSInteger)rgba[1]-bgG),labs((NSInteger)rgba[2]-bgB)));
+            if (d>4) { lo=MIN(lo,y); hi=MAX(hi,y); break; }
+        }
+    }
+    require(hi>=lo,@"missing control pixels");
+    return (hi-lo+1)/scale;
+}
+
 static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
     // Sample each element separately against its row, not just its neighbour:
     // two elements that drift together would otherwise still pass.
@@ -90,10 +108,10 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
             check(@"palette label",313,left+10,82,24,NO);
             if (!button.checkmark.hidden) check(@"selected palette",313,left+NSMinX(button.checkmark.frame),24,24,NO);
         }
-        check(@"preview mark",468,370,22,24,NO);
-        check(@"preview text",468,398,136,20,NO);
-        check(@"preview mic",468,585,24,22,NO);
-        check(@"preview stop",468,617,24,28,NO);
+        check(@"preview text",446,384,127,20,NO);
+        check(@"preview mic",446,574,24,22,NO);
+        check(@"preview stop",446,607,24,28,NO);
+        check(@"preview mark",488,494,24,24,NO);
     }
     if([name hasPrefix:@"permission-"]){
         check(@"heading",54.5,18,420,30,NO);
@@ -116,26 +134,38 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
         check(@"second Esc",522,735,30,20,NO);
     }
     if ([name isEqual:@"models"]) {
-        check(@"test symbol",50,693,25,20,NO);
-        check(@"test connection",50,722,60,20,NO);
+        check(@"test symbol",50,698,24,20,NO);
+        check(@"test connection",50,720,60,20,NO);
         check(@"provider label",131,240,160,24,NO);
         check(@"model and description",185,240,235,44,NO);
         check(@"selected model",185,530,182,19,NO);
         check(@"model arrow",185,746,20,20,NO);
         check(@"key state",352,635,137,20,NO);
         check(@"key input",423,247,198,26,NO);
-        check(@"save key",423,693,65,19,NO);
+        check(@"save key",423,696,66,19,NO);
         check(@"custom prompt",525,229,544,34,NO);
+        NSColor *cardBg=DDPaletteColor(DDCurrentPalette(),DDSurface,dark);
+        CGFloat segH=paintedHeight(rep,NSMakeRect(520,112,256,38),cardBg);
+        CGFloat popH=paintedHeight(rep,NSMakeRect(520,166,256,38),cardBg);
+        CGFloat inpH=paintedHeight(rep,NSMakeRect(238,404,442,38),cardBg);
+        CGFloat btnH=paintedHeight(rep,NSMakeRect(684,404,92,38),cardBg);
+        require(fabs(segH-30)<=1 && fabs(popH-30)<=1 && fabs(inpH-30)<=1 && fabs(btnH-30)<=1 && fabs(inpH-btnH)<=.5,
+            [NSString stringWithFormat:@"models control height mismatch seg=%.1f pop=%.1f inp=%.1f btn=%.1f",segH,popH,inpH,btnH]);
     }
     if ([name isEqual:@"voice"]) {
         check(@"voice and description",141,240,246,47,NO);
         check(@"parallel speech and cost",207,240,378,47,NO);
         check(@"key and status",273,240,209,46,NO);
         check(@"key input",273,468,171,25,NO);
-        check(@"save key",273,693,58,19,NO);
+        check(@"save key",273,696,66,19,NO);
         check(@"fallback and description",350,240,223,47,NO);
         check(@"wake word",447,240,370,47,NO);
         check(@"automatic mute",513,240,360,47,NO);
+        NSColor *cardBg=DDPaletteColor(DDCurrentPalette(),DDSurface,dark);
+        CGFloat inpH=paintedHeight(rep,NSMakeRect(458,254,222,38),cardBg);
+        CGFloat btnH=paintedHeight(rep,NSMakeRect(684,254,92,38),cardBg);
+        require(fabs(inpH-30)<=1 && fabs(btnH-30)<=1 && fabs(inpH-btnH)<=.5,
+            [NSString stringWithFormat:@"voice key/save height mismatch inp=%.1f btn=%.1f",inpH,btnH]);
     }
     if ([name isEqual:@"logs"]) {
         check(@"copy history",50,584,88,19,NO);
@@ -144,10 +174,10 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
         check(@"request heading",126,264,136,22,NO);
         check(@"filter bar",204,228,248,24,NO);
         check(@"empty history",373,433,147,23,NO);
-        check(@"clear marks",521.5,228,104,18,NO);
-        check(@"clear memory",521.5,356,104,18,NO);
+        check(@"clear marks",521,228,104,18,NO);
+        check(@"clear memory",521,356,104,18,NO);
     }
-    if ([name isEqual:@"mark"]) {
+    if ([name isEqual:@"mark"] || [name isEqual:@"waveform"]) {
         check(name,rep.size.height/2,0,rep.size.width,rep.size.height,NO);
     }
     if ([name isEqual:@"privacy"]) {
@@ -176,20 +206,18 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
     if ([name isEqual:@"multiline"] || [name isEqual:@"multiline-active"]) {
         BOOL active=[name isEqual:@"multiline-active"];
         CGFloat mid=rep.size.height/2;
-        check(@"logo",mid,20,22,24,NO);
-        check(@"paragraph",mid,48,340,52,NO);
-        check(@"mic",mid,active?403:433,26,26,NO);
-        if (active) check(@"stop",mid,435,27,26,NO);
+        check(@"paragraph",mid,25,340,52,NO);
+        check(@"mic",mid,active?377:407,26,26,NO);
+        if (active) check(@"stop",mid,409,27,26,NO);
     }
     if ([@[@"command",@"editing",@"working",@"listening",@"paused"] containsObject:name]) {
         BOOL active=![@[@"command",@"editing"] containsObject:name];
-        CGFloat logo=inkCenter(rep,NSMakeRect(20,18,22,24),dark);
-        CGFloat text=inkCenter(rep,NSMakeRect(48,18,162,24),dark);
-        CGFloat mic=inkCenter(rep,NSMakeRect(active?236:266,18,26,24),dark);
-        require(fabs(logo-30)<=1 && fabs(text-mic)<=1 && fabs(mic-30)<=1 && fabs(text-30)<=1,
-            [NSString stringWithFormat:@"%@ alignment logo=%.2f text=%.2f mic=%.2f",name,logo,text,mic]);
+        CGFloat text=inkCenter(rep,NSMakeRect(25,18,174,24),dark);
+        CGFloat mic=inkCenter(rep,NSMakeRect(active?217:247,18,26,24),dark);
+        require(fabs(text-mic)<=1 && fabs(mic-30)<=1 && fabs(text-30)<=1,
+            [NSString stringWithFormat:@"%@ alignment text=%.2f mic=%.2f",name,text,mic]);
         if (active) {
-            CGFloat stop=inkCenter(rep,NSMakeRect(268,17,27,26),dark);
+            CGFloat stop=inkCenter(rep,NSMakeRect(248,17,27,26),dark);
             require(fabs(mic-stop)<=1 && fabs(text-stop)<=1,@"stop alignment");
         }
     }
@@ -371,11 +399,14 @@ static void comparisonSheet(NSString *base) {
         DDOrb(NSMakeRect(20,163,25,25),i,d,NO,1,0);
         DDHintLine(DDPaletteName(i),53,175,15,DDPaletteColor(i,DDInk,d));
         DDHintLine(d?@"深色":@"浅色",289,175,12,DDPaletteColor(i,DDSecondary,d));
-        NSImage *im=[[NSImage alloc]initWithContentsOfFile:[dir stringByAppendingPathComponent:@"listening.png"]];
-        require(im!=nil,@"native sample missing");
-        NSImageRep *rep=im.representations.firstObject;
-        CGFloat w=rep.pixelsWide/2.,h=rep.pixelsHigh/2.;
-        [im drawInRect:NSMakeRect(170-w*.5,95-h*.5,w,h)];
+        for(NSString *name in @[@"listening",@"waveform"]) {
+            NSImage *im=[[NSImage alloc]initWithContentsOfFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".png"]]];
+            require(im!=nil,@"native sample missing");
+            NSImageRep *rep=im.representations.firstObject;
+            CGFloat w=rep.pixelsWide/2.,h=rep.pixelsHigh/2.;
+            CGFloat center=[name isEqual:@"listening"]?110:70;
+            [im drawInRect:NSMakeRect(170-w*.5,center-h*.5,w,h)];
+        }
         [[DDPaletteColor(i,DDBrandLight,d)colorWithAlphaComponent:.28]setStroke];
         shape.lineWidth=1.5;[shape stroke];
         [NSGraphicsContext restoreGraphicsState];
@@ -415,16 +446,16 @@ static void checkHalo(void) {
     }
 }
 static void whitePanel(DDCommandBar *bar,NSString *base) {
-    // Match the reported 620 x 244 capture with hover on the unified single pill.
+    // Match the 620 x 244 capture with hover and standalone glowing logo below the pill.
     [bar positionActivity];
     bar.dismiss.hidden=NO;bar.ring.focused=YES;bar.ring.phase=.86;
     [bar.ring setNeedsDisplay:YES];
-    NSImage *capsule=motionImage(bar,2);
+    NSImage *capsule=motionImage(bar,2),*mark=motionImage(bar.indicator.contentView,2);
     NSBitmapImageRep *rep=bitmap(NSMakeSize(620,244),1);
     [NSGraphicsContext saveGraphicsState];
     NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
     [NSColor.whiteColor setFill];NSRectFill(NSMakeRect(0,0,620,244));
-    [capsule drawInRect:NSMakeRect(10,62,600,120)];
+    [capsule drawInRect:NSMakeRect(18,88,584,120)];[mark drawInRect:NSMakeRect(278,40,64,64)];
     [NSGraphicsContext restoreGraphicsState];
     NSString *saved=folder;folder=base;
     savePNG(inSRGB(rep),@"white-panel");folder=saved;
@@ -556,7 +587,7 @@ int main(int argc, char **argv) {
                 bar.taskCaption=@"筛选并核对预览";
                 bar.code=3; bar.voice=NO; bar.held=NO; bar.editor.string=@"";
                 [bar updateMic]; [bar refresh]; [bar render:NO]; [bar positionActivity];
-                require(!bar.indicator.visible,@"single pill never displays hanging indicator");
+                require(NSEqualSizes(bar.indicator.frame.size,NSMakeSize(32,32)),@"indicator stays standalone 32x32 logo with no step ribbon");
                 shot(bar,@"working");
                 bar.taskCaption=@""; bar.code=0;
                 [bar refresh]; [bar render:NO];
@@ -565,7 +596,7 @@ int main(int argc, char **argv) {
                 bar.voice=YES;
                 [bar updateMic]; [bar refresh]; [bar render:NO];
                 bar.mic.level=.54;bar.ring.energy=.54;[bar.mic setNeedsDisplay:YES];[bar.ring setNeedsDisplay:YES];
-                require(!bar.indicator.visible,@"listening stays unified inside single pill");
+                require(NSEqualSizes(bar.indicator.frame.size,NSMakeSize(32,32)),@"listening indicator stays standalone 32x32 logo");
                 shot(bar,@"listening");
                 for (uint32_t stage=1;stage<=11;stage++) {
                     [bar setVoiceStage:stage];
@@ -575,6 +606,7 @@ int main(int argc, char **argv) {
                     require(width+4 <= NSWidth(bar.placeholder.frame),[NSString stringWithFormat:@"voice notice width %u",stage]);
                 }
                 [bar positionActivity];
+                shot(bar.indicator.contentView,@"waveform");
                 bar.voice=NO; bar.held=YES;
                 [bar updateMic]; [bar refresh]; [bar render:NO]; shot(bar,@"paused");
                 require(!bar.voiceNotice && !bar.voicePrompt,@"closing a session clears voice state");

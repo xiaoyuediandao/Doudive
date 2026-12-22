@@ -598,7 +598,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
 - (void)setupFloatingPanel {
     NSScreen *screen=NSScreen.mainScreen ?: NSScreen.screens.firstObject;
     NSRect visible=screen?screen.visibleFrame:NSMakeRect(0,0,1440,900);
-    NSRect frame=NSMakeRect(round(NSMidX(visible)-156),NSMaxY(visible)-62,312,60);
+    NSRect frame=NSMakeRect(round(NSMidX(visible)-146),NSMaxY(visible)-62,292,60);
     DoudiveFloatingPanel *p=[[DoudiveFloatingPanel alloc]initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
@@ -611,7 +611,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
     p.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
     p.title=@"Doudive";
     self.floatingPanel=p;
-    self.bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,312,60)];
+    self.bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,292,60)];
     self.bar.menu=[self.statusItem.menu copy];
     __weak typeof(self) weakSelf=self;
     p.geometryDidChange=^{[weakSelf syncPillGeometryCache];};
@@ -726,7 +726,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
     NSScreen *screen=self.floatingPanel.screen ?: NSScreen.mainScreen;
     NSRect vf=NSInsetRect(screen.visibleFrame,10,10);
     cf.origin.x=MIN(MAX(NSMinX(vf),NSMidX(pf)-NSWidth(cf)/2),NSMaxX(vf)-NSWidth(cf));
-    CGFloat y=NSMinY(pf)-8-NSHeight(cf);
+    CGFloat y=NSMinY(pf)-(self.bar.active?39:7)-NSHeight(cf);
     if(y<NSMinY(vf)) y=NSMaxY(pf)+8;
     cf.origin.y=MIN(MAX(NSMinY(vf),y),NSMaxY(vf)-NSHeight(cf));
     [self.confirmPanel setFrameOrigin:cf.origin];

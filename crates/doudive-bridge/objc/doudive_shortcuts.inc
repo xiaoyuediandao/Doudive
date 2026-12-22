@@ -6,7 +6,8 @@
           @(NSEventModifierFlagControl|NSEventModifierFlagOption),@0]:
         @[@(NSEventModifierFlagControl),@(NSEventModifierFlagControl|NSEventModifierFlagOption),
           @(NSEventModifierFlagShift|NSEventModifierFlagCommand),@0];
-    NSPopUpButton *picker=[[NSPopUpButton alloc]initWithFrame:NSMakeRect(400,y+7,154,30) pullsDown:NO];
+    DDPopUpButton *picker=[[DDPopUpButton alloc]initWithFrame:NSMakeRect(402,y+8,150,28) pullsDown:NO];
+    picker.font=[NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     for(NSNumber *mods in options){
         [picker addItemWithTitle:DDShortcutName(mods.unsignedLongLongValue,voice)];
         picker.lastItem.representedObject=mods;

@@ -278,3 +278,130 @@ static void DDRow(NSView *p,CGFloat y,NSString *title,NSString *detail){
     }
 }
 @end
+
+// Theme-aware push button that fills its exact frame height (30pt) with the
+// same 8pt radius and 1px hairline border as DDEntryPanel and DDSegments.
+@interface DDButton : NSButton
+@property BOOL hovering;
+@property(strong) NSTrackingArea *tracking;
+@end
+@implementation DDButton
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self=[super initWithFrame:frame])) {
+        self.bordered=NO;
+        self.focusRingType=NSFocusRingTypeExterior;
+    }
+    return self;
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.tracking) [self removeTrackingArea:self.tracking];
+    self.tracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingActiveInKeyWindow|NSTrackingMouseEnteredAndExited|NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.tracking];
+}
+- (void)mouseEntered:(NSEvent *)ev { (void)ev; self.hovering=YES; [self setNeedsDisplay:YES]; }
+- (void)mouseExited:(NSEvent *)ev { (void)ev; self.hovering=NO; [self setNeedsDisplay:YES]; }
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self setNeedsDisplay:YES]; }
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    NSRect rect=NSInsetRect(self.bounds,.5,.5);
+    NSBezierPath *path=[NSBezierPath bezierPathWithRoundedRect:rect xRadius:8 yRadius:8];
+    NSColor *fill=DDColor(DDControl);
+    if (self.highlighted && self.enabled) fill=DDColor(DDSelection);
+    else if (self.hovering && self.enabled) fill=[DDColor(DDControl) blendedColorWithFraction:.08 ofColor:DDColor(DDInk)] ?: fill;
+    [fill setFill]; [path fill];
+    NSColor *stroke=(self.highlighted && self.enabled) ? DDAccent() : DDColor(DDBorder);
+    [stroke setStroke]; path.lineWidth=1; [path stroke];
+
+    CGFloat alpha=self.enabled ? 1.0 : 0.48;
+    NSFont *font=self.font ?: [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+    NSColor *ink=[DDColor(DDInk) colorWithAlphaComponent:alpha];
+    NSDictionary *attrs=@{NSFontAttributeName:font, NSForegroundColorAttributeName:ink};
+    NSString *title=self.title ?: @"";
+    NSSize textSize=title.length ? [title sizeWithAttributes:attrs] : NSZeroSize;
+    NSImage *img=self.image;
+    CGFloat gap=(img && title.length) ? 5.0 : 0.0;
+    NSSize imgSize=img ? img.size : NSZeroSize;
+    CGFloat totalW=imgSize.width + gap + textSize.width;
+    CGFloat x=round(NSMidX(self.bounds) - totalW/2.0);
+    if (img) {
+        NSImageSymbolConfiguration *cfg=[NSImageSymbolConfiguration configurationWithHierarchicalColor:ink];
+        NSImage *tinted=[img imageWithSymbolConfiguration:cfg] ?: img;
+        NSRect ir=NSMakeRect(x, round(NSMidY(self.bounds) - imgSize.height/2.0), imgSize.width, imgSize.height);
+        [tinted drawInRect:ir fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
+        x+=imgSize.width + gap;
+    }
+    if (title.length) {
+        [title drawAtPoint:NSMakePoint(x, NSMidY(self.bounds) - textSize.height/2.0) withAttributes:attrs];
+    }
+}
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5) xRadius:8 yRadius:8] fill];
+}
+@end
+
+// Theme-aware popup button matching exact frame height, radius and 1px hairline border
+// of DDSegments, DDEntryPanel and DDButton while retaining native menu/a11y behavior.
+@interface DDPopUpButton : NSPopUpButton
+@property BOOL hovering;
+@property(strong) NSTrackingArea *tracking;
+@end
+@implementation DDPopUpButton
+- (instancetype)initWithFrame:(NSRect)frame pullsDown:(BOOL)flag {
+    if ((self=[super initWithFrame:frame pullsDown:flag])) {
+        self.bordered=NO;
+    }
+    return self;
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.tracking) [self removeTrackingArea:self.tracking];
+    self.tracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingActiveInKeyWindow|NSTrackingMouseEnteredAndExited|NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.tracking];
+}
+- (void)mouseEntered:(NSEvent *)ev { (void)ev; self.hovering=YES; [self setNeedsDisplay:YES]; }
+- (void)mouseExited:(NSEvent *)ev { (void)ev; self.hovering=NO; [self setNeedsDisplay:YES]; }
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self setNeedsDisplay:YES]; }
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    NSRect rect=NSInsetRect(self.bounds,.5,.5);
+    NSBezierPath *path=[NSBezierPath bezierPathWithRoundedRect:rect xRadius:8 yRadius:8];
+    NSColor *fill=DDColor(DDControl);
+    if (self.highlighted && self.enabled) fill=DDColor(DDSelection);
+    else if (self.hovering && self.enabled) fill=[DDColor(DDControl) blendedColorWithFraction:.08 ofColor:DDColor(DDInk)] ?: fill;
+    [fill setFill]; [path fill];
+    [DDColor(DDBorder) setStroke]; path.lineWidth=1; [path stroke];
+
+    CGFloat alpha=self.enabled ? 1.0 : 0.48;
+    NSFont *font=self.font ?: [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+    NSMutableParagraphStyle *para=[NSMutableParagraphStyle new];
+    para.lineBreakMode=NSLineBreakByTruncatingTail;
+    NSDictionary *attrs=@{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: [DDColor(DDInk) colorWithAlphaComponent:alpha],
+        NSParagraphStyleAttributeName: para
+    };
+    NSString *title=self.titleOfSelectedItem ?: @"";
+    if (title.length) {
+        CGFloat h=ceil([title sizeWithAttributes:attrs].height);
+        NSRect tr=NSMakeRect(11, NSMidY(self.bounds) - h/2.0, MAX(1, NSWidth(self.bounds) - 34), h);
+        [title drawInRect:tr withAttributes:attrs];
+    }
+    NSImage *chev=DDSymbol(@"chevron.up.chevron.down", 10.5, NSFontWeightSemibold);
+    if (chev) {
+        NSColor *chevColor=[DDMuted() colorWithAlphaComponent:alpha];
+        NSImageSymbolConfiguration *cfg=[NSImageSymbolConfiguration configurationWithHierarchicalColor:chevColor];
+        NSImage *tinted=[chev imageWithSymbolConfiguration:cfg] ?: chev;
+        NSSize cs=tinted.size;
+        NSRect cr=NSMakeRect(NSMaxX(self.bounds) - 10 - cs.width, round(NSMidY(self.bounds) - cs.height/2.0), cs.width, cs.height);
+        [tinted drawInRect:cr fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
+    }
+}
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5) xRadius:8 yRadius:8] fill];
+}
+@end

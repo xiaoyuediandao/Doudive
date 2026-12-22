@@ -69,8 +69,10 @@
     return panel;
 }
 - (NSButton *)button:(NSString *)label in:(NSView *)p frame:(NSRect)frame action:(SEL)action {
-    NSButton *b=[NSButton buttonWithTitle:label target:self action:action];
-    b.frame=frame;b.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];[p addSubview:b];
+    DDButton *b=[[DDButton alloc] initWithFrame:frame];
+    b.title=label ?: @""; b.target=self; b.action=action;
+    b.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+    [p addSubview:b];
     return b;
 }
 - (NSSegmentedControl *)segments:(NSArray *)choices label:(NSString*)label in:(NSView *)parent frame:(NSRect)frame {
@@ -80,8 +82,7 @@
     [s setAccessibilityLabel:label];s.selectedSegment=0;[parent addSubview:s];return s;
 }
 - (NSPopUpButton *)picker:(NSArray *)choices label:(NSString*)label in:(NSView *)parent y:(CGFloat)y {
-    // Compensate for AppKit NSPopUpButton's 2pt transparent bezel margin so its painted edge aligns flush at 304..552.
-    NSPopUpButton *pop=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(302,y,252,30) pullsDown:NO];
+    DDPopUpButton *pop=[[DDPopUpButton alloc] initWithFrame:NSMakeRect(304,y,248,30) pullsDown:NO];
     [pop addItemsWithTitles:choices];pop.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
     [pop setAccessibilityLabel:label];pop.target=self;pop.action=@selector(onSettingsChanged:);
     [parent addSubview:pop];return pop;
@@ -150,9 +151,9 @@
         CGFloat right=552;
         for(NSString *key in @[@"Esc",@"Esc"]){
             CGFloat width=key.length>1?42:30;
-            DDPane *cap=DDPanel(keys,NSMakeRect(right-width,y+9,width,26),DDColor(DDControl),6);
+            DDPane *cap=DDPanel(keys,NSMakeRect(right-width,y+8,width,28),DDColor(DDControl),7);
             cap.stroke=DDColor(DDBorder);
-            NSTextField *label=DDText(cap,key,NSMakeRect(0,0,width,26),12,NSFontWeightMedium,DDColor(DDInk));
+            NSTextField *label=DDText(cap,key,NSMakeRect(0,0,width,28),12,NSFontWeightMedium,DDColor(DDInk));
             label.alignment=NSTextAlignmentCenter;
             if(right==552)self.stopKeyRight=label;
             else self.stopKeyLeft=label;
@@ -222,7 +223,7 @@
 
 - (void)buildModelPage {
     DDPane *page=[self addPage:@"模型与连接" subtitle:@""];
-    self.testConnectionButton=[self button:@"测试连接" in:page frame:NSMakeRect(496,34.5,108,31) action:@selector(onTestConnClicked:)];
+    self.testConnectionButton=[self button:@"测试连接" in:page frame:NSMakeRect(496,35,108,30) action:@selector(onTestConnClicked:)];
     self.testConnectionButton.image=DDSymbol(@"bolt.horizontal",12,NSFontWeightMedium);
     self.testConnectionButton.imagePosition=NSImageLeft;
     DDPane *model=DDCard(page,104,216);
@@ -295,8 +296,8 @@
 
 - (void)buildPermissionPage {
     DDPane *page=[self addPage:@"隐私与权限" subtitle:@"可随时在系统设置中更改授权。双击 Esc 停止任务并关闭麦克风。"];
-    [self button:@"权限引导" in:page frame:NSMakeRect(388,34.5,104,31) action:@selector(showPermissionIntro:)];
-    [self button:@"刷新状态" in:page frame:NSMakeRect(500,34.5,104,31) action:@selector(onRefreshPermsClicked:)];
+    [self button:@"权限引导" in:page frame:NSMakeRect(388,35,104,30) action:@selector(showPermissionIntro:)];
+    [self button:@"刷新状态" in:page frame:NSMakeRect(500,35,104,30) action:@selector(onRefreshPermsClicked:)];
     DDPane *card=DDCard(page,104,216);
     NSArray *labels=@[@"屏幕录制",@"辅助功能",@"麦克风",@"输入监听（可选）"];
     NSArray *notes=@[@"查看屏幕内容并定位控件",@"点击、输入和读取界面元素",@"在开启语音时接收指令",@"键鼠接管和全局双击 Esc 急停"];
@@ -356,7 +357,7 @@
     DDText(page,@"悬浮条预览",NSMakeRect(32,356,230,22),14,NSFontWeightSemibold,nil);
     self.preview=[[DDPreviewBackdrop alloc] initWithFrame:NSMakeRect(32,390,572,156)];
     [page addSubview:self.preview];
-    NSButton *play=[self button:@"播放动效" in:page frame:NSMakeRect(500,351.5,104,31) action:@selector(play:)];
+    NSButton *play=[self button:@"播放动效" in:page frame:NSMakeRect(500,352,104,30) action:@selector(play:)];
     play.target=self.preview;
     play.toolTip=@"仅演示动效，不会打开麦克风或执行任务";
     play.enabled=!DDReducedMotion();
@@ -395,8 +396,8 @@
 
 - (void)buildLogPage {
     DDPane *page=[self addPage:@"运行记录" subtitle:@"日常记录仅保留在本次运行中。手动开始语音诊断后会生成本地文件。"];
-    [self button:@"复制记录" in:page frame:NSMakeRect(388,34.5,104,31) action:@selector(copyActivity:)];
-    [self button:@"清空记录" in:page frame:NSMakeRect(500,34.5,104,31) action:@selector(clearActivity:)];
+    [self button:@"复制记录" in:page frame:NSMakeRect(388,35,104,30) action:@selector(copyActivity:)];
+    [self button:@"清空记录" in:page frame:NSMakeRect(500,35,104,30) action:@selector(clearActivity:)];
     DDPane *perf=DDCard(page,104,76);
     DDIcon(perf,@"waveform.path.ecg",NSMakeRect(20,13,18,18),13,DDAccent());
     DDText(perf,@"最近一次请求",NSMakeRect(44,12,240,20),13,NSFontWeightSemibold,nil);
@@ -429,11 +430,11 @@
     self.logView=log;scroll.documentView=log;[card addSubview:scroll];
     self.emptyLogLabel=DDText(card,@"暂无运行记录",NSMakeRect(0,28,572,238),13,NSFontWeightRegular,DDMuted());
     self.emptyLogLabel.alignment=NSTextAlignmentCenter;
-    [self button:@"清除屏幕标注" in:page frame:NSMakeRect(32,506,120,31) action:@selector(onClearAnnotationsClicked:)];
-    [self button:@"清除会话记忆" in:page frame:NSMakeRect(160,506,120,31) action:@selector(onClearMemoryClicked:)];
-    self.reportMeter=DDText(page,@"",NSMakeRect(288,506,180,31),12,NSFontWeightMedium,DDMuted());
+    [self button:@"清除屏幕标注" in:page frame:NSMakeRect(32,506,120,30) action:@selector(onClearAnnotationsClicked:)];
+    [self button:@"清除会话记忆" in:page frame:NSMakeRect(160,506,120,30) action:@selector(onClearMemoryClicked:)];
+    self.reportMeter=DDText(page,@"",NSMakeRect(288,506,180,30),12,NSFontWeightMedium,DDMuted());
     self.reportMeter.alignment=NSTextAlignmentRight;
-    self.reportButton=[self button:@"语音诊断…" in:page frame:NSMakeRect(476,506,128,31) action:@selector(toggleVoiceReport:)];
+    self.reportButton=[self button:@"语音诊断…" in:page frame:NSMakeRect(476,506,128,30) action:@selector(toggleVoiceReport:)];
 }
 - (void)copyActivity:(NSButton *)sender {
     [self flushPendingLogs];

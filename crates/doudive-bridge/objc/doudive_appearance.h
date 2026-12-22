@@ -88,23 +88,22 @@ static void DDHorizon(NSRect rect,DDPalette palette,BOOL dark,CGFloat height) {
 @implementation DDPreviewBackdrop
 - (instancetype)initWithFrame:(NSRect)frame {
     if(!(self=[super initWithFrame:frame]))return nil;
-    // Unified single floating command pill centered in the preview backdrop
-    // (6-petal Doudive Logo embedded on left, zero hanging step/subtitle ribbon below).
-    DDGlassSurface *pill=[[DDGlassSurface alloc]initWithFrame:NSMakeRect(142,60,288,36)];
+    // Clean main floating command pill + standalone glowing 6-petal Doudive Logo
+    // centered below it (no hanging step/subtitle text ribbon).
+    DDGlassSurface *pill=[[DDGlassSurface alloc]initWithFrame:NSMakeRect(152,82,268,36)];
     [self addSubview:pill];
-    _mark=[[DDActivityMark alloc] initWithFrame:NSMakeRect(8,7,22,22)];
-    _mark.bounds=NSMakeRect(0,0,32,32);
-    _mark.stateCode=1;
-    [pill addSubview:_mark];
-    DDText(pill,@"正在聆听",NSMakeRect(36,0,176,36),13.5,NSFontWeightRegular,nil);
-    _mic=[[DDMicButton alloc] initWithFrame:NSMakeRect(223,2,32,32)];
+    DDText(pill,@"正在聆听",NSMakeRect(12,0,178,36),13.5,NSFontWeightRegular,nil);
+    _mic=[[DDMicButton alloc] initWithFrame:NSMakeRect(202,2,32,32)];
     _mic.enabled=NO;_mic.bordered=NO;_mic.listening=YES;
     [_mic setAccessibilityElement:NO]; [pill addSubview:_mic];
-    DDCommandButton *stop=[[DDCommandButton alloc] initWithFrame:NSMakeRect(255,3,30,30)];
+    DDCommandButton *stop=[[DDCommandButton alloc] initWithFrame:NSMakeRect(235,3,30,30)];
     stop.enabled=NO;stop.bordered=NO;stop.listening=YES;
     [stop setAccessibilityElement:NO];[pill addSubview:stop];
     _ring=[[DDRing alloc]initWithFrame:NSInsetRect(pill.frame,-DDGlassMargin,-DDGlassMargin)];
     _ring.active=YES;_ring.phase=.555;_ring.energy=.56;[self addSubview:_ring];
+    _mark=[[DDActivityMark alloc] initWithFrame:NSMakeRect(270,42,32,32)];
+    _mark.stateCode=1;
+    [self addSubview:_mark];
     _transit=[[DDPointerCanvas alloc]initWithFrame:self.bounds];_transit.hidden=YES;_transit.wantsLayer=YES;
     [_transit setAccessibilityElement:NO];[self addSubview:_transit];
     _time=-1;
@@ -133,8 +132,8 @@ static void DDHorizon(NSRect rect,DDPalette palette,BOOL dark,CGFloat height) {
 - (void)showTime:(CGFloat)t {
     self.time=t;
     BOOL out=t<2.25;
-    NSPoint home=NSMakePoint(74,46),at=NSMakePoint(161,78);
-    self.transit.route=out?(DDRoute){home,at,32,17,YES,NO}:(DDRoute){at,home,17,32,NO,NO};
+    NSPoint home=NSMakePoint(74,46),at=NSMakePoint(286,58);
+    self.transit.route=out?(DDRoute){home,at,32,25,YES,NO}:(DDRoute){at,home,25,32,NO,NO};
     self.transit.progress=out?(t-.32)/.65:(t-2.35)/.65;
     self.transit.hidden=self.transit.progress<0 || self.transit.progress>=1;
     [self.transit setNeedsDisplay:YES];
@@ -143,7 +142,7 @@ static void DDHorizon(NSRect rect,DDPalette palette,BOOL dark,CGFloat height) {
     self.ring.energy=t<0?.56:volume;self.mic.level=volume;self.mic.phase=t*1.85;
     self.mark.travelling=t>=0 && (t<.97 || (t>=2.35 && t<3.45));
     self.mark.impact=DDImpact((t-.32)/.65);
-    self.ring.landingX=31;self.ring.impact=self.mark.impact;
+    self.ring.landingX=146;self.ring.impact=self.mark.impact;
     self.mark.phase=t<0?0:t*.68;
     [self.ring setNeedsDisplay:YES];[self.mic setNeedsDisplay:YES];
     [self.mark setNeedsDisplay:YES];[self setNeedsDisplay:YES];
