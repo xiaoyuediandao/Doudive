@@ -659,7 +659,7 @@ pub(super) fn declined(raw: &str) -> bool {
 /// task immediately without requiring the robotic "换个任务" prefix.
 fn interactive_preempt(raw: &str, cmd: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.ends_with(['?', '？', '吧']) || live::risky_speech(cmd) {
+    if trimmed.ends_with(['?', '？', '吧']) || crate::safety::ask_each(cmd) {
         return false;
     }
     let mut s = cmd.to_ascii_lowercase();
@@ -693,7 +693,7 @@ fn interactive_preempt(raw: &str, cmd: &str) -> bool {
     }
     if let Some(rest) = s.strip_prefix('你') {
         if [
-            "打开", "搜", "找", "点", "把", "往", "向", "滑", "滚", "查", "看", "复",
+            "打开", "搜", "找", "点", "把", "往", "向", "滑", "滚", "查", "看", "复", "关", "退",
         ]
         .iter()
         .any(|v| rest.starts_with(v))
@@ -702,6 +702,26 @@ fn interactive_preempt(raw: &str, cmd: &str) -> bool {
         }
     }
     if s.is_empty() || s.starts_with(['不', '别', '勿', '没']) {
+        return false;
+    }
+    // Window/tab/app close & quit commands (e.g. "关闭浏览器", "把浏览器关了", "退出浏览器")
+    // must preempt immediately even though `voice_stream::risky` marks "关闭/退出" as non-speculative.
+    let window_close = (["关闭", "关掉", "退出", "最小化", "隐藏", "close ", "quit "]
+        .iter()
+        .any(|v| s.starts_with(v))
+        || (s.starts_with("把")
+            && ["关了", "关掉", "关闭", "退出", "最小化"]
+                .iter()
+                .any(|tail| s.ends_with(tail))))
+        && ![
+            "电脑", "关机", "系统", "mac", "删除", "清空", "账号", "支付", "下单",
+        ]
+        .iter()
+        .any(|danger| s.contains(danger));
+    if window_close {
+        return true;
+    }
+    if live::risky_speech(cmd) {
         return false;
     }
     if [
@@ -728,6 +748,8 @@ fn interactive_preempt(raw: &str, cmd: &str) -> bool {
         "退出全屏",
         "我想看",
         "我要看",
+        "open ",
+        "switch to ",
     ]
     .iter()
     .any(|v| s.starts_with(v))
@@ -778,11 +800,22 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
         "停手",
         "停下",
         "停下来",
+        "停",
         "别操作了",
         "别做了",
+        "别玩了",
+        "不玩了",
+        "不要玩了",
+        "别继续了",
+        "不要继续了",
+        "别弄了",
+        "不弄了",
+        "结束任务",
+        "结束游戏",
         "停止",
         "stop",
         "stop now",
+        "stop playing",
         "cancel task",
         "cancel the task",
     ]
@@ -1924,10 +1957,24 @@ mod tests {
             "你点这个大国制造给我看",
             "你打开央视的官网给我看一下",
             "豆豆，打开日历",
+            "关闭浏览器",
+            "关掉浏览器",
+            "把浏览器关了",
+            "退出浏览器",
+            "关闭这个标签页",
+            "close browser",
         ] {
             assert!(
                 matches!(route(cmd, true, false, false), Route::Replace(_)),
                 "expected interactive preempt for {cmd}"
+            );
+        }
+        for stop_cmd in ["别玩了", "不玩了", "不要玩了", "停", "停下来", "结束游戏"]
+        {
+            assert_eq!(
+                route(stop_cmd, true, false, false),
+                Route::Stop,
+                "{stop_cmd}"
             );
         }
     }

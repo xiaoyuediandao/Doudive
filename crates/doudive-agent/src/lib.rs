@@ -1,4 +1,5 @@
 pub mod live_runner;
+pub mod openai_live_runner;
 pub mod orchestrator;
 pub mod safety;
 pub mod voice_status;

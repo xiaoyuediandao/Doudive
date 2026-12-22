@@ -1,5 +1,6 @@
 pub mod gemini_live;
 pub mod live_backend;
+pub mod openai_realtime;
 pub mod realtime;
 pub mod responses;
 pub mod system_one;
@@ -10,6 +11,9 @@ pub mod verification;
 pub use live_backend::{
     LiveConnection, LiveEvent, LiveSessionConfig, LiveToolCall, LiveToolResponse, LiveTransport,
     ToolScheduling,
+};
+pub use openai_realtime::{
+    OpenAiRealtimeConfig, OpenAiRealtimeEvent, OpenAiRealtimeSession, OpenAiRealtimeTransport,
 };
 pub use responses::{DialogueReply, MultimodalPart, ResponsesClient, ResponsesTurnRequest};
 pub use system_one::{SafetyModeProbe, SystemOneClient};

@@ -75,14 +75,14 @@ enum Commands {
     Backend {
         /// Target backend: `volcengine`, `openai`, or `gemini` (omit to print current status)
         target: Option<String>,
-        /// Optional model override (e.g. gpt-6.1-terra, gemini-4-live)
+        /// Optional model override (e.g. gpt-realtime-2.1, gpt-6.1-terra, gemini-4-live)
         #[arg(long)]
         model: Option<String>,
         /// Optional OpenAI-compatible base URL override (default: https://api.openai.com/v1)
         #[arg(long)]
         base_url: Option<String>,
     },
-    /// Save OpenAI API key securely into macOS Keychain for GPT-6.1 Terra / Responses API
+    /// Save OpenAI API key securely into macOS Keychain for GPT Realtime / GPT-6.1 Terra
     SetOpenaiKey {
         /// API key (if omitted, reads one line from stdin)
         key: Option<String>,
@@ -206,7 +206,7 @@ fn run_set_openai_key(key: Option<String>) -> Result<()> {
         }
     };
     save_openai_api_key(&raw)?;
-    println!("✅ 已安全保存 OPENAI_API_KEY 到 macOS Keychain（可在设置「模型与连接」或 `doudive backend openai` 切换 OpenAI / GPT-6.1 Terra）");
+    println!("✅ 已安全保存 OPENAI_API_KEY 到 macOS Keychain（可在设置「模型与连接」或 `doudive backend openai` 切换 OpenAI 全双工 / GPT-6.1 Terra）");
     Ok(())
 }
 
@@ -467,16 +467,40 @@ async fn run_doctor() -> Result<()> {
             println!("\n[!] OPENAI_API_KEY 未配置，跳过 OpenAI 在线连通性检查。");
             return Ok(());
         }
-        println!("\n--- Live OpenAI Responses Connectivity ---");
-        let oai = ResponsesClient::new(&settings.openai_base_url, openai_key)?;
-        match oai.ping_model(&settings.openai_model).await {
-            Ok((ms, txt)) => println!(
-                "✅ OpenAI Responses ({}) : {:.1}ms (reply: {})",
-                settings.openai_model,
-                ms,
-                txt.trim()
-            ),
-            Err(e) => println!("❌ OpenAI Responses ({}) : {e}", settings.openai_model),
+        if doudive_config::is_openai_realtime_model(&settings.openai_model) {
+            println!("\n--- Live OpenAI Realtime Full-Duplex Handshake (0 tokens) ---");
+            let cfg = doudive_ark::OpenAiRealtimeConfig {
+                base_url: settings.openai_base_url.clone(),
+                model: settings.openai_model.clone(),
+                instructions: "Connection check.".into(),
+                tools: doudive_ark::skydive_tools_schema(settings.operating_mode),
+                enable_audio_input: true,
+                transcribe_model: doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL.to_owned(),
+            };
+            let t0 = std::time::Instant::now();
+            match doudive_ark::openai_realtime::connect(&openai_key, cfg).await {
+                Ok(conn) => {
+                    println!(
+                        "✅ OpenAI Realtime ({}) : {}ms (GA WebSocket session.updated, 0 tokens)",
+                        settings.openai_model,
+                        t0.elapsed().as_millis()
+                    );
+                    conn.transport.close();
+                }
+                Err(e) => println!("❌ OpenAI Realtime ({}) : {e}", settings.openai_model),
+            }
+        } else {
+            println!("\n--- Live OpenAI Responses Connectivity ---");
+            let oai = ResponsesClient::new(&settings.openai_base_url, openai_key)?;
+            match oai.ping_model(&settings.openai_model).await {
+                Ok((ms, txt)) => println!(
+                    "✅ OpenAI Responses ({}) : {:.1}ms (reply: {})",
+                    settings.openai_model,
+                    ms,
+                    txt.trim()
+                ),
+                Err(e) => println!("❌ OpenAI Responses ({}) : {e}", settings.openai_model),
+            }
         }
         return Ok(());
     }
@@ -538,6 +562,28 @@ async fn run_bench(only_model: Option<String>) -> Result<()> {
         let gm = only_model
             .clone()
             .unwrap_or_else(|| settings.openai_model.clone());
+        if doudive_config::is_openai_realtime_model(&gm) {
+            println!("=== Doudive OpenAI Realtime Handshake Benchmark (0 tokens) ===");
+            println!(
+                "Model : {gm} @ {} ({})",
+                settings.openai_base_url,
+                s.label()
+            );
+            let cfg = doudive_ark::OpenAiRealtimeConfig {
+                base_url: settings.openai_base_url.clone(),
+                model: gm.clone(),
+                instructions: "Connection check.".into(),
+                tools: vec![],
+                enable_audio_input: false,
+                transcribe_model: doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL.to_owned(),
+            };
+            let t0 = std::time::Instant::now();
+            let conn = doudive_ark::openai_realtime::connect(&k, cfg).await?;
+            let ms = t0.elapsed().as_millis();
+            conn.transport.close();
+            println!("✅ OpenAI Realtime GA WebSocket session.updated: {ms}ms (0 tokens billed)");
+            return Ok(());
+        }
         (k, s, settings.openai_base_url.clone(), gm)
     } else {
         let (k, s) = resolve_api_key(None);

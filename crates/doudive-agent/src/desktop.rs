@@ -230,15 +230,20 @@ impl Desktop {
                     self.notified_for = Some(self.barrier);
                     self.request.notify_one();
                 }
-                let wait = self
-                    .current
-                    .wait_for(|v| v.as_ref().is_some_and(|s| accept(s)));
-                match tokio::time::timeout(Duration::from_millis(2600), wait).await {
-                    Ok(result) => result
-                        .context("桌面观察已中断")?
-                        .clone()
-                        .context("未能读取桌面")?,
-                    Err(_)
+                let awaited = {
+                    let wait = self
+                        .current
+                        .wait_for(|v| v.as_ref().is_some_and(|s| accept(s)));
+                    match tokio::time::timeout(Duration::from_millis(2600), wait).await {
+                        Ok(Ok(scene_ref)) => Ok(Some(scene_ref.clone())),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Ok(None),
+                    }
+                };
+                match awaited {
+                    Ok(Some(scene)) => scene.context("未能读取桌面")?,
+                    Err(err) => return Err(err).context("桌面观察已中断"),
+                    Ok(None)
                         if guard.away()
                             || self.frames.latest().is_none()
                             || !self.monitor.input_idle(false) =>
@@ -246,18 +251,42 @@ impl Desktop {
                         self.request.notify_one();
                         continue;
                     }
-                    Err(_) if failures < 3 => {
+                    Ok(None) if failures < 2 => {
                         failures += 1;
                         self.retry.store(true, Ordering::Release);
                         self.request.notify_one();
                         bridge::append_log("画面更新较慢，正在重新读取");
                         continue;
                     }
-                    Err(_) => {
+                    Ok(None) => {
+                        // Vision-first fallback: if ScreenCaptureKit has a live frame,
+                        // NEVER abort the task just because AX or window identity timed out
+                        // (common on Electron/heavy pages or right after command bar handoff).
+                        if let Some(frame) = self.frames.latest() {
+                            let now = Instant::now();
+                            let surface =
+                                tokio::task::spawn_blocking(|| focus::Surface::capture(false))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .filter(|s| !s.is_own());
+                            let fallback = Arc::new(Scene {
+                                frame,
+                                surface,
+                                controls: None,
+                                handles: AxEngine::new(),
+                                number: self.taken.saturating_add(1),
+                                began: now,
+                                ready: now,
+                            });
+                            self.taken = fallback.number;
+                            bridge::append_log("控件树响应超时，直接基于实时屏幕画面继续");
+                            return Ok(fallback);
+                        }
                         return Err(continuity::Exhausted(
-                            "未能重新读取原窗口，请检查录屏权限或应用是否响应",
+                            "未能读取桌面画面，请检查屏幕录制权限是否开启",
                         )
-                        .into())
+                        .into());
                     }
                 }
             };
@@ -629,17 +658,24 @@ impl Source {
             } else {
                 waiting_for_handoff = None;
             }
-            // A switch can arrive while AX is being enumerated. Only
-            // publish a matching observation to subscribers or planners.
-            if !guard.matches(surface.as_ref(), controls.as_ref(), &self.monitor)
-                || self.monitor.changed_since(began)
-                || self.frames.latest().is_none()
-            {
+            // A switch can arrive while AX is being enumerated. Only reject
+            // genuine human mouse/keyboard takeovers, never block indefinitely on
+            // transient own-pill handoffs or incomplete Electron AX snapshots.
+            if self.monitor.changed_since(began) || self.frames.latest().is_none() {
                 published = None;
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
                 request.notify_one();
                 continue;
             }
+            let (surface, controls) =
+                if guard.matches(surface.as_ref(), controls.as_ref(), &self.monitor) {
+                    (surface, controls)
+                } else {
+                    (
+                        surface.filter(|s| !s.is_own()),
+                        controls.filter(|s| s.app_pid != std::process::id() as i32),
+                    )
+                };
             guard.pin_first(surface.as_ref(), controls.as_ref(), began);
             // Measure from completion, not from the start of the walk:
             // a slow AX server could otherwise spend almost its entire

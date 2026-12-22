@@ -260,13 +260,25 @@ async fn dispatch_live_action(
     action: &AgentAction,
     settings: &Settings,
 ) -> Result<String> {
-    let geom = exec
-        .frames
+    dispatch_live_action_raw(
+        &exec.frames,
+        exec.token.clone(),
+        action,
+        settings.action_speed,
+    )
+    .await
+}
+
+pub(crate) async fn dispatch_live_action_raw(
+    frames: &doudive_vision::FrameHub,
+    token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    action: &AgentAction,
+    speed: doudive_config::ActionSpeed,
+) -> Result<String> {
+    let geom = frames
         .latest()
         .map(|f| f.geometry)
         .context("无可用屏幕几何信息")?;
-    let speed = settings.action_speed;
-    let token = exec.token.clone();
     let action = action.clone();
     let bundle = bridge::frontmost_bundle_id();
 

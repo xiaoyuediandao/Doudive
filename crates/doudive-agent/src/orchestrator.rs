@@ -372,6 +372,7 @@ pub struct DoudiveRuntime {
     pub audio: AudioPipeline,
     realtime_key: RwLock<(SecretKey, KeySource)>,
     live: Mutex<Option<live::LiveInput>>,
+    openai_live: Mutex<Option<crate::openai_live_runner::OpenAiLiveHandle>>,
     pub interrupt: Arc<HumanInterruptMonitor>,
     takeover: Arc<tokio::sync::Notify>,
     editing_command: AtomicBool,
@@ -404,7 +405,7 @@ pub struct DoudiveRuntime {
     #[cfg(feature = "desktop-check")]
     fixture_call: AtomicBool,
     fallback_active: AtomicBool,
-    rt_handle: tokio::runtime::Handle,
+    pub(crate) rt_handle: tokio::runtime::Handle,
 }
 
 impl DoudiveRuntime {
@@ -463,6 +464,7 @@ impl DoudiveRuntime {
             audio: AudioPipeline::new(),
             realtime_key: RwLock::new(resolve_realtime_key()),
             live: Mutex::new(None),
+            openai_live: Mutex::new(None),
             interrupt,
             takeover,
             editing_command: AtomicBool::new(false),
@@ -588,6 +590,10 @@ impl DoudiveRuntime {
             BridgeEvent::AudioPcm(mut samples) => {
                 self.diagnostic().audio(&samples, false);
                 self.voice_boundary.lock().silence_partial(&mut samples);
+                if let Some(oai) = self.openai_live.lock().as_ref() {
+                    oai.push_audio(samples);
+                    return;
+                }
                 if let Some(live) = self.live.lock().as_ref() {
                     live.push(samples);
                     return;
@@ -622,6 +628,14 @@ impl DoudiveRuntime {
                 let probe = self.diagnostic();
                 measure!(probe, "typed", chars = text.chars().count());
                 probe.text("typed", &text);
+                if self
+                    .openai_live
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|oai| oai.inject_text(text.clone()))
+                {
+                    return;
+                }
                 self.submit_turn(UserInputTurn::Text(text));
             }
             BridgeEvent::StopClicked => self.stop_active_task(),
@@ -857,14 +871,27 @@ impl DoudiveRuntime {
 
     fn idle(&self) {
         if self.voice_mode.lock().is_some() {
-            let text = if self.live.lock().is_some() {
+            let text = if self.openai_live.lock().is_some() {
+                "OpenAI 实时 · 聆听中"
+            } else if self.live.lock().is_some() {
                 "实时 · 聆听中"
+            } else if self.settings.read().live_backend == LiveBackendKind::OpenAi {
+                "OpenAI · 聆听中"
             } else {
                 "方舟 · 聆听中"
             };
             bridge::set_status(PillStatusCode::Listening, text);
         } else {
             bridge::set_status(PillStatusCode::Idle, "输入指令，或点击麦克风说话");
+        }
+    }
+
+    pub(crate) fn on_openai_live_closed(&self, reason: Option<&str>) {
+        if self.openai_live.lock().is_some() {
+            self.mute();
+            if let Some(msg) = reason {
+                self.tip(msg);
+            }
         }
     }
 
@@ -956,17 +983,25 @@ impl DoudiveRuntime {
         }
         let s = self.settings.read().clone();
         let p = check_permissions();
+        let is_openai = s.live_backend == LiveBackendKind::OpenAi;
+        let is_openai_realtime =
+            is_openai && doudive_config::is_openai_realtime_model(&s.openai_model);
+        let has_openai = !self.openai_key.read().0.is_empty();
         let error = if diagnose.is_some() && self.is_task_running() {
             Some("请在当前任务结束后开始语音诊断")
         } else if !p.screen_recording {
             Some("请先允许 Doudive 录屏")
         } else if s.capture_strategy == CaptureStrategy::ImageOnly {
             Some("已选仅文字，请在设置里开启语音输入")
-        } else if s.require_wake_word
+        } else if is_openai && !has_openai {
+            Some("请先在「模型与连接」中配置 OpenAI API Key")
+        } else if !is_openai
+            && s.require_wake_word
             && (!s.prefer_realtime || self.realtime_key.read().0.is_empty())
         {
             Some("唤醒词需要实时语音，请先配置 Seed-Realtime")
-        } else if self.api_key.read().0.is_empty()
+        } else if !is_openai
+            && self.api_key.read().0.is_empty()
             && (!s.prefer_realtime || self.realtime_key.read().0.is_empty())
         {
             Some("请先配置语音或方舟密钥")
@@ -991,7 +1026,17 @@ impl DoudiveRuntime {
             self.start_diagnosis(media, session.clone(), &s);
         }
         bridge::set_voice_mode(true);
-        if s.prefer_realtime && !self.realtime_key.read().0.is_empty() {
+        if is_openai_realtime && has_openai {
+            self.cancel_work();
+            let oai_key = self.openai_key.read().0.clone();
+            let handle =
+                crate::openai_live_runner::OpenAiLiveHandle::start(Arc::clone(self), oai_key, s);
+            *self.openai_live.lock() = Some(handle);
+        } else if is_openai && has_openai {
+            self.fallback_active.store(true, Ordering::Release);
+            self.audio.set_listening(true);
+            self.idle();
+        } else if s.prefer_realtime && !self.realtime_key.read().0.is_empty() {
             self.start_live();
         } else {
             self.fallback_active.store(true, Ordering::Release);
@@ -1027,7 +1072,7 @@ impl DoudiveRuntime {
                 if let Some(backup) = self.backup.lock().as_mut() {
                     backup.clear()
                 }
-                if at.occupied || at.paused || self.settings.read().require_wake_word {
+                if self.settings.read().require_wake_word {
                     return;
                 }
                 bridge::set_voice_progress(0, false);
@@ -1036,7 +1081,9 @@ impl DoudiveRuntime {
                     return;
                 }
                 *self.speech_start_frame.lock() = self.frames.latest();
-                if self.settings.read().capture_strategy == CaptureStrategy::AutoVideoAudio {
+                if !at.occupied
+                    && self.settings.read().capture_strategy == CaptureStrategy::AutoVideoAudio
+                {
                     *self.clip_recording.lock() = bridge::start_video_audio_clip();
                 }
             }
@@ -1050,12 +1097,36 @@ impl DoudiveRuntime {
                 let Some(stamp) = self.fallback_stamp.lock().take() else {
                     return;
                 };
-                if stamp.occupied
-                    || stamp.paused
-                    || self.settings.read().require_wake_word
-                    || stamp != self.stamp()
-                {
+                if self.settings.read().require_wake_word {
                     self.discard_clip();
+                    return;
+                }
+                if stamp.occupied || stamp.paused || stamp != self.stamp() {
+                    // User spoke while a task was running in fallback mode:
+                    // immediately preempt and hand the new spoken turn to the executor.
+                    self.discard_clip();
+                    if self.voice_mode.lock().is_none() {
+                        return;
+                    }
+                    let latest_frame = self.frames.latest();
+                    self.cancel_work();
+                    self.start_work(
+                        Origin::Typed,
+                        None,
+                        move |job| async move {
+                            let wav_bytes =
+                                tokio::task::spawn_blocking(move || encode_wav_16k_mono(&pcm16))
+                                    .await?;
+                            job.run_task(UserInputTurn::Voice {
+                                wav_bytes,
+                                mp4_clip: None,
+                                start_frame: latest_frame,
+                                duration_ms,
+                            })
+                            .await
+                        },
+                        false,
+                    );
                     return;
                 }
                 if let Some(backup) = self.backup.lock().as_mut() {
@@ -1152,6 +1223,7 @@ impl DoudiveRuntime {
             }
             session.take().is_some()
         };
+        self.openai_live.lock().take();
         self.live.lock().take();
         self.last_tip.lock().take();
         self.dialogue.lock().clear();
@@ -1621,9 +1693,19 @@ impl DoudiveRuntime {
         let s = self.settings.read().clone();
         let key = self.realtime_key.read().0.clone();
         let ark = self.ark.read().clone();
+        let oai_key = self.openai_key.read().0.clone();
         let gem_key = self.gemini_key.read().0.clone();
         let start = Instant::now();
         let rt = async {
+            if s.live_backend == LiveBackendKind::OpenAi {
+                if doudive_config::is_openai_realtime_model(&s.openai_model) {
+                    return "OpenAI 全双工内置语音".into();
+                }
+                return format!(
+                    "OpenAI 语音转写 ({})",
+                    doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL
+                );
+            }
             if key.is_empty() {
                 return "语音未配置".into();
             }
@@ -1638,10 +1720,36 @@ impl DoudiveRuntime {
         };
         let model_check = async {
             match s.live_backend {
-                LiveBackendKind::OpenAi => match ark.ping_model(&s.openai_model).await {
-                    Ok((ms, _)) => format!("OpenAI ({}) {ms:.0}ms", s.openai_model),
-                    Err(e) => format!("OpenAI 连接失败 ({e})"),
-                },
+                LiveBackendKind::OpenAi => {
+                    if oai_key.is_empty() {
+                        return "OpenAI 密钥未配置".into();
+                    }
+                    if doudive_config::is_openai_realtime_model(&s.openai_model) {
+                        let cfg = doudive_ark::OpenAiRealtimeConfig {
+                            base_url: s.openai_base_url.clone(),
+                            model: s.openai_model.clone(),
+                            instructions: "Connection check.".into(),
+                            tools: doudive_ark::skydive_tools_schema(s.operating_mode),
+                            enable_audio_input: true,
+                            transcribe_model: doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL
+                                .to_owned(),
+                        };
+                        let t0 = Instant::now();
+                        match doudive_ark::openai_realtime::connect(&oai_key, cfg).await {
+                            Ok(conn) => {
+                                let ms = t0.elapsed().as_millis();
+                                conn.transport.close();
+                                format!("OpenAI 实时 ({}) {ms}ms", s.openai_model)
+                            }
+                            Err(e) => format!("OpenAI 实时连接失败 ({e})"),
+                        }
+                    } else {
+                        match ark.ping_model(&s.openai_model).await {
+                            Ok((ms, _)) => format!("OpenAI ({}) {ms:.0}ms", s.openai_model),
+                            Err(e) => format!("OpenAI 连接失败 ({e})"),
+                        }
+                    }
+                }
                 LiveBackendKind::GeminiLive => {
                     if gem_key.is_empty() {
                         return "Gemini 密钥未配置".into();
@@ -1792,6 +1900,44 @@ impl Execution {
                 ensure!(!self.api_key.read().0.is_empty(), "请先配置方舟密钥");
             }
         }
+        // OpenAI unified routing:
+        // - Realtime models (`gpt-realtime-2.1` etc.) run natively on full-duplex WebSocket.
+        // - Non-realtime OpenAI models (`gpt-6.1-terra` etc.) transcribe voice via
+        //   `gpt-4o-mini-transcribe` so OpenAI mode has zero Volcengine voice dependency.
+        let initial = if settings.live_backend == LiveBackendKind::OpenAi && !self.has_fixture() {
+            if doudive_config::is_openai_realtime_model(&settings.openai_model) {
+                let goal = match &initial {
+                    UserInputTurn::Text(g) => g.clone(),
+                    UserInputTurn::Voice { wav_bytes, .. } => {
+                        bridge::set_status(PillStatusCode::Thinking, "OpenAI 语音识别中");
+                        let client = self.ark.read().clone();
+                        let text = client.transcribe_openai_wav(wav_bytes).await?;
+                        if text.trim().is_empty() {
+                            return Ok(());
+                        }
+                        bridge::append_log(&format!("🗣️ [OpenAI 语音] {text}"));
+                        text
+                    }
+                };
+                return crate::openai_live_runner::run_openai_realtime_goal(self, &goal, &settings)
+                    .await;
+            }
+            match initial {
+                UserInputTurn::Voice { wav_bytes, .. } => {
+                    bridge::set_status(PillStatusCode::Thinking, "OpenAI 语音识别中");
+                    let client = self.ark.read().clone();
+                    let text = client.transcribe_openai_wav(&wav_bytes).await?;
+                    if text.trim().is_empty() {
+                        return Ok(());
+                    }
+                    bridge::append_log(&format!("🗣️ [OpenAI 语音] {text}"));
+                    UserInputTurn::Text(text)
+                }
+                other => other,
+            }
+        } else {
+            initial
+        };
         // Public reads and composition can run without a screen. The first
         // screen-dependent operation waits for a fresh frame.
         if self.active_task.lock().surface.is_none() && !self.has_fixture() {

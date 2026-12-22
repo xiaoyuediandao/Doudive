@@ -186,13 +186,13 @@
     NSAlert *sheet=[NSAlert new];
     sheet.messageText = backend == 1 ? @"自定义 OpenAI 模型" : (backend == 2 ? @"自定义 Gemini Live 模型" : @"自定义接入点");
     sheet.informativeText = backend == 1
-        ? @"请输入 OpenAI Responses API 模型 ID（例如 gpt-6.1-terra、gpt-6.1-sol、gpt-6.2-sol）。"
+        ? @"请输入 OpenAI 模型 ID（实时全双工推荐 gpt-realtime-2.1、gpt-realtime-2.1-mini；Responses 模式支持 gpt-6.1-terra、gpt-6.2-sol）。"
         : (backend == 2
             ? @"请输入 Gemini Live API 模型 ID（例如 gemini-4-live）。"
             : @"请输入方舟的模型 ID 或推理接入点 ID。使用自定义模型时，自动推理调整与复核会暂停。");
     NSTextField *entry=[NSTextField textFieldWithString:self.currentModelId ?: @""];
     entry.frame=NSMakeRect(0,0,345,26);
-    entry.placeholderString = backend == 1 ? @"例如 gpt-6.1-terra" : (backend == 2 ? @"例如 gemini-4-live" : @"模型 ID 或 ep-…");
+    entry.placeholderString = backend == 1 ? @"例如 gpt-realtime-2.1 或 gpt-6.1-terra" : (backend == 2 ? @"例如 gemini-4-live" : @"模型 ID 或 ep-…");
     [entry setAccessibilityLabel:@"自定义模型 ID"];
     sheet.accessoryView=entry;
     [sheet addButtonWithTitle:@"使用"];
@@ -426,7 +426,8 @@
     self.bar.menu=[self.statusItem.menu copy];
     NSString *idText=self.currentModelId ?: self.modelPopup.selectedItem.representedObject;
     BOOL primary=backend==0 && [idText isEqual:self.defaultModelId];
-    self.modelHelp.stringValue=custom?idText:(backend==1?@"OpenAI Responses API · 支持 GPT-6.1 Terra":(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步")));
+    BOOL oaiRealtime = backend == 1 && [idText.lowercaseString containsString:@"realtime"];
+    self.modelHelp.stringValue=custom?idText:(oaiRealtime?@"OpenAI 全双工实时音视频 · 毫秒级语音打断":(backend==1?@"OpenAI Responses API + 语音转写":(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步"))));
     self.modelHelp.toolTip=idText;self.modelPopup.toolTip=idText;
     BOOL enabled=primary && self.supportsRecovery && i==0 && self.modelSpeedSeg.selectedSegment==0;
     self.recoveryCheck.enabled=enabled;
@@ -436,11 +437,13 @@
     for (NSDictionary *p in self.modelPresets) {
         if ([idText isEqual:p[@"id"]]) { audio=[p[@"supports_audio"] boolValue]; break; }
     }
-    self.modelStatus.stringValue = backend == 1
-        ? @"使用 OpenAI Responses API（如 GPT-6.1 Terra）分析桌面连续画面并操控键鼠。"
-        : (backend == 2
-            ? @"使用 Gemini 4 Live 全双工 WebSocket 持续推送桌面视频流并异步调用键鼠。"
-            : (audio?@"处理画面和文字，也能直接接收分段语音。":@"处理画面和文字。分段语音由备用模型接收。"));
+    self.modelStatus.stringValue = oaiRealtime
+        ? @"全双工一体：OpenAI Realtime 单连接直传麦克风语音 + 桌面视频流，支持随时打断与自我纠错。"
+        : (backend == 1
+            ? @"使用 OpenAI Responses API（如 GPT-6.1 Terra）分析桌面画面，语音经 OpenAI gpt-4o-mini-transcribe 识别。"
+            : (backend == 2
+                ? @"使用 Gemini 4 Live 全双工 WebSocket 持续推送桌面视频流并异步调用键鼠。"
+                : (audio?@"处理画面和文字，也能直接接收分段语音。":@"处理画面和文字。分段语音由备用模型接收。")));
     self.modelHelp.lineBreakMode=NSLineBreakByTruncatingMiddle;
     BOOL muted=self.captureModeSeg.selectedSegment==2;
     BOOL real=self.realtimeCheck.state==NSControlStateValueOn && self.haveVoice;
@@ -464,8 +467,8 @@
         self.openaiBaseUrlLabel.stringValue = @"Base URL";
         self.openaiBaseUrlField.placeholderString = @"https://api.openai.com/v1";
     }
-    self.speechStatus.stringValue=muted?@"语音已关闭。可以在悬浮条中输入文字指令。":(real?@"当前使用实时音视频。连接中断后会先重连，必要时再切换到方舟。":@"当前使用方舟分段语音。说完一条指令后，原声和画面会一起发出。");
-    if (!muted && self.wakeCheck.state==NSControlStateValueOn) {
+    self.speechStatus.stringValue=muted?@"语音已关闭。可以在悬浮条中输入文字指令。":(oaiRealtime?@"OpenAI 全双工一体：麦克风直连 Realtime WebSocket，说话即打断，不依赖火山语音。":(backend==1?@"OpenAI 语音模式：录音经 gpt-4o-mini-transcribe 识别后交给当前 OpenAI 模型，不依赖火山语音。":(real?@"当前使用实时音视频。连接中断后会先重连，必要时再切换到方舟。":@"当前使用方舟分段语音。说完一条指令后，原声和画面会一起发出。")));
+    if (backend == 0 && !muted && self.wakeCheck.state==NSControlStateValueOn) {
         self.speechStatus.stringValue=real?@"以「豆豆」开头，例如「豆豆，圈出搜索框」。实时连接断开时会关闭麦克风。":@"需要开启 Seed-Realtime 并配置密钥，或先关闭唤醒词。";
     }
     self.wakeCheck.enabled=!muted;

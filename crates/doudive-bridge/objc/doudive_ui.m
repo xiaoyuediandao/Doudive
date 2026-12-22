@@ -911,7 +911,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
     NSString *modelId=self.currentModelId ?: presetId;
     if (!modelId.length) return;
     if (!self.arkModelId.length) self.arkModelId = self.defaultModelId ?: @"doubao-seed-2-1-lite-ultra-vision-260920";
-    if (!self.openaiModelId.length) self.openaiModelId = @"gpt-6.1-terra";
+    if (!self.openaiModelId.length) self.openaiModelId = @"gpt-realtime-2.1";
     if (!self.geminiModelId.length) self.geminiModelId = @"gemini-4-live";
     NSString *oaiUrl = [self.openaiBaseUrlField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!oaiUrl.length || backend != 1) {

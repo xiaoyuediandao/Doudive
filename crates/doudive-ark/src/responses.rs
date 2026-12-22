@@ -792,6 +792,50 @@ impl ResponsesClient {
         Ok((ms, text))
     }
 
+    /// Transcribes a recorded 16 kHz mono WAV clip via OpenAI Audio Transcriptions API
+    /// (`POST {base_url}/audio/transcriptions`, default model `gpt-4o-mini-transcribe`).
+    /// Used when the user runs non-realtime OpenAI Responses models (e.g. `gpt-6.1-terra`)
+    /// with microphone voice input so OpenAI mode has zero Volcengine voice dependency.
+    pub async fn transcribe_openai_wav(&self, wav_bytes: &[u8]) -> Result<String> {
+        anyhow::ensure!(!self.api_key.is_empty(), "缺少 OpenAI API Key");
+        anyhow::ensure!(!wav_bytes.is_empty(), "录音数据为空");
+        let url = format!("{}/audio/transcriptions", self.base_url);
+        let boundary = format!("----DoudiveAudioBoundary{}", uuid::Uuid::new_v4().simple());
+        let body = build_audio_transcription_multipart(
+            &boundary,
+            doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL,
+            wav_bytes,
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(self.api_key.expose())
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .context("发送 OpenAI 语音识别请求失败")?;
+        let status = resp.status();
+        let val: Value = resp.json().await.context("解析 OpenAI 语音识别响应失败")?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "OpenAI 语音识别 HTTP {} ({})",
+                status.as_u16(),
+                error_code(&val)
+            );
+        }
+        Ok(val
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned())
+    }
+
     /// Streams a Responses API turn, emitting `StreamEvent::ToolCallReady` immediately as each
     /// function_call finishes in the SSE stream so the executor can act without waiting for the full turn.
     pub async fn stream_turn(
@@ -1436,7 +1480,7 @@ mod tests {
         .apply(
             &mut oai_body,
             doudive_config::DEFAULT_OPENAI_BASE_URL,
-            doudive_config::DEFAULT_OPENAI_MODEL,
+            "gpt-6.1-terra",
             ModelSpeed::Fastest,
         );
         assert!(oai_body.get("thinking").is_none());
@@ -1955,4 +1999,44 @@ mod transport_tests {
         let seen = server_task.await.unwrap();
         assert_eq!(seen, vec![true, false, false]);
     }
+
+    #[test]
+    fn openai_transcription_multipart_encodes_model_and_wav() {
+        let body = build_audio_transcription_multipart(
+            "TESTBOUNDARY",
+            doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL,
+            b"RIFFdemo",
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--TESTBOUNDARY\r\n"));
+        assert!(text.contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe\r\n"));
+        assert!(text.contains("name=\"response_format\"\r\n\r\njson\r\n"));
+        assert!(text.contains(
+            "name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFdemo\r\n"
+        ));
+        assert!(text.ends_with("--TESTBOUNDARY--\r\n"));
+    }
+}
+
+fn build_audio_transcription_multipart(boundary: &str, model: &str, wav_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(wav_bytes.len() + 320);
+    let push_field = |buf: &mut Vec<u8>, name: &str, value: &str| {
+        buf.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    push_field(&mut out, "model", model);
+    push_field(&mut out, "response_format", "json");
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(wav_bytes);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
 }

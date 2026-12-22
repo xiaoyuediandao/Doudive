@@ -469,14 +469,19 @@ impl Execution {
         goal: String,
         spoken: bool,
     ) -> Result<Option<String>> {
-        if self.has_fixture() || self.api_key.read().0.is_empty() {
+        let settings = self.settings.read().clone();
+        if self.has_fixture()
+            || !self.has_active_model_key(&settings)
+            || settings.live_backend == LiveBackendKind::GeminiLive
+            || (settings.live_backend == LiveBackendKind::OpenAi
+                && doudive_config::is_openai_realtime_model(&settings.openai_model))
+        {
             return Ok(Some(goal));
         }
         let engaged = self.dialogue.lock().engaged();
         if !should_understand(&goal, engaged) {
             return Ok(Some(self.enrich_with_history(&goal)));
         }
-        let settings = self.settings.read().clone();
         let history = self.dialogue.lock().history();
         let width = settings.model_speed.max_image_width();
         let quality = settings.model_speed.jpeg_quality();

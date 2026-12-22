@@ -13,7 +13,7 @@ pub use checkpoint::Checkpoint;
 pub const DEFAULT_ARK_BASE_URL: &str = "https://ark.cn-beijing.volces.com/api/v3";
 pub const DEFAULT_SYSTEM_ONE_URL: &str = "https://ark.cn-beijing.volces.com/api/v1/systemone";
 /// Schema version for `config.toml` one-time migrations.
-pub const CURRENT_CONFIG_VERSION: u32 = 4;
+pub const CURRENT_CONFIG_VERSION: u32 = 5;
 /// Matches the maximum duration of a locally bounded realtime utterance.
 pub const MAX_REVIEW_SECONDS: usize = 90;
 /// Primary operational model for ultra-fast streaming visual + video + audio reactive execution.
@@ -30,9 +30,10 @@ pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-4-live";
 pub const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
 const GEMINI_KEYCHAIN_SERVICE: &str = "com.doudive.macos.gemini";
 const GEMINI_KEYCHAIN_ACCOUNT: &str = "gemini_api_key";
-/// OpenAI Responses API defaults (supports GPT-6.1 Terra and compatible gateways).
+/// OpenAI defaults: full-duplex Realtime (`gpt-realtime-2.1`) + Responses API (`gpt-6.1-terra`).
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.1-terra";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-realtime-2.1";
+pub const DEFAULT_OPENAI_TRANSCRIBE_MODEL: &str = "gpt-4o-mini-transcribe";
 pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
 const OPENAI_KEYCHAIN_SERVICE: &str = "com.doudive.macos.openai";
 const OPENAI_KEYCHAIN_ACCOUNT: &str = "openai_api_key";
@@ -270,10 +271,16 @@ impl LiveBackendKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Volcengine => "Volcengine Ark (视频帧流响应式)",
-            Self::OpenAi => "OpenAI Responses (GPT-6.1 Terra)",
+            Self::OpenAi => "OpenAI (Realtime 全双工 / GPT-6.1)",
             Self::GeminiLive => "Gemini Live (全双工实时视频流)",
         }
     }
+}
+
+/// Returns true when the configured OpenAI model uses the native full-duplex
+/// WebSocket Realtime API (`wss://.../realtime`) instead of HTTP Responses API.
+pub fn is_openai_realtime_model(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().contains("realtime")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -373,22 +380,74 @@ pub fn builtin_model_presets() -> Vec<ModelPreset> {
 }
 
 pub fn builtin_openai_model_presets() -> Vec<ModelPreset> {
-    let preset = |id: &str, label: &str, context_k| ModelPreset {
-        id: id.into(),
-        label: label.into(),
-        supports_audio: false,
-        supports_video: false,
-        supports_gui: true,
-        supports_system_one: false,
-        context_k,
-        badge: "视觉 · 桌面操作".into(),
-    };
+    let preset =
+        |id: &str, label: &str, audio: bool, video: bool, context_k, badge: &str| ModelPreset {
+            id: id.into(),
+            label: label.into(),
+            supports_audio: audio,
+            supports_video: video,
+            supports_gui: true,
+            supports_system_one: false,
+            context_k,
+            badge: badge.into(),
+        };
     vec![
-        preset(DEFAULT_OPENAI_MODEL, "GPT-6.1 Terra", 1050),
-        preset("gpt-6.1-sol", "GPT-6.1 Sol", 1050),
-        preset("gpt-6.2-sol", "GPT-6.2 Sol", 1050),
-        preset("gpt-6.3-astra", "GPT-6.3 Astra", 1050),
-        preset("gpt-5.4", "GPT-5.4", 400),
+        preset(
+            DEFAULT_OPENAI_MODEL,
+            "GPT-Realtime 2.1 (全双工一体)",
+            true,
+            true,
+            128,
+            "全双工语音 · 视频帧 · 打断",
+        ),
+        preset(
+            "gpt-realtime-2.1-mini",
+            "GPT-Realtime 2.1 Mini (省流全双工)",
+            true,
+            true,
+            128,
+            "低成本全双工语音 · 视频帧",
+        ),
+        preset(
+            "gpt-6.1-terra",
+            "GPT-6.1 Terra (高精度视觉)",
+            true,
+            false,
+            1050,
+            "高精度视觉 · OpenAI 语音转写",
+        ),
+        preset(
+            "gpt-6.1-sol",
+            "GPT-6.1 Sol",
+            true,
+            false,
+            1050,
+            "强推理视觉 · OpenAI 语音",
+        ),
+        preset(
+            "gpt-6.2-sol",
+            "GPT-6.2 Sol",
+            true,
+            false,
+            1050,
+            "旗舰推理 · OpenAI 语音",
+        ),
+        preset(
+            "gpt-6.3-astra",
+            "GPT-6.3 Astra",
+            true,
+            false,
+            1050,
+            "超强推理 · OpenAI 语音",
+        ),
+        preset(
+            "gpt-5.4",
+            "GPT-5.4",
+            true,
+            false,
+            400,
+            "通用视觉 · OpenAI 语音",
+        ),
     ]
 }
 
@@ -539,6 +598,9 @@ impl Settings {
             {
                 self.audio_fallback_model = DEFAULT_MODEL_ID.to_string();
             }
+        }
+        if self.config_version < 5 && self.openai_model == "gpt-6.1-terra" {
+            self.openai_model = DEFAULT_OPENAI_MODEL.to_string();
         }
         self.config_version = CURRENT_CONFIG_VERSION;
         true
@@ -1187,5 +1249,24 @@ active_model = "doubao-seed-2-2-turbo-261215"
         assert_eq!(migrated_v3.active_model, DEFAULT_ACTION_MODEL);
         assert_eq!(migrated_v3.live_backend, LiveBackendKind::Volcengine);
         assert_eq!(migrated_v3.gemini_live_model, DEFAULT_GEMINI_LIVE_MODEL);
+        assert_eq!(migrated_v3.openai_model, DEFAULT_OPENAI_MODEL);
+
+        // Legacy v4 config with gpt-6.1-terra upgrades to full-duplex gpt-realtime-2.1,
+        // while custom OpenAI models are preserved.
+        let legacy_v4 = dir.join("legacy_v4.toml");
+        fs::write(
+            &legacy_v4,
+            r#"
+config_version = 4
+live_backend = "openai"
+openai_model = "gpt-6.1-terra"
+"#,
+        )
+        .unwrap();
+        let migrated_v4 = Settings::load_from_path(&legacy_v4);
+        assert_eq!(migrated_v4.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(migrated_v4.openai_model, "gpt-realtime-2.1");
+        assert!(is_openai_realtime_model(&migrated_v4.openai_model));
+        assert!(!is_openai_realtime_model("gpt-6.1-terra"));
     }
 }
