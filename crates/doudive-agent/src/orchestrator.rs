@@ -129,26 +129,13 @@ fn encode_review_ref(pcm: &[i16], compact: bool) -> (Vec<u8>, Option<Vec<u8>>) {
     (encode_wav_16k_mono(pcm), aac)
 }
 
-// A disputed utterance never gains the general tool set. An intact
-// utterance still goes through all normal focus, risk and action checks.
+// All admitted turns run with normal focus, risk, and action checks.
 enum Scope {
     Normal,
-    Transfer(Box<forms::verbatim::Transfer>),
-    Preview,
 }
 impl Scope {
     fn unrestricted(&self) -> bool {
         matches!(self, Self::Normal)
-    }
-    fn preview(&self) -> bool {
-        matches!(self, Self::Preview)
-    }
-    fn transfer(&self) -> Option<&forms::verbatim::Transfer> {
-        if let Self::Transfer(proof) = self {
-            Some(proof)
-        } else {
-            None
-        }
     }
 }
 
@@ -2258,17 +2245,6 @@ impl Execution {
             } else {
                 Vec::new()
             };
-            // The screen may have changed on the way back from speech review.
-            if let Some(proof) = self.scope.transfer().filter(|_| !acted) {
-                ensure!(
-                    snapshot
-                        .as_ref()
-                        .is_some_and(|s| proof.valid(s, &copies, &self.ax)),
-                    "原文或目标栏位已变化，未执行恢复的复制操作"
-                );
-                #[cfg(feature = "desktop-check")]
-                eprintln!("RECOVERY fresh_transfer=true");
-            }
             if checked_goal.is_some() {
                 ensure!(
                     copy_review
@@ -2435,16 +2411,6 @@ impl Execution {
             } else {
                 None
             };
-            if self.scope.preview() {
-                ensure!(
-                    if !acted {
-                        rank.is_some()
-                    } else {
-                        ranked.is_some()
-                    },
-                    "语音复核后无法在当前页核实筛选和预览，已停止"
-                );
-            }
             // A read-only detail grid is not a multi-selection optimizer.
             // Both may involve a minimum, but only one needs a subset plan.
             let combinations = optimize && ranked.is_none() && rank.is_none();
@@ -2878,14 +2844,13 @@ impl Execution {
             }
             if known_detail
                 && acted
-                && (step == 2 || self.scope.preview())
+                && step == 2
                 && !at_stop
                 && self.resumed.is_none()
                 && nack_resume.is_none()
                 && !changed_preflight
                 && !blocked_proposal
                 && step_speed == ModelSpeed::Fastest
-                && self.scope.transfer().is_none()
                 && verified_choice.is_none()
                 && order.is_none()
             {
@@ -2933,12 +2898,6 @@ impl Execution {
                     continue;
                 }
             }
-            // Only a fully covered local continuation or its independently
-            // verified final preview can act after a reviewed selection.
-            ensure!(
-                !self.scope.preview() || !acted,
-                "未能逐项核对详情或预览，已停止"
-            );
             if let Some(action) = verified_choice {
                 self.check()?;
                 let inv = ToolInvocation {
@@ -3648,7 +3607,6 @@ impl Execution {
                     && !at_stop
                     && reference.is_none()
                     && self.scope.unrestricted()
-                    && !self.scope.preview()
                     && !context_tools.iter().any(|t| t["name"] == "gui_plan")
                     && self.marked.is_none()
                     && research.is_none(),
@@ -3669,7 +3627,6 @@ impl Execution {
                 && model == doudive_config::DEFAULT_ACTION_MODEL
                 && step_speed == ModelSpeed::Fastest
                 && !at_stop
-                && !self.scope.preview()
                 && !copying
                 && !review.unresolved()
                 && !enlarged
@@ -3710,7 +3667,7 @@ impl Execution {
                 parts,
                 enable_session_cache: settings.enable_session_cache,
                 max_output_tokens: Some(match step_speed {
-                    ModelSpeed::Fastest => 2048,
+                    ModelSpeed::Fastest => step_speed.max_action_output_tokens(),
                     ModelSpeed::Default if model.starts_with("deepseek-") => 6144,
                     ModelSpeed::Default => 3072,
                     ModelSpeed::Deep => 6144,
@@ -3748,7 +3705,6 @@ impl Execution {
             let prepared = prepared_rule.is_some();
             let forecast = prepared_rule.take().filter(|f| {
                 step == 1
-                    && !self.scope.preview()
                     && spoken
                     && !is_raw_voice
                     && nack_prefix.is_empty()
@@ -4153,12 +4109,6 @@ impl Execution {
                         pause_batch = true;
                         mutating = true;
                         continue;
-                    }
-                    if self.scope.preview() {
-                        ensure!(
-                            !acted && inv.action == AgentAction::RankedRow && rank.is_some(),
-                            "听到的筛选条件未核实，未继续操作"
-                        );
                     }
                     if settings.operating_mode == OperatingMode::Live
                         && settings.enable_ax_tree
@@ -4630,19 +4580,6 @@ impl Execution {
                         pause_batch = true;
                         mutating = true;
                         continue;
-                    }
-                    // Only the complete checked set may be copied once.
-                    // Any requested final check remains subject to Next's
-                    // independent live readback and exact-button guard.
-                    if let Some(proof) = self
-                        .scope
-                        .transfer()
-                        .filter(|_| inv.action.is_mutating_os_action())
-                    {
-                        ensure!(
-                            !acted && proof.permits(&inv.action, &copies),
-                            "复核后的指令仅允许复制已核实的两栏原文"
-                        );
                     }
                     // Reject the entire batch before the first field.
                     // One fresh plan may omit a forbidden id, but the same

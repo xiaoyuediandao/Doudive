@@ -1694,9 +1694,7 @@ impl DoudiveRuntime {
                                     if !caption.trim().is_empty() || clauses.needed() {
                                         clauses.boundary(&caption, Some(&previous), finalized);
                                     }
-                                    if gate.supervised {
-                                        gate.split = true;
-                                    } else if !require_address {
+                                    if gate.supervised || !require_address {
                                         gate.split = true;
                                     }
                                     #[cfg(feature = "desktop-check")]

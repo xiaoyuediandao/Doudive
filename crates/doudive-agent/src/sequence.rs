@@ -10,8 +10,6 @@
 //! A cut-off tail is checked against raw audio alone. A homophone can
 //! also use the current unmarked screen. Neither receives a target hint.
 use super::*;
-#[path = "sequence/ordered.rs"]
-pub(super) mod ordered;
 use desktop::{Desktop, Scene};
 use doudive_macos_sys::{AxSnapshot, ReadableElement};
 
