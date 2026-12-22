@@ -376,6 +376,11 @@ pub struct DoudiveRuntime {
     pub(crate) live_ax: Arc<AxEngine>,
     pub(crate) warm_openai_rt:
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmOpenAiRealtime>>,
+    /// Inbox of the running streaming agent loop: (loop id, sender). New utterances are
+    /// appended to the live task instead of cancelling it.
+    pub(crate) agent_inbox: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
+    /// Short rolling memory of recent user turns, replies and actions shared across tasks.
+    pub(crate) agent_memory: Mutex<std::collections::VecDeque<String>>,
     pub interrupt: Arc<HumanInterruptMonitor>,
     takeover: Arc<tokio::sync::Notify>,
     editing_command: AtomicBool,
@@ -470,6 +475,8 @@ impl DoudiveRuntime {
             openai_live: Mutex::new(None),
             live_ax: Arc::new(AxEngine::new().with_native_container(bridge::native_container)),
             warm_openai_rt: tokio::sync::Mutex::new(None),
+            agent_inbox: Mutex::new(None),
+            agent_memory: Mutex::new(std::collections::VecDeque::new()),
             interrupt,
             takeover,
             editing_command: AtomicBool::new(false),
@@ -900,20 +907,17 @@ impl DoudiveRuntime {
         }
     }
 
-    /// Captures any active goal context and immediately aborts the running task on live voice barge-in.
-    pub(crate) fn interrupt_active_for_speech(&self) -> Option<String> {
-        let prev = {
-            let slot = self.active_task.lock();
-            if !slot.stamp().occupied && !slot.stamp().paused {
-                return None;
+    /// Delivers one user utterance to the running agent loop without stopping it. The model
+    /// decides whether it adds to, corrects, replaces or stops the current work. Starts a new
+    /// task only when no agent loop is accepting input.
+    pub(crate) fn deliver_user_utterance(self: &Arc<Self>, text: String) {
+        if let Some((_, tx)) = self.agent_inbox.lock().as_ref() {
+            if tx.send(text.clone()).is_ok() {
+                bridge::append_log(&format!("➕ [追加给正在执行的任务] {text}"));
+                return;
             }
-            slot.goal
-                .as_deref()
-                .map(focus::base_goal)
-                .map(str::to_owned)
-        };
-        self.cancel_work();
-        prev.filter(|g| !g.is_empty())
+        }
+        self.submit_direct_voice_goal(text);
     }
 
     /// Launches a finalized streaming-voice goal directly on the active flagship model without
@@ -1311,6 +1315,7 @@ impl DoudiveRuntime {
         self.conversation.lock().take();
         self.dialogue.lock().clear();
         self.nack_context.lock().take();
+        self.agent_memory.lock().clear();
         if let Ok(mut warm) = self.warm_openai_rt.try_lock() {
             if let Some(w) = warm.take() {
                 w.session.transport.close();
@@ -1723,6 +1728,18 @@ impl DoudiveRuntime {
     }
 
     pub fn submit_turn(self: &Arc<Self>, turn: UserInputTurn) {
+        // A running streaming agent takes typed follow-ups as live input, like speech.
+        if let UserInputTurn::Text(text) = &turn {
+            let alive = self
+                .agent_inbox
+                .lock()
+                .as_ref()
+                .is_some_and(|(_, tx)| !tx.is_closed());
+            if alive && !text.trim().is_empty() {
+                self.deliver_user_utterance(text.trim().to_owned());
+                return;
+            }
+        }
         let stamp = self.stamp();
         let prev_goal = if stamp.occupied {
             self.active_task

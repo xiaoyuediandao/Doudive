@@ -11,7 +11,7 @@ use doudive_ark::{
     LiveSessionConfig, LiveToolResponse, ToolScheduling,
 };
 use doudive_bridge::{self as bridge, PillStatusCode};
-use doudive_config::{resolve_gemini_api_key, Settings};
+use doudive_config::{resolve_gemini_api_key, OperatingMode, Settings};
 use doudive_macos_sys::InputController;
 use doudive_vision::{is_significant_change, luma_change_metrics};
 use std::sync::atomic::Ordering;
@@ -265,9 +265,44 @@ async fn dispatch_live_action(
         exec.token.clone(),
         action,
         settings.action_speed,
+        settings.operating_mode,
         None,
     )
     .await
+}
+
+/// Actions whose effect depends on screen coordinates from the frame the model saw.
+/// After the screen changes, a queued pointer action is stale; keyboard actions are not.
+pub(crate) fn is_pointer_action(action: &AgentAction) -> bool {
+    matches!(
+        action,
+        AgentAction::Click { .. }
+            | AgentAction::DoubleClick { .. }
+            | AgentAction::RightClick { .. }
+            | AgentAction::Hover { .. }
+            | AgentAction::Drag { .. }
+            | AgentAction::Scroll { .. }
+            | AgentAction::Fill { .. }
+            | AgentAction::Select { .. }
+            | AgentAction::Form { .. }
+            | AgentAction::AxPress { .. }
+            | AgentAction::AxSetValue { .. }
+    )
+}
+
+fn element_by_id<'a>(
+    snap: Option<&'a doudive_macos_sys::AxSnapshot>,
+    id: &str,
+) -> Option<&'a doudive_macos_sys::ReadableElement> {
+    snap?
+        .elements
+        .iter()
+        .find(|e| e.id == id && e.enabled && !e.occluded)
+}
+
+fn labels_agree(label: &str, title: &str) -> bool {
+    let (l, t) = (label.trim().to_lowercase(), title.trim().to_lowercase());
+    l.is_empty() || t.is_empty() || l.contains(&t) || t.contains(&l)
 }
 
 /// Snaps a model-proposed normalized `[0..1000]` point onto the exact verified AX element center
@@ -286,16 +321,21 @@ pub(crate) fn snap_to_ax_center(
         return (x, y);
     }
     let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+    let mut label = trimmed;
     if first_tok.starts_with('e')
         && first_tok.len() >= 2
         && first_tok[1..].chars().all(|c| c.is_ascii_digit())
     {
-        if let Some(el) = snap
-            .elements
-            .iter()
-            .find(|e| e.id == first_tok && e.enabled && !e.occluded)
-        {
-            return (el.cx as f64, el.cy as f64);
+        label = trimmed[first_tok.len()..].trim();
+        // AX ids are positional per snapshot. Only trust the id when the title the model
+        // wrote still matches, otherwise it may point at a different control.
+        if let Some(el) = element_by_id(Some(snap), first_tok) {
+            if labels_agree(label, &el.title) {
+                return (el.cx as f64, el.cy as f64);
+            }
+        }
+        if label.is_empty() {
+            return (x, y);
         }
     }
     // Secondary match: unique enabled control with exact title within 120/1000 normalized radius.
@@ -305,7 +345,7 @@ pub(crate) fn snap_to_ax_center(
         .iter()
         .filter(|e| e.enabled && !e.occluded && e.role != "AXStaticText")
     {
-        if !el.title.is_empty() && el.title.eq_ignore_ascii_case(trimmed) {
+        if !el.title.is_empty() && el.title.eq_ignore_ascii_case(label) {
             let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
             if d <= 120.0 && best.is_none_or(|b| d < b.2) {
                 best = Some((el.cx as f64, el.cy as f64, d));
@@ -327,6 +367,7 @@ pub(crate) async fn dispatch_live_action_raw(
     token: std::sync::Arc<std::sync::atomic::AtomicBool>,
     action: &AgentAction,
     speed: doudive_config::ActionSpeed,
+    mode: OperatingMode,
     ax_snap: Option<std::sync::Arc<doudive_macos_sys::AxSnapshot>>,
 ) -> Result<String> {
     let geom = frames
@@ -339,6 +380,22 @@ pub(crate) async fn dispatch_live_action_raw(
     if let AgentAction::Wait { ms } = action {
         tokio::time::sleep(Duration::from_millis(ms.clamp(20, 3000))).await;
         return Ok(format!("Waited {ms}ms"));
+    }
+    if let Some(out) = draw_overlay_action(&action, geom) {
+        return Ok(out);
+    }
+    match mode {
+        OperatingMode::DryRun if action.is_mutating_os_action() => {
+            preview_action(&action, geom);
+            return Ok(format!(
+                "Dry-Run preview rendered (not executed): {}",
+                action.short_description()
+            ));
+        }
+        OperatingMode::Guide if action.is_mutating_os_action() => {
+            return Ok("Guide mode does not drive mouse or keyboard. Use annotate_* tools.".into());
+        }
+        _ => {}
     }
 
     tokio::task::spawn_blocking(move || -> Result<String> {
@@ -449,6 +506,82 @@ pub(crate) async fn dispatch_live_action_raw(
                 ctl.open_url(&url, browser.as_deref())?;
                 Ok(format!("Opened {url}"))
             }
+            AgentAction::AxPress {
+                element_id,
+                fallback_x,
+                fallback_y,
+                target,
+            } => {
+                let (nx, ny) = match element_by_id(snap_ref, &element_id) {
+                    Some(el) => (el.cx as f64, el.cy as f64),
+                    None => (
+                        fallback_x.context("控件编号已失效且没有备用坐标")?,
+                        fallback_y.context("控件编号已失效且没有备用坐标")?,
+                    ),
+                };
+                let (lx, ly) = geom.norm_to_logical(nx, ny);
+                let _pass = prepare_pointer_pass_through(lx, ly);
+                ctl.click(lx, ly, speed)?;
+                Ok(format!("Pressed {target}"))
+            }
+            AgentAction::AxSetValue {
+                element_id,
+                value,
+                fallback_x,
+                fallback_y,
+                ..
+            } => {
+                let (nx, ny) = match element_by_id(snap_ref, &element_id) {
+                    Some(el) => (el.cx as f64, el.cy as f64),
+                    None => (
+                        fallback_x.context("控件编号已失效且没有备用坐标")?,
+                        fallback_y.context("控件编号已失效且没有备用坐标")?,
+                    ),
+                };
+                let (lx, ly) = geom.norm_to_logical(nx, ny);
+                let _pass = prepare_pointer_pass_through(lx, ly);
+                ctl.click(lx, ly, speed)?;
+                ctl.fill_text_at(&value, true, false, None)?;
+                Ok(format!("Set {element_id} to {} chars", value.chars().count()))
+            }
+            AgentAction::Form { fields } => {
+                let mut report = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let Some(el) = element_by_id(snap_ref, &field.id) else {
+                        report.push(format!("{}: not found in the current AX_TREE", field.id));
+                        continue;
+                    };
+                    let (lx, ly) = geom.norm_to_logical(el.cx as f64, el.cy as f64);
+                    let _pass = prepare_pointer_pass_through(lx, ly);
+                    match el.role.as_str() {
+                        "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXToggle" => {
+                            let want = matches!(
+                                field.value.trim().to_lowercase().as_str(),
+                                "true" | "1" | "yes" | "on" | "checked" | "是" | "勾选" | "选中" | "开" | "开启"
+                            );
+                            let now = el.checked.unwrap_or(el.value == "1");
+                            if want != now {
+                                ctl.click(lx, ly, speed)?;
+                            }
+                            report.push(format!("{}: {}", field.id, if want { "on" } else { "off" }));
+                        }
+                        "AXPopUpButton" | "AXMenuButton" => {
+                            ctl.click(lx, ly, speed)?;
+                            report.push(format!(
+                                "{}: menu opened; pick \"{}\" from the visible menu next (remaining fields not processed)",
+                                field.id, field.value
+                            ));
+                            break;
+                        }
+                        _ => {
+                            ctl.click(lx, ly, speed)?;
+                            ctl.fill_text_at(&field.value, true, false, None)?;
+                            report.push(format!("{}: filled", field.id));
+                        }
+                    }
+                }
+                Ok(format!("Form: {}", report.join("; ")))
+            }
             other => Ok(format!(
                 "Skipped unsupported live action: {}",
                 other.short_description()
@@ -457,4 +590,118 @@ pub(crate) async fn dispatch_live_action_raw(
     })
     .await
     .context("join live action worker")?
+}
+
+/// Overlay-only tools (Guide mode annotations) never touch the OS input stream.
+fn draw_overlay_action(
+    action: &AgentAction,
+    geom: doudive_vision::DisplayGeometry,
+) -> Option<String> {
+    let out = match action {
+        AgentAction::AnnotateCircle {
+            x,
+            y,
+            radius,
+            label,
+        } => {
+            let (lx, ly) = geom.norm_to_logical(*x, *y);
+            bridge::overlay_add_circle(lx, ly, *radius, label);
+            "Circle annotation displayed"
+        }
+        AgentAction::AnnotateBox {
+            x1,
+            y1,
+            x2,
+            y2,
+            label,
+        } => {
+            let (a, b) = geom.norm_to_logical(*x1, *y1);
+            let (c, d) = geom.norm_to_logical(*x2, *y2);
+            bridge::overlay_add_box(a, b, c, d, label, false);
+            "Box annotation displayed"
+        }
+        AgentAction::AnnotateArrow {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            label,
+        } => {
+            let (a, b) = geom.norm_to_logical(*from_x, *from_y);
+            let (c, d) = geom.norm_to_logical(*to_x, *to_y);
+            bridge::overlay_add_arrow(a, b, c, d, label);
+            "Arrow annotation displayed"
+        }
+        AgentAction::AnnotateSpotlight {
+            x1,
+            y1,
+            x2,
+            y2,
+            label,
+        } => {
+            let (a, b) = geom.norm_to_logical(*x1, *y1);
+            let (c, d) = geom.norm_to_logical(*x2, *y2);
+            bridge::overlay_add_spotlight(a, b, c, d, label);
+            "Spotlight annotation displayed"
+        }
+        AgentAction::AnnotateNote { x, y, text } => {
+            let (lx, ly) = geom.norm_to_logical(*x, *y);
+            bridge::overlay_add_note(lx, ly, text);
+            "Floating note displayed"
+        }
+        AgentAction::SetOverlayTheme {
+            bg_hex,
+            text_hex,
+            accent_hex,
+        } => {
+            bridge::overlay_set_theme(bg_hex, text_hex, accent_hex.as_deref().unwrap_or("auto"));
+            "Overlay theme updated"
+        }
+        AgentAction::ClearAnnotations => {
+            bridge::overlay_clear();
+            "Annotations cleared"
+        }
+        _ => return None,
+    };
+    Some(out.to_owned())
+}
+
+/// Dry-Run: show where the action would land without injecting any OS event.
+fn preview_action(action: &AgentAction, geom: doudive_vision::DisplayGeometry) {
+    match action {
+        AgentAction::Click { x, y, target }
+        | AgentAction::Fill { x, y, target, .. }
+        | AgentAction::Select { x, y, target, .. }
+        | AgentAction::DoubleClick { x, y, target }
+        | AgentAction::RightClick { x, y, target }
+        | AgentAction::Hover { x, y, target } => {
+            let (lx, ly) = geom.norm_to_logical(*x, *y);
+            bridge::overlay_move_cursor(lx, ly, true);
+            bridge::overlay_add_box(
+                lx - 26.0,
+                ly - 18.0,
+                lx + 26.0,
+                ly + 18.0,
+                &format!("[Dry-Run] {target}"),
+                true,
+            );
+            bridge::overlay_click_ripple(lx, ly);
+        }
+        AgentAction::Drag {
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            target,
+        } => {
+            let (a, b) = geom.norm_to_logical(*start_x, *start_y);
+            let (c, d) = geom.norm_to_logical(*end_x, *end_y);
+            bridge::overlay_add_arrow(a, b, c, d, &format!("[Dry-Run] 拖拽 {target}"));
+        }
+        other => bridge::overlay_add_note(
+            geom.logical_width * 0.5 - 120.0,
+            96.0,
+            &format!("[Dry-Run] {}", other.short_description()),
+        ),
+    }
 }

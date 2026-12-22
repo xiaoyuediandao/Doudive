@@ -1,24 +1,17 @@
-//! Native OpenAI Realtime full-duplex desktop runner, Dual-Brain Streaming Ears,
-//! and the Thin Skydive Direct Streaming Executor for flagship OpenAI models
-//! (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-5.4`).
+//! OpenAI desktop runners: Realtime full-duplex voice, streaming ears, the thin flagship
+//! executor for Responses models (`gpt-6.1-terra` etc.) and typed Realtime goals.
 //!
-//! Architecture principles (zero case-specific overfitting, universal across all macOS tasks):
-//! 1. **Forced Tool Execution (`tool_choice: "required"` in Live mode)**:
-//!    Every valid turn MUST invoke either a concrete OS tool (`gui_*`) or `done(summary)`.
-//!    Eliminates passive text narration ("我继续控制……" with 0 actions) across ALL tasks.
-//! 2. **No Premature `final=true` Task Termination**:
-//!    Strips the legacy 1-step `final` shortcut so continuous/multi-step goals run fluidly
-//!    until the model explicitly calls `done(summary)` or the user interrupts via voice/text/Esc.
-//! 3. **True Streaming + High-FPS Motion Settle + AX Center Snapping + `PillPassThrough`**:
-//!    - Holds `InteractionRate` (15–30fps) during active execution.
-//!    - Dispatches each `ToolCallReady` immediately as it streams in (zero `pause_batch` stall).
-//!    - Snaps coordinates to verified AX element centers and avoids/passes through Doudive's pill.
-//!    - Waits for actual screen pixel settle (`wait_for_settle`) instead of blind sleeps.
-//! 4. **Pre-Capture on `SpeechStarted` & Warm Session Reuse**:
-//!    - Pre-encodes and pre-uploads the desktop snapshot off the `select!` loop while speaking.
-//!    - Reuses a warm Realtime WebSocket across consecutive typed commands (idle auto-close 90s).
+//! Principles:
+//! 1. The model owns intent. Local code never classifies what the user meant; it only executes
+//!    tool calls, keeps the model's view fresh and delivers every new user utterance.
+//! 2. Speak while it works. With streaming ears, each spoken clause is delivered to the running
+//!    agent loop as soon as it is transcribed. The loop keeps going; the model decides whether
+//!    the clause adds to, corrects, replaces or stops the current work.
+//! 3. A tool call is bound to the snapshot the model saw. AX ids are positional per snapshot, so
+//!    a queued call is never resolved against a newer tree. Queued pointer calls are dropped when
+//!    the screen changed under them; keyboard calls continue.
 
-use crate::live_runner::dispatch_live_action_raw;
+use crate::live_runner::{dispatch_live_action_raw, is_pointer_action};
 use crate::orchestrator::{DoudiveRuntime, Execution};
 use anyhow::Result;
 use doudive_ark::responses::InferenceOptions;
@@ -26,6 +19,7 @@ use doudive_ark::{
     build_system_prompt, openai_realtime, skydive_tools_schema, AdaptiveJpegProfile, AgentAction,
     LiveToolCall, MultimodalPart, OpenAiRealtimeConfig, OpenAiRealtimeEvent, OpenAiRealtimeSession,
     OpenAiRealtimeTransport, ResponsesTurnRequest, StreamEvent,
+    DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
 };
 use doudive_bridge::{self as bridge, PillStatusCode};
 use doudive_config::{
@@ -38,29 +32,48 @@ use doudive_vision::{
 };
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Lightweight Realtime model used as streaming VAD + transcription ears
-/// when driving a flagship OpenAI Responses model (`gpt-6.1-terra`, `gpt-6.2-sol`, etc.).
+/// Fallback ears when live transcription is unavailable: server-VAD turns + transcription.
 const STREAMING_EARS_MODEL: &str = "gpt-realtime-2.1-mini";
 
-/// Internal AX deadline (ms) aligned cleanly with `AxEngine::capture_frontmost_bounded`
-/// so heavy Electron/Chromium pages wake once per PID without leaving orphan threads.
+/// Internal AX deadline (ms) aligned with `AxEngine::capture_frontmost_bounded`.
 const LIVE_AX_BUDGET_MS: u64 = 85;
 const MAX_AX_CONTEXT_CHARS: usize = 2400;
 
 /// Reuse warm typed Realtime sessions for up to 90s of inactivity to skip the 2–3s handshake.
 const WARM_SESSION_TTL: Duration = Duration::from_secs(90);
 
-/// Maximum continuous steps in one flagship streaming run before pausing safely.
+/// Maximum continuous steps in one flagship streaming run.
 const FLAGSHIP_MIN_STEP_BUDGET: usize = 120;
 
-/// Sliding KV chain rebase interval so multi-step vision sessions never accumulate stale frames.
-const FLAGSHIP_KV_REBASE_STEPS: usize = 10;
+/// Rebase the `previous_response_id` chain often: every chained step carries one full screenshot,
+/// so a long chain makes each request slower. Recent actions and memory survive the rebase.
+const FLAGSHIP_KV_REBASE_STEPS: usize = 4;
+
+/// Transient stream failures (timeouts, 5xx) are retried on a fresh chain before giving up.
+const FLAGSHIP_STREAM_RETRIES: usize = 2;
+
+/// Rolling cross-task memory so a follow-up like "超过最高分" keeps its context.
+const MEMORY_ENTRIES: usize = 40;
+const MEMORY_CHARS: usize = 6000;
+
+/// Speech captured while the WebSocket was still connecting is kept (not dropped), bounded.
+const PRECONNECT_AUDIO_SAMPLES: usize = 16_000 * 4;
+
+/// A spoken clause without closing punctuation is delivered after this much transcript silence.
+const CLAUSE_IDLE_FLUSH: Duration = Duration::from_millis(700);
+
+const SKIP_USER_SPOKE: &str =
+    "Not executed: the user spoke after this step was planned. Re-plan with the latest instruction.";
+const SKIP_SCREEN_MOVED: &str =
+    "Not executed: the screen changed after the previous action, so this pointer action is stale. Re-plan from the new screenshot.";
+
+static AGENT_LOOP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Builds the concise, action-first Realtime desktop control system prompt.
 pub(crate) fn build_openai_realtime_prompt(
@@ -71,21 +84,23 @@ pub(crate) fn build_openai_realtime_prompt(
     format!(
         "{base}\n\n[OpenAI 全双工实时桌面规则]\n\
          - 每次推理前你都会收到当前唯一最新桌面截图及 `[AX_TREE]`（含前台应用、网页标题/URL 与 0–1000 归一化控件坐标）。\n\
-         - 【严禁空口描述】绝不要只输出文字假装已经操作！每一轮都必须调用具体工具：需要操作桌面就直接调 `gui_*`；仅当回答用户问题、任务已全部完成、用户要求停下或无关闲聊时，才调用 `done(summary=\"...\")`。\n\
+         - 【严禁空口描述】绝不要只输出文字假装已经操作！每一轮都必须调用具体工具：需要操作桌面就直接调 `gui_*`；仅当回答用户问题、任务已全部完成或用户要求停下时，才调用 `done(summary=\\\"...\\\")`。\n\
          - 【持续自主完成】除非目标已经完整达成或用户打断，不要做完一两步就调用 `done` 停下等待催促；持续观察最新画面并连续推进直到任务真正结束。\n\
-         - 点击和输入优先引用 `[AX_TREE]` 控件 id（如 `target=\"e12 提交\"`）以触发精确中心吸附；看不清细节立刻调 `gui_zoom(x1,y1,x2,y2)` 看原图局部放大。\n\
+         - 若刚才只是环境噪声、咳嗽或与你无关的说话，继续推进原任务，不要因此调用 `done`。\n\
+         - 点击和输入优先引用 `[AX_TREE]` 控件 id（如 `target=\\\"e12 提交\\\"`）以触发精确中心吸附；看不清细节立刻调 `gui_zoom(x1,y1,x2,y2)` 看原图局部放大。\n\
          - `done(summary)` 回复极简直接（1~2 句中文结论）；纯操作完成时 `summary` 留空或一句话确认。"
     )
 }
 
-/// Builds the concise universal prompt for the Thin Skydive Direct Streaming Executor.
+/// Builds the concise universal prompt for the thin flagship streaming executor.
 fn build_flagship_custom_instructions(user_custom: &str) -> String {
     let core = "\
 【持续自主执行原则】\n\
-1. 每一轮必须调用工具：需要操作就直接调用 `gui_*`（同屏确定的连续动作可一次批量发出）；只有在用户目标已彻底达成、纯回答用户问题、用户要求停止，或明显无关闲聊时，才调用 `done(summary)`。\n\
-2. 切勿在中间步骤停下或只做一两步就调用 `done` 等待用户催促——只要目标尚未完全达成，就持续依据最新画面与 `[AX_TREE]` 自主推进与纠错，直到任务真正完成或用户打断。\n\
-3. 点击/输入控件时在 `target` 中带上 `[AX_TREE]` 的 `e编号`（如 `e14 搜索`），执行器会自动精确吸附控件中心；小字看不清可调用 `gui_zoom`。\n\
-4. `done(summary)` 保持简洁（1~2 句中文结论，除非用户要求详述）；纯操作任务完成后 `summary` 留空或简短确认。";
+1. 每一轮必须调用工具：需要操作就直接调用 `gui_*`（同屏确定的连续动作可一次批量发出）；只有在用户目标已彻底达成、纯回答用户问题或用户要求停止时，才调用 `done(summary)`。\n\
+2. 切勿在中间步骤停下或只做一两步就调用 `done` 等待用户催促；任务未完成时也不要用 `done` 描述当前画面或状态来代替行动。只要目标尚未达成，就依据最新画面与 `[AX_TREE]` 持续推进与纠错。\n\
+3. 用户会边说边让你做：执行过程中用户新说的话会以 `[用户刚刚说]` 出现，可能还没说完。结合原目标判断它是补充、纠正、换任务还是停止，以最新为准；已听到的部分足以确定第一步时（例如先打开某个应用），立即动手，不必等整句说完。\n\
+4. 点击/输入控件时在 `target` 中带上 `[AX_TREE]` 的 `e编号` 和完整名称（如 `e14 搜索`），执行器会精确吸附控件中心；小字看不清可调用 `gui_zoom`。\n\
+5. `done(summary)` 保持简洁（1~2 句中文结论，除非用户要求详述）；纯操作任务完成后 `summary` 留空或简短确认。";
     if user_custom.trim().is_empty() {
         core.to_owned()
     } else {
@@ -112,6 +127,62 @@ fn waveform_from_samples(samples: &[f32]) -> [f32; 16] {
     bars
 }
 
+fn clip(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn remember(rt: &DoudiveRuntime, entry: String) {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return;
+    }
+    let mut memory = rt.agent_memory.lock();
+    memory.push_back(clip(entry, 300));
+    while memory.len() > MEMORY_ENTRIES {
+        memory.pop_front();
+    }
+}
+
+fn recall(rt: &DoudiveRuntime) -> String {
+    let memory = rt.agent_memory.lock();
+    let mut lines: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for entry in memory.iter().rev() {
+        used += entry.chars().count() + 1;
+        if used > MEMORY_CHARS {
+            break;
+        }
+        lines.push(entry);
+    }
+    lines.reverse();
+    lines.join("\n")
+}
+
+fn remember_actions(rt: &DoudiveRuntime, history: &[String]) {
+    if history.is_empty() {
+        return;
+    }
+    let recent: Vec<&str> = history
+        .iter()
+        .rev()
+        .take(5)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    remember(rt, format!("已执行：{}", recent.join(" → ")));
+}
+
+/// Splits streamed transcript text into clauses at sentence or clause punctuation.
+/// Returns the delivered clause (trimmed) and keeps the remainder buffered.
+fn take_clause(buffer: &mut String) -> Option<String> {
+    const STOPS: [char; 10] = ['，', '。', '！', '？', '；', ',', '.', '!', '?', ';'];
+    let cut = buffer.rfind(|c| STOPS.contains(&c))?;
+    let end = cut + buffer[cut..].chars().next()?.len_utf8();
+    let clause: String = buffer.drain(..end).collect();
+    let clause = clause.trim().trim_end_matches(STOPS).trim().to_owned();
+    (!clause.is_empty()).then_some(clause)
+}
+
 #[derive(Clone)]
 struct LiveSnapshot {
     seq: u64,
@@ -121,9 +192,19 @@ struct LiveSnapshot {
     ax_snap: Option<Arc<AxSnapshot>>,
 }
 
+/// True when the screen differs significantly from the frame the model planned on.
+fn screen_moved(view: &LiveSnapshot, frames: &FrameHub) -> bool {
+    let Some(now) = frames.latest() else {
+        return false;
+    };
+    if now.seq == view.seq || view.luma_sig.is_empty() {
+        return false;
+    }
+    let (global, tile) = luma_change_metrics(&view.luma_sig, &now.luma_sig);
+    is_significant_change(global, tile)
+}
+
 /// Captures ONE fresh RTT-adaptive desktop JPEG and bounded macOS foreground/AX tree in parallel.
-/// Uses the persistent `live_ax` engine so Chromium/Electron `AXManualAccessibility` wakes once per PID
-/// and internal deadlines prevent orphan threads.
 async fn capture_live_desktop_snapshot(
     frames: &FrameHub,
     live_ax: &Arc<AxEngine>,
@@ -224,17 +305,26 @@ struct RunningTool {
     handle: tokio::task::JoinHandle<()>,
 }
 
+/// A tool call together with the snapshot the model saw when it produced the call.
+struct BoundCall {
+    call: LiveToolCall,
+    view: Option<LiveSnapshot>,
+}
+
 struct ToolExecEnv {
     frames: FrameHub,
     live_ax: Arc<AxEngine>,
     speed: ActionSpeed,
+    mode: OperatingMode,
     enable_ax: bool,
     rtt_ms: u64,
-    ax_snap: Option<Arc<AxSnapshot>>,
+    view: Option<LiveSnapshot>,
+    /// Not the first call executed for the current response.
+    queued: bool,
 }
 
 /// Active OpenAI voice pipeline: either all-in-one full-duplex (`gpt-realtime-2.1*`)
-/// or Dual-Brain Streaming Ears feeding the Thin Skydive Flagship Executor (`gpt-6.1-terra`, etc.).
+/// or streaming ears feeding the thin flagship executor (`gpt-6.1-terra`, etc.).
 pub(crate) enum OpenAiVoiceSession {
     FullDuplex(OpenAiLiveHandle),
     StreamingEars(OpenAiEarsHandle),
@@ -258,7 +348,7 @@ impl OpenAiVoiceSession {
     pub(crate) fn status_label(&self) -> &'static str {
         match self {
             Self::FullDuplex(_) => "OpenAI 全双工 · 聆听中",
-            Self::StreamingEars(_) => "OpenAI 双脑实时 · 聆听中",
+            Self::StreamingEars(_) => "OpenAI 边说边做 · 聆听中",
         }
     }
 }
@@ -318,9 +408,8 @@ impl Drop for OpenAiLiveHandle {
     }
 }
 
-/// Dual-Brain Streaming Ears: low-latency OpenAI Realtime transcription WebSocket that
-/// streams mic audio continuously, interrupts in-flight flagship tasks on `SpeechStarted`,
-/// and feeds finalized transcripts straight into the Thin Skydive Flagship Executor.
+/// Streaming ears: transcribe the microphone continuously and deliver each clause to the
+/// running agent loop (or start one) without ever stopping work on the speech signal alone.
 pub(crate) struct OpenAiEarsHandle {
     cmd_tx: mpsc::UnboundedSender<LiveUserCmd>,
     alive: Arc<AtomicBool>,
@@ -365,9 +454,11 @@ fn spawn_tool_execution(
         frames,
         live_ax,
         speed,
+        mode,
         enable_ax,
         rtt_ms,
-        ax_snap,
+        view,
+        queued,
     } = env;
     let abort_exec = abort.clone();
     let call_id = call.id.clone();
@@ -385,10 +476,8 @@ fn spawn_tool_execution(
             return;
         }
 
-        // Dismiss any lingering answer popup before moving mouse / clicking desktop controls.
         bridge::show_answer("");
 
-        // On-demand native ROI zoom: crops the requested [0..1000] rectangle cleanly.
         if let AgentAction::ZoomRegion {
             x1,
             y1,
@@ -398,11 +487,9 @@ fn spawn_tool_execution(
         } = &call.action
         {
             bridge::set_status(PillStatusCode::Thinking, "局部放大核对");
-            bridge::append_log(&format!(
-                "🔍 [OpenAI 实时] 局部放大 ({x1:.0},{y1:.0})-({x2:.0},{y2:.0})"
-            ));
             let (x1, y1, x2, y2) = (*x1, *y1, *x2, *y2);
             let reason = reason.clone();
+            let ax_snap = view.as_ref().and_then(|v| v.ax_snap.clone());
             let crop_snap = if let Some(frame) = frames.latest() {
                 let seq = frame.seq;
                 let sig = frame.luma_sig.clone();
@@ -419,7 +506,7 @@ fn spawn_tool_execution(
                     ax_text: Some(format!(
                         "[局部放大 ROI=({x1:.0},{y1:.0})-({x2:.0},{y2:.0}) {reason}] 请据此看清文字或小按钮后直接执行。"
                     )),
-                    ax_snap: ax_snap.clone(),
+                    ax_snap,
                 })
             } else {
                 None
@@ -440,6 +527,25 @@ fn spawn_tool_execution(
             return;
         }
 
+        // A queued pointer call was planned on an older frame. If an earlier call in the same
+        // response changed the screen, its coordinates and AX ids no longer apply.
+        if queued
+            && is_pointer_action(&call.action)
+            && view.as_ref().is_some_and(|v| screen_moved(v, &frames))
+        {
+            let post_snapshot =
+                capture_live_desktop_snapshot(&frames, &live_ax, rtt_ms, enable_ax).await;
+            let _ = done_tx.send(ToolCompletion {
+                generation,
+                call_id: call.id,
+                is_done: false,
+                done_summary: String::new(),
+                output: SKIP_SCREEN_MOVED.into(),
+                post_snapshot,
+            });
+            return;
+        }
+
         let desc = call.action.short_description();
         bridge::set_status(PillStatusCode::Executing, &desc);
         bridge::append_log(&format!("⚡ [OpenAI 实时] {desc}"));
@@ -449,14 +555,20 @@ fn spawn_tool_execution(
             .map(|f| f.luma_sig.clone())
             .unwrap_or_default();
 
-        let res =
-            dispatch_live_action_raw(&frames, abort_exec.clone(), &call.action, speed, ax_snap)
-                .await;
+        let ax_snap = view.as_ref().and_then(|v| v.ax_snap.clone());
+        let res = dispatch_live_action_raw(
+            &frames,
+            abort_exec.clone(),
+            &call.action,
+            speed,
+            mode,
+            ax_snap,
+        )
+        .await;
         if abort_exec.load(Ordering::Acquire) {
             return;
         }
 
-        // Adaptive motion settle (min 25ms, quiet 45ms, cap 220ms) instead of blind waiting.
         if !before_sig.is_empty() && !matches!(call.action, AgentAction::Wait { .. }) {
             let _ = frames.wait_for_settle(&before_sig, 25, 45, 220).await;
         }
@@ -492,19 +604,212 @@ fn spawn_tool_execution(
     }
 }
 
-fn cancel_all_tools(
-    running: &mut Option<RunningTool>,
-    pending: &mut VecDeque<LiveToolCall>,
-    transport: &OpenAiRealtimeTransport,
-    reason: &str,
-) {
-    if let Some(active) = running.take() {
-        active.abort.store(true, Ordering::Release);
-        active.handle.abort();
-        let _ = transport.send_tool_output(active.call_id, reason, false);
+enum AbortSource {
+    /// Voice session: a fresh flag per tool, published so typed input can abort it.
+    PerTool(Arc<parking_lot::Mutex<Arc<AtomicBool>>>),
+    /// Typed goal: the task's stop token.
+    Shared(Arc<AtomicBool>),
+}
+
+impl AbortSource {
+    fn next(&self) -> Arc<AtomicBool> {
+        match self {
+            Self::PerTool(slot) => {
+                let flag = Arc::new(AtomicBool::new(false));
+                *slot.lock() = flag.clone();
+                flag
+            }
+            Self::Shared(token) => token.clone(),
+        }
     }
-    while let Some(queued) = pending.pop_front() {
-        let _ = transport.send_tool_output(queued.id, reason, false);
+}
+
+enum DoneOutcome {
+    Stale,
+    Continue,
+    Finished(String),
+}
+
+/// Tool scheduling for one Realtime session. Keeps every call bound to the snapshot the model
+/// saw, holds queued calls while the user is speaking, and never issues `response.create` while
+/// a response is still streaming.
+struct RtDriver {
+    transport: OpenAiRealtimeTransport,
+    frames: FrameHub,
+    live_ax: Arc<AxEngine>,
+    speed: ActionSpeed,
+    mode: OperatingMode,
+    enable_ax: bool,
+    done_tx: mpsc::UnboundedSender<ToolCompletion>,
+    abort: AbortSource,
+    /// Last snapshot sent to the server: what the model currently sees.
+    latest_snap: Arc<parking_lot::Mutex<Option<LiveSnapshot>>>,
+    pending: VecDeque<BoundCall>,
+    running: Option<RunningTool>,
+    generation: u64,
+    response_active: bool,
+    deferred_trigger: bool,
+    held: bool,
+    calls_in_response: usize,
+    post: Option<LiveSnapshot>,
+}
+
+impl RtDriver {
+    fn exec_env(&self, view: Option<LiveSnapshot>, queued: bool) -> ToolExecEnv {
+        ToolExecEnv {
+            frames: self.frames.clone(),
+            live_ax: self.live_ax.clone(),
+            speed: self.speed,
+            mode: self.mode,
+            enable_ax: self.enable_ax,
+            rtt_ms: self.transport.rtt_ms(),
+            view,
+            queued,
+        }
+    }
+
+    fn spawn(&mut self, bound: BoundCall) {
+        let queued = self.calls_in_response > 0;
+        self.calls_in_response += 1;
+        let env = self.exec_env(bound.view, queued);
+        let abort = self.abort.next();
+        self.running = Some(spawn_tool_execution(
+            self.generation,
+            bound.call,
+            env,
+            self.done_tx.clone(),
+            abort,
+        ));
+    }
+
+    /// A new model response starts now (the caller sends the trigger).
+    fn begin_response(&mut self) {
+        self.response_active = true;
+        self.deferred_trigger = false;
+        self.calls_in_response = 0;
+    }
+
+    fn push_snapshot(&self, snap: LiveSnapshot, trigger: bool) {
+        let jpeg = snap.jpeg.clone();
+        let ctx = snap.ax_text.clone();
+        *self.latest_snap.lock() = Some(snap);
+        let _ = self.transport.send_desktop_snapshot(jpeg, ctx, trigger);
+    }
+
+    fn on_tool_call(&mut self, call: LiveToolCall) {
+        let view = self.latest_snap.lock().clone();
+        let bound = BoundCall { call, view };
+        if self.running.is_none() && !self.held {
+            self.spawn(bound);
+        } else {
+            self.pending.push_back(bound);
+        }
+    }
+
+    fn on_tool_done(&mut self, done: ToolCompletion) -> DoneOutcome {
+        if done.generation != self.generation {
+            return DoneOutcome::Stale;
+        }
+        self.running = None;
+        if done.is_done {
+            let _ = self
+                .transport
+                .send_tool_output(done.call_id, done.output, false);
+            while let Some(extra) = self.pending.pop_front() {
+                let _ = self.transport.send_tool_output(
+                    extra.call.id,
+                    "Skipped after completion.",
+                    false,
+                );
+            }
+            self.post = None;
+            return DoneOutcome::Finished(done.done_summary);
+        }
+        if let Some(snap) = done.post_snapshot {
+            self.post = Some(snap);
+        }
+        if self.held {
+            // The user is speaking; the next response starts when they stop.
+            let _ = self
+                .transport
+                .send_tool_output(done.call_id, done.output, false);
+            return DoneOutcome::Continue;
+        }
+        if let Some(next) = self.pending.pop_front() {
+            let _ = self
+                .transport
+                .send_tool_output(done.call_id, done.output, false);
+            self.spawn(next);
+            return DoneOutcome::Continue;
+        }
+        // Batch finished: show the model the result, then ask for the next step.
+        if let Some(snap) = self.post.take() {
+            self.push_snapshot(snap, false);
+        }
+        if self.response_active {
+            let _ = self
+                .transport
+                .send_tool_output(done.call_id, done.output, false);
+            self.deferred_trigger = true;
+        } else {
+            let _ = self
+                .transport
+                .send_tool_output(done.call_id, done.output, true);
+            self.begin_response();
+        }
+        DoneOutcome::Continue
+    }
+
+    /// Returns true when the session is idle (nothing running, queued or about to be triggered).
+    fn on_response_done(&mut self, status: &str) -> bool {
+        // A cancelled response may report after the next one was already requested; it must
+        // not clear the active flag of the newer response.
+        if status == "cancelled" {
+            return false;
+        }
+        self.response_active = false;
+        if self.deferred_trigger && self.running.is_none() && self.pending.is_empty() && !self.held
+        {
+            let _ = self.transport.trigger_response();
+            self.begin_response();
+            return false;
+        }
+        self.running.is_none() && self.pending.is_empty() && !self.deferred_trigger
+    }
+
+    fn cancel(&mut self, reason: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(active) = self.running.take() {
+            active.abort.store(true, Ordering::Release);
+            active.handle.abort();
+            let _ = self
+                .transport
+                .send_tool_output(active.call_id, reason, false);
+        }
+        while let Some(queued) = self.pending.pop_front() {
+            let _ = self
+                .transport
+                .send_tool_output(queued.call.id, reason, false);
+        }
+        self.post = None;
+        self.deferred_trigger = false;
+        self.transport.cancel_response();
+        self.response_active = false;
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(active) = self.running.take() {
+            active.abort.store(true, Ordering::Release);
+            active.handle.abort();
+        }
+    }
+
+    /// The server refused a trigger because a response was still active: retry after it ends.
+    fn on_error(&mut self, err: &str) {
+        if err.contains("conversation_already_has_active_response") {
+            self.response_active = true;
+            self.deferred_trigger = true;
+        }
     }
 }
 
@@ -516,7 +821,6 @@ async fn run_persistent_voice_session(
     alive: Arc<AtomicBool>,
     shared_abort: Arc<parking_lot::Mutex<Arc<AtomicBool>>>,
 ) {
-    // Hold 15-30fps capture rate for the lifetime of the active full-duplex session.
     let _interaction = bridge::InteractionRate::request();
 
     bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 全双工");
@@ -564,22 +868,41 @@ async fn run_persistent_voice_session(
         transport.rtt_ms()
     ));
 
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        if matches!(cmd, LiveUserCmd::Shutdown) {
-            transport.close();
-            return;
-        }
+    let Some((early_audio, early_texts)) = drain_preconnect(&mut cmd_rx) else {
+        transport.close();
+        return;
+    };
+    if !early_audio.is_empty() {
+        let _ = transport.send_audio_f32_16k(&early_audio);
     }
 
     let (tool_done_tx, mut tool_done_rx) = mpsc::unbounded_channel::<ToolCompletion>();
-    let latest_snap: Arc<parking_lot::Mutex<Option<LiveSnapshot>>> =
-        Arc::new(parking_lot::Mutex::new(None));
+    let mut driver = RtDriver {
+        transport: transport.clone(),
+        frames: rt.frames.clone(),
+        live_ax: rt.live_ax.clone(),
+        speed: settings.action_speed,
+        mode: settings.operating_mode,
+        enable_ax: settings.enable_ax_tree,
+        done_tx: tool_done_tx,
+        abort: AbortSource::PerTool(shared_abort),
+        latest_snap: Arc::new(parking_lot::Mutex::new(None)),
+        pending: VecDeque::new(),
+        running: None,
+        generation: 1,
+        response_active: false,
+        deferred_trigger: false,
+        held: false,
+        calls_in_response: 0,
+        post: None,
+    };
     let mut pre_upload_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut pending_calls: VecDeque<LiveToolCall> = VecDeque::new();
-    let mut running_tool: Option<RunningTool> = None;
-    let mut action_gen: u64 = 1;
     let mut pending_text = String::new();
     let mut disconnect_reason: Option<String> = None;
+    if let Some(text) = early_texts.into_iter().last() {
+        let _ = transport.send_user_text(&text, true);
+        driver.begin_response();
+    }
 
     while alive.load(Ordering::Acquire) {
         tokio::select! {
@@ -590,17 +913,7 @@ async fn run_persistent_voice_session(
                         let _ = transport.send_audio_f32_16k(&samples);
                     }
                     Some(LiveUserCmd::Text(text)) => {
-                        action_gen = action_gen.wrapping_add(1);
-                        if let Some(t) = pre_upload_task.take() {
-                            t.abort();
-                        }
-                        cancel_all_tools(
-                            &mut running_tool,
-                            &mut pending_calls,
-                            &transport,
-                            "Interrupted by user message. Obey the latest user intent.",
-                        );
-                        transport.cancel_response();
+                        driver.cancel("Interrupted by user message. Obey the latest user intent.");
                         bridge::show_answer("");
                         pending_text.clear();
                         bridge::set_status(PillStatusCode::Thinking, "理解并观察桌面");
@@ -610,16 +923,13 @@ async fn run_persistent_voice_session(
                         let frames = rt.frames.clone();
                         let live_ax = rt.live_ax.clone();
                         let tx = transport.clone();
-                        let snap_slot = latest_snap.clone();
+                        let snap_slot = driver.latest_snap.clone();
                         let enable_ax = settings.enable_ax_tree;
+                        driver.begin_response();
                         pre_upload_task = Some(tokio::spawn(async move {
-                            if let Some(snap) = capture_live_desktop_snapshot(
-                                &frames,
-                                &live_ax,
-                                tx.rtt_ms(),
-                                enable_ax,
-                            )
-                            .await
+                            if let Some(snap) =
+                                capture_live_desktop_snapshot(&frames, &live_ax, tx.rtt_ms(), enable_ax)
+                                    .await
                             {
                                 let jpeg = snap.jpeg.clone();
                                 let ctx = snap.ax_text.clone();
@@ -636,54 +946,24 @@ async fn run_persistent_voice_session(
                 let Some(done) = done else {
                     break;
                 };
-                if done.generation != action_gen {
-                    continue;
-                }
-                running_tool = None;
-                if done.is_done {
-                    let reply = if done.done_summary.is_empty() {
-                        pending_text.trim().to_owned()
-                    } else {
-                        done.done_summary
-                    };
-                    if !reply.is_empty() {
-                        bridge::show_answer(&reply);
+                match driver.on_tool_done(done) {
+                    DoneOutcome::Stale => {}
+                    DoneOutcome::Finished(summary) => {
+                        let reply = if summary.is_empty() {
+                            pending_text.trim().to_owned()
+                        } else {
+                            summary
+                        };
+                        if !reply.is_empty() {
+                            bridge::show_answer(&reply);
+                        }
+                        pending_text.clear();
+                        bridge::set_status(PillStatusCode::Listening, "OpenAI 全双工 · 聆听中");
                     }
-                    pending_text.clear();
-                    let _ = transport.send_tool_output(done.call_id, done.output, false);
-                    while let Some(extra) = pending_calls.pop_front() {
-                        let _ = transport.send_tool_output(extra.id, "Skipped after completion.", false);
-                    }
-                    bridge::set_status(PillStatusCode::Listening, "OpenAI 全双工 · 聆听中");
-                } else {
-                    if let Some(snap) = done.post_snapshot {
-                        let jpeg = snap.jpeg.clone();
-                        let ctx = snap.ax_text.clone();
-                        *latest_snap.lock() = Some(snap);
-                        let _ = transport.send_desktop_snapshot(jpeg, ctx, false);
-                    }
-                    if let Some(next_call) = pending_calls.pop_front() {
-                        let _ = transport.send_tool_output(done.call_id, done.output, false);
-                        let abort = Arc::new(AtomicBool::new(false));
-                        *shared_abort.lock() = abort.clone();
-                        let ax_snap = latest_snap.lock().as_ref().and_then(|s| s.ax_snap.clone());
-                        running_tool = Some(spawn_tool_execution(
-                            action_gen,
-                            next_call,
-                            ToolExecEnv {
-                                frames: rt.frames.clone(),
-                                live_ax: rt.live_ax.clone(),
-                                speed: settings.action_speed,
-                                enable_ax: settings.enable_ax_tree,
-                                rtt_ms: transport.rtt_ms(),
-                                ax_snap,
-                            },
-                            tool_done_tx.clone(),
-                            abort,
-                        ));
-                    } else {
-                        let _ = transport.send_tool_output(done.call_id, done.output, true);
-                        bridge::set_status(PillStatusCode::Thinking, "核对桌面并继续");
+                    DoneOutcome::Continue => {
+                        if !driver.held {
+                            bridge::set_status(PillStatusCode::Thinking, "核对桌面并继续");
+                        }
                     }
                 }
             }
@@ -695,36 +975,24 @@ async fn run_persistent_voice_session(
                 match ev {
                     OpenAiRealtimeEvent::SessionReady => {}
                     OpenAiRealtimeEvent::SpeechStarted => {
-                        action_gen = action_gen.wrapping_add(1);
-                        if let Some(t) = pre_upload_task.take() {
-                            t.abort();
-                        }
-                        cancel_all_tools(
-                            &mut running_tool,
-                            &mut pending_calls,
-                            &transport,
-                            "Interrupted by user speech. Obey the user's new spoken instruction.",
-                        );
-                        transport.cancel_response();
+                        // Hold queued actions while the user speaks; the running one finishes.
+                        // Nothing is cancelled on the speech signal alone, so noise costs a short
+                        // pause instead of the whole task.
+                        driver.held = true;
                         bridge::show_answer("");
-                        pending_text.clear();
                         bridge::set_status(PillStatusCode::Listening, "正在聆听");
 
-                        // Pre-capture & pre-upload current screen + AX while user is still speaking
-                        // so `SpeechStopped` can fire `response.create` with ~0ms critical-path delay!
+                        // Pre-capture & pre-upload while the user is still speaking so
+                        // `SpeechStopped` can trigger `response.create` without capture delay.
                         let frames = rt.frames.clone();
                         let live_ax = rt.live_ax.clone();
                         let tx = transport.clone();
-                        let snap_slot = latest_snap.clone();
+                        let snap_slot = driver.latest_snap.clone();
                         let enable_ax = settings.enable_ax_tree;
                         pre_upload_task = Some(tokio::spawn(async move {
-                            if let Some(snap) = capture_live_desktop_snapshot(
-                                &frames,
-                                &live_ax,
-                                tx.rtt_ms(),
-                                enable_ax,
-                            )
-                            .await
+                            if let Some(snap) =
+                                capture_live_desktop_snapshot(&frames, &live_ax, tx.rtt_ms(), enable_ax)
+                                    .await
                             {
                                 let jpeg = snap.jpeg.clone();
                                 let ctx = snap.ax_text.clone();
@@ -734,21 +1002,16 @@ async fn run_persistent_voice_session(
                         }));
                     }
                     OpenAiRealtimeEvent::SpeechStopped => {
+                        driver.held = false;
+                        driver.cancel("Paused while the user spoke. Re-plan with the user's latest words; if it was only noise, continue the task.");
+                        pending_text.clear();
                         bridge::set_status(PillStatusCode::Thinking, "理解并执行中");
-                        // Fast path: if pre-upload finished AND screen has not significantly
-                        // changed since `SpeechStarted`, trigger `response.create` immediately (0ms)!
+                        driver.begin_response();
                         let pre_fresh = {
-                            let guard = latest_snap.lock();
-                            match (guard.as_ref(), rt.frames.latest()) {
-                                (Some(pre), Some(now)) => {
-                                    if pre.seq == now.seq {
-                                        true
-                                    } else {
-                                        let (g, t) = luma_change_metrics(&pre.luma_sig, &now.luma_sig);
-                                        !is_significant_change(g, t)
-                                    }
-                                }
-                                _ => false,
+                            let guard = driver.latest_snap.lock();
+                            match guard.as_ref() {
+                                Some(pre) => !screen_moved(pre, &rt.frames),
+                                None => false,
                             }
                         };
                         if pre_fresh && pre_upload_task.as_ref().is_none_or(|t| t.is_finished()) {
@@ -758,27 +1021,16 @@ async fn run_persistent_voice_session(
                             let frames = rt.frames.clone();
                             let live_ax = rt.live_ax.clone();
                             let tx = transport.clone();
-                            let snap_slot = latest_snap.clone();
+                            let snap_slot = driver.latest_snap.clone();
                             let enable_ax = settings.enable_ax_tree;
                             pre_upload_task = Some(tokio::spawn(async move {
                                 if let Some(h) = prior {
                                     let _ = h.await;
                                 }
-                                let changed = {
-                                    let guard = snap_slot.lock();
-                                    match (guard.as_ref(), frames.latest()) {
-                                        (Some(pre), Some(now)) => {
-                                            if pre.seq == now.seq {
-                                                false
-                                            } else {
-                                                let (g, t) =
-                                                    luma_change_metrics(&pre.luma_sig, &now.luma_sig);
-                                                is_significant_change(g, t)
-                                            }
-                                        }
-                                        _ => true,
-                                    }
-                                };
+                                let changed = snap_slot
+                                    .lock()
+                                    .as_ref()
+                                    .is_none_or(|pre| screen_moved(pre, &frames));
                                 if changed {
                                     if let Some(snap) = capture_live_desktop_snapshot(
                                         &frames,
@@ -808,31 +1060,10 @@ async fn run_persistent_voice_session(
                         pending_text.push_str(&delta);
                     }
                     OpenAiRealtimeEvent::ToolCallReady(call) => {
-                        if running_tool.is_none() {
-                            let abort = Arc::new(AtomicBool::new(false));
-                            *shared_abort.lock() = abort.clone();
-                            let ax_snap =
-                                latest_snap.lock().as_ref().and_then(|s| s.ax_snap.clone());
-                            running_tool = Some(spawn_tool_execution(
-                                action_gen,
-                                call,
-                                ToolExecEnv {
-                                    frames: rt.frames.clone(),
-                                    live_ax: rt.live_ax.clone(),
-                                    speed: settings.action_speed,
-                                    enable_ax: settings.enable_ax_tree,
-                                    rtt_ms: transport.rtt_ms(),
-                                    ax_snap,
-                                },
-                                tool_done_tx.clone(),
-                                abort,
-                            ));
-                        } else {
-                            pending_calls.push_back(call);
-                        }
+                        driver.on_tool_call(call);
                     }
                     OpenAiRealtimeEvent::ResponseDone { status } => {
-                        if running_tool.is_none() && pending_calls.is_empty() {
+                        if driver.on_response_done(&status) && !driver.held {
                             let trimmed = pending_text.trim();
                             if !trimmed.is_empty() && status == "completed" {
                                 bridge::show_answer(trimmed);
@@ -842,6 +1073,7 @@ async fn run_persistent_voice_session(
                         }
                     }
                     OpenAiRealtimeEvent::Error(err) => {
+                        driver.on_error(&err);
                         bridge::append_log(&format!("⚠️ [OpenAI 实时] {err}"));
                     }
                     OpenAiRealtimeEvent::Closed(reason) => {
@@ -856,10 +1088,7 @@ async fn run_persistent_voice_session(
     if let Some(t) = pre_upload_task.take() {
         t.abort();
     }
-    if let Some(active) = running_tool.take() {
-        active.abort.store(true, Ordering::Release);
-        active.handle.abort();
-    }
+    driver.shutdown();
     transport.close();
 
     if alive.load(Ordering::Acquire) {
@@ -872,20 +1101,21 @@ async fn run_persistent_voice_session(
     }
 }
 
-async fn run_streaming_ears_session(
-    rt: Arc<DoudiveRuntime>,
-    api_key: SecretKey,
-    settings: Settings,
-    mut cmd_rx: mpsc::UnboundedReceiver<LiveUserCmd>,
-    alive: Arc<AtomicBool>,
-) {
-    let _interaction = bridge::InteractionRate::request();
-    bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 实时语音");
-    bridge::append_log(&format!(
-        "🎧 启动双脑流式架构：实时语音 ({STREAMING_EARS_MODEL}) -> 极薄旗舰流式引擎 ({})",
-        settings.openai_model
-    ));
-
+/// Opens live (word-by-word) transcription, falling back to server-VAD turn transcription.
+async fn connect_ears(
+    api_key: &SecretKey,
+    settings: &Settings,
+) -> Result<(OpenAiRealtimeSession, bool)> {
+    match openai_realtime::connect_live_transcription(
+        api_key,
+        &settings.openai_base_url,
+        DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+    )
+    .await
+    {
+        Ok(s) => return Ok((s, true)),
+        Err(err) => bridge::append_log(&format!("⚠️ 逐字实时听写不可用（{err}），改用分句转写")),
+    }
     let cfg = OpenAiRealtimeConfig {
         base_url: settings.openai_base_url.clone(),
         model: STREAMING_EARS_MODEL.to_owned(),
@@ -896,8 +1126,20 @@ async fn run_streaming_ears_session(
         require_tool_call: false,
         transcribe_model: DEFAULT_OPENAI_TRANSCRIBE_MODEL.to_owned(),
     };
+    Ok((openai_realtime::connect(api_key, cfg).await?, false))
+}
 
-    let mut session = match openai_realtime::connect(&api_key, cfg).await {
+async fn run_streaming_ears_session(
+    rt: Arc<DoudiveRuntime>,
+    api_key: SecretKey,
+    settings: Settings,
+    mut cmd_rx: mpsc::UnboundedReceiver<LiveUserCmd>,
+    alive: Arc<AtomicBool>,
+) {
+    let _interaction = bridge::InteractionRate::request();
+    bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 实时语音");
+
+    let (mut session, live) = match connect_ears(&api_key, &settings).await {
         Ok(s) => s,
         Err(err) => {
             if alive.load(Ordering::Acquire) {
@@ -916,23 +1158,33 @@ async fn run_streaming_ears_session(
     }
 
     let transport = session.transport.clone();
-    bridge::set_status(PillStatusCode::Listening, "OpenAI 双脑实时 · 聆听中");
+    bridge::set_status(PillStatusCode::Listening, "OpenAI 边说边做 · 聆听中");
     bridge::append_log(&format!(
-        "🎙️ OpenAI 双脑实时语音已就绪 · {} (wire RTT ~{}ms)",
+        "🎙️ OpenAI 语音已就绪（{}）→ {} · wire RTT ~{}ms",
+        if live {
+            "逐字实时听写"
+        } else {
+            "分句转写"
+        },
         settings.openai_model,
         transport.rtt_ms()
     ));
 
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        if matches!(cmd, LiveUserCmd::Shutdown) {
-            transport.close();
-            return;
-        }
+    let Some((early_audio, _)) = drain_preconnect(&mut cmd_rx) else {
+        transport.close();
+        return;
+    };
+    if !early_audio.is_empty() {
+        let _ = transport.send_audio_f32_16k(&early_audio);
     }
 
-    let mut interrupted_goal: Option<String> = None;
+    // Live transcription streams words with punctuation while the user talks. Each finished
+    // clause goes to the agent immediately; a trailing clause flushes after a short silence.
+    let mut clause = String::new();
+    let mut last_delta = Instant::now();
 
     while alive.load(Ordering::Acquire) {
+        let flush_at = tokio::time::Instant::from_std(last_delta + CLAUSE_IDLE_FLUSH);
         tokio::select! {
             biased;
             cmd = cmd_rx.recv() => {
@@ -944,6 +1196,10 @@ async fn run_streaming_ears_session(
                     Some(LiveUserCmd::Shutdown) | None => break,
                 }
             }
+            _ = tokio::time::sleep_until(flush_at), if !clause.trim().is_empty() => {
+                let text = std::mem::take(&mut clause);
+                deliver_clause(&rt, text.trim());
+            }
             ev = session.events.recv() => {
                 let Some(ev) = ev else {
                     break;
@@ -951,25 +1207,18 @@ async fn run_streaming_ears_session(
                 match ev {
                     OpenAiRealtimeEvent::SpeechStarted => {
                         bridge::show_answer("");
-                        if let Some(prev) = rt.interrupt_active_for_speech() {
-                            interrupted_goal = Some(prev);
-                        }
                         bridge::set_status(PillStatusCode::Listening, "正在聆听");
                     }
-                    OpenAiRealtimeEvent::SpeechStopped => {
-                        bridge::set_status(PillStatusCode::Thinking, "旗舰引擎理解执行中");
-                    }
-                    OpenAiRealtimeEvent::InputTranscript { text, is_final: true } => {
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            continue;
+                    OpenAiRealtimeEvent::InputTranscript { text, is_final } => {
+                        if live && !is_final {
+                            clause.push_str(&text);
+                            last_delta = Instant::now();
+                            while let Some(done) = take_clause(&mut clause) {
+                                deliver_clause(&rt, &done);
+                            }
+                        } else if is_final && !live {
+                            deliver_clause(&rt, text.trim());
                         }
-                        bridge::append_log(&format!("🗣️ [OpenAI 双脑语音] {trimmed}"));
-                        let goal = match interrupted_goal.take() {
-                            Some(prev) => format!("[当前正执行：{prev}] 用户中途打断说：{trimmed}"),
-                            None => trimmed.to_owned(),
-                        };
-                        rt.submit_direct_voice_goal(goal);
                     }
                     OpenAiRealtimeEvent::Error(err) => {
                         bridge::append_log(&format!("⚠️ [OpenAI 语音] {err}"));
@@ -992,14 +1241,56 @@ async fn run_streaming_ears_session(
     transport.close();
 }
 
-/// Thin Skydive Direct Streaming Executor for flagship OpenAI Responses models
-/// (`gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-5.4`).
+fn deliver_clause(rt: &Arc<DoudiveRuntime>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    bridge::append_log(&format!("🗣️ [语音] {text}"));
+    rt.deliver_user_utterance(text.to_owned());
+}
+
+/// Collects what the user said or typed while the socket was connecting, so the first words
+/// after pressing the mic are not lost. Returns `None` if a shutdown was requested.
+fn drain_preconnect(
+    cmd_rx: &mut mpsc::UnboundedReceiver<LiveUserCmd>,
+) -> Option<(Vec<f32>, Vec<String>)> {
+    let mut audio: Vec<f32> = Vec::new();
+    let mut texts = Vec::new();
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            LiveUserCmd::Audio(samples) => audio.extend_from_slice(&samples),
+            LiveUserCmd::Text(text) => texts.push(text),
+            LiveUserCmd::Shutdown => return None,
+        }
+    }
+    if audio.len() > PRECONNECT_AUDIO_SAMPLES {
+        audio.drain(..audio.len() - PRECONNECT_AUDIO_SAMPLES);
+    }
+    Some((audio, texts))
+}
+
+/// Unregisters the agent inbox when the loop ends, including when the task is aborted.
+struct InboxGuard<'a> {
+    slot: &'a parking_lot::Mutex<Option<(u64, mpsc::UnboundedSender<String>)>>,
+    id: u64,
+}
+
+impl Drop for InboxGuard<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock();
+        if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *slot = None;
+        }
+    }
+}
+
+/// Thin streaming executor for flagship OpenAI Responses models (`gpt-6.1-terra` etc.).
 ///
-/// Completely bypasses the 4,300-line legacy turn-based `run_caption_task` gates:
-/// - True SSE streaming tool execution (dispatches each tool call the millisecond it completes in SSE)
-/// - `tool_choice: "required"` + `strip_final_flag: true` (never narrates passively or stops after step 1)
-/// - 15–30fps `InteractionRate` + motion-based pixel settle + bounded AX with center snapping & `PillPassThrough`
-/// - Continuous execution until explicit `done(summary)` or user voice/text/Esc interruption.
+/// - Executes each tool call the moment it completes in the SSE stream.
+/// - Stays alive while the user keeps talking: new utterances arrive through the agent inbox and
+///   are given to the model on the next step. Speech never cancels the loop.
+/// - Settles the screen between batched actions and drops stale pointer actions.
+/// - Carries a short cross-task memory so follow-ups keep their context.
 pub(crate) async fn run_openai_flagship_loop(
     exec: &Execution,
     goal: &str,
@@ -1016,11 +1307,20 @@ pub(crate) async fn run_openai_flagship_loop(
         strip_final_flag: true,
     };
 
+    let loop_id = AGENT_LOOP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (inbox_tx, mut inbox) = mpsc::unbounded_channel::<String>();
+    *exec.agent_inbox.lock() = Some((loop_id, inbox_tx));
+    let _guard = InboxGuard {
+        slot: &exec.agent_inbox,
+        id: loop_id,
+    };
+
     bridge::set_status(PillStatusCode::Thinking, "旗舰流式分析中");
     bridge::append_log(&format!(
-        "⚡ 启动极薄 Skydive 旗舰流式执行 · {}",
+        "⚡ 启动旗舰流式执行 · {} · 可边说边做",
         settings.openai_model
     ));
+    remember(exec, format!("用户：{goal}"));
 
     let mut prev_response_id: Option<String> = None;
     let mut pending_outputs: Vec<(String, String)> = Vec::new();
@@ -1028,20 +1328,26 @@ pub(crate) async fn run_openai_flagship_loop(
     let mut action_history: Vec<String> = Vec::new();
     let mut pending_zoom_crop: Option<(Vec<u8>, String)> = None;
     let mut empty_text_nudges: usize = 0;
+    let mut retries: usize = 0;
+    let mut user_updates: Vec<String> = Vec::new();
+    let mut inbox_open = true;
 
     for step in 1..=max_steps {
         if exec.token.load(Ordering::Acquire) {
+            remember_actions(exec, &action_history);
             anyhow::bail!("INTERRUPTED_BY_USER");
         }
+        while let Ok(m) = inbox.try_recv() {
+            remember(exec, format!("用户：{m}"));
+            user_updates.push(m);
+        }
 
-        // Sliding KV window: rebase cleanly every 10 steps so image context never bloats.
         if chain_steps >= FLAGSHIP_KV_REBASE_STEPS {
             prev_response_id = None;
             pending_outputs.clear();
             chain_steps = 0;
         }
 
-        // Capture fresh crisp frame + bounded AX tree (or attach requested `gui_zoom` crop).
         let snap = capture_live_desktop_snapshot(
             &exec.frames,
             &exec.live_ax,
@@ -1056,7 +1362,6 @@ pub(crate) async fn run_openai_flagship_loop(
         } else {
             "high"
         };
-
         if let Some((crop_bytes, crop_note)) = pending_zoom_crop.take() {
             parts.push(MultimodalPart::ImageJpeg {
                 bytes: crop_bytes,
@@ -1073,7 +1378,13 @@ pub(crate) async fn run_openai_flagship_loop(
 
         let mut prompt = String::new();
         if prev_response_id.is_none() {
-            prompt.push_str(&format!("用户指令：{goal}\n"));
+            let memory = recall(exec);
+            if !memory.is_empty() {
+                prompt.push_str(&format!(
+                    "[近期对话与操作记忆，供理解指代与上下文]\n{memory}\n"
+                ));
+            }
+            prompt.push_str(&format!("用户指令（本次任务起点）：{goal}\n"));
             if !action_history.is_empty() {
                 let recent: Vec<&str> = action_history
                     .iter()
@@ -1082,10 +1393,19 @@ pub(crate) async fn run_openai_flagship_loop(
                     .rev()
                     .map(String::as_str)
                     .collect();
-                prompt.push_str(&format!("[最近已执行步骤] {}\n", recent.join(" → ")));
+                prompt.push_str(&format!("[本任务最近已执行步骤] {}\n", recent.join(" → ")));
             }
         } else {
-            prompt.push_str(&format!("[第 {step} 步最新画面] 请依据最新画面和控件继续完成用户目标；未完全达成前勿调用 done。\n"));
+            prompt.push_str(&format!(
+                "[第 {step} 步最新画面] 请依据最新画面和控件继续完成用户目标；未完全达成前勿调用 done。\n"
+            ));
+        }
+        if !user_updates.is_empty() {
+            prompt.push_str(&format!(
+                "[用户刚刚说（按时间顺序，以最新为准）] {}\n",
+                user_updates.join(" / ")
+            ));
+            user_updates.clear();
         }
         if let Some(ax_text) = snap.as_ref().and_then(|s| s.ax_text.as_deref()) {
             prompt.push_str(ax_text);
@@ -1109,7 +1429,6 @@ pub(crate) async fn run_openai_flagship_loop(
             max_output_tokens: Some(1536),
         };
 
-        // Stream SSE response while dispatching each `ToolCallReady` IMMEDIATELY as it arrives!
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<StreamEvent>();
         let stream_client = client.clone();
         let stream_task = tokio::spawn(async move {
@@ -1124,92 +1443,163 @@ pub(crate) async fn run_openai_flagship_loop(
             .as_ref()
             .map(|s| s.luma_sig.clone())
             .unwrap_or_default();
-        let mut executed_mutating = false;
+        let mut executed: usize = 0;
+        let mut replan = false;
         let ax_snap_for_step = snap.as_ref().and_then(|s| s.ax_snap.clone());
 
-        while let Some(ev) = ev_rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                ev = ev_rx.recv() => ev,
+                m = inbox.recv(), if inbox_open => {
+                    match m {
+                        Some(m) => {
+                            remember(exec, format!("用户：{m}"));
+                            user_updates.push(m);
+                        }
+                        None => inbox_open = false,
+                    }
+                    continue;
+                }
+            };
+            let Some(ev) = ev else {
+                break;
+            };
             if exec.token.load(Ordering::Acquire) {
                 stream_task.abort();
+                remember_actions(exec, &action_history);
                 anyhow::bail!("INTERRUPTED_BY_USER");
             }
-            if let StreamEvent::ToolCallReady(inv) = ev {
-                if let AgentAction::Done { summary } = &inv.action {
-                    finished_summary = Some(summary.trim().to_owned());
-                    step_outputs.push((inv.call_id, "Task completed.".into()));
-                    continue;
-                }
-                if let AgentAction::ZoomRegion {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    reason,
-                } = &inv.action
-                {
-                    bridge::set_status(PillStatusCode::Thinking, "局部放大查看");
-                    let (x1, y1, x2, y2) = (*x1, *y1, *x2, *y2);
-                    let reason = reason.clone();
-                    if let Some(frame) = exec.frames.latest() {
-                        if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || {
-                            encode_frame_crop_jpeg(&frame, x1, y1, x2, y2, 82)
-                        })
-                        .await
-                        {
-                            pending_zoom_crop = Some((
-                                bytes,
-                                format!(
-                                    "[局部放大 ROI=({x1:.0},{y1:.0})-({x2:.0},{y2:.0}) {reason}]"
-                                ),
-                            ));
-                            step_outputs
-                                .push((inv.call_id, "Zoomed crop attached on next step.".into()));
-                            continue;
-                        }
-                    }
-                    step_outputs.push((inv.call_id, "ERROR: Unable to capture zoom crop.".into()));
-                    continue;
-                }
-
-                // Dismiss any old answer card before interacting with the desktop.
-                bridge::show_answer("");
-                let desc = inv.action.short_description();
-                bridge::set_status(PillStatusCode::Executing, &desc);
-                bridge::append_log(&format!("⚡ [{}] {desc}", settings.openai_model));
-                if let Some(f) = exec.frames.latest() {
-                    before_sig = f.luma_sig.clone();
-                }
-
-                let res = dispatch_live_action_raw(
-                    &exec.frames,
-                    exec.token.clone(),
-                    &inv.action,
-                    settings.action_speed,
-                    ax_snap_for_step.clone(),
-                )
-                .await;
-
-                match res {
-                    Ok(msg) => {
-                        executed_mutating = true;
-                        action_history.push(desc);
-                        step_outputs.push((inv.call_id, msg));
-                    }
-                    Err(err) => {
-                        bridge::append_log(&format!("⚠️ 动作失败: {err}"));
-                        step_outputs.push((
-                            inv.call_id,
-                            format!(
-                                "ERROR: {err}. Inspect the updated screen and AX_TREE to self-correct."
-                            ),
+            let StreamEvent::ToolCallReady(inv) = ev else {
+                continue;
+            };
+            if let AgentAction::Done { summary } = &inv.action {
+                finished_summary = Some(summary.trim().to_owned());
+                step_outputs.push((inv.call_id, "Task completed.".into()));
+                continue;
+            }
+            if let AgentAction::ZoomRegion {
+                x1,
+                y1,
+                x2,
+                y2,
+                reason,
+            } = &inv.action
+            {
+                bridge::set_status(PillStatusCode::Thinking, "局部放大查看");
+                let (x1, y1, x2, y2) = (*x1, *y1, *x2, *y2);
+                let reason = reason.clone();
+                if let Some(frame) = exec.frames.latest() {
+                    if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || {
+                        encode_frame_crop_jpeg(&frame, x1, y1, x2, y2, 82)
+                    })
+                    .await
+                    {
+                        pending_zoom_crop = Some((
+                            bytes,
+                            format!("[局部放大 ROI=({x1:.0},{y1:.0})-({x2:.0},{y2:.0}) {reason}]"),
                         ));
+                        step_outputs
+                            .push((inv.call_id, "Zoomed crop attached on next step.".into()));
+                        continue;
                     }
+                }
+                step_outputs.push((inv.call_id, "ERROR: Unable to capture zoom crop.".into()));
+                continue;
+            }
+
+            // The first action of a step reflects what the model heard so far, so it runs even if
+            // the user kept talking. Later actions yield to new words or a changed screen.
+            if executed > 0 && !user_updates.is_empty() {
+                replan = true;
+                step_outputs.push((inv.call_id, SKIP_USER_SPOKE.into()));
+                break;
+            }
+            if executed > 0 && inv.action.is_mutating_os_action() && !before_sig.is_empty() {
+                let _ = exec.frames.wait_for_settle(&before_sig, 20, 40, 180).await;
+            }
+            if executed > 0
+                && is_pointer_action(&inv.action)
+                && snap.as_ref().is_some_and(|s| screen_moved(s, &exec.frames))
+            {
+                replan = true;
+                step_outputs.push((inv.call_id, SKIP_SCREEN_MOVED.into()));
+                break;
+            }
+
+            bridge::show_answer("");
+            let desc = inv.action.short_description();
+            bridge::set_status(PillStatusCode::Executing, &desc);
+            bridge::append_log(&format!("⚡ [{}] {desc}", settings.openai_model));
+            if let Some(f) = exec.frames.latest() {
+                before_sig = f.luma_sig.clone();
+            }
+
+            let res = dispatch_live_action_raw(
+                &exec.frames,
+                exec.token.clone(),
+                &inv.action,
+                settings.action_speed,
+                settings.operating_mode,
+                ax_snap_for_step.clone(),
+            )
+            .await;
+            if inv.action.is_mutating_os_action() {
+                executed += 1;
+            }
+            match res {
+                Ok(msg) => {
+                    action_history.push(desc);
+                    step_outputs.push((inv.call_id, msg));
+                }
+                Err(err) => {
+                    bridge::append_log(&format!("⚠️ 动作失败: {err}"));
+                    step_outputs.push((
+                        inv.call_id,
+                        format!(
+                            "ERROR: {err}. Inspect the updated screen and AX_TREE to self-correct."
+                        ),
+                    ));
                 }
             }
         }
 
-        let comp = stream_task
-            .await
-            .map_err(|e| anyhow::anyhow!("stream join failed: {e}"))??;
+        if replan {
+            // The rest of this response is stale. Its remaining calls have no outputs, so the
+            // chain cannot continue; start a fresh one with the new words or screen.
+            stream_task.abort();
+            prev_response_id = None;
+            pending_outputs.clear();
+            chain_steps = 0;
+            if !before_sig.is_empty() {
+                let _ = exec.frames.wait_for_settle(&before_sig, 20, 40, 180).await;
+            }
+            bridge::set_status(PillStatusCode::Thinking, "按最新指令继续");
+            continue;
+        }
+
+        let comp = match stream_task.await {
+            Ok(Ok(comp)) => comp,
+            failed => {
+                let err = match failed {
+                    Ok(Err(e)) => e,
+                    Err(e) => anyhow::anyhow!("stream join failed: {e}"),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                retries += 1;
+                if retries > FLAGSHIP_STREAM_RETRIES {
+                    remember_actions(exec, &action_history);
+                    return Err(err);
+                }
+                bridge::append_log(&format!("⚠️ 模型流中断（{err}），第 {retries} 次重连继续"));
+                prev_response_id = None;
+                pending_outputs.clear();
+                chain_steps = 0;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                continue;
+            }
+        };
+        retries = 0;
         bridge::set_telemetry(&format!(
             "{} · 第 {step} 步 · 首包 {:.0}ms · 输入 {} 词元",
             settings.openai_model, comp.ttft_ms, comp.usage.input_tokens
@@ -1223,16 +1613,38 @@ pub(crate) async fn run_openai_flagship_loop(
             };
             if !reply.is_empty() {
                 bridge::show_answer(&reply);
+                remember(exec, format!("Doudive：{reply}"));
             }
-            return Ok(());
+            // Finish only if the user has nothing new. Checking the inbox under its lock makes
+            // the hand-off atomic with `deliver_user_utterance`.
+            if user_updates.is_empty() {
+                let mut slot = exec.agent_inbox.lock();
+                match inbox.try_recv() {
+                    Ok(m) => {
+                        drop(slot);
+                        remember(exec, format!("用户：{m}"));
+                        user_updates.push(m);
+                    }
+                    Err(_) => {
+                        if slot.as_ref().is_some_and(|(id, _)| *id == loop_id) {
+                            *slot = None;
+                        }
+                        drop(slot);
+                        remember_actions(exec, &action_history);
+                        return Ok(());
+                    }
+                }
+            }
         }
 
         if step_outputs.is_empty() {
             let txt = comp.full_text.trim();
-            // Even with `tool_choice: "required"`, handle graceful fallback if an OpenAI-compatible
-            // proxy returns plain text without tool calls.
-            if !txt.is_empty() && empty_text_nudges >= 1 {
+            // Even with `tool_choice: "required"`, handle an OpenAI-compatible proxy that
+            // returns plain text without tool calls.
+            if !txt.is_empty() && empty_text_nudges >= 1 && user_updates.is_empty() {
                 bridge::show_answer(txt);
+                remember(exec, format!("Doudive：{txt}"));
+                remember_actions(exec, &action_history);
                 return Ok(());
             }
             empty_text_nudges += 1;
@@ -1251,14 +1663,14 @@ pub(crate) async fn run_openai_flagship_loop(
             pending_outputs.clear();
         }
 
-        // Wait for actual UI pixel settle before capturing the next step's observation.
-        if executed_mutating && !before_sig.is_empty() {
+        if executed > 0 && !before_sig.is_empty() {
             let _ = exec.frames.wait_for_settle(&before_sig, 20, 40, 180).await;
         }
         bridge::set_status(PillStatusCode::Thinking, "观察桌面并继续");
     }
 
     bridge::append_log(&format!("已达单轮 {max_steps} 步上限，自动结束"));
+    remember_actions(exec, &action_history);
     Ok(())
 }
 
@@ -1276,7 +1688,6 @@ pub(crate) async fn run_openai_realtime_goal(
         "已选择 OpenAI Realtime 后端，但未找到 OPENAI_API_KEY。请在设置「模型与连接」或运行 `doudive set-openai-key <KEY>` 配置"
     );
 
-    // Reuse an existing warm Realtime WebSocket if compatible and fresh (< 90s idle).
     let reused = {
         let mut guard = exec.warm_openai_rt.lock().await;
         match guard.take() {
@@ -1323,7 +1734,27 @@ pub(crate) async fn run_openai_realtime_goal(
     };
 
     let transport = session.transport.clone();
-    let mut current_ax: Option<Arc<AxSnapshot>> = None;
+    let (tool_done_tx, mut tool_done_rx) = mpsc::unbounded_channel::<ToolCompletion>();
+    let mut driver = RtDriver {
+        transport: transport.clone(),
+        frames: exec.frames.clone(),
+        live_ax: exec.live_ax.clone(),
+        speed: settings.action_speed,
+        mode: settings.operating_mode,
+        enable_ax: settings.enable_ax_tree,
+        done_tx: tool_done_tx,
+        abort: AbortSource::Shared(exec.token.clone()),
+        latest_snap: Arc::new(parking_lot::Mutex::new(None)),
+        pending: VecDeque::new(),
+        running: None,
+        generation: 1,
+        response_active: false,
+        deferred_trigger: false,
+        held: false,
+        calls_in_response: 0,
+        post: None,
+    };
+
     if let Some(snap) = capture_live_desktop_snapshot(
         &exec.frames,
         &exec.live_ax,
@@ -1332,16 +1763,12 @@ pub(crate) async fn run_openai_realtime_goal(
     )
     .await
     {
-        current_ax = snap.ax_snap.clone();
-        let _ = transport.send_desktop_snapshot(snap.jpeg, snap.ax_text, false);
+        driver.push_snapshot(snap, false);
     }
-
     transport.send_user_text(goal, true)?;
+    driver.begin_response();
     bridge::set_status(PillStatusCode::Thinking, "实时观看并执行");
 
-    let (tool_done_tx, mut tool_done_rx) = mpsc::unbounded_channel::<ToolCompletion>();
-    let mut pending_calls: VecDeque<LiveToolCall> = VecDeque::new();
-    let mut running_tool: Option<RunningTool> = None;
     let mut steps = 0usize;
     let max_actions = settings.max_steps_per_turn.max(FLAGSHIP_MIN_STEP_BUDGET);
     let mut text_buf = String::new();
@@ -1350,13 +1777,7 @@ pub(crate) async fn run_openai_realtime_goal(
 
     let run_result: Result<()> = loop {
         if exec.token.load(Ordering::Acquire) {
-            cancel_all_tools(
-                &mut running_tool,
-                &mut pending_calls,
-                &transport,
-                "Interrupted by user.",
-            );
-            transport.cancel_response();
+            driver.cancel("Interrupted by user.");
             break Err(anyhow::anyhow!("INTERRUPTED_BY_USER"));
         }
         tokio::select! {
@@ -1366,55 +1787,38 @@ pub(crate) async fn run_openai_realtime_goal(
                     session_healthy = false;
                     break Ok(());
                 };
-                running_tool = None;
                 idle_ticks = 0;
-                if done.is_done {
-                    let reply = if done.done_summary.is_empty() {
-                        text_buf.trim().to_owned()
-                    } else {
-                        done.done_summary
-                    };
-                    if !reply.is_empty() {
-                        bridge::show_answer(&reply);
+                let was_done = done.is_done;
+                if !was_done && done.generation == driver.generation {
+                    steps += 1;
+                    if steps >= max_actions {
+                        bridge::append_log("已达单次任务最大动作上限，自动结束");
+                        driver.cancel("Max action limit reached.");
+                        break Ok(());
                     }
-                    let _ = transport.send_tool_output(done.call_id, done.output, false);
-                    break Ok(());
                 }
-                steps += 1;
-                if steps >= max_actions {
-                    bridge::append_log("已达单次任务最大动作上限，自动结束");
-                    let _ = transport.send_tool_output(done.call_id, "Max action limit reached.", false);
-                    break Ok(());
-                }
-                if let Some(snap) = done.post_snapshot {
-                    current_ax = snap.ax_snap.clone();
-                    let _ = transport.send_desktop_snapshot(snap.jpeg, snap.ax_text, false);
-                }
-                if let Some(next_call) = pending_calls.pop_front() {
-                    let _ = transport.send_tool_output(done.call_id, done.output, false);
-                    running_tool = Some(spawn_tool_execution(
-                        1,
-                        next_call,
-                        ToolExecEnv {
-                            frames: exec.frames.clone(),
-                            live_ax: exec.live_ax.clone(),
-                            speed: settings.action_speed,
-                            enable_ax: settings.enable_ax_tree,
-                            rtt_ms: transport.rtt_ms(),
-                            ax_snap: current_ax.clone(),
-                        },
-                        tool_done_tx.clone(),
-                        exec.token.clone(),
-                    ));
-                } else {
-                    let _ = transport.send_tool_output(done.call_id, done.output, true);
-                    bridge::set_status(PillStatusCode::Thinking, "核对桌面并继续");
+                match driver.on_tool_done(done) {
+                    DoneOutcome::Finished(summary) => {
+                        let reply = if summary.is_empty() {
+                            text_buf.trim().to_owned()
+                        } else {
+                            summary
+                        };
+                        if !reply.is_empty() {
+                            bridge::show_answer(&reply);
+                        }
+                        break Ok(());
+                    }
+                    DoneOutcome::Continue => {
+                        bridge::set_status(PillStatusCode::Thinking, "核对桌面并继续");
+                    }
+                    DoneOutcome::Stale => {}
                 }
             }
             ev = tokio::time::timeout(Duration::from_millis(500), session.events.recv()) => {
                 match ev {
                     Err(_) => {
-                        if running_tool.is_none() {
+                        if driver.running.is_none() {
                             idle_ticks += 1;
                             if idle_ticks >= 90 {
                                 bridge::append_log("OpenAI 实时桌面流空闲超时，结束本次任务");
@@ -1436,27 +1840,10 @@ pub(crate) async fn run_openai_realtime_goal(
                     }
                     Ok(Some(OpenAiRealtimeEvent::ToolCallReady(call))) => {
                         idle_ticks = 0;
-                        if running_tool.is_none() {
-                            running_tool = Some(spawn_tool_execution(
-                                1,
-                                call,
-                                ToolExecEnv {
-                                    frames: exec.frames.clone(),
-                                    live_ax: exec.live_ax.clone(),
-                                    speed: settings.action_speed,
-                                    enable_ax: settings.enable_ax_tree,
-                                    rtt_ms: transport.rtt_ms(),
-                                    ax_snap: current_ax.clone(),
-                                },
-                                tool_done_tx.clone(),
-                                exec.token.clone(),
-                            ));
-                        } else {
-                            pending_calls.push_back(call);
-                        }
+                        driver.on_tool_call(call);
                     }
                     Ok(Some(OpenAiRealtimeEvent::ResponseDone { status })) => {
-                        if running_tool.is_none() && pending_calls.is_empty() {
+                        if driver.on_response_done(&status) {
                             let trimmed = text_buf.trim();
                             if !trimmed.is_empty() && status == "completed" {
                                 bridge::show_answer(trimmed);
@@ -1477,10 +1864,7 @@ pub(crate) async fn run_openai_realtime_goal(
         }
     };
 
-    if let Some(active) = running_tool.take() {
-        active.abort.store(true, Ordering::Release);
-        active.handle.abort();
-    }
+    driver.shutdown();
 
     // Keep healthy session warm for consecutive typed commands; drop immediately on errors.
     if session_healthy && run_result.is_ok() {
@@ -1522,6 +1906,31 @@ mod tests {
 
         let flag_prompt = build_flagship_custom_instructions("保持简洁");
         assert!(flag_prompt.contains("持续自主执行原则"));
+        assert!(flag_prompt.contains("用户刚刚说"));
         assert!(flag_prompt.contains("保持简洁"));
+    }
+
+    #[test]
+    fn clauses_flush_at_punctuation_and_keep_the_tail() {
+        let mut buf = String::from("打开浏览器，找到");
+        assert_eq!(take_clause(&mut buf).as_deref(), Some("打开浏览器"));
+        assert_eq!(buf, "找到");
+        assert_eq!(take_clause(&mut buf), None);
+        buf.push_str("2048的游戏界面。然后");
+        assert_eq!(take_clause(&mut buf).as_deref(), Some("找到2048的游戏界面"));
+        assert_eq!(buf, "然后");
+        let mut only_punct = String::from("，");
+        assert_eq!(take_clause(&mut only_punct), None);
+        assert!(only_punct.is_empty());
+    }
+
+    #[test]
+    fn several_clauses_in_one_delta_flush_together() {
+        let mut buf = String::from("打开浏览器，进入2048，开");
+        assert_eq!(
+            take_clause(&mut buf).as_deref(),
+            Some("打开浏览器，进入2048")
+        );
+        assert_eq!(buf, "开");
     }
 }
