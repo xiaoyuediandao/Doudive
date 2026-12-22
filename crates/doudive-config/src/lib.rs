@@ -12,6 +12,8 @@ pub use checkpoint::Checkpoint;
 
 pub const DEFAULT_ARK_BASE_URL: &str = "https://ark.cn-beijing.volces.com/api/v3";
 pub const DEFAULT_SYSTEM_ONE_URL: &str = "https://ark.cn-beijing.volces.com/api/v1/systemone";
+/// Schema version for `config.toml` one-time migrations.
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
 /// Matches the maximum duration of a locally bounded realtime utterance.
 pub const MAX_REVIEW_SECONDS: usize = 90;
 /// Primary operational model for screenshot + accessibility observations.
@@ -328,6 +330,8 @@ pub fn builtin_model_presets() -> Vec<ModelPreset> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default)]
+    pub config_version: u32,
     pub base_url: String,
     pub system_one_url: String,
     pub active_model: String,
@@ -361,6 +365,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             base_url: DEFAULT_ARK_BASE_URL.to_string(),
             system_one_url: DEFAULT_SYSTEM_ONE_URL.to_string(),
             active_model: DEFAULT_ACTION_MODEL.to_string(),
@@ -408,20 +413,51 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(parsed) = toml::from_str::<Settings>(&raw) {
+        Self::load_from_path(&Self::config_path())
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.save_to_path(&Self::config_path())
+    }
+
+    /// Migrate legacy (`config_version < CURRENT_CONFIG_VERSION`) settings once
+    /// without overwriting user choices persisted at `CURRENT_CONFIG_VERSION` or newer.
+    pub fn migrate_if_needed(&mut self) -> bool {
+        if self.config_version >= CURRENT_CONFIG_VERSION {
+            return false;
+        }
+        self.enable_session_cache = true;
+        self.parallel_speech = false;
+        self.pause_on_other_mic = false;
+        self.config_version = CURRENT_CONFIG_VERSION;
+        true
+    }
+
+    fn load_from_path(path: &Path) -> Self {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(mut parsed) = toml::from_str::<Settings>(&raw) {
+                if parsed.migrate_if_needed() {
+                    let _ = parsed.save_to_path(path);
+                }
                 return parsed;
             }
         }
         Self::default()
     }
 
-    pub fn save(&self) -> Result<()> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir).with_context(|| format!("create config dir {:?}", dir))?;
+    fn save_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("create config dir {:?}", dir))?;
+        }
         let raw = toml::to_string_pretty(self)?;
-        fs::write(Self::config_path(), raw)?;
+        let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+        if fs::write(&tmp, &raw).is_ok() {
+            if fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+        fs::write(path, raw)?;
         Ok(())
     }
 
@@ -760,5 +796,136 @@ accent_hex = "#3B82F6FF""##,
             assert!(!supports_thinking_disabled(model), "{model}");
         }
         assert!(ModelSpeed::Fastest.max_action_output_tokens() <= 1536);
+    }
+
+    #[test]
+    fn legacy_v0_and_v1_configs_migrate_once_and_preserve_user_fields() {
+        let dir = std::env::temp_dir().join(format!("doudive-cfg-mig-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(dir.clone());
+
+        // Legacy v0 config (no config_version key) with stale defaults + custom user choices.
+        let v0_path = dir.join("v0_config.toml");
+        fs::write(
+            &v0_path,
+            r#"
+base_url = "https://custom.ark.example/api/v3"
+active_model = "doubao-seed-2-2-turbo-261215"
+model_speed = "deep"
+action_speed = "deliberate"
+enable_session_cache = false
+parallel_speech = true
+pause_on_other_mic = true
+custom_instructions = "保留英文术语"
+pill_anchor = "right"
+locked_display_id = 42
+max_steps_per_turn = 55
+"#,
+        )
+        .unwrap();
+
+        let migrated = Settings::load_from_path(&v0_path);
+        assert_eq!(migrated.config_version, CURRENT_CONFIG_VERSION);
+        assert!(migrated.enable_session_cache);
+        assert!(!migrated.parallel_speech);
+        assert!(!migrated.pause_on_other_mic);
+        assert_eq!(migrated.base_url, "https://custom.ark.example/api/v3");
+        assert_eq!(migrated.active_model, "doubao-seed-2-2-turbo-261215");
+        assert_eq!(migrated.model_speed, ModelSpeed::Deep);
+        assert_eq!(migrated.action_speed, ActionSpeed::Deliberate);
+        assert_eq!(migrated.custom_instructions, "保留英文术语");
+        assert_eq!(migrated.pill_anchor, PillAnchor::Right);
+        assert_eq!(migrated.locked_display_id, Some(42));
+        assert_eq!(migrated.max_steps_per_turn, 55);
+
+        // Persisted file now carries config_version = CURRENT_CONFIG_VERSION.
+        let persisted: Settings = toml::from_str(&fs::read_to_string(&v0_path).unwrap()).unwrap();
+        assert_eq!(persisted.config_version, CURRENT_CONFIG_VERSION);
+        assert!(persisted.enable_session_cache);
+        assert!(!persisted.parallel_speech);
+        assert!(!persisted.pause_on_other_mic);
+
+        // Legacy v1 config also migrates to v2 while preserving user choices.
+        let v1_path = dir.join("v1_config.toml");
+        fs::write(
+            &v1_path,
+            r#"
+config_version = 1
+active_model = "doubao-seed-2-1-pro-260915"
+enable_session_cache = false
+parallel_speech = true
+pause_on_other_mic = true
+"#,
+        )
+        .unwrap();
+
+        let migrated_v1 = Settings::load_from_path(&v1_path);
+        assert_eq!(migrated_v1.config_version, CURRENT_CONFIG_VERSION);
+        assert!(migrated_v1.enable_session_cache);
+        assert!(!migrated_v1.parallel_speech);
+        assert!(!migrated_v1.pause_on_other_mic);
+        assert_eq!(migrated_v1.active_model, "doubao-seed-2-1-pro-260915");
+    }
+
+    #[test]
+    fn v2_config_preserves_explicit_user_overrides_on_reload() {
+        let dir = std::env::temp_dir().join(format!("doudive-cfg-v2-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(dir.clone());
+
+        let v2_path = dir.join("v2_config.toml");
+        fs::write(
+            &v2_path,
+            format!(
+                r#"
+config_version = {CURRENT_CONFIG_VERSION}
+active_model = "doubao-seed-2-2-turbo-261215"
+enable_session_cache = false
+parallel_speech = true
+pause_on_other_mic = true
+"#
+            ),
+        )
+        .unwrap();
+
+        let loaded = Settings::load_from_path(&v2_path);
+        assert_eq!(loaded.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(loaded.active_model, "doubao-seed-2-2-turbo-261215");
+        assert!(!loaded.enable_session_cache);
+        assert!(loaded.parallel_speech);
+        assert!(loaded.pause_on_other_mic);
+
+        // Future config versions are never downgraded or overwritten.
+        let future_path = dir.join("v3_config.toml");
+        fs::write(
+            &future_path,
+            format!(
+                r#"
+config_version = {}
+enable_session_cache = false
+parallel_speech = true
+pause_on_other_mic = true
+"#,
+                CURRENT_CONFIG_VERSION + 1
+            ),
+        )
+        .unwrap();
+        let future = Settings::load_from_path(&future_path);
+        assert_eq!(future.config_version, CURRENT_CONFIG_VERSION + 1);
+        assert!(!future.enable_session_cache);
+        assert!(future.parallel_speech);
+        assert!(future.pause_on_other_mic);
     }
 }

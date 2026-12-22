@@ -92,11 +92,189 @@ pub enum UserInputTurn {
 
 /// An outstanding response and *all* of its tool results travel together.
 /// An aborted or failed request must never become the base of another turn.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Conversation {
     model: String,
     id: String,
     outputs: Vec<(String, String)>,
+}
+
+/// Resolves whether the current turn can continue an existing Ark response chain
+/// (`previous_response_id` + `tool_outputs`) or must rebase onto a fresh request.
+///
+/// Cross-model switches (`alternate == true` or `chain.model != actual_model`)
+/// drop `previous_response_id` and `tool_outputs` and force `rebased = true`,
+/// because Ark rejects mismatched endpoint response IDs with HTTP 400.
+fn take_compatible_chain(
+    chain: &mut Option<Conversation>,
+    stateful: bool,
+    actual_model: &str,
+    alternate: bool,
+    rebased: &mut bool,
+) -> (Option<String>, Vec<(String, String)>) {
+    let taken = chain.take();
+    if !stateful || alternate {
+        *rebased = true;
+        return (None, Vec::new());
+    }
+    match taken {
+        Some(c) if c.model == actual_model => (Some(c.id), c.outputs),
+        _ => {
+            *rebased = true;
+            (None, Vec::new())
+        }
+    }
+}
+
+/// Persists a stateful Ark response chain only for the primary model.
+/// One-shot `alternate` recovery steps return `None` so the next step cleanly
+/// rebases back to the primary model without endpoint mismatch.
+fn next_conversation(
+    response_id: Option<String>,
+    stateful: bool,
+    actual_model: &str,
+    alternate: bool,
+    outputs: Vec<(String, String)>,
+) -> Option<Conversation> {
+    if !stateful || alternate {
+        return None;
+    }
+    response_id.map(|id| Conversation {
+        model: actual_model.to_owned(),
+        id,
+        outputs,
+    })
+}
+
+const LIVE_ANSWER_FLUSH_INTERVAL: Duration = Duration::from_millis(70);
+const LIVE_ANSWER_FLUSH_CHARS: usize = 16;
+
+fn is_suppressed_answer_preview(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest.trim_start();
+        if rest.is_empty()
+            || rest.starts_with('{')
+            || rest.starts_with('[')
+            || "json".starts_with(&rest.to_ascii_lowercase())
+            || rest
+                .get(..4)
+                .is_some_and(|head| head.eq_ignore_ascii_case("json"))
+        {
+            return true;
+        }
+    } else if trimmed == "`" || trimmed == "``" {
+        return true;
+    }
+    false
+}
+
+/// Throttles live `StreamEvent::TextDelta` previews during Q&A/Guide turns while
+/// ignoring whitespace, raw JSON fragments, and any text emitted around tool calls.
+struct LiveAnswerStream {
+    enabled: bool,
+    suppressed: bool,
+    shown: bool,
+    buffer: String,
+    last_pushed_len: usize,
+    pending_chars: usize,
+    last_flush: Option<Instant>,
+}
+
+impl LiveAnswerStream {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            suppressed: false,
+            shown: false,
+            buffer: String::new(),
+            last_pushed_len: 0,
+            pending_chars: 0,
+            last_flush: None,
+        }
+    }
+
+    fn push_delta(&mut self, delta: &str, now: Instant) -> Option<&str> {
+        if !self.enabled || self.suppressed || delta.is_empty() {
+            return None;
+        }
+        self.buffer.push_str(delta);
+        self.pending_chars += delta.chars().count();
+        let trimmed = self.buffer.trim();
+        if is_suppressed_answer_preview(trimmed) || trimmed.len() == self.last_pushed_len {
+            return None;
+        }
+        let due = match self.last_flush {
+            None => true,
+            Some(last) => {
+                self.pending_chars >= LIVE_ANSWER_FLUSH_CHARS
+                    || now.duration_since(last) >= LIVE_ANSWER_FLUSH_INTERVAL
+            }
+        };
+        if !due {
+            return None;
+        }
+        self.last_pushed_len = trimmed.len();
+        self.pending_chars = 0;
+        self.last_flush = Some(now);
+        self.shown = true;
+        Some(trimmed)
+    }
+
+    fn on_tool_call(&mut self) -> bool {
+        self.suppressed = true;
+        self.dismiss()
+    }
+
+    fn dismiss(&mut self) -> bool {
+        let was_shown = self.shown;
+        self.shown = false;
+        was_shown
+    }
+
+    fn commit(&mut self) {
+        self.shown = false;
+    }
+}
+
+struct AnswerPreviewGuard(LiveAnswerStream);
+
+impl AnswerPreviewGuard {
+    fn new(enabled: bool) -> Self {
+        Self(LiveAnswerStream::new(enabled))
+    }
+
+    fn push_delta(&mut self, delta: &str, now: Instant) {
+        if let Some(preview) = self.0.push_delta(delta, now) {
+            bridge::show_answer(preview);
+        }
+    }
+
+    fn on_tool_call(&mut self) {
+        if self.0.on_tool_call() {
+            bridge::show_answer("");
+        }
+    }
+
+    fn dismiss(&mut self) {
+        if self.0.dismiss() {
+            bridge::show_answer("");
+        }
+    }
+
+    fn commit(&mut self) {
+        self.0.commit();
+    }
+}
+
+impl Drop for AnswerPreviewGuard {
+    fn drop(&mut self) {
+        if self.0.dismiss() {
+            bridge::show_answer("");
+        }
+    }
 }
 
 struct FieldAnchor {
@@ -3352,6 +3530,154 @@ impl Execution {
                 continue 'control;
             }
             monitor.append(self, &mut ax_text)?;
+            let mut context_tools = research
+                .as_ref()
+                .filter(|_| step <= 3 && !used_search)
+                .filter(|visit| {
+                    settings.enable_ax_tree
+                        && self
+                            .observation
+                            .lock()
+                            .as_ref()
+                            .and_then(|s| s.document.as_ref())
+                            .is_some_and(|doc| doc.belongs_to(&visit.site))
+                })
+                .map(|visit| vec![visit.search_tool()])
+                .unwrap_or_default();
+            context_tools.extend(forms::verbatim::tool(&copies, copy_end.as_deref()));
+            context_tools.extend(advice.tool());
+            context_tools.extend(rank.as_ref().map(decision::rank::Offer::tool));
+            context_tools.extend(offer.as_ref().map(forms::advance::Offer::tool));
+            // A verified, current editor can accept one anchored revision.
+            // Do not give a resumed task permission to replay a batch.
+            let edit_block = if !scoped_inputs {
+                Some("当前输入模式受限")
+            } else if check_edit_history
+                && (self.private.load(Ordering::Acquire)
+                    || !self.audit.lock().can_resume_edit(&context))
+            {
+                Some("先前操作或续做需要核对")
+            } else if limited || at_stop {
+                Some("任务权限或停止点限制")
+            } else if copying || !copies.is_empty() || order.is_some() || reserved.is_some() {
+                Some("另有操作占用")
+            } else if review.unresolved() || !context_tools.is_empty() {
+                Some("有待核对操作或其他工具")
+            } else if viewport != desktop::scroll::State::Clear {
+                Some("画面尚未稳定")
+            } else {
+                None
+            };
+            let mut edit_tool = edit_block
+                .is_none()
+                .then(|| kernel::edit::offer(&observed, &context, &self.audit.lock().edits))
+                .flatten();
+            let edit_scope = edit_tool.as_mut().and_then(|tool| {
+                let scope = kernel::edit::Scope::offer(&observed, &context)?;
+                scope.describe(tool);
+                Some(scope)
+            });
+            let edit_offered = edit_tool.is_some();
+            let guard = kernel::edit::Guard::new(observed.controls.as_ref(), &context);
+            let body = observed
+                .controls
+                .as_ref()
+                .is_some_and(|s| guard.has_body(s));
+            let revision_only = settings.operating_mode == OperatingMode::Live
+                && observed.controls.as_ref().is_some_and(|s| {
+                    if !guard.pending_revision(s) {
+                        return false;
+                    }
+                    let audit = self.audit.lock();
+                    audit.revising(s, &context) && !audit.edits.needs_revision(&observed)
+                });
+            let edit_state = if body || revision_requested || revision_only {
+                Some(if edit_offered {
+                    if kernel::edit::local_revision(&observed) {
+                        "已识别唯一聚焦的正文，提供原文选区修订"
+                    } else {
+                        "已识别有名称的编辑区域，提供局部修订"
+                    }
+                } else {
+                    edit_block.unwrap_or_else(|| {
+                        kernel::edit::unavailable(&observed, &context, &self.audit.lock().edits)
+                    })
+                })
+            } else {
+                None
+            };
+            if edit_state != last_edit_state {
+                if let Some(reason) = edit_state {
+                    bridge::append_log(&format!("局部修订 · {reason}"));
+                }
+                last_edit_state = edit_state;
+            }
+            let plan_tool = if plans_allowed
+                && !revision_only
+                && !(edit_offered && body && kernel::edit::local_revision(&observed))
+                && !observed
+                    .controls
+                    .as_ref()
+                    .is_some_and(|s| self.audit.lock().panel_pending(s))
+                && !monitor.comparing()
+                && !limited
+                && !at_stop
+                && !copying
+                && copies.is_empty()
+                && order.is_none()
+                && reserved.is_none()
+                && !review.unresolved()
+                && context_tools.is_empty()
+                && viewport == desktop::scroll::State::Clear
+                && self.controller.lock().recovery() == doudive_kernel::Recovery::Normal
+                && empty_replies == 0
+                && consecutive_errors == 0
+                && !stalled
+            {
+                kernel::offer(&observed, &context)
+            } else {
+                None
+            };
+            let plan_offered = plan_tool.is_some();
+            if plan_offered && observed.controls.as_ref().is_some_and(kernel::wide) {
+                context_tools.push(doudive_ark::tools::form_schema());
+            }
+            if revision_only {
+                context_tools.clear();
+            }
+            context_tools.extend(plan_tool);
+            context_tools.extend(edit_tool);
+            #[cfg(feature = "desktop-check")]
+            if research.is_some() {
+                eprintln!("NAV step={step} tools={}", context_tools.len());
+            }
+            self.check()?;
+            let alternate = route.reassess(
+                &settings,
+                self.controller.lock().recovery(),
+                !is_raw_voice
+                    && !matches!(turn, Some(UserInputTurn::Voice { .. }))
+                    && !at_stop
+                    && reference.is_none()
+                    && self.scope.unrestricted()
+                    && !context_tools.iter().any(|t| t["name"] == "gui_plan")
+                    && self.marked.is_none()
+                    && research.is_none(),
+                consecutive_stalls >= 4
+                    || consecutive_errors >= 3
+                    || empty_replies > 0
+                    || viewport == desktop::scroll::State::Review,
+            );
+            let actual_model = if alternate {
+                doudive_config::RECOVERY_MODEL
+            } else {
+                model.as_str()
+            };
+            let (previous_response_id, tool_outputs) =
+                take_compatible_chain(&mut chain, stateful, actual_model, alternate, &mut rebased);
+            if previous_response_id.is_none() {
+                chain_steps = 0;
+            }
             let latest_image = || MultimodalPart::ImageJpeg {
                 bytes: jpeg_bytes.as_ref().clone(),
                 detail: step_speed.image_detail().into(),
@@ -3442,93 +3768,6 @@ impl Execution {
                     }
                 }
             }
-            self.check()?;
-            let (previous_response_id, tool_outputs) = chain
-                .take()
-                .map(|c| (Some(c.id), c.outputs))
-                .unwrap_or_default();
-            let mut context_tools = research
-                .as_ref()
-                .filter(|_| step <= 3 && !used_search)
-                .filter(|visit| {
-                    settings.enable_ax_tree
-                        && self
-                            .observation
-                            .lock()
-                            .as_ref()
-                            .and_then(|s| s.document.as_ref())
-                            .is_some_and(|doc| doc.belongs_to(&visit.site))
-                })
-                .map(|visit| vec![visit.search_tool()])
-                .unwrap_or_default();
-            context_tools.extend(forms::verbatim::tool(&copies, copy_end.as_deref()));
-            context_tools.extend(advice.tool());
-            context_tools.extend(rank.as_ref().map(decision::rank::Offer::tool));
-            context_tools.extend(offer.as_ref().map(forms::advance::Offer::tool));
-            // A verified, current editor can accept one anchored revision.
-            // Do not give a resumed task permission to replay a batch.
-            let edit_block = if !scoped_inputs {
-                Some("当前输入模式受限")
-            } else if check_edit_history
-                && (self.private.load(Ordering::Acquire)
-                    || !self.audit.lock().can_resume_edit(&context))
-            {
-                Some("先前操作或续做需要核对")
-            } else if limited || at_stop {
-                Some("任务权限或停止点限制")
-            } else if copying || !copies.is_empty() || order.is_some() || reserved.is_some() {
-                Some("另有操作占用")
-            } else if review.unresolved() || !context_tools.is_empty() {
-                Some("有待核对操作或其他工具")
-            } else if viewport != desktop::scroll::State::Clear {
-                Some("画面尚未稳定")
-            } else {
-                None
-            };
-            let mut edit_tool = edit_block
-                .is_none()
-                .then(|| kernel::edit::offer(&observed, &context, &self.audit.lock().edits))
-                .flatten();
-            let edit_scope = edit_tool.as_mut().and_then(|tool| {
-                let scope = kernel::edit::Scope::offer(&observed, &context)?;
-                scope.describe(tool);
-                Some(scope)
-            });
-            let edit_offered = edit_tool.is_some();
-            let guard = kernel::edit::Guard::new(observed.controls.as_ref(), &context);
-            let body = observed
-                .controls
-                .as_ref()
-                .is_some_and(|s| guard.has_body(s));
-            let revision_only = settings.operating_mode == OperatingMode::Live
-                && observed.controls.as_ref().is_some_and(|s| {
-                    if !guard.pending_revision(s) {
-                        return false;
-                    }
-                    let audit = self.audit.lock();
-                    audit.revising(s, &context) && !audit.edits.needs_revision(&observed)
-                });
-            let edit_state = if body || revision_requested || revision_only {
-                Some(if edit_offered {
-                    if kernel::edit::local_revision(&observed) {
-                        "已识别唯一聚焦的正文，提供原文选区修订"
-                    } else {
-                        "已识别有名称的编辑区域，提供局部修订"
-                    }
-                } else {
-                    edit_block.unwrap_or_else(|| {
-                        kernel::edit::unavailable(&observed, &context, &self.audit.lock().edits)
-                    })
-                })
-            } else {
-                None
-            };
-            if edit_state != last_edit_state {
-                if let Some(reason) = edit_state {
-                    bridge::append_log(&format!("局部修订 · {reason}"));
-                }
-                last_edit_state = edit_state;
-            }
             if edit_offered {
                 if let Some(MultimodalPart::Text(view)) = parts.last_mut() {
                     if body {
@@ -3541,37 +3780,7 @@ impl Execution {
                     }
                 }
             }
-            let plan_tool = if plans_allowed
-                && !revision_only
-                && !(edit_offered && body && kernel::edit::local_revision(&observed))
-                && !observed
-                    .controls
-                    .as_ref()
-                    .is_some_and(|s| self.audit.lock().panel_pending(s))
-                && !monitor.comparing()
-                && !limited
-                && !at_stop
-                && !copying
-                && copies.is_empty()
-                && order.is_none()
-                && reserved.is_none()
-                && !review.unresolved()
-                && context_tools.is_empty()
-                && viewport == desktop::scroll::State::Clear
-                && self.controller.lock().recovery() == doudive_kernel::Recovery::Normal
-                && empty_replies == 0
-                && consecutive_errors == 0
-                && !stalled
-            {
-                kernel::offer(&observed, &context)
-            } else {
-                None
-            };
-            let plan_offered = plan_tool.is_some();
             if plan_offered {
-                if observed.controls.as_ref().is_some_and(kernel::wide) {
-                    context_tools.push(doudive_ark::tools::form_schema());
-                }
                 // The decision is capability based. No site vocabulary,
                 // task template or synthetic label is embedded here.
                 if let Some(MultimodalPart::Text(view)) = parts.last_mut() {
@@ -3579,7 +3788,6 @@ impl Execution {
                 }
             }
             if revision_only {
-                context_tools.clear();
                 if let Some(MultimodalPart::Text(view)) = parts.last_mut() {
                     if edit_offered {
                         view.push_str("\n当前阶段要求局部修订。请依据原话和现场，只通过 gui_edit 精确匹配所需文字。不要发按键或打开查找替换面板。");
@@ -3588,37 +3796,11 @@ impl Execution {
                     }
                 }
             }
-            context_tools.extend(plan_tool);
-            context_tools.extend(edit_tool);
-            #[cfg(feature = "desktop-check")]
-            if research.is_some() {
-                eprintln!("NAV step={step} tools={}", context_tools.len());
-            }
-            let alternate = route.reassess(
-                &settings,
-                self.controller.lock().recovery(),
-                !is_raw_voice
-                    && !parts.iter().any(|p| {
-                        matches!(
-                            p,
-                            MultimodalPart::AudioWav { .. } | MultimodalPart::VideoMp4 { .. }
-                        )
-                    })
-                    && !at_stop
-                    && reference.is_none()
-                    && self.scope.unrestricted()
-                    && !context_tools.iter().any(|t| t["name"] == "gui_plan")
-                    && self.marked.is_none()
-                    && research.is_none(),
-                consecutive_stalls >= 4
-                    || consecutive_errors >= 3
-                    || empty_replies > 0
-                    || viewport == desktop::scroll::State::Review,
-            );
             if alternate {
                 bridge::append_log("进度受阻，Seed Evolving 正在核对最新画面");
                 parts.push(MultimodalPart::Text("独立核对最新界面、原目标与已生效操作。之前的提议可能有误。只继续未完成的部分，绝不重放结果不明的操作。".into()));
             }
+            self.check()?;
             // Keep Fastest mode strictly fast (never silently promote Fastest -> Default).
             let compare = !alternate
                 && !monitor.comparing()
@@ -3654,21 +3836,17 @@ impl Execution {
                 review_viewport: viewport == desktop::scroll::State::Review,
                 allow_zoom: detail.available(self.controller.lock().delivered()),
                 context_tools,
-                model: if alternate {
-                    doudive_config::RECOVERY_MODEL.into()
-                } else {
-                    model.clone()
-                },
+                model: actual_model.to_owned(),
                 mode: settings.operating_mode,
                 speed: step_speed,
                 custom_instructions: settings.custom_instructions.clone(),
                 previous_response_id,
                 tool_outputs,
                 parts,
-                enable_session_cache: settings.enable_session_cache,
+                enable_session_cache: stateful && !alternate,
                 max_output_tokens: Some(match step_speed {
                     ModelSpeed::Fastest => step_speed.max_action_output_tokens(),
-                    ModelSpeed::Default if model.starts_with("deepseek-") => 6144,
+                    ModelSpeed::Default if actual_model.starts_with("deepseek-") => 6144,
                     ModelSpeed::Default => 3072,
                     ModelSpeed::Deep => 6144,
                 }),
@@ -3749,6 +3927,11 @@ impl Execution {
             let mut effects = desktop::effect::Effects::new(&desktop);
             let mut advanced = false;
             let mut retire = false;
+            let mut answer_preview = AnswerPreviewGuard::new(
+                (grounding::wants_reply(&context)
+                    || settings.operating_mode == OperatingMode::Guide)
+                    && !monitor.outstanding(),
+            );
             loop {
                 let event = tokio::select! {
                     biased;
@@ -3871,7 +4054,12 @@ impl Execution {
                         elapsed_ms = start.elapsed().as_millis()
                     );
                 }
+                if let StreamEvent::TextDelta(delta) = ev {
+                    answer_preview.push_delta(&delta, Instant::now());
+                    continue;
+                }
                 if let StreamEvent::InvalidCall(id, issue) = ev {
+                    answer_preview.on_tool_call();
                     if finished || pause_batch {
                         outputs.push((id, "Skipped after an earlier action.".into()));
                         continue;
@@ -3892,6 +4080,7 @@ impl Execution {
                     continue;
                 }
                 if let StreamEvent::ToolCallReady(mut inv) = ev {
+                    answer_preview.on_tool_call();
                     if finished || pause_batch {
                         outputs.push((
                             inv.call_id,
@@ -5456,17 +5645,21 @@ impl Execution {
                             )
                             .await?)
                 {
+                    answer_preview.dismiss();
                     links = monitor.premature(self, &context)?;
                     mutating = true;
                 } else if grounding::wants_reply(&context)
                     || settings.operating_mode == OperatingMode::Guide
                 {
+                    answer_preview.commit();
                     self.reply(comp.full_text.trim());
                 } else if review.unresolved() {
+                    answer_preview.dismiss();
                     ensure!(review.retry(), "页面仍提示校验异常，请核对标记的字段");
                     links = "检查界面标记的问题，仅在有依据时更正原有输入。".into();
                     mutating = true;
                 } else if settings.operating_mode == OperatingMode::Live {
+                    answer_preview.dismiss();
                     ensure!(empty_replies == 0, "未能核实任务结果，已保留当前进度");
                     empty_replies += 1;
                     links = if acted {
@@ -5476,19 +5669,23 @@ impl Execution {
                     }.into();
                     mutating = true;
                 } else if !acted {
+                    answer_preview.dismiss();
                     anyhow::bail!("未能找到操作目标，请指出具体位置");
                 } else if settings.completion_tip {
+                    answer_preview.dismiss();
                     self.tip("已完成");
                 }
             }
-            chain = comp
-                .and_then(|c| c.response_id)
-                .filter(|_| stateful)
-                .map(|id| Conversation {
-                    model: model.clone(),
-                    id,
-                    outputs,
-                });
+            chain = next_conversation(
+                comp.and_then(|c| c.response_id),
+                stateful,
+                actual_model,
+                alternate,
+                outputs,
+            );
+            if alternate {
+                chain_steps = 0;
+            }
             match monitor.after_response(finished, mutating, wait) {
                 brain::AfterResponse::Observe => {}
                 brain::AfterResponse::MissingEvidence => {
@@ -8236,5 +8433,123 @@ mod tip_tests {
         assert!(can_reobserve("该控件不支持无障碍按下"));
         assert!(!can_reobserve("hold"));
         assert!(!can_reobserve("已阻止向密码框输入"));
+    }
+
+    #[test]
+    fn cross_model_switch_drops_previous_response_id_and_forces_rebase() {
+        let primary = doudive_config::DEFAULT_ACTION_MODEL;
+        let recovery = doudive_config::RECOVERY_MODEL;
+
+        // 1. Escalating to RECOVERY_MODEL (`alternate == true`) drops chain & forces rebased=true.
+        let mut chain = Some(Conversation {
+            model: primary.into(),
+            id: "resp_flash_1".into(),
+            outputs: vec![("call_1".into(), "ok".into())],
+        });
+        let mut rebased = false;
+        let (prev, outs) = take_compatible_chain(&mut chain, true, recovery, true, &mut rebased);
+        assert!(prev.is_none());
+        assert!(outs.is_empty());
+        assert!(rebased);
+        assert!(chain.is_none());
+
+        // 2. Model mismatch even with `alternate == false` drops chain & forces rebased=true.
+        let mut chain = Some(Conversation {
+            model: recovery.into(),
+            id: "resp_evolving_2".into(),
+            outputs: vec![("call_2".into(), "ok".into())],
+        });
+        let mut rebased = false;
+        let (prev, outs) = take_compatible_chain(&mut chain, true, primary, false, &mut rebased);
+        assert!(prev.is_none());
+        assert!(outs.is_empty());
+        assert!(rebased);
+
+        // 3. Same model with `stateful == true` and `alternate == false` preserves chain & outputs.
+        let mut chain = Some(Conversation {
+            model: primary.into(),
+            id: "resp_flash_3".into(),
+            outputs: vec![("call_3".into(), "clicked".into())],
+        });
+        let mut rebased = false;
+        let (prev, outs) = take_compatible_chain(&mut chain, true, primary, false, &mut rebased);
+        assert_eq!(prev.as_deref(), Some("resp_flash_3"));
+        assert_eq!(outs, vec![("call_3".into(), "clicked".into())]);
+        assert!(!rebased);
+
+        // 4. Persisting conversation drops alternate recovery IDs and records actual_model otherwise.
+        assert!(next_conversation(Some("resp_rec".into()), true, recovery, true, vec![]).is_none());
+        let saved = next_conversation(
+            Some("resp_primary".into()),
+            true,
+            primary,
+            false,
+            vec![("c1".into(), "done".into())],
+        )
+        .unwrap();
+        assert_eq!(saved.model, primary);
+        assert_eq!(saved.id, "resp_primary");
+        assert_eq!(saved.outputs, vec![("c1".into(), "done".into())]);
+    }
+
+    #[test]
+    fn live_answer_stream_throttles_prose_and_suppresses_json_and_tool_turns() {
+        let t0 = Instant::now();
+
+        // Pure whitespace and raw JSON / JSON fences are never flashed.
+        let mut json_stream = LiveAnswerStream::new(true);
+        assert_eq!(json_stream.push_delta("  \n", t0), None);
+        assert_eq!(json_stream.push_delta("{", t0), None);
+        assert_eq!(
+            json_stream.push_delta(
+                r#""tool":"gui_click","x":100}"#,
+                t0 + Duration::from_secs(1)
+            ),
+            None
+        );
+        assert!(!json_stream.on_tool_call());
+
+        let mut fence_stream = LiveAnswerStream::new(true);
+        assert_eq!(fence_stream.push_delta("```", t0), None);
+        assert_eq!(
+            fence_stream.push_delta("json\n{\"a\":1}", t0 + Duration::from_secs(1)),
+            None
+        );
+        assert!(!fence_stream.dismiss());
+
+        // Disabled turns (Live desktop actions) never emit live previews.
+        let mut disabled = LiveAnswerStream::new(false);
+        assert_eq!(disabled.push_delta("好的，我现在开始点击", t0), None);
+        assert!(!disabled.on_tool_call());
+
+        // User-facing prose flushes immediately at TTFT, then throttles by 70ms or >=16 chars.
+        let mut prose = LiveAnswerStream::new(true);
+        assert_eq!(prose.push_delta("   ", t0), None);
+        assert_eq!(prose.push_delta("当前", t0), Some("当前"));
+        // Too soon (<70ms) and too short (<16 chars): buffered.
+        assert_eq!(
+            prose.push_delta("页面", t0 + Duration::from_millis(20)),
+            None
+        );
+        // Reaching >=70ms flushes accumulated text.
+        assert_eq!(
+            prose.push_delta("显示", t0 + Duration::from_millis(75)),
+            Some("当前页面显示")
+        );
+        // Reaching >=16 chars flushes immediately even within <70ms.
+        assert_eq!(
+            prose.push_delta(
+                "共有三条未读审批记录需要您今天确认",
+                t0 + Duration::from_millis(85)
+            ),
+            Some("当前页面显示共有三条未读审批记录需要您今天确认")
+        );
+        // Tool call suppresses further streaming and asks caller to clear live preview.
+        assert!(prose.on_tool_call());
+        assert_eq!(
+            prose.push_delta("后续忽略", t0 + Duration::from_secs(2)),
+            None
+        );
+        assert!(!prose.dismiss());
     }
 }

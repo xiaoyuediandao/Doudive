@@ -22,6 +22,21 @@ use tracing::warn;
 /// with HTTP 403 `AccessDenied.CacheService` so subsequent steps incur zero wasted 403 RTTs.
 static CACHE_SERVICE_DENIED: AtomicBool = AtomicBool::new(false);
 
+/// Opt-in environment flag to send explicit `caching: {"type": "enabled"}`.
+/// By default, `store: true` + `previous_response_id` already achieves implicit
+/// Ark KV prefix cache hits without incurring a cold-start HTTP 403 RTT.
+const EXPLICIT_CACHE_ENV: &str = "DOUDIVE_EXPLICIT_CACHE";
+
+fn explicit_cache_requested() -> bool {
+    std::env::var(EXPLICIT_CACHE_ENV)
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        .unwrap_or(false)
+}
+
+fn should_send_explicit_cache(enable_session_cache: bool, explicit_requested: bool) -> bool {
+    enable_session_cache && explicit_requested && !CACHE_SERVICE_DENIED.load(Ordering::Relaxed)
+}
+
 /// Upper bound for action turns in `ModelSpeed::Fastest` so zero-thinking responses stay crisp.
 const FASTEST_MAX_ACTION_TOKENS: u32 = 1536;
 
@@ -922,7 +937,7 @@ impl ResponsesClient {
             body["previous_response_id"] = Value::String(prev.clone());
         }
         let use_explicit_cache =
-            req.enable_session_cache && !CACHE_SERVICE_DENIED.load(Ordering::Relaxed);
+            should_send_explicit_cache(req.enable_session_cache, explicit_cache_requested());
         if use_explicit_cache {
             body["caching"] = json!({ "type": "enabled" });
         }
@@ -1616,20 +1631,154 @@ mod transport_tests {
         }
     }
 
+    static EXPLICIT_CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ExplicitCacheEnvGuard {
+        prev: Option<String>,
+    }
+
+    impl ExplicitCacheEnvGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var(EXPLICIT_CACHE_ENV).ok();
+            match val {
+                Some(v) => std::env::set_var(EXPLICIT_CACHE_ENV, v),
+                None => std::env::remove_var(EXPLICIT_CACHE_ENV),
+            }
+            CACHE_SERVICE_DENIED.store(false, Ordering::SeqCst);
+            Self { prev }
+        }
+    }
+
+    impl Drop for ExplicitCacheEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(EXPLICIT_CACHE_ENV, v),
+                None => std::env::remove_var(EXPLICIT_CACHE_ENV),
+            }
+            CACHE_SERVICE_DENIED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_cache_defaults_to_implicit_store_without_explicit_caching_field() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let _lock = EXPLICIT_CACHE_TEST_LOCK.lock().await;
+        let _env = ExplicitCacheEnvGuard::set(None);
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = ResponsesClient::new(
+            format!("http://{}", server.local_addr().unwrap()),
+            SecretKey::new("test-only"),
+        )
+        .unwrap();
+        client.http = Client::builder().no_proxy().build().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            for req_idx in 0..2 {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let body_start = loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|s| s == b"\r\n\r\n") {
+                        let size = String::from_utf8_lossy(&raw[..pos])
+                            .lines()
+                            .find_map(|s| {
+                                s.to_lowercase()
+                                    .strip_prefix("content-length: ")?
+                                    .parse::<usize>()
+                                    .ok()
+                            })
+                            .unwrap();
+                        if raw.len() >= pos + 4 + size {
+                            break pos + 4;
+                        }
+                    }
+                };
+                let parsed: Value = serde_json::from_slice(&raw[body_start..]).unwrap();
+                recorded.push((
+                    parsed["store"].as_bool(),
+                    parsed.get("caching").is_some(),
+                    parsed
+                        .get("previous_response_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                ));
+                let sse = format!(
+                    "data: {}\n\n",
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": format!("resp_{req_idx}"),
+                            "output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}],
+                            "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+                        }
+                    })
+                );
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            recorded
+        });
+
+        let make_req = |prev: Option<String>| ResponsesTurnRequest {
+            model: "deepseek-v4-1-flash-261214".into(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: String::new(),
+            context_tools: vec![],
+            read_only: true,
+            review_viewport: false,
+            revision_only: false,
+            allow_zoom: false,
+            previous_response_id: prev,
+            enable_session_cache: true,
+            tool_outputs: vec![],
+            parts: vec![MultimodalPart::Text("probe".into())],
+            max_output_tokens: Some(1280),
+        };
+
+        let r1 = client.stream_turn(make_req(None), None).await.unwrap();
+        assert_eq!(r1.response_id.as_deref(), Some("resp_0"));
+        let r2 = client
+            .stream_turn(make_req(r1.response_id.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(r2.response_id.as_deref(), Some("resp_1"));
+
+        let recorded = server_task.await.unwrap();
+        assert_eq!(
+            recorded,
+            vec![
+                (Some(true), false, None),
+                (Some(true), false, Some("resp_0".into())),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn cache_service_403_sets_process_flag_and_skips_caching_on_next_turn() {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener,
         };
-        struct ResetCacheFlag;
-        impl Drop for ResetCacheFlag {
-            fn drop(&mut self) {
-                CACHE_SERVICE_DENIED.store(false, Ordering::SeqCst);
-            }
-        }
-        let _reset = ResetCacheFlag;
-        CACHE_SERVICE_DENIED.store(false, Ordering::SeqCst);
+        let _lock = EXPLICIT_CACHE_TEST_LOCK.lock().await;
+        let _env = ExplicitCacheEnvGuard::set(Some("1"));
 
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = ResponsesClient::new(
@@ -1727,7 +1876,7 @@ mod transport_tests {
             max_output_tokens: Some(3072),
         };
 
-        // Turn 1: sends caching -> 403 AccessDenied.CacheService -> retries without caching -> OK.
+        // Turn 1 with DOUDIVE_EXPLICIT_CACHE=1: sends caching -> 403 -> retries without caching -> OK.
         let r1 = client.stream_turn(make_req(), None).await.unwrap();
         assert_eq!(r1.full_text, "OK");
         assert!(CACHE_SERVICE_DENIED.load(Ordering::Relaxed));
