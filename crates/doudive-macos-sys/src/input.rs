@@ -96,6 +96,43 @@ pub const DOUDIVE_EVENT_MAGIC: i64 = 0x444F_5544_4956_4501;
 const FILL_FOCUS_TIMEOUT_MS: u64 = 180;
 const FILL_CLEAR_TIMEOUT_MS: u64 = 140;
 const FILL_VERIFY_TIMEOUT_MS: u64 = 120;
+const MAX_UNICODE_CHUNK_UTF16: usize = 20;
+const CHUNK_ECHO_TIMEOUT_MS: u64 = 45;
+const CHUNK_BLIND_SETTLE_MS: u64 = 8;
+const CHUNK_UNAVAILABLE_TIMEOUT_MS: u64 = 650;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkFocus {
+    /// Focus stayed on the original editor; `progressed` means AX already
+    /// reflected the posted prefix (value or selection advanced).
+    Same { progressed: bool },
+    /// Focus moved to a password / secure field — hard block immediately.
+    Secure,
+    /// Focus moved to a different control or application.
+    Moved,
+    /// Transient AX unavailability (e.g. target app busy inside an input handler).
+    Unavailable,
+}
+
+fn check_post_delivery_focus(
+    verified: bool,
+    same_editor: Option<bool>,
+    secure: bool,
+    before_role: &str,
+    after_role: &str,
+) -> Result<()> {
+    if secure {
+        anyhow::bail!("已阻止向密码框输入");
+    }
+    if !verified && same_editor == Some(false) {
+        anyhow::bail!(
+            "输入后焦点已改变（{} → {}），未核实输入结果",
+            before_role,
+            after_role
+        );
+    }
+    Ok(())
+}
 
 pub(crate) fn click_hold_ms(speed: ActionSpeed) -> u64 {
     match speed {
@@ -1123,32 +1160,58 @@ impl InputController {
             .map(|l| l.reserve(before.pid, content))
             .transpose()?;
 
-        // Final password-field safety check right before posting keystrokes.
+        // Final password-field & focus-identity safety check right before posting keystrokes.
+        let mut last_value = before.value.clone();
+        let mut last_selection = before.selection;
         if let Some(current) = crate::ax::read_focused_text(false) {
             anyhow::ensure!(!current.secure, "已阻止向密码框输入");
+            anyhow::ensure!(
+                before.same_editor(&current),
+                "输入前焦点已改变（{} → {}），未发送文字",
+                before.role,
+                current.role
+            );
+            last_value = current.value;
+            last_selection = current.selection;
         }
 
         // 3. Inject Unicode directly via CGEventKeyboardSetUnicodeString (max 20 UTF-16 units per
-        //    CGEvent per Quartz API). Never touch clipboard; no per-chunk AX focus loops.
+        //    CGEvent per Quartz API). Never touch clipboard; verify focus between chunks so a
+        //    focus jump cannot pour remaining text into another control.
         let mut sent = false;
+        let tracks_readback = last_value.is_some() || last_selection.is_some();
         let result = (|| -> Result<String> {
-            let mut chunk = Vec::with_capacity(20);
-            for ch in content.chars() {
-                if chunk.len() + ch.len_utf16() > 20 {
-                    self.unicode_chunk(&chunk)?;
-                    sent = true;
-                    chunk.clear();
-                    thread::sleep(Duration::from_millis(2));
-                }
-                chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
-            }
-            if !chunk.is_empty() {
-                self.unicode_chunk(&chunk)?;
-                sent = true;
-            }
+            self.type_chunks_checked(
+                content,
+                tracks_readback,
+                &mut sent,
+                |chunk| self.unicode_chunk(chunk),
+                |prefix, retry| {
+                    let Some(after) = crate::ax::read_focused_text(retry) else {
+                        return Ok(ChunkFocus::Unavailable);
+                    };
+                    if after.secure {
+                        return Ok(ChunkFocus::Secure);
+                    }
+                    if !before.same_editor(&after) {
+                        return Ok(ChunkFocus::Moved);
+                    }
+                    let progressed = before.confirms_prefix(&after, prefix, replace)
+                        || (last_value.is_some() && after.value != last_value)
+                        || (last_value.is_none()
+                            && last_selection.is_some()
+                            && after.selection != last_selection);
+                    if progressed {
+                        last_value = after.value;
+                        last_selection = after.selection;
+                    }
+                    Ok(ChunkFocus::Same { progressed })
+                },
+            )?;
 
             // 4. Brief post-delivery verification (cap <= 120ms). If AXValue doesn't echo back
-            //    (Electron/React/Web editors), return Ok so the VLM verifies visually next frame!
+            //    (Electron/React/Web editors) AND focus stayed on the same control, return Ok so
+            //    the VLM verifies visually next frame; if focus jumped away, return Err!
             let posted = Instant::now();
             #[cfg(feature = "desktop-check")]
             let issued = start.elapsed().as_micros();
@@ -1190,13 +1253,26 @@ impl InputController {
                     posted.elapsed().as_micros()
                 );
             }
+            if !verified {
+                if let Some(after) = crate::ax::read_focused_text(false) {
+                    check_post_delivery_focus(
+                        false,
+                        Some(before.same_editor(&after)),
+                        after.secure,
+                        &before.role,
+                        &after.role,
+                    )?;
+                }
+            }
             if submit {
                 self.check_aborted()?;
                 if let Some(current) = crate::ax::read_focused_text(false) {
                     anyhow::ensure!(!current.secure, "已阻止向密码框输入");
-                    if current.pid > 0 && current.pid != before.pid {
-                        return Ok(
-                            "Text delivered (focus changed before Return; verify visually)".into(),
+                    if !before.same_editor(&current) {
+                        anyhow::bail!(
+                            "输入后焦点已改变（{} → {}），已取消回车",
+                            before.role,
+                            current.role
                         );
                     }
                 }
@@ -1443,6 +1519,85 @@ impl InputController {
                 "Opened dropdown; option '{opt}' not matched (visible: {}). Pick visually in next step",
                 last_scan.visible_samples.join(", ")
             ))
+        }
+    }
+
+    fn type_chunks_checked(
+        &self,
+        content: &str,
+        tracks_readback: bool,
+        sent: &mut bool,
+        mut post_chunk: impl FnMut(&[u16]) -> Result<()>,
+        mut check_focus: impl FnMut(&str, bool) -> Result<ChunkFocus>,
+    ) -> Result<()> {
+        let mut chunk = Vec::with_capacity(MAX_UNICODE_CHUNK_UTF16);
+        for (offset, ch) in content.char_indices() {
+            if chunk.len() + ch.len_utf16() > MAX_UNICODE_CHUNK_UTF16 {
+                self.check_aborted()?;
+                post_chunk(&chunk)?;
+                *sent = true;
+                chunk.clear();
+                self.verify_chunk_focus(&content[..offset], tracks_readback, &mut check_focus)?;
+            }
+            chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+        }
+        if !chunk.is_empty() {
+            self.check_aborted()?;
+            post_chunk(&chunk)?;
+            *sent = true;
+        }
+        Ok(())
+    }
+
+    fn verify_chunk_focus(
+        &self,
+        prefix: &str,
+        tracks_readback: bool,
+        check_focus: &mut impl FnMut(&str, bool) -> Result<ChunkFocus>,
+    ) -> Result<()> {
+        let started = Instant::now();
+        loop {
+            self.check_aborted()?;
+            let elapsed = started.elapsed();
+            match check_focus(prefix, elapsed >= Duration::from_millis(56))? {
+                ChunkFocus::Secure => anyhow::bail!("已阻止向密码框输入"),
+                ChunkFocus::Moved => {
+                    anyhow::bail!("输入时焦点已改变，已停止后续输入");
+                }
+                ChunkFocus::Same { progressed } => {
+                    if progressed {
+                        // Single immediate focus confirmation (no sleep) closes the
+                        // AXFocusedUIElement -> AXValue read race when an input handler
+                        // synchronously moves focus right after consuming the chunk.
+                        self.check_aborted()?;
+                        match check_focus(prefix, false)? {
+                            ChunkFocus::Secure => anyhow::bail!("已阻止向密码框输入"),
+                            ChunkFocus::Moved => {
+                                anyhow::bail!("输入时焦点已改变，已停止后续输入");
+                            }
+                            ChunkFocus::Same { .. } => return Ok(()),
+                            ChunkFocus::Unavailable => {}
+                        }
+                    } else {
+                        let budget = if tracks_readback {
+                            CHUNK_ECHO_TIMEOUT_MS
+                        } else {
+                            CHUNK_BLIND_SETTLE_MS
+                        };
+                        if elapsed >= Duration::from_millis(budget) {
+                            return Ok(());
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(3));
+                }
+                ChunkFocus::Unavailable => {
+                    anyhow::ensure!(
+                        elapsed < Duration::from_millis(CHUNK_UNAVAILABLE_TIMEOUT_MS),
+                        "输入时未能核实焦点，已停止，不会重发文字"
+                    );
+                    thread::sleep(Duration::from_millis(4));
+                }
+            }
         }
     }
 
@@ -1823,6 +1978,170 @@ mod tests {
         assert_eq!(
             normalize_macos_hotkey("ctrl+c", Some("com.mitchellh.ghostty")),
             "ctrl c"
+        );
+    }
+
+    #[test]
+    fn chunked_typing_stops_immediately_when_focus_jumps_after_first_chunk() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let value = "记录号 06-C / 清点 5 个批次，保留原标识。复核结果汇总在第 29 页，切勿合并！";
+        let mut posted: Vec<String> = Vec::new();
+        let mut sent = false;
+        let err = ctl
+            .type_chunks_checked(
+                value,
+                true,
+                &mut sent,
+                |chunk| {
+                    posted.push(String::from_utf16_lossy(chunk));
+                    Ok(())
+                },
+                |_prefix, _retry| Ok(ChunkFocus::Moved),
+            )
+            .unwrap_err();
+        assert!(sent);
+        assert_eq!(
+            posted.len(),
+            1,
+            "second chunk must never be posted after focus jump"
+        );
+        assert_eq!(posted[0].encode_utf16().count(), 20);
+        assert!(err.to_string().contains("焦点已改变"));
+    }
+
+    #[test]
+    fn chunked_typing_catches_sync_focus_jump_between_value_and_confirm_read() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let value = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut posted = 0usize;
+        let mut reads = 0usize;
+        let mut sent = false;
+        let result = ctl.type_chunks_checked(
+            value,
+            true,
+            &mut sent,
+            |_| {
+                posted += 1;
+                Ok(())
+            },
+            |_prefix, _retry| {
+                reads += 1;
+                if reads == 1 {
+                    Ok(ChunkFocus::Same { progressed: true })
+                } else {
+                    Ok(ChunkFocus::Moved)
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert!(sent);
+        assert_eq!(posted, 1);
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn chunked_typing_blocks_secure_field_mid_input() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let value = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut posted = 0usize;
+        let mut sent = false;
+        let err = ctl
+            .type_chunks_checked(
+                value,
+                true,
+                &mut sent,
+                |_| {
+                    posted += 1;
+                    Ok(())
+                },
+                |_prefix, _retry| Ok(ChunkFocus::Secure),
+            )
+            .unwrap_err();
+        assert!(sent);
+        assert_eq!(posted, 1);
+        assert!(err.to_string().contains("密码框"));
+    }
+
+    #[test]
+    fn chunked_typing_succeeds_for_same_focus_unconfirmed_electron_readback() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let value = "01234567890123456789012345678901234567890123456789";
+        let mut rebuilt = String::new();
+        let mut chunks = 0usize;
+        let mut sent = false;
+        let t0 = Instant::now();
+        ctl.type_chunks_checked(
+            value,
+            false,
+            &mut sent,
+            |chunk| {
+                chunks += 1;
+                rebuilt.push_str(&String::from_utf16_lossy(chunk));
+                Ok(())
+            },
+            |_prefix, _retry| Ok(ChunkFocus::Same { progressed: false }),
+        )
+        .unwrap();
+        assert!(sent);
+        assert_eq!(chunks, 3);
+        assert_eq!(rebuilt, value);
+        assert!(
+            t0.elapsed() < Duration::from_millis(80),
+            "50-char blind Electron fill must stay snappy: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn chunked_typing_retries_transient_busy_app_and_delivers_all_chunks() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let value = "记录号 06-C / 清点 5 个批次，保留原标识。复核结果汇总在第 29 页，切勿合并！";
+        let mut rebuilt = String::new();
+        let mut reads = 0usize;
+        let mut sent = false;
+        ctl.type_chunks_checked(
+            value,
+            true,
+            &mut sent,
+            |chunk| {
+                rebuilt.push_str(&String::from_utf16_lossy(chunk));
+                Ok(())
+            },
+            |_prefix, _retry| {
+                reads += 1;
+                if reads <= 2 {
+                    Ok(ChunkFocus::Unavailable)
+                } else {
+                    Ok(ChunkFocus::Same { progressed: true })
+                }
+            },
+        )
+        .unwrap();
+        assert!(sent);
+        assert_eq!(rebuilt, value);
+        // 42 UTF-16 units = 3 chunks (20 + 20 + 2) => 2 boundaries:
+        // boundary 1: 2x Unavailable + 1x Same(progressed) + 1x confirm = 4 reads;
+        // boundary 2: 1x Same(progressed) + 1x confirm = 2 reads => 6 reads total.
+        assert_eq!(reads, 6);
+    }
+
+    #[test]
+    fn post_delivery_rejects_unverified_focus_jump_but_accepts_same_focus_unconfirmed() {
+        assert!(
+            check_post_delivery_focus(true, Some(false), false, "AXTextField", "AXGroup").is_ok()
+        );
+        assert!(
+            check_post_delivery_focus(false, Some(true), false, "AXTextField", "AXTextField")
+                .is_ok()
+        );
+        assert!(check_post_delivery_focus(false, None, false, "AXTextField", "").is_ok());
+        assert!(
+            check_post_delivery_focus(false, Some(false), false, "AXTextArea", "AXTextField")
+                .is_err()
+        );
+        assert!(
+            check_post_delivery_focus(true, Some(true), true, "AXTextField", "AXTextField")
+                .is_err()
         );
     }
 }

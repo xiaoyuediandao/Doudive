@@ -114,6 +114,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 
 @interface DoudiveFloatingPanel : NSPanel
 @property(nonatomic) BOOL yieldingKeyboard;
+@property(nonatomic,copy) void (^geometryDidChange)(void);
 @end
 @implementation DoudiveFloatingPanel
 // Giving the target app the keyboard is a state, not a one-run-loop
@@ -127,6 +128,19 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 - (void)makeKeyAndOrderFront:(id)sender {
     self.yieldingKeyboard=NO;
     [super makeKeyAndOrderFront:sender];
+    if (self.geometryDidChange) self.geometryDidChange();
+}
+- (void)orderFrontRegardless {
+    [super orderFrontRegardless];
+    if (self.geometryDidChange) self.geometryDidChange();
+}
+- (void)orderFront:(id)sender {
+    [super orderFront:sender];
+    if (self.geometryDidChange) self.geometryDidChange();
+}
+- (void)orderOut:(id)sender {
+    [super orderOut:sender];
+    if (self.geometryDidChange) self.geometryDidChange();
 }
 - (void)sendEvent:(NSEvent *)event {
     // A new click always wins, even during a handoff.
@@ -240,6 +254,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 - (void)onStopClicked:(id)sender;
 - (void)syncStopShortcut;
 - (void)flushPendingLogs;
+- (void)syncPillGeometryCache;
 @end
 
 static DoudiveUIController *gUI = nil;
@@ -275,6 +290,7 @@ static OSStatus hotKeyHandler(EventHandlerCallRef nextHandler,EventRef event,voi
             [gUI.floatingPanel makeKeyAndOrderFront:nil];
             [gUI.floatingPanel makeFirstResponder:gUI.bar.editor];
             [gUI.bar syncActivity];
+            [gUI syncPillGeometryCache];
         }else doudive_ui_toggle_pill();
     }
     else if(hk.id==gBindings[1].identifier) {
@@ -313,12 +329,17 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 
 #import "doudive_updates.inc"
 
+- (void)syncPillGeometryCache {
+    DDUpdatePillGeometryCache(self.floatingPanel, self.bar.indicator, self.bar.ring.focused);
+}
+
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender; (void)flag;
     if (self.floatingPanel) {
         [self.floatingPanel makeKeyAndOrderFront:nil];
         [self.floatingPanel makeFirstResponder:self.bar.editor];
         [self.bar syncActivity];
+        [self syncPillGeometryCache];
     }
     return YES;
 }
@@ -382,6 +403,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     }
 #endif
     [self.floatingPanel orderFrontRegardless];
+    [self syncPillGeometryCache];
     [self registerGlobalHotkeys];
     doudive_overlay_init();
 
@@ -431,6 +453,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
         [self.floatingPanel orderOut:nil];
         [self.floatingPanel orderFrontRegardless];
     }
+    [self syncPillGeometryCache];
     if (front.processIdentifier == getpid()) {
         if (self.settingsWindow.isVisible) {
             [self.settingsWindow orderOut:nil];
@@ -568,9 +591,15 @@ static NSRunningApplication *DDVisibleOwner(void) {
     self.bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,264,60)];
     self.bar.menu=[self.statusItem.menu copy];
     __weak typeof(self) weakSelf=self;
-    self.bar.moved=^(NSRect f){[weakSelf repositionConfirmPanel:f];[weakSelf positionAnswer:f];};
-    self.bar.taskActivityChanged=^{[weakSelf syncStopShortcut];};
+    p.geometryDidChange=^{[weakSelf syncPillGeometryCache];};
+    self.bar.moved=^(NSRect f){
+        [weakSelf repositionConfirmPanel:f];
+        [weakSelf positionAnswer:f];
+        [weakSelf syncPillGeometryCache];
+    };
+    self.bar.taskActivityChanged=^{[weakSelf syncStopShortcut];[weakSelf syncPillGeometryCache];};
     self.bar.editorFocus=^(BOOL editing) {
+        [weakSelf syncPillGeometryCache];
         DoudiveCallbacks c=doudive_get_callbacks();
         if(c.on_editor_focus)c.on_editor_focus(editing);
     };
@@ -585,6 +614,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
                 [s onStopClicked:nil];
                 [s.floatingPanel makeFirstResponder:nil];
                 [s.floatingPanel orderOut:nil]; [s.bar syncActivity];
+                [s syncPillGeometryCache];
                 break;
             case 4:
                 // One Escape exits the editor. The physical double-Escape
@@ -593,13 +623,35 @@ static NSRunningApplication *DDVisibleOwner(void) {
         }
     };
     p.contentView=self.bar;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    void (^syncGeometry)(NSNotification *) = ^(NSNotification *n) {
+        (void)n;
+        if (NSThread.isMainThread) [weakSelf syncPillGeometryCache];
+        else dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf syncPillGeometryCache]; });
+    };
+    for (NSNotificationName name in @[
+        NSWindowDidMoveNotification,
+        NSWindowDidResizeNotification,
+        NSWindowDidBecomeKeyNotification,
+        NSWindowDidResignKeyNotification,
+        NSWindowDidChangeScreenNotification
+    ]) {
+        [nc addObserverForName:name object:p queue:nil usingBlock:syncGeometry];
+    }
+    if (self.bar.indicator) {
+        for (NSNotificationName name in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification]) {
+            [nc addObserverForName:name object:self.bar.indicator queue:nil usingBlock:syncGeometry];
+        }
+    }
+    [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                    object:nil queue:nil usingBlock:syncGeometry];
     [self.bar render:NO];[self.bar refresh];
     atomic_store_explicit(&gUIInitialized, true, memory_order_release);
     if (atomic_load_explicit(&gPassThroughUsers, memory_order_seq_cst) > 0) {
         p.ignoresMouseEvents = YES;
         atomic_store_explicit(&gPassThroughState, true, memory_order_seq_cst);
     }
-    DDUpdatePillGeometryCache(p, self.bar.indicator, self.bar.ring.focused);
+    [self syncPillGeometryCache];
 }
 
 - (void)setupConfirmPillPanel {
@@ -741,12 +793,14 @@ static NSRunningApplication *DDVisibleOwner(void) {
     [self returnKeyboardToTarget];
     [self.bar setStatusCode:2];
     [self.bar render:YES];
+    [self syncPillGeometryCache];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (panel.yieldingKeyboard && !self.bar.editor.string.length &&
             !self.bar.editor.hasMarkedText && !self.settingsWindow.visible) {
             if (panel.keyWindow) [self returnKeyboardToTarget];
             [panel makeFirstResponder:nil];
             [self.bar updateFocus];
+            [self syncPillGeometryCache];
         }
     });
     DoudiveCallbacks c=doudive_get_callbacks();
@@ -777,6 +831,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
         self.bar.diagnosticLevel=nil;
     }
     [self.bar updateMic];[self.bar refresh];
+    [self syncPillGeometryCache];
 }
 
 - (void)onCycleModeClicked:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_cycle_mode) c.on_cycle_mode(); }
@@ -1219,15 +1274,22 @@ bool doudive_pill_avoid(double x, double y) {
     __block BOOL moved=NO;
     void (^apply)(void)=^{
         NSWindow *panel=gUI.floatingPanel;
-        if (!panel.isVisible || panel.isKeyWindow || gUI.bar.ring.focused) return;
+        if (!panel.isVisible || panel.isKeyWindow || gUI.bar.ring.focused) {
+            [gUI syncPillGeometryCache];
+            return;
+        }
         NSPoint point=NSMakePoint(x,NSMaxY(NSScreen.screens.firstObject.frame)-y);
-        if (!NSPointInRect(point,panel.frame) && !NSPointInRect(point,gUI.bar.indicator.frame)) return;
+        if (!NSPointInRect(point,panel.frame) && !NSPointInRect(point,gUI.bar.indicator.frame)) {
+            [gUI syncPillGeometryCache];
+            return;
+        }
         NSScreen *screen=panel.screen ?: NSScreen.mainScreen;
         NSInteger previous=gUI.bar.alignment;
         gUI.bar.alignment=point.x < NSMidX(screen.visibleFrame) ? 1 : -1;
         [gUI.bar position];
         moved=!NSPointInRect(point,panel.frame) && !NSPointInRect(point,gUI.bar.indicator.frame);
         if (!moved) {gUI.bar.alignment=previous;[gUI.bar position];}
+        [gUI syncPillGeometryCache];
     };
     if(NSThread.isMainThread) apply(); else dispatch_sync(dispatch_get_main_queue(),apply);
     return moved;
@@ -1286,6 +1348,7 @@ void doudive_ui_toggle_pill(void) {
             [gUI.floatingPanel makeFirstResponder:gUI.bar.editor];
         }
         [gUI.bar syncActivity];
+        [gUI syncPillGeometryCache];
     });
 }
 
@@ -1299,6 +1362,7 @@ void doudive_ui_set_task_caption(const char *caption) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if(value.length) [gUI dismissAnswer:nil];
         gUI.bar.taskCaption=value;
+        [gUI syncPillGeometryCache];
     });
 }
 
@@ -1308,18 +1372,21 @@ void doudive_ui_set_status(int32_t state_code, const char *status_text) {
     (void)status_text;
     dispatch_async(dispatch_get_main_queue(), ^{
         [gUI.bar setStatusCode:state_code];
+        [gUI syncPillGeometryCache];
     });
 }
 
 void doudive_ui_set_voice_progress(uint32_t characters, bool ended) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [gUI.bar setVoiceProgress:characters ended:ended];
+        [gUI syncPillGeometryCache];
     });
 }
 
 void doudive_ui_voice_stage(uint32_t stage) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [gUI.bar setVoiceStage:stage];
+        [gUI syncPillGeometryCache];
     });
 }
 
@@ -1355,6 +1422,7 @@ void doudive_ui_set_waiting(const char *message) {
         if (gUI.bar.waiting == hint || [gUI.bar.waiting isEqualToString:hint]) return;
         gUI.bar.waiting = hint;
         [gUI.bar refresh];
+        [gUI syncPillGeometryCache];
     });
 }
 
@@ -1362,6 +1430,7 @@ void doudive_ui_set_held(bool paused) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if(gUI.bar.held==paused)return;
         gUI.bar.held=paused;[gUI.bar refresh];
+        [gUI syncPillGeometryCache];
     });
 }
 

@@ -8,6 +8,7 @@ static double rates[3];
 
 static void frame(const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t bytes,
                   uint32_t display, double x, double y, double lw, double lh, double scale) {
+    (void)display; (void)x; (void)y; (void)lw; (void)lh; (void)scale;
     if (pixels && w && h && bytes >= w*4) atomic_fetch_add(&frames, 1);
 }
 
@@ -39,8 +40,8 @@ static void measure(int phase) {
             printf("CAPTURE phase=%d requested=%d frames=%u seconds=%.3f fps=%.2f\n",
                    phase, captureRate(), n, elapsed, rates[phase]);
             if (phase<2) measure(phase+1);
-            else finish(rates[0]>10 && rates[0]<19 && rates[1]>21 && rates[1]>1.4*rates[0]
-                        && rates[2]>10 && rates[2]<19 && captureRate()==15);
+            else finish(rates[0]>3 && rates[0]<7 && rates[1]>11 && rates[1]>2.0*rates[0]
+                        && rates[2]>3 && rates[2]<7 && captureRate()==5);
         });
     });
 }
@@ -61,6 +62,7 @@ int main(void) {
         [window.contentView addSubview:note];
         [window orderFrontRegardless];
         [NSTimer scheduledTimerWithTimeInterval:1./60. repeats:YES block:^(NSTimer *t){
+            (void)t;
             bar.doubleValue=fmod(bar.doubleValue+0.53,100.);
         }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ finish(NO); });

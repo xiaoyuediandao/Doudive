@@ -1,9 +1,11 @@
 #import "doudive_bridge.h"
+#import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #import <CoreAudio/CoreAudio.h>
 #import <Security/Security.h>
 #include <unistd.h>
@@ -164,7 +166,41 @@ typedef struct {
     float data[DD_RING_SIZE];
 } DDAudioRing;
 
-static OSStatus copyNative(DDAudioRing *ring, UInt32 count, const AudioBufferList *input) {
+static AudioDeviceID defaultInputDeviceID(void) {
+    AudioDeviceID device = kAudioObjectUnknown;
+    UInt32 size = sizeof(device);
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectHasProperty(kAudioObjectSystemObject, &addr) &&
+        AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &device) == noErr &&
+        size == sizeof(device)) {
+        return device;
+    }
+    return kAudioObjectUnknown;
+}
+
+static void playMicStartCue(void) {
+#ifndef DOUDIVE_DESKTOP_CHECK
+    if (getenv("DOUDIVE_DESKTOP_CHECK") != NULL) return;
+    if (!NSApp || !NSApp.isRunning) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static NSSound *cue = nil;
+        if (!cue) {
+            NSSound *named = [NSSound soundNamed:@"Tink"];
+            cue = named ? [named copy] : nil;
+            if (cue) cue.volume = 0.15f;
+        }
+        if (!cue) return;
+        if (cue.isPlaying) [cue stop];
+        [cue play];
+    });
+#endif
+}
+
+static OSStatus copyNative(DDAudioRing *ring, UInt32 count, const AudioBufferList *input, bool voiceProcessing) {
     micFrames(count);
     if (!input || !input->mNumberBuffers || !count) {
         micCount(&micDrops,1);
@@ -191,6 +227,14 @@ static OSStatus copyNative(DDAudioRing *ring, UInt32 count, const AudioBufferLis
         if (channels == 1) {
             memcpy(ring->data+offset, in, head*sizeof(float));
             if (tail) memcpy(ring->data, in+head, tail*sizeof(float));
+        } else if (voiceProcessing) {
+            // VPIO duplicates the identical mono AEC stream across channels; read channel 0 directly.
+            for (UInt32 i = 0; i < head; i++) {
+                ring->data[offset + i] = in[i * channels];
+            }
+            for (UInt32 i = 0; i < tail; i++) {
+                ring->data[i] = in[(head + i) * channels];
+            }
         } else {
             // Interleaved multi-channel downmix to mono float32 without allocation.
             float inv = 1.0f / (float)channels;
@@ -207,6 +251,23 @@ static OSStatus copyNative(DDAudioRing *ring, UInt32 count, const AudioBufferLis
                 ring->data[i] = acc * inv;
             }
         }
+    } else if (voiceProcessing) {
+        // VPIO exposes identical mono AEC audio on all planar channels; copy ptrs[0] directly (9x less callback work).
+        const float *src = NULL;
+        UInt32 maxBufs = MIN(input->mNumberBuffers, (UInt32)32);
+        for (UInt32 b = 0; b < maxBufs; b++) {
+            const AudioBuffer *buf = &input->mBuffers[b];
+            if (buf->mData && buf->mDataByteSize >= count * sizeof(float)) {
+                src = (const float *)buf->mData;
+                break;
+            }
+        }
+        if (!src) {
+            micCount(&micDrops,1);
+            return noErr;
+        }
+        memcpy(ring->data+offset, src, head*sizeof(float));
+        if (tail) memcpy(ring->data, src+head, tail*sizeof(float));
     } else {
         // Non-interleaved (planar) multi-channel downmix to mono float32.
         const float *ptrs[32];
@@ -249,6 +310,17 @@ static OSStatus copyNative(DDAudioRing *ring, UInt32 count, const AudioBufferLis
 @property (nonatomic, strong) AVAudioEngine *engine;
 @property (nonatomic, strong) AVAudioSinkNode *sink;
 @property (nonatomic, strong) NSMutableData *nativeStorage;
+@property (nonatomic, strong) AVAudioConverter *converter;
+@property (nonatomic, strong) AVAudioPCMBuffer *chunkBuffer;
+@property (nonatomic, strong) AVAudioPCMBuffer *monoBuffer;
+@property (nonatomic, assign) UInt32 chunkFrames;
+@property (nonatomic, assign) int preparedRate;
+@property (nonatomic, assign) int preparedChannels;
+@property (nonatomic, assign) AudioDeviceID preparedDevice;
+@property (nonatomic, assign) BOOL enginePrepared;
+@property (nonatomic, assign) BOOL engineUsesVP;
+@property (atomic, assign) BOOL engineNeedsRebuild;
+@property (nonatomic, strong) id configObserver;
 @property (nonatomic, strong) dispatch_queue_t conversionQueue;
 @property (nonatomic, strong) dispatch_source_t pump;
 @property (nonatomic, strong) AVAudioFormat *targetFormat;
@@ -324,166 +396,306 @@ static void receiveAudio(void *context, AudioQueueRef queue, AudioQueueBufferRef
     return self;
 }
 
-- (BOOL)startMic {
-    if (self.running) return YES;
-
-    AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-    if (auth == AVAuthorizationStatusDenied || auth == AVAuthorizationStatusRestricted) {
-        return NO;
+- (void)dealloc {
+    if (_configObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:_configObserver];
     }
-    if (auth == AVAuthorizationStatusNotDetermined) {
-        // Permission can arrive after Stop. Require a fresh mic gesture.
-        doudive_mic_request_permission();
-        return NO;
-    }
-    @try {
-        if ([self startSinkWithVoiceProcessing:YES]) return YES;
-    } @catch (NSException *exception) {
-        (void)exception;
-        micSinkStatus=-2;
-    }
-    [self stopSink];
-    @try {
-        if ([self startSinkWithVoiceProcessing:NO]) return YES;
-    } @catch (NSException *exception) {
-        (void)exception;
-        micSinkStatus=-2;
-    }
-    [self stopSink];
-    return [self startQueue];
 }
 
-- (BOOL)startSinkWithVoiceProcessing:(BOOL)enableVP {
-    self.engine=[AVAudioEngine new];
-    AVAudioInputNode *input=self.engine.inputNode;
-    if (enableVP) {
-        NSError *vpErr=nil;
-        BOOL vpOK=[input setVoiceProcessingEnabled:YES error:&vpErr];
-        if (!vpOK || vpErr) {
-            micSinkStatus=vpErr ? (int)vpErr.code : -3;
+- (BOOL)startMic {
+    @synchronized(self) {
+        if (self.running) return YES;
+
+        AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (auth == AVAuthorizationStatusDenied || auth == AVAuthorizationStatusRestricted) {
             return NO;
+        }
+        if (auth == AVAuthorizationStatusNotDetermined) {
+            // Permission can arrive after Stop. Require a fresh mic gesture.
+            doudive_mic_request_permission();
+            return NO;
+        }
+
+        // Fast warm path: reuse the prepared VPIO engine across stop/start toggles
+        // unless configuration or the default input device changed.
+        AudioDeviceID currentDev = defaultInputDeviceID();
+        if (self.enginePrepared && !self.engineNeedsRebuild &&
+            currentDev != kAudioObjectUnknown && currentDev == self.preparedDevice) {
+            @try {
+                if ([self startPreparedSink]) {
+                    playMicStartCue();
+                    return YES;
+                }
+            } @catch (NSException *exception) {
+                (void)exception;
+                micSinkStatus = -2;
+            }
+            [self teardownSink];
+        } else if (self.enginePrepared) {
+            [self teardownSink];
+        }
+
+        @try {
+            if ([self prepareSinkWithVoiceProcessing:YES] && [self startPreparedSink]) {
+                playMicStartCue();
+                return YES;
+            }
+        } @catch (NSException *exception) {
+            (void)exception;
+            micSinkStatus = -2;
+        }
+        [self teardownSink];
+
+        @try {
+            if ([self prepareSinkWithVoiceProcessing:NO] && [self startPreparedSink]) {
+                playMicStartCue();
+                return YES;
+            }
+        } @catch (NSException *exception) {
+            (void)exception;
+            micSinkStatus = -2;
+        }
+        [self teardownSink];
+
+        if ([self startQueue]) {
+            playMicStartCue();
+            return YES;
+        }
+        return NO;
+    }
+}
+
+- (BOOL)prepareSinkWithVoiceProcessing:(BOOL)enableVP {
+    [self teardownSink];
+    AudioDeviceID dev = defaultInputDeviceID();
+    AVAudioEngine *engine = [AVAudioEngine new];
+    AVAudioInputNode *input = engine.inputNode;
+    if (enableVP) {
+        NSError *vpErr = nil;
+        BOOL vpOK = [input setVoiceProcessingEnabled:YES error:&vpErr];
+        if (!vpOK || vpErr) {
+            micSinkStatus = vpErr ? (int)vpErr.code : -3;
+            return NO;
+        }
+        if (@available(macOS 14.0, *)) {
+            @try {
+                AVAudioVoiceProcessingOtherAudioDuckingConfiguration ducking = {
+                    .enableAdvancedDucking = NO,
+                    .duckingLevel = AVAudioVoiceProcessingOtherAudioDuckingLevelMin,
+                };
+                input.voiceProcessingOtherAudioDuckingConfiguration = ducking;
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }
     }
     // Always query the input format AFTER enabling Voice Processing (VPIO may
     // change sample rate and expose multi-channel mic-array layouts).
-    AVAudioFormat *format=[input outputFormatForBus:0];
-    micRate=(int)format.sampleRate;
-    micChannels=(int)format.channelCount;
-    if (!format || format.channelCount<1 || format.channelCount>32 ||
-        format.commonFormat!=AVAudioPCMFormatFloat32 ||
-        format.sampleRate<8000 || format.sampleRate>192000) return NO;
-    // copyNative downmixes any channel count into mono float32 at native sampleRate.
-    AVAudioFormat *monoInputFormat=[[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
-                                                                    sampleRate:format.sampleRate
-                                                                      channels:1
-                                                                   interleaved:NO];
+    AVAudioFormat *format = [input outputFormatForBus:0];
+    micRate = (int)format.sampleRate;
+    micChannels = (int)format.channelCount;
+    if (!format || format.channelCount < 1 || format.channelCount > 32 ||
+        format.commonFormat != AVAudioPCMFormatFloat32 ||
+        format.sampleRate < 8000 || format.sampleRate > 192000) return NO;
+    // copyNative writes mono float32 at native sampleRate into DDAudioRing.
+    AVAudioFormat *monoInputFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+                                                                      sampleRate:format.sampleRate
+                                                                        channels:1
+                                                                     interleaved:NO];
     if (!monoInputFormat) return NO;
-    AVAudioConverter *converter=[[AVAudioConverter alloc] initFromFormat:monoInputFormat toFormat:self.targetFormat];
+    AVAudioConverter *converter = [[AVAudioConverter alloc] initFromFormat:monoInputFormat toFormat:self.targetFormat];
     if (!converter) return NO;
-    converter.primeMethod=AVAudioConverterPrimeMethod_None;
-    converter.sampleRateConverterQuality=AVAudioQualityMedium;
-    UInt32 count=(UInt32)round(format.sampleRate*0.010);
+    converter.primeMethod = AVAudioConverterPrimeMethod_None;
+    converter.sampleRateConverterQuality = AVAudioQualityMedium;
+    UInt32 count = (UInt32)round(format.sampleRate * 0.010);
     if (!count || count > DD_RING_SIZE / 2) return NO;
-    AVAudioPCMBuffer *chunk=[[AVAudioPCMBuffer alloc] initWithPCMFormat:monoInputFormat frameCapacity:count];
-    AVAudioPCMBuffer *mono=[[AVAudioPCMBuffer alloc] initWithPCMFormat:self.targetFormat frameCapacity:192];
+    AVAudioPCMBuffer *chunk = [[AVAudioPCMBuffer alloc] initWithPCMFormat:monoInputFormat frameCapacity:count];
+    AVAudioPCMBuffer *mono = [[AVAudioPCMBuffer alloc] initWithPCMFormat:self.targetFormat frameCapacity:192];
     if (!chunk || !mono) return NO;
     // Keep storage alive for as long as either the sink or the pump can use it.
-    NSMutableData *storage=[NSMutableData dataWithLength:sizeof(DDAudioRing)];
-    self.nativeStorage=storage;
-    DDAudioRing *ring=(DDAudioRing *)storage.mutableBytes;
-    atomic_init(&ring->write,0);
-    atomic_init(&ring->read,0);
-    self.sink=[[AVAudioSinkNode alloc] initWithReceiverBlock:^OSStatus(
-        const AudioTimeStamp *time, AVAudioFrameCount n, const AudioBufferList *buffers){
+    NSMutableData *storage = [NSMutableData dataWithLength:sizeof(DDAudioRing)];
+    DDAudioRing *ring = (DDAudioRing *)storage.mutableBytes;
+    atomic_init(&ring->write, 0);
+    atomic_init(&ring->read, 0);
+    bool vpFastMono = enableVP ? true : false;
+    AVAudioSinkNode *sink = [[AVAudioSinkNode alloc] initWithReceiverBlock:^OSStatus(
+        const AudioTimeStamp *time, AVAudioFrameCount n, const AudioBufferList *buffers) {
         (void)time;
-        return copyNative(ring,n,buffers);
+        return copyNative(ring, n, buffers, vpFastMono);
     }];
-    [self.engine attachNode:self.sink];
-    [self.engine connect:input to:self.sink format:format];
-    [self.engine prepare];
-    NSError *error=nil;
-    BOOL started=[self.engine startAndReturnError:&error];
-    micSinkStatus=(int)error.code;
+    [engine attachNode:sink];
+    [engine connect:input to:sink format:format];
+    [engine prepare];
+
+    __weak DoudiveAudioManager *weakSelf = self;
+    self.configObserver = [NSNotificationCenter.defaultCenter
+        addObserverForName:AVAudioEngineConfigurationChangeNotification
+                    object:engine
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    DoudiveAudioManager *owner = weakSelf;
+                    if (owner) owner.engineNeedsRebuild = YES;
+                }];
+    self.engine = engine;
+    self.sink = sink;
+    self.nativeStorage = storage;
+    self.converter = converter;
+    self.chunkBuffer = chunk;
+    self.monoBuffer = mono;
+    self.chunkFrames = count;
+    self.preparedRate = (int)format.sampleRate;
+    self.preparedChannels = (int)format.channelCount;
+    self.preparedDevice = dev;
+    self.engineUsesVP = enableVP;
+    self.engineNeedsRebuild = NO;
+    self.enginePrepared = YES;
+    return YES;
+}
+
+- (BOOL)startPreparedSink {
+    if (!self.enginePrepared || !self.engine || !self.nativeStorage ||
+        !self.converter || !self.chunkBuffer || !self.monoBuffer || !self.chunkFrames) {
+        return NO;
+    }
+    AVAudioFormat *currentFmt = [self.engine.inputNode outputFormatForBus:0];
+    if (!currentFmt || (int)currentFmt.sampleRate != self.preparedRate ||
+        (int)currentFmt.channelCount != self.preparedChannels) {
+        return NO;
+    }
+    DDAudioRing *ring = (DDAudioRing *)self.nativeStorage.mutableBytes;
+    atomic_store_explicit(&ring->write, 0, memory_order_relaxed);
+    atomic_store_explicit(&ring->read, 0, memory_order_relaxed);
+    [self.converter reset];
+
+    micRate = self.preparedRate;
+    micChannels = self.preparedChannels;
+    NSError *error = nil;
+    BOOL started = [self.engine startAndReturnError:&error];
+    micSinkStatus = (int)error.code;
     if (!started) return NO;
-    micDriver=1;
-    self.running=YES;
-    self.pump=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self.conversionQueue);
-    __weak DoudiveAudioManager *weakSelf=self;
-    dispatch_source_set_event_handler(self.pump,^{
+    micDriver = 1;
+    self.running = YES;
+
+    NSMutableData *storage = self.nativeStorage;
+    AVAudioConverter *converter = self.converter;
+    AVAudioPCMBuffer *chunk = self.chunkBuffer;
+    AVAudioPCMBuffer *mono = self.monoBuffer;
+    UInt32 count = self.chunkFrames;
+    self.pump = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.conversionQueue);
+    __weak DoudiveAudioManager *weakSelf = self;
+    dispatch_source_set_event_handler(self.pump, ^{
         @autoreleasepool {
-            DoudiveAudioManager *owner=weakSelf;
+            DoudiveAudioManager *owner = weakSelf;
             if (!owner || !owner.running) return;
-            DDAudioRing *buf=storage.mutableBytes;
-            uint64_t r=atomic_load_explicit(&buf->read,memory_order_relaxed);
-            uint64_t w=atomic_load_explicit(&buf->write,memory_order_acquire);
-            while (w-r>=count && owner.running) {
-                UInt32 pos=(UInt32)(r%DD_RING_SIZE);
-                UInt32 first=MIN(count,DD_RING_SIZE-pos);
-                float *out=chunk.floatChannelData[0];
-                memcpy(out,buf->data+pos,first*sizeof(float));
-                if (first<count) memcpy(out+first,buf->data,(count-first)*sizeof(float));
-                chunk.frameLength=count;
-                r+=count;
-                atomic_store_explicit(&buf->read,r,memory_order_release);
-                __block BOOL supplied=NO;
-                NSError *err=nil;
-                mono.frameLength=0;
-                [converter convertToBuffer:mono error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount packets,AVAudioConverterInputStatus *status){
+            DDAudioRing *buf = (DDAudioRing *)storage.mutableBytes;
+            uint64_t r = atomic_load_explicit(&buf->read, memory_order_relaxed);
+            uint64_t w = atomic_load_explicit(&buf->write, memory_order_acquire);
+            while (w - r >= count && owner.running) {
+                UInt32 pos = (UInt32)(r % DD_RING_SIZE);
+                UInt32 first = MIN(count, DD_RING_SIZE - pos);
+                float *out = chunk.floatChannelData[0];
+                memcpy(out, buf->data + pos, first * sizeof(float));
+                if (first < count) memcpy(out + first, buf->data, (count - first) * sizeof(float));
+                chunk.frameLength = count;
+                r += count;
+                atomic_store_explicit(&buf->read, r, memory_order_release);
+                __block BOOL supplied = NO;
+                NSError *err = nil;
+                mono.frameLength = 0;
+                [converter convertToBuffer:mono error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount packets, AVAudioConverterInputStatus *status) {
                     (void)packets;
-                    if (supplied){*status=AVAudioConverterInputStatus_NoDataNow;return nil;}
-                    *status=AVAudioConverterInputStatus_HaveData;
-                    supplied=YES;
+                    if (supplied) { *status = AVAudioConverterInputStatus_NoDataNow; return nil; }
+                    *status = AVAudioConverterInputStatus_HaveData;
+                    supplied = YES;
                     return chunk;
                 }];
                 if (err || !mono.frameLength || !owner.running) {
-                    if (owner.running) micCount(&micErrors,1);
+                    if (owner.running) micCount(&micErrors, 1);
                     continue;
                 }
-                const float *pcm=mono.floatChannelData[0];
-                UInt32 n=MIN(mono.frameLength, (AVAudioFrameCount)192);
-                DoudiveCallbacks callbacks=doudive_get_callbacks();
-                if (callbacks.on_audio_pcm) callbacks.on_audio_pcm(pcm,n);
+                const float *pcm = mono.floatChannelData[0];
+                UInt32 n = MIN(mono.frameLength, (AVAudioFrameCount)192);
+                DoudiveCallbacks callbacks = doudive_get_callbacks();
+                if (callbacks.on_audio_pcm) callbacks.on_audio_pcm(pcm, n);
                 int16_t raw[192];
-                for (UInt32 i=0;i<n;i++) raw[i]=(int16_t)(fminf(1,fmaxf(-1,pcm[i]))*32767.f);
-                doudive_capture_append_audio_pcm16(raw,n);
+                for (UInt32 i = 0; i < n; i++) raw[i] = (int16_t)(fminf(1, fmaxf(-1, pcm[i])) * 32767.f);
+                doudive_capture_append_audio_pcm16(raw, n);
             }
         }
     });
-    dispatch_source_set_timer(self.pump,dispatch_time(DISPATCH_TIME_NOW,0),5*NSEC_PER_MSEC,1*NSEC_PER_MSEC);
+    dispatch_source_set_timer(self.pump, dispatch_time(DISPATCH_TIME_NOW, 0), 5 * NSEC_PER_MSEC, 1 * NSEC_PER_MSEC);
     dispatch_resume(self.pump);
     return YES;
 }
 
-- (void)stopSink {
-    self.running=NO;
-    [self.engine stop];
-    self.engine=nil;
-    self.sink=nil;
+- (void)stopPumpAndEngine {
+    self.running = NO;
+    if (self.engine) {
+        // Calling [engine stop] halts the VPIO I/O unit so macOS turns OFF the orange
+        // mic indicator completely, while keeping the VPIO graph prepared for warm start.
+        [self.engine stop];
+    }
     if (self.pump) {
         dispatch_source_cancel(self.pump);
-        dispatch_sync(self.conversionQueue,^{});
-        self.pump=nil;
+        dispatch_sync(self.conversionQueue, ^{});
+        self.pump = nil;
     }
-    self.nativeStorage=nil;
+}
+
+- (void)teardownSink {
+    [self stopPumpAndEngine];
+    if (self.configObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:self.configObserver];
+        self.configObserver = nil;
+    }
+    if (self.engine) {
+        if (self.sink) {
+            [self.engine detachNode:self.sink];
+        }
+        [self.engine reset];
+    }
+    self.engine = nil;
+    self.sink = nil;
+    self.converter = nil;
+    self.chunkBuffer = nil;
+    self.monoBuffer = nil;
+    self.nativeStorage = nil;
+    self.chunkFrames = 0;
+    self.preparedRate = 0;
+    self.preparedChannels = 0;
+    self.preparedDevice = kAudioObjectUnknown;
+    self.enginePrepared = NO;
+    self.engineUsesVP = NO;
+    self.engineNeedsRebuild = NO;
 }
 
 - (void)stopMic {
-    if (!self.running) return;
-    self.running = NO;
-    if (self.inputQueue) {
-        AudioQueueRef queue=self.inputQueue;
-        self.inputQueue=NULL;
-        AudioQueueStop(queue,true);
-        AudioQueueDispose(queue,true);
-        return;
+    @synchronized(self) {
+        if (!self.running) return;
+        self.running = NO;
+        if (self.inputQueue) {
+            AudioQueueRef queue = self.inputQueue;
+            self.inputQueue = NULL;
+            AudioQueueStop(queue, true);
+            AudioQueueDispose(queue, true);
+            return;
+        }
+        if (self.engineNeedsRebuild) {
+            [self teardownSink];
+        } else {
+            [self stopPumpAndEngine];
+        }
     }
-    [self stopSink];
 }
 
 @end
 
 static DoudiveAudioManager *ensureAudio(void) {
-    if (!gAudio) gAudio = [[DoudiveAudioManager alloc] init];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gAudio = [[DoudiveAudioManager alloc] init];
+    });
     return gAudio;
 }
 
