@@ -492,7 +492,7 @@
     self.modelStatus.stringValue = oaiRealtime
         ? @"全双工一体：单帧最新桌面 + AX 控件坐标 + TCP_NODELAY 弱网自适应，随时打断。"
         : (backend == 1
-            ? @"双脑架构：Realtime 流式实时语音（支持开口即打断）+ 旗舰模型（GPT-6.1 Terra / GPT-6.2 Sol）高精度执行。"
+            ? @"双脑架构：Realtime 流式语音（随时打断）+ 旗舰模型（GPT-6.1 Terra / GPT-6.2 Sol）执行。"
             : (backend == 2
                 ? @"使用 Gemini 4 Live 全双工 WebSocket 持续推送桌面视频流并异步调用键鼠。"
                 : (audio?@"处理画面和文字，也能直接接收分段语音。":@"处理画面和文字。分段语音由备用模型接收。")));

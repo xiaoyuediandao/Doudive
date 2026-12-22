@@ -4,11 +4,84 @@
 
 **小月点刀（@xiaoyuediandao）** · [原始仓库](https://github.com/xiaoyuediandao/Doudive) · [MIT 许可](LICENSE)
 
-[下载最新版 DMG](https://github.com/xiaoyuediandao/Doudive/releases/latest) · [安装与快速上手](#安装与快速上手) · [多引擎架构](#多引擎与模型支持) · [明暗外观对照](docs/appearance/README.md) · [CLI 与 MCP](#cli-与-mcp-服务) · [构建与验证](#构建与验证)
+[下载最新版 DMG](https://github.com/xiaoyuediandao/Doudive/releases/latest) · [运行截图](#运行截图与界面展示) · [安装与快速上手](#安装与快速上手) · [技术栈与架构](#技术栈与系统架构) · [多引擎支持](#多引擎与模型支持) · [CLI 与 MCP](#cli-与-mcp-服务) · [构建与验证](#构建与验证)
 
-原生 macOS 14+ 实时桌面操控助手。基于 Rust + AppKit / ScreenCaptureKit / Accessibility 构建，支持 **火山方舟（Seed-Realtime）**、**OpenAI（Realtime 全双工 / GPT-6 系列双脑）** 与 **Gemini Live** 三大实时引擎。用语音或文字直接下达指令，边说边做、全桌面应用感知、iPhone 镜像操控、屏幕透明标注与 Word 标书安全修订一体化完成。
+原生 macOS 14+ 实时桌面操控助手。基于 **Rust + Objective-C / AppKit / ScreenCaptureKit / Accessibility** 构建，支持 **火山方舟（Seed-Realtime）**、**OpenAI（Realtime 全双工 / GPT-6 系列双脑）** 与 **Gemini Live** 三大实时引擎。用语音或文字直接下达指令，边说边做、全桌面应用感知、iPhone 镜像操控、屏幕透明标注与 Word 标书安全修订一体化完成。
 
 默认静默执行——正常完成不弹多余回复、不播报合成语音；仅在明确提问、任务受阻或触发高风险安全确认时显示原生 Markdown 卡片或简短提示。
+
+---
+
+## 运行截图与界面展示
+
+> 以下全部截图均通过离线合成数据离屏渲染自生产 AppKit 视图，不含任何真实 API Key、个人桌面或隐私内容。更多明暗主题对比与 60 fps 动效演示见 [外观总览](docs/appearance/README.md)。
+
+### 悬浮条、透明屏幕标注与四套主题
+![悬浮条与自动淡出屏幕标注](docs/screenshots/runtime-overlay.webp)
+
+[![四种主题色的明暗对照](docs/appearance/overview.png)](docs/appearance/README.md)
+
+### 原生 Markdown 回答卡与高风险安全确认
+<table>
+  <tr>
+    <td width="55%" align="center">
+      <img src="docs/screenshots/runtime-answer-card.webp" alt="原生 AppKit Markdown 回答卡">
+      <br><sub>原生 AppKit Markdown 回答卡（代码胶囊、代码块、悬停暂停自动收起）</sub>
+    </td>
+    <td width="45%" align="center">
+      <img src="docs/appearance/bay-dark/confirm.webp" alt="高风险操作倒计时安全确认">
+      <br><sub>高风险动作倒计时确认面板（超时默认取消）</sub>
+    </td>
+  </tr>
+</table>
+
+### 三引擎模型配置与专业时间戳运行记录
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/runtime-models-openai.webp" alt="OpenAI 双脑模型配置">
+      <br><sub>模型与连接 · OpenAI 双脑（GPT-6.1 Terra + Responses WS 零等待预热）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/appearance/bay-dark/models.webp" alt="火山方舟默认配置">
+      <br><sub>模型与连接 · 火山方舟（Seed 2.1 Lite Ultra Vision + macOS 钥匙串）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/runtime-logs.webp" alt="运行记录与遥测">
+      <br><sub>运行记录 · 单色时间戳分栏（TIME / SCOPE / EVENT）、分类筛选与耗时遥测</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/appearance/bay-dark/appearance.webp" alt="外观与动效预览">
+      <br><sub>外观设置 · 曜石深色主题、四套配色与实时悬浮条动效预览</sub>
+    </td>
+  </tr>
+</table>
+
+### 通用设置、语音画面、权限控制与教学标注
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/appearance/bay-light/general.webp" alt="通用设置（浅色）">
+      <br><sub>通用设置（浅色）· 四种工作模式、操作速度与自定义全局快捷键</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/appearance/bay-dark/voice.webp" alt="语音与画面设置">
+      <br><sub>语音与画面 · Seed-Realtime、双路流式识别、唤醒词与防冲突静音</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/appearance/bay-dark/privacy.webp" alt="隐私与权限设置">
+      <br><sub>隐私与权限 · 录屏 / 辅助功能 / 麦克风 / 输入监听状态与安全开关</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/guide-outline.png" alt="Guide 屏幕指引模式">
+      <br><sub>Guide 屏幕指引模式 · 穿透键鼠的圈选高亮与智能避障气泡提示</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -38,6 +111,101 @@
 - **原生 AppKit Markdown 回答卡**：零 HTML 解析，原生渲染标题、有序/无序悬挂缩进列表、行内代码胶囊、代码块、粗体与高亮链接，支持一键复制、鼠标悬停暂停倒计时自动隐藏与「查看上次回答」。
 - **自动淡出透明屏幕标注**：Live 与 Guide 模式均支持画圈、方框、箭头、聚光灯与气泡批注，全程键鼠穿透，并在 10 秒后平滑淡出清理，绝不残留遮挡。
 - **专业单色时间戳运行记录**：设置内按 `TIME / SCOPE / EVENT` 分栏展示，支持「全部 / 指令 / 执行 / 异常」筛选、最近一次请求耗时遥测与一键复制日志。
+
+---
+
+## 技术栈与系统架构
+
+### 技术栈总览
+
+| 层级 | 核心技术与框架 | 用途说明 |
+| --- | --- | --- |
+| **核心语言与并发运行时** | **Rust (Edition 2021)** · `tokio` 多线程异步运行时 · `parking_lot` | 任务编排、状态内核、媒体缓冲、网络流式通信与零拷贝并发调度 |
+| **macOS 原生桥接与 UI** | **Objective-C (ARC)** · AppKit · CoreAnimation (`CALayer` / `CADisplayLink`) · CoreText · Carbon HotKeys | 液态玻璃悬浮条、120fps 透明标注层、原生 Markdown 回答卡、设置窗口与全局快捷键 |
+| **桌面感知与系统操控** | **ScreenCaptureKit** · **Accessibility (`AXUIElement`)** · **CoreGraphics (`CGEvent`)** · Apple Vision (`VNRecognizeTextRequest`) | 低延迟 15/30 FPS 桌面上行、0–1000 归一化控件树提取、坐标吸附、事件注入与 OCR 辅助 |
+| **音频采集与语音处理** | **AVFoundation / CoreAudio VPIO（硬件 AEC）** · AudioToolbox (AAC) · `earshot` (VAD) | 16 kHz / 24 kHz 实时收音、硬件回声消除、自适应近场噪声门限与双路音频编码 |
+| **网络传输与多引擎协议** | `tokio-tungstenite` (`rustls-tls`) · `reqwest` (HTTP/2 + SSE) · `TCP_NODELAY` | 全双工 WebSocket（Seed-Realtime / OpenAI Realtime / OpenAI Responses WS / Gemini Live）与 HTTP/2 流式推理 |
+| **文档、安全与分发** | `security-framework` (macOS Keychain) · `ring` · `zeroize` · `zip` + `roxmltree` · **Sparkle 2.11 (Ed25519)** | 密钥本机钥匙串隔离、内存自动清零、加密恢复点、`.docx` 无损副本修订与签名 OTA 更新 |
+| **CLI 与 Agent 生态** | `clap` · stdio **JSON-RPC 2.0 MCP Server** | 命令行运维、无头执行、多模型基准测试与外部 AI Agent 工具接入 |
+
+### 系统分层与全双工数据流架构
+
+```mermaid
+flowchart TB
+    subgraph UI["macOS 原生交互与采集层 (Objective-C / AppKit FFI · doudive-bridge)"]
+        SC["ScreenCaptureKit 桌面采集<br/>15/30 FPS · 按需升频"]
+        MIC["CoreAudio / VPIO 麦克风<br/>硬件 AEC · 16/24 kHz PCM"]
+        HUD["单胶囊液态玻璃 HUD · Markdown 回答卡<br/>120fps 透明标注层 · 6 页原生设置"]
+        WIN["运行中应用感知 · 跨空间激活<br/>菜单栏 AXPress · 通用剪贴板暂存"]
+    end
+
+    subgraph LOCAL["本机视觉、音频与系统操控层 (Rust Core)"]
+        VIS["doudive-vision<br/>FrameHub · 亮度差分 · RTT 自适应 JPEG / 局部放大"]
+        AUD["doudive-audio<br/>VAD · NearFieldGate 320ms 预录 / 950ms 拖尾"]
+        SYS["doudive-macos-sys<br/>AXEngine 控件树 · CGEvent / 硬件修饰键和弦 · 全局急停监控"]
+        DOC["doudive-documents<br/>Word .docx 内存解析与安全副本修订"]
+    end
+
+    subgraph CORE["编排、任务内核与安全门控层 (doudive-agent · doudive-kernel)"]
+        ORCH["DoudiveRuntime & Live Runners<br/>边说边做分句注入 · 跨任务滚动记忆 (40 条 / 6000 字)"]
+        KERN["doudive-kernel 状态内核<br/>快照版本绑定 · 防漂移校验 · 复读防重 · 断点恢复"]
+        SAFE["安全门控 (Safety Gate)<br/>高风险倒计时确认 · 密码框硬拦截 · 人工接管即让出"]
+    end
+
+    subgraph CLOUD["多引擎实时推理层 (doudive-ark · TCP_NODELAY / rustls)"]
+        ARK["火山方舟 + Seed-Realtime<br/>Seed 2.1 Lite Ultra Vision · KV 缓存 · 可选双路 ASR 2.0"]
+        OAI["OpenAI 双架构<br/>GPT-Realtime 2.1 全双工 / GPT-6 + Responses WS 0-Token 预热池"]
+        GEM["Gemini Live (v1beta)<br/>gemini-4-live · proactiveVideo · NON_BLOCKING 工具调用"]
+    end
+
+    subgraph INFRA["凭证、分发与外部接口 (doudive-config · doudive-app)"]
+        CFG["macOS Keychain · Zeroizing SecretKey · config.toml"]
+        OTA["Sparkle 2.11 Ed25519 签名 OTA · CLI & stdio MCP Server"]
+    end
+
+    SC --> VIS
+    MIC --> AUD
+    HUD <--> ORCH
+    VIS --> ORCH
+    AUD --> ORCH
+    WIN <--> SYS
+    ORCH <--> KERN
+    ORCH <--> ARK
+    ORCH <--> OAI
+    ORCH <--> GEM
+    KERN --> SAFE
+    SAFE --> SYS
+    SAFE --> DOC
+    SAFE --> HUD
+    CFG -. "本机隔离读取" .-> CLOUD
+    INFRA -. "CLI / MCP 复用运行时" .-> CORE
+```
+
+### Workspace Crate 模块分层
+
+整个项目采用 10 个职责解耦的 Rust Workspace Crate 组织（零循环依赖，核心逻辑与 macOS 系统调用严格隔离）：
+
+| Crate | 核心职责 |
+| --- | --- |
+| [`doudive-app`](crates/doudive-app) | 二进制入口、Tokio 运行时装配、CLI 子命令（`gui` / `backend` / `run` / `doctor` / `bench` / `ax-dump`）与内置 stdio **MCP Server** |
+| [`doudive-agent`](crates/doudive-agent) | 总控编排（`orchestrator`）、火山/OpenAI/Gemini 三套实时 Runner、边说边做语义分句、安全门控、连续控制、网页检索与语音诊断 |
+| [`doudive-kernel`](crates/doudive-kernel) | 纯确定性任务内核：不依赖网络与模型，负责动作与观察版本绑定、条件批量计划校验、界面进度散列追踪与精确局部文本修订 |
+| [`doudive-ark`](crates/doudive-ark) | 三引擎协议客户端：方舟 Responses SSE + Seed-Realtime 双工连接、OpenAI Realtime GA + Responses WebSocket 预热池、Gemini Live `v1beta`、System One 安全探针与工具 Schema |
+| [`doudive-macos-sys`](crates/doudive-macos-sys) | macOS 底层系统封装：`AxEngine` 无障碍控件树提取与新鲜度校验、`InputController` 键鼠注入（含 iPhone 镜像 `FlagsChanged` 和弦）、全局急停与人工接管监听 |
+| [`doudive-bridge`](crates/doudive-bridge) | Rust ↔ Objective-C FFI 桥接层：承载 AppKit 悬浮条、6 页设置窗口、曜石主题引擎、原生 Markdown 回答卡、120fps 透明标注层、ScreenCaptureKit 与 CoreAudio 采集 |
+| [`doudive-vision`](crates/doudive-vision) | 内存帧枢纽（`FrameHub`）、多显示器坐标归一化映射、分带亮度差分与局部稳定检测、双线性缩放、JPEG 编码与局部高清放大（`gui_zoom`） |
+| [`doudive-audio`](crates/doudive-audio) | `earshot` 语音活动检测（VAD）、房间底噪跟踪、16 kHz WAV 封装与语音停顿切分 |
+| [`doudive-documents`](crates/doudive-documents) | Word `.docx` 原生内存解析（`zip` + `roxmltree`）、跨文档段落复制/全文字词替换校验与原目录修订稿安全写出 |
+| [`doudive-config`](crates/doudive-config) | `Settings` 配置持久化与多版本迁移、`SecretKey(Zeroizing<String>)` 密钥封装、macOS Keychain 读写、环境变量 / `.env` 解析与加密任务断点 |
+
+### 关键工程与隐私保护设计
+
+1. **低延迟全双工传输**：所有 WebSocket 启用 `TCP_NODELAY` 与周期性 Ping 保活；音频队列采用有界 Drop-Oldest 环形缓冲，弱网不积压陈旧语音；OpenAI Realtime 采用单帧最新桌面 + AX 原子替换，Responses 模式通过预热连接池（`generate: false`）消除冷启动 TLS 与系统提示词预填开销。
+2. **输入安全与跨端兼容管线**：文本输入按「`AXValue` / `AXSelectedTextRange` → 受控分段键入（中途焦点漂移即停）」分层执行；面对 **iPhone 镜像（`com.apple.ScreenContinuity`）** 自动切换为「通用剪贴板暂存（1.5s 后无冲突自动还原）+ 原生菜单栏 `AXPress` 触发全选/粘贴 + 硬件级 `kCGEventFlagsChanged` 修饰键和弦回退」。
+3. **纵深隐私与密钥防护**：
+   - **密钥绝不落明文日志、绝不进安装包**：`SecretKey` 使用 `zeroize` 在释放时覆写内存，`Debug` 输出恒为 `[REDACTED]`，界面仅显示掩码状态（`已配置 · macOS 钥匙串`）。
+   - **构建期自动隐私审计**：每次 CI 与发布前强制运行 `scripts/release/audit_source.py`，扫描 Git 索引、`.env.example` 与打包后的 `.app` 字节，阻断任何 `.env`、私钥、证书、录音录像或本机绝对主目录路径泄露。
+   - **默认最小留存**：仅在开麦或执行任务时发送当前帧与必要前台控件摘要；关麦且任务结束后立即释放 ScreenCaptureKit 与麦克风采集；高风险动作需人工倒计时确认，系统密码框与 Doudive 自身窗口永久硬拦截。
 
 ---
 
@@ -121,24 +289,12 @@
 
 ---
 
-## 界面、外观与高级能力
-
-![输入指令与悬浮条](docs/appearance/bay-light/command.webp)
-
-[![四种主题色的明暗对照](docs/appearance/overview.png)](docs/appearance/README.md)
-
-[明暗配色与动效总览](docs/appearance/README.md) · [通用设置](docs/appearance/bay-light/general.webp) · [模型与连接](docs/appearance/bay-dark/models.webp) · [语音与画面](docs/appearance/bay-light/voice.webp) · [隐私与权限](docs/appearance/bay-light/privacy.webp) · [屏幕指引](docs/appearance/bay-light/guide.webp)
+## Word 标书修订与语音诊断
 
 ### Word（`.docx`）安全副本修订
 在 Microsoft Word 中打开本地 `.docx` 并保持在前台，开启「隐私与权限 → 编辑 Word 副本」后即可口头或文字要求跨文件复制段落、全文替换词句或润色正文：
 - 仅在本地校验文件与段落后写入同目录的 `文件名（修订稿）.docx` 并用 Word 打开，**绝不覆写原文件或未保存内容**。
 - 简单精确替换在本地直接执行；语义改写发送相关段落给模型并设置 `store: false`。提交前请务必在 Word 中核对金额、编号与版式。
-
-### 安全边界与隐私说明
-- **本地高风险拦截**：识别提交、发送、支付、删除等高风险动作时弹出倒计时确认面板，超时默认取消；可在设置中额外开启方舟 System One 安全复核。
-- **密码框硬保护**：系统标记为安全输入（Secure Text Field）的密码框与 Doudive 自身窗口始终硬拦截，绝不注入文本。
-- **人工接管即让出**：检测到你移动鼠标、打字、滚动或切换窗口时立即让出控制权。
-- **数据流向透明**：仅在执行任务或开启语音时发送当前画面、受限的前台控件摘要与语音流；关麦且任务结束后立即释放采集。请勿在敏感隐私窗口前开启语音。
 
 ### 语音诊断工具
 遇到麦克风电平、断句或连接排查需求时，可在「设置 → 运行记录 → 语音诊断…」或菜单栏开启单次诊断（最长 90 秒）：
@@ -201,6 +357,9 @@ open ./Doudive.app
 cargo fmt --all -- --check
 cargo test --workspace --locked --all-features --all-targets
 cargo clippy --workspace --locked --all-features --all-targets -- -D warnings
+
+# 离屏 AppKit 外观对比度与像素对齐回归
+./scripts/check/appearance.sh
 
 # 源码安全审计、离线单测与基准校验
 python3 scripts/release/audit_source.py
