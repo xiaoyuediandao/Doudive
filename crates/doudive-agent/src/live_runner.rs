@@ -338,7 +338,8 @@ pub(crate) fn snap_to_ax_center(
             return (x, y);
         }
     }
-    // Secondary match: unique enabled control with exact title within 120/1000 normalized radius.
+    // Secondary match: unique enabled control with exact title within 45/1000 normalized radius
+    // (~90 logical px) so nearby unrelated controls never hijack a visual click.
     let mut best: Option<(f64, f64, f64)> = None;
     for el in snap
         .elements
@@ -347,7 +348,7 @@ pub(crate) fn snap_to_ax_center(
     {
         if !el.title.is_empty() && el.title.eq_ignore_ascii_case(label) {
             let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
-            if d <= 120.0 && best.is_none_or(|b| d < b.2) {
+            if d <= 45.0 && best.is_none_or(|b| d < b.2) {
                 best = Some((el.cx as f64, el.cy as f64, d));
             }
         }
@@ -416,7 +417,21 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
-                ctl.click(lx, ly, speed)?;
+                let hit = bridge::activate_window_at(lx, ly);
+                let hit_mirror = hit
+                    .as_ref()
+                    .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
+                if hit.as_ref().is_some_and(|(switched, _)| *switched) {
+                    std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
+                }
+                let is_canvas = hit_mirror
+                    || bundle.as_deref() == Some("com.apple.ScreenContinuity")
+                    || snap_ref.is_none_or(|s| s.elements.len() <= 2);
+                if is_canvas {
+                    ctl.click_canvas(lx, ly, speed)?;
+                } else {
+                    ctl.click(lx, ly, speed)?;
+                }
                 Ok(format!("Clicked {target} at ({sx:.0},{sy:.0})"))
             }
             AgentAction::DoubleClick { x, y, target } => {
@@ -451,6 +466,11 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (sx, sy) = geom.norm_to_logical(ax0, ay0);
                 let (ex, ey) = geom.norm_to_logical(end_x, end_y);
                 let _pass = prepare_pointer_pass_through(sx, sy);
+                if let Some((true, b)) = bridge::activate_window_at(sx, sy) {
+                    std::thread::sleep(Duration::from_millis(
+                        if b == "com.apple.ScreenContinuity" { 90 } else { 55 },
+                    ));
+                }
                 ctl.drag(sx, sy, ex, ey, speed)?;
                 Ok("Dragged".into())
             }
@@ -462,6 +482,11 @@ pub(crate) async fn dispatch_live_action_raw(
             } => {
                 let (lx, ly) = geom.norm_to_logical(x, y);
                 let _pass = prepare_pointer_pass_through(lx, ly);
+                if let Some((true, b)) = bridge::activate_window_at(lx, ly) {
+                    std::thread::sleep(Duration::from_millis(
+                        if b == "com.apple.ScreenContinuity" { 90 } else { 55 },
+                    ));
+                }
                 ctl.scroll(lx, ly, &direction, amount, speed)?;
                 Ok(format!("Scrolled {direction} {amount}"))
             }
@@ -475,9 +500,31 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
-                ctl.click(lx, ly, speed)?;
+                let hit = bridge::activate_window_at(lx, ly);
+                let hit_mirror = hit
+                    .as_ref()
+                    .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
+                if hit.as_ref().is_some_and(|(switched, _)| *switched) {
+                    std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
+                }
+                let is_mirror =
+                    hit_mirror || bundle.as_deref() == Some("com.apple.ScreenContinuity");
+                let is_canvas = is_mirror || snap_ref.is_none_or(|s| s.elements.len() <= 2);
+                if is_canvas {
+                    ctl.click_canvas(lx, ly, speed)?;
+                    std::thread::sleep(Duration::from_millis(if is_mirror { 170 } else { 65 }));
+                } else {
+                    ctl.click(lx, ly, speed)?;
+                    std::thread::sleep(Duration::from_millis(35));
+                }
                 let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
-                ctl.fill_text_live(&content, replace, false, front_pid)?;
+                let cur_bundle = bridge::frontmost_bundle_id();
+                let mirror_now = cur_bundle.as_deref() == Some("com.apple.ScreenContinuity") || is_mirror;
+                if mirror_now && bridge::stage_clipboard_for_paste(&content) {
+                    ctl.paste_staged_clipboard(replace, false, front_pid, cur_bundle.as_deref())?;
+                } else {
+                    ctl.fill_text_live(&content, replace, false, front_pid)?;
+                }
                 Ok(format!("Filled {} chars", content.chars().count()))
             }
             AgentAction::Select {
@@ -496,7 +543,14 @@ pub(crate) async fn dispatch_live_action_raw(
             }
             AgentAction::TypeText { content, submit } => {
                 let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
-                ctl.fill_text_live(&content, false, submit, front_pid)?;
+                let cur_bundle = bridge::frontmost_bundle_id();
+                if cur_bundle.as_deref() == Some("com.apple.ScreenContinuity")
+                    && bridge::stage_clipboard_for_paste(&content)
+                {
+                    ctl.paste_staged_clipboard(false, submit, front_pid, cur_bundle.as_deref())?;
+                } else {
+                    ctl.fill_text_live(&content, false, submit, front_pid)?;
+                }
                 Ok(format!("Typed {} chars", content.chars().count()))
             }
             AgentAction::Hotkey { keys, .. } => {

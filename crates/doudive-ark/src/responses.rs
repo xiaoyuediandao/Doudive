@@ -1349,8 +1349,19 @@ fn is_openai_model_or_url(base_url: &str, model: &str) -> bool {
 pub(crate) fn set_speed_for_url(body: &mut Value, base_url: &str, model: &str, speed: ModelSpeed) {
     if is_openai_model_or_url(base_url, model) {
         let lower = model.to_ascii_lowercase();
+        if lower.starts_with("gpt-6") {
+            // Empirically verified on `gpt-6.1-terra`: supports `"none"` (zero hidden thinking
+            // tokens on Fastest for instant Skydive-class reactive tool calls), `"low"`, `"medium"`,
+            // and `"high"`.
+            let effort = match speed {
+                ModelSpeed::Fastest => "none",
+                ModelSpeed::Default => "low",
+                ModelSpeed::Deep => "high",
+            };
+            body["reasoning"] = json!({ "effort": effort });
+            return;
+        }
         let is_reasoning_family = lower.starts_with("gpt-5")
-            || lower.starts_with("gpt-6")
             || lower.starts_with("o1")
             || lower.starts_with("o3")
             || lower.starts_with("o4");
@@ -1534,7 +1545,15 @@ mod tests {
         );
         assert!(oai_body.get("thinking").is_none());
         assert!(oai_body.get("service_tier").is_none());
-        assert_eq!(oai_body["reasoning"], json!({"effort": "low"}));
+        assert_eq!(oai_body["reasoning"], json!({"effort": "none"}));
+        let mut oai_default = json!({});
+        set_speed_for_url(
+            &mut oai_default,
+            doudive_config::DEFAULT_OPENAI_BASE_URL,
+            "gpt-6.1-terra",
+            ModelSpeed::Default,
+        );
+        assert_eq!(oai_default["reasoning"], json!({"effort": "low"}));
     }
     #[test]
     fn fast_flash_disables_thinking_only_for_fastest() {

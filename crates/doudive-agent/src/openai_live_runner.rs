@@ -23,7 +23,7 @@ use doudive_ark::{
 };
 use doudive_bridge::{self as bridge, PillStatusCode};
 use doudive_config::{
-    resolve_openai_api_key, ActionSpeed, ModelSpeed, OperatingMode, SecretKey, Settings,
+    resolve_openai_api_key, ActionSpeed, OperatingMode, SecretKey, Settings,
     DEFAULT_OPENAI_TRANSCRIBE_MODEL,
 };
 use doudive_macos_sys::{AxEngine, AxSnapshot};
@@ -52,9 +52,9 @@ const WARM_SESSION_TTL: Duration = Duration::from_secs(75);
 /// Maximum continuous steps in one flagship streaming run.
 const FLAGSHIP_MIN_STEP_BUDGET: usize = 120;
 
-/// Rebase the `previous_response_id` chain often: every chained step carries one full screenshot,
-/// so a long chain makes each request slower. Recent actions and memory survive the rebase.
-const FLAGSHIP_KV_REBASE_STEPS: usize = 4;
+/// Rebase the `previous_response_id` chain periodically so server-side KV cache stays hot across
+/// consecutive steps while keeping total image history bounded.
+const FLAGSHIP_KV_REBASE_STEPS: usize = 8;
 
 /// Transient stream failures (timeouts, 5xx) are retried on a fresh chain before giving up.
 const FLAGSHIP_STREAM_RETRIES: usize = 2;
@@ -67,7 +67,8 @@ const MEMORY_CHARS: usize = 6000;
 const PRECONNECT_AUDIO_SAMPLES: usize = 16_000 * 4;
 
 /// A spoken clause without closing punctuation is delivered after this much transcript silence.
-const CLAUSE_IDLE_FLUSH: Duration = Duration::from_millis(700);
+/// Tightened to 380ms now that `NearFieldGate` + `near_field` noise reduction suppress ambient noise.
+const CLAUSE_IDLE_FLUSH: Duration = Duration::from_millis(380);
 
 /// Local near-field RMS gate for `gpt-live-transcribe` (`turn_detection: null`).
 /// Zeroes out room noise and distant voices so they are never transcribed into stray turns,
@@ -108,8 +109,8 @@ fn build_flagship_custom_instructions(user_custom: &str) -> String {
 1. 行动优先：你是 macOS 桌面操控执行器，不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控任意桌面 App 或游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。若用户提到的桌面应用当前不在画面中（例如在 `[运行中应用]` 的后台/其他空间或已安装），立即调用 `gui_open_app` 切到前台再操作，绝不要声称“看不到该应用”，也不要误操作同名的浏览器网页标签。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
 2. 持续自主推进：切勿做一两步就调用 `done` 等待催促，也不要用 `done` 复述当前画面或状态来代替行动。只要目标尚未达成，就持续依据最新画面与 `[AX_TREE]` 推进和纠错。\n\
 3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入，可能还没说完。若明显是旁人闲聊、视频声、口头禅或未对你说的话，直接忽略并继续当前任务（无活跃任务时静默 `done(summary=\"\")` 绝不弹窗）；若是补充、纠正、换任务或停止，立即服从；前半句已足以确定第一步（如先打开某应用）就立刻动手。\n\
-4. 精准定位（全桌面 App 适用）：点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）以精确吸附中心；若目标为 Electron/自绘/终端等非标准界面（`[AX_TREE]` 控件较少），直接依据最新画面坐标点击、输入与标注，无需等待 AX；小字看不清调用 `gui_zoom`。\n\
-5. 回答排版：只有真正需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` `` 增强可读性），绝不堆砌长段文字；纯操作任务完成后 `summary` 留空。";
+4. 精准定位（全桌面 App 与手机镜像通用）：点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）；若目标为 iPhone 镜像、游戏、Electron/自绘/终端等无 AX 控件的视觉画面，直接依据最新画面坐标点击、拖拽滑动（`gui_drag`）和输入（`gui_fill`/`gui_type`），绝不要因“缺少输入焦点”而放弃；小字看不清调用 `gui_zoom`。\n\
+5. 屏幕标注与回答排版：做屏幕标注时每次只精准框选/画圈 1–3 个具体小目标（绝不画巨框套住整块窗口或面板，旧标注会自动清除）；需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` ``），纯操作任务完成后 `summary` 留空。";
     if user_custom.trim().is_empty() {
         core.to_owned()
     } else {
@@ -1582,6 +1583,17 @@ impl Drop for InboxGuard<'_> {
     }
 }
 
+fn is_overlay_annotation(action: &AgentAction) -> bool {
+    matches!(
+        action,
+        AgentAction::AnnotateCircle { .. }
+            | AgentAction::AnnotateBox { .. }
+            | AgentAction::AnnotateArrow { .. }
+            | AgentAction::AnnotateSpotlight { .. }
+            | AgentAction::AnnotateNote { .. }
+    )
+}
+
 /// Thin streaming executor for flagship OpenAI Responses models (`gpt-6.1-terra` etc.).
 ///
 /// - Executes each tool call the moment it completes in the SSE stream.
@@ -1613,6 +1625,7 @@ pub(crate) async fn run_openai_flagship_loop(
         id: loop_id,
     };
 
+    bridge::overlay_clear();
     bridge::set_status(PillStatusCode::Thinking, "旗舰流式分析中");
     bridge::append_log(&format!(
         "[NET] 启动流式执行 · {} · 支持边说边做",
@@ -1703,11 +1716,9 @@ pub(crate) async fn run_openai_flagship_loop(
         .await;
 
         let mut parts: Vec<MultimodalPart> = Vec::with_capacity(4);
-        let detail = if settings.model_speed == ModelSpeed::Fastest {
-            "auto"
-        } else {
-            "high"
-        };
+        // Always use high-detail vision so small buttons, dense settings, and phone-mirroring
+        // icons remain sharp (reasoning.effort = "none" on Fastest keeps TTFT snappy).
+        let detail = "high";
         if let Some((crop_bytes, crop_note)) = pending_zoom_crop.take() {
             parts.push(MultimodalPart::ImageJpeg {
                 bytes: crop_bytes,
@@ -1810,6 +1821,7 @@ pub(crate) async fn run_openai_flagship_loop(
             .unwrap_or_default();
         let mut executed: usize = 0;
         let mut replan = false;
+        let mut cleared_overlay_for_annotations = false;
         let ax_snap_for_step = snap.as_ref().and_then(|s| s.ax_snap.clone());
 
         loop {
@@ -1904,6 +1916,12 @@ pub(crate) async fn run_openai_flagship_loop(
             }
 
             bridge::show_answer("");
+            if is_overlay_annotation(&inv.action) && !cleared_overlay_for_annotations {
+                bridge::overlay_clear();
+                cleared_overlay_for_annotations = true;
+            } else if inv.action.is_mutating_os_action() {
+                bridge::overlay_clear();
+            }
             let desc = inv.action.short_description();
             bridge::set_status(PillStatusCode::Executing, &desc);
             bridge::append_log(&format!("[ACT] 第 {step} 步 · {desc}"));
@@ -2082,7 +2100,17 @@ pub(crate) async fn run_openai_flagship_loop(
         }
 
         if executed > 0 && !before_sig.is_empty() {
-            let _ = exec.frames.wait_for_settle(&before_sig, 20, 40, 180).await;
+            let is_canvas_or_mirror = ax_snap_for_step
+                .as_ref()
+                .is_none_or(|s| s.elements.len() <= 2)
+                || bridge::frontmost_bundle_id().as_deref() == Some("com.apple.ScreenContinuity");
+            if is_canvas_or_mirror {
+                // Phone mirroring / remote streams need ~300ms for a tap round-trip; exits early
+                // as soon as pixels update and settle.
+                let _ = exec.frames.wait_for_settle(&before_sig, 35, 70, 420).await;
+            } else {
+                let _ = exec.frames.wait_for_settle(&before_sig, 20, 40, 180).await;
+            }
         }
         bridge::set_status(PillStatusCode::Thinking, "观察桌面并继续");
     }

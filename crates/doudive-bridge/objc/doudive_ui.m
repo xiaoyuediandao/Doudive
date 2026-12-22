@@ -1810,6 +1810,104 @@ bool doudive_open_or_activate_app(const char *query_c, int32_t *out_pid, char *o
     }
 }
 
+// Finds the topmost normal window under global logical point (lx, ly), activates its owner
+// application when not already frontmost (so ScreenContinuity / games do not swallow Click #1
+// just to gain window focus), and reports its bundle identifier.
+bool doudive_activate_window_at(double lx, double ly, bool *out_switched, char *bundle_buf, size_t bundle_len) {
+    if (out_switched) *out_switched = false;
+    if (bundle_buf && bundle_len > 0) bundle_buf[0] = '\0';
+    @autoreleasepool {
+        pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
+        pid_t frontPid = [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier;
+        pid_t hitPid = 0;
+        CFArrayRef wins = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID);
+        if (wins) {
+            CFIndex count = CFArrayGetCount(wins);
+            for (CFIndex i = 0; i < count; i++) {
+                NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wins, i);
+                NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
+                NSNumber *ownerPid = info[(__bridge NSString *)kCGWindowOwnerPID];
+                NSDictionary *boundsDict = info[(__bridge NSString *)kCGWindowBounds];
+                if (!layer || layer.intValue != 0 || !ownerPid || !boundsDict) continue;
+                pid_t pid = ownerPid.intValue;
+                if (pid <= 0 || pid == selfPid) continue;
+                CGRect rect = CGRectZero;
+                if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
+                if (CGRectContainsPoint(rect, CGPointMake(lx, ly))) {
+                    hitPid = pid;
+                    break;
+                }
+            }
+            CFRelease(wins);
+        }
+        if (hitPid <= 0) return false;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:hitPid];
+        if (!app || app.terminated) return false;
+        if (bundle_buf && bundle_len > 0 && app.bundleIdentifier.UTF8String) {
+            strncpy(bundle_buf, app.bundleIdentifier.UTF8String, bundle_len - 1);
+            bundle_buf[bundle_len - 1] = '\0';
+        }
+        if (hitPid != frontPid) {
+            if (app.hidden) [app unhide];
+            [app activateWithOptions:0];
+            if (out_switched) *out_switched = true;
+        }
+        return true;
+    }
+}
+
+// Temporarily places UTF-8 text on the general pasteboard for a Cmd+V paste (enabling Chinese &
+// Unicode entry inside iPhone Mirroring / Universal Clipboard and remote canvases), restoring the
+// user's previous pasteboard items automatically 260ms later unless another copy intervened.
+bool doudive_clipboard_stage_paste(const char *text_c) {
+    if (!text_c || !*text_c) return false;
+    NSString *text = [NSString stringWithUTF8String:text_c];
+    if (!text.length) return false;
+
+    __block BOOL ok = NO;
+    void (^stage)(void) = ^{
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *saved = [NSMutableArray array];
+        for (NSPasteboardItem *item in pb.pasteboardItems) {
+            NSMutableDictionary<NSPasteboardType, NSData *> *snapshot = [NSMutableDictionary dictionary];
+            for (NSPasteboardType t in item.types) {
+                NSData *d = [item dataForType:t];
+                if (d) snapshot[t] = d;
+            }
+            if (snapshot.count > 0) [saved addObject:snapshot];
+        }
+        [pb clearContents];
+        ok = [pb setString:text forType:NSPasteboardTypeString];
+        if (!ok) return;
+        NSInteger stagedChangeCount = pb.changeCount;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            NSPasteboard *cur = [NSPasteboard generalPasteboard];
+            if (cur.changeCount != stagedChangeCount) return;
+            [cur clearContents];
+            if (saved.count > 0) {
+                NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray arrayWithCapacity:saved.count];
+                for (NSDictionary<NSPasteboardType, NSData *> *snap in saved) {
+                    NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+                    for (NSPasteboardType t in snap) {
+                        [item setData:snap[t] forType:t];
+                    }
+                    [restored addObject:item];
+                }
+                [cur writeObjects:restored];
+            }
+        });
+    };
+    if (NSThread.isMainThread) {
+        stage();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), stage);
+    }
+    return ok;
+}
+
 // Called only when AX still hits Doudive despite temporary click-through.
 // Fast-path checks cached screen geometry off the main thread so non-overlapping
 // calls incur ZERO dispatch_sync(main_queue).

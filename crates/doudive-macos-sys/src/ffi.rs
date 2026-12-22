@@ -207,6 +207,7 @@ extern "C" {
     pub fn CGImageRelease(image: CGImageRef);
 
     // CoreGraphics Events
+    pub fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     pub fn CGEventSourceKeyState(state: i32, key: CGKeyCode) -> bool;
     pub fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
     pub fn CGEventSourceFlagsState(state: i32) -> CGEventFlags;

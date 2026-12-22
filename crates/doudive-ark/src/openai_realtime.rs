@@ -60,23 +60,23 @@ pub struct AdaptiveJpegProfile {
 }
 
 impl AdaptiveJpegProfile {
-    /// Scales image payload cleanly for weak/high-RTT links while preserving Retina readability
-    /// on fast links (exact UI labels and coordinates are additionally supplied via `[AX_TREE]`).
+    /// Scales image payload cleanly for weak/high-RTT links while preserving crisp small-icon &
+    /// phone-mirroring precision on fast links (with IPv4-first RTT typically ~250-350ms).
     pub fn for_rtt_ms(rtt_ms: u64) -> Self {
-        if rtt_ms == 0 || rtt_ms < 350 {
+        if rtt_ms == 0 || rtt_ms < 450 {
             Self {
-                max_width: 1280,
-                quality: 76,
+                max_width: 1440,
+                quality: 78,
             }
         } else if rtt_ms <= 900 {
             Self {
-                max_width: 1088,
-                quality: 68,
+                max_width: 1200,
+                quality: 70,
             }
         } else {
             Self {
                 max_width: 960,
-                quality: 58,
+                quality: 60,
             }
         }
     }

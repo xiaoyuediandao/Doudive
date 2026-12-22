@@ -357,6 +357,44 @@ static const CGFloat DDBubbleInsetX = 18;
 static NSWindow *gOverlayWin = nil;
 static DoudiveOverlayView *gOverlayView = nil;
 static _Atomic(bool) gOverlayCursorVisible = false;
+static uint64_t gAnnotationEpoch = 0;
+
+// Schedules a clean 0.35s fade-out & removal 10 seconds after the last annotation in a batch so
+// screen annotations never accumulate into permanent clutter across turns or app switches.
+static void DDScheduleAnnotationAutoFade(void) {
+    if (!gOverlayView) return;
+    uint64_t epoch = ++gAnnotationEpoch;
+    [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    gOverlayView.annotationsRoot.opacity = 1.0f;
+    [CATransaction commit];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!gOverlayView || gAnnotationEpoch != epoch) return;
+        if (gOverlayView.annotationsRoot.sublayers.count == 0) return;
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @(1.0f);
+        fade.toValue = @(0.0f);
+        fade.duration = 0.35;
+        fade.fillMode = kCAFillModeForwards;
+        fade.removedOnCompletion = NO;
+        [gOverlayView.annotationsRoot addAnimation:fade forKey:@"dd_auto_fade"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.38 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!gOverlayView || gAnnotationEpoch != epoch) return;
+            NSArray<CALayer *> *subs = [gOverlayView.annotationsRoot.sublayers copy];
+            for (CALayer *l in subs) {
+                [l removeFromSuperlayer];
+            }
+            [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            gOverlayView.annotationsRoot.opacity = 1.0f;
+            [CATransaction commit];
+        });
+    });
+}
 
 void doudive_overlay_init(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -474,6 +512,7 @@ void doudive_overlay_add_circle(double lx, double ly, double radius, const char 
         [gOverlayView.annotationsRoot addSublayer:circle];
 
         [gOverlayView addCaption:lbl near:circle.frame preferBelow:YES];
+        DDScheduleAnnotationAutoFade();
     });
 }
 
@@ -495,6 +534,7 @@ static void DDAddBox(CGRect frame, NSString *label, BOOL dashed) {
     [gOverlayView colorShape:box];
     [gOverlayView.annotationsRoot addSublayer:box];
     [gOverlayView addCaption:label near:frame preferBelow:NO];
+    DDScheduleAnnotationAutoFade();
 }
 
 void doudive_overlay_add_box(double lx1, double ly1, double lx2, double ly2, const char *label, bool dashed_dry_run) {
@@ -536,6 +576,7 @@ void doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, c
         [gOverlayView.annotationsRoot addSublayer:arrow];
 
         [gOverlayView addCaption:lbl near:CGRectMake(lx2-18, ly2-18, 36, 36) preferBelow:ly1 < ly2];
+        DDScheduleAnnotationAutoFade();
     });
 }
 
@@ -583,7 +624,10 @@ void doudive_overlay_add_note(double lx, double ly, const char *text) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
         CALayer *badge = [gOverlayView makeSpeechBubble:txt atPoint:CGPointMake(lx, ly)];
-        if (badge) [gOverlayView.annotationsRoot addSublayer:badge];
+        if (badge) {
+            [gOverlayView.annotationsRoot addSublayer:badge];
+            DDScheduleAnnotationAutoFade();
+        }
     });
 }
 
@@ -616,6 +660,12 @@ void doudive_overlay_clear(void) {
     atomic_store_explicit(&gOverlayCursorVisible, false, memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
+        ++gAnnotationEpoch;
+        [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        gOverlayView.annotationsRoot.opacity = 1.0f;
+        [CATransaction commit];
         NSArray<CALayer *> *subs = [gOverlayView.annotationsRoot.sublayers copy];
         for (CALayer *l in subs) {
             [l removeFromSuperlayer];

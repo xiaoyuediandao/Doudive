@@ -79,6 +79,14 @@ extern "C" {
         out_name: *mut c_char,
         out_name_len: usize,
     ) -> bool;
+    fn doudive_activate_window_at(
+        lx: f64,
+        ly: f64,
+        out_switched: *mut bool,
+        bundle_buf: *mut c_char,
+        bundle_len: usize,
+    ) -> bool;
+    fn doudive_clipboard_stage_paste(text: *const c_char) -> bool;
 
     fn doudive_ui_toggle_pill();
     fn doudive_pill_pass_through(enabled: bool);
@@ -633,6 +641,38 @@ pub fn open_or_activate_app(query: &str) -> Option<(i32, String)> {
         .to_string_lossy()
         .into_owned();
     Some((pid, name))
+}
+
+/// Identifies the topmost normal window under `(lx, ly)`, activates its owner application if it is
+/// not already frontmost, and returns `(switched_focus, bundle_id)`.
+pub fn activate_window_at(lx: f64, ly: f64) -> Option<(bool, String)> {
+    let mut switched = false;
+    let mut buf = [0u8; 256];
+    let ok = unsafe {
+        doudive_activate_window_at(
+            lx,
+            ly,
+            &mut switched,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    let bundle = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+        .to_string_lossy()
+        .into_owned();
+    Some((switched, bundle))
+}
+
+/// Temporarily stages UTF-8 text on the general pasteboard for a `Cmd+V` paste (e.g. iPhone
+/// Mirroring Universal Clipboard) and restores the previous pasteboard contents 260ms later.
+pub fn stage_clipboard_for_paste(text: &str) -> bool {
+    let Ok(c_text) = CString::new(text) else {
+        return false;
+    };
+    unsafe { doudive_clipboard_stage_paste(c_text.as_ptr()) }
 }
 
 /// Created only on the input worker. Even a cancelled operation must restore

@@ -142,7 +142,7 @@ fn check_post_delivery_focus(
 
 pub(crate) fn click_hold_ms(speed: ActionSpeed) -> u64 {
     match speed {
-        ActionSpeed::Fast => 14,
+        ActionSpeed::Fast => 18,
         ActionSpeed::Balanced => 36,
         ActionSpeed::Deliberate => 65,
     }
@@ -398,8 +398,12 @@ impl InputController {
             self.posted.store(true, Ordering::Release);
         }
         unsafe {
+            let src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
             let pt = CGPoint { x, y };
-            let ev = CGEventCreateMouseEvent(std::ptr::null_mut(), ev_type, pt, button);
+            let ev = CGEventCreateMouseEvent(src, ev_type, pt, button);
+            if !src.is_null() {
+                CFRelease(src as CFTypeRef);
+            }
             anyhow::ensure!(!ev.is_null(), "无法创建鼠标事件");
             {
                 CGEventSetFlags(ev, 0);
@@ -515,6 +519,19 @@ impl InputController {
 
     pub fn click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
         self.guarded_click(x, y, speed, || true)
+    }
+
+    /// Touch/canvas-grade click with a 35ms hover settle and 55ms press duration so remote
+    /// streams (iPhone Mirroring / ScreenContinuity), Metal games, and non-AX canvases never
+    /// swallow a sub-frame 14-18ms synthetic mouse pulse.
+    pub fn click_canvas(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
+        self.pointer_preflight(self.move_smooth(x, y, speed))?;
+        thread::sleep(Duration::from_millis(35));
+        self.pointer_preflight(Ok(()))?;
+        self.post_mouse(kCGEventLeftMouseDown, x, y, kCGMouseButtonLeft, 1)?;
+        thread::sleep(Duration::from_millis(55));
+        self.post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 1)?;
+        Ok(())
     }
 
     /// Recheck the target after pointer movement, immediately before mouse-down.
@@ -960,10 +977,9 @@ impl InputController {
             .map_err(|e| self.editor_error(e))
     }
 
-    /// Live-mode text input that prefers full AX-verified delivery and gracefully degrades to
-    /// direct Quartz `CGEventKeyboardSetUnicodeString` for non-standard/custom editors (Electron,
-    /// Chromium/Codex custom textboxes, terminals, canvases) when AX cannot confirm an editable
-    /// control. Password fields (`secure`) and self-focus (Doudive's own PID) remain hard-blocked.
+    /// Live-mode text input that probes AX editable focus for at most 35ms (avoiding 180ms stalls
+    /// on non-AX apps) before gracefully degrading to direct Quartz Unicode keystrokes.
+    /// Password fields (`secure`) and self-focus (Doudive's own PID) remain hard-blocked.
     pub fn fill_text_live(
         &self,
         content: &str,
@@ -971,57 +987,110 @@ impl InputController {
         submit: bool,
         frontmost_pid: Option<i32>,
     ) -> Result<String> {
-        match self.fill_verified(content, replace, submit, None, None, None) {
-            Ok(msg) => Ok(msg),
-            Err(err) if err.downcast_ref::<InputBarrier>() == Some(&InputBarrier::Unfocused) => {
-                self.ensure_input()?;
+        self.ensure_input()?;
+        self.check_aborted()?;
+        anyhow::ensure!(
+            !content.is_empty() && !content.contains('\0'),
+            "输入文本为空或无效"
+        );
+        let own_pid = std::process::id() as i32;
+        anyhow::ensure!(
+            frontmost_pid != Some(own_pid),
+            "焦点仍在 Doudive，已取消输入"
+        );
+
+        // Quick 35ms probe for standard AX editable focus. When present, use full AX-verified
+        // delivery; when absent (iPhone Mirroring, games, Codex/Electron custom inputs, terminals),
+        // fall straight through without burning 180ms waiting on AX.
+        let probe_start = Instant::now();
+        let mut ax_editable = false;
+        while probe_start.elapsed() < Duration::from_millis(35) {
+            self.check_aborted()?;
+            if let Some(field) = crate::ax::read_focused_text(false) {
+                anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+                anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+                if field.editable {
+                    ax_editable = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(6));
+        }
+
+        if ax_editable {
+            match self.fill_verified(content, replace, submit, None, None, None) {
+                Ok(msg) => return Ok(msg),
+                Err(err)
+                    if err.downcast_ref::<InputBarrier>() == Some(&InputBarrier::Unfocused) => {}
+                Err(err) => return Err(self.editor_error(err)),
+            }
+        }
+
+        if let Some(field) = crate::ax::read_focused_text(false) {
+            anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+            anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+        }
+        if replace {
+            self.press_hotkey("cmd a", None)?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut chunk = Vec::with_capacity(MAX_UNICODE_CHUNK_UTF16);
+        for ch in content.chars() {
+            if chunk.len() + ch.len_utf16() > MAX_UNICODE_CHUNK_UTF16 {
                 self.check_aborted()?;
-                anyhow::ensure!(
-                    !content.is_empty() && !content.contains('\0'),
-                    "输入文本为空或无效"
-                );
-                let own_pid = std::process::id() as i32;
-                anyhow::ensure!(
-                    frontmost_pid != Some(own_pid),
-                    "焦点仍在 Doudive，已取消输入"
-                );
                 if let Some(field) = crate::ax::read_focused_text(false) {
                     anyhow::ensure!(!field.secure, "已阻止向密码框输入");
                     anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
                 }
-                if replace {
-                    self.press_hotkey("cmd a", None)?;
-                    thread::sleep(Duration::from_millis(20));
-                }
-                let mut chunk = Vec::with_capacity(MAX_UNICODE_CHUNK_UTF16);
-                for ch in content.chars() {
-                    if chunk.len() + ch.len_utf16() > MAX_UNICODE_CHUNK_UTF16 {
-                        self.check_aborted()?;
-                        if let Some(field) = crate::ax::read_focused_text(false) {
-                            anyhow::ensure!(!field.secure, "已阻止向密码框输入");
-                            anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
-                        }
-                        self.unicode_chunk(&chunk)?;
-                        chunk.clear();
-                        thread::sleep(Duration::from_millis(6));
-                    }
-                    chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
-                }
-                if !chunk.is_empty() {
-                    self.check_aborted()?;
-                    self.unicode_chunk(&chunk)?;
-                }
-                if submit {
-                    self.check_aborted()?;
-                    self.press_hotkey("return", None)?;
-                }
-                Ok(
-                    "Typed directly via CGEvent (custom/Electron editor; inspect updated frame)"
-                        .into(),
-                )
+                self.unicode_chunk(&chunk)?;
+                chunk.clear();
+                thread::sleep(Duration::from_millis(6));
             }
-            Err(err) => Err(self.editor_error(err)),
+            chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
         }
+        if !chunk.is_empty() {
+            self.check_aborted()?;
+            self.unicode_chunk(&chunk)?;
+        }
+        if submit {
+            self.check_aborted()?;
+            self.press_hotkey("return", None)?;
+        }
+        Ok("Typed directly via CGEvent (custom/canvas editor; inspect updated frame)".into())
+    }
+
+    /// Pastes text already staged on the system pasteboard via `Cmd+V` (used for iPhone Mirroring
+    /// Universal Clipboard and remote canvases that drop synthetic `UnicodeString` keycode-0 events).
+    /// Password fields and Doudive's own PID remain hard-blocked.
+    pub fn paste_staged_clipboard(
+        &self,
+        replace: bool,
+        submit: bool,
+        frontmost_pid: Option<i32>,
+        bundle: Option<&str>,
+    ) -> Result<String> {
+        self.ensure_input()?;
+        self.check_aborted()?;
+        let own_pid = std::process::id() as i32;
+        anyhow::ensure!(
+            frontmost_pid != Some(own_pid),
+            "焦点仍在 Doudive，已取消输入"
+        );
+        if let Some(field) = crate::ax::read_focused_text(false) {
+            anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+            anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+        }
+        if replace {
+            self.press_hotkey("cmd a", bundle)?;
+            thread::sleep(Duration::from_millis(30));
+        }
+        self.press_hotkey("cmd v", bundle)?;
+        if submit {
+            thread::sleep(Duration::from_millis(90));
+            self.check_aborted()?;
+            self.press_hotkey("return", bundle)?;
+        }
+        Ok("Pasted via clipboard (inspect updated frame)".into())
     }
 
     /// A click and its text can be delivered by different model calls.
@@ -1739,8 +1808,12 @@ impl InputController {
             "当前按键是 Doudive 的快捷键，可在通用设置中更改"
         );
         unsafe {
-            let down = CGEventCreateKeyboardEvent(std::ptr::null_mut(), kc, true);
-            let up = CGEventCreateKeyboardEvent(std::ptr::null_mut(), kc, false);
+            let src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+            let down = CGEventCreateKeyboardEvent(src, kc, true);
+            let up = CGEventCreateKeyboardEvent(src, kc, false);
+            if !src.is_null() {
+                CFRelease(src as CFTypeRef);
+            }
             if down.is_null() || up.is_null() {
                 if !down.is_null() {
                     CFRelease(down);
