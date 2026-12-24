@@ -28,13 +28,18 @@ pub(super) use view::{wide, FinalValues};
 pub(super) fn kind(action: &AgentAction) -> Option<Action> {
     use AgentAction::*;
     Some(match action {
-        Click { .. } | DoubleClick { .. } | RightClick { .. } | AxPress { .. } => Action::Press,
+        Click { .. }
+        | DoubleClick { .. }
+        | RightClick { .. }
+        | LongPress { .. }
+        | ModifierClick { .. }
+        | AxPress { .. } => Action::Press,
         Fill { .. } | TypeText { .. } | AxSetValue { .. } => Action::Enter,
         Select { .. } => Action::Choose,
         Hover { .. } => Action::Move,
         Scroll { .. } => Action::Scroll,
         Drag { .. } => Action::Drag,
-        Hotkey { .. } => Action::Keys,
+        Hotkey { .. } | KeyHold { .. } => Action::Keys,
         OpenApp { .. } | OpenUrl { .. } => Action::Navigate,
         // Containers have no input authority. Their leaves claim
         // individual tickets after all the normal application guards.

@@ -298,13 +298,30 @@ unsafe fn decode_ancestor(
     if matches!(role.as_str(), "AXWebArea" | "AXWindow" | "AXApplication") {
         return Some((role, None));
     }
-    // If a provider returns an error or a non-element for AXParent,
-    // fall back to individual reads. Never accept it as the end of a path.
+    // An explicitly unsupported/missing AXParent is an authoritative dead end;
+    // transient errors or wrong CF types still fall back to individual reads.
+    if absent(parent) {
+        return Some((role, None));
+    }
     if parent.is_null() || CFGetTypeID(parent) != AXUIElementGetTypeID() {
         return None;
     }
     CFRetain(parent);
     Some((role, Some(RetainedAx(parent.cast_mut()))))
+}
+
+/// Minimal 2-attribute batch for `ControlIdentity::press_at`: verifies role
+/// and enabled state in a single Mach IPC without requesting titles or values.
+pub(super) unsafe fn press_meta(el: AXUIElementRef) -> Option<(String, Option<bool>)> {
+    thread_local! {
+        static KEYS: OwnedValue = unsafe { names(["AXRole", "AXEnabled"]) };
+    }
+    KEYS.with(|keys| {
+        metadata::<2, _>(el, keys, |[role, enabled]| {
+            Some((cfstring_to_rust(role)?, flag(enabled, true)))
+        })
+        .flatten()
+    })
 }
 
 // A hint from modal discovery only selects the shape of this request.
@@ -558,6 +575,18 @@ mod tests {
                 kAXErrorSuccess
             );
             assert_eq!(pid, std::process::id() as i32);
+            // Explicitly absent AXParent is an authoritative stop; transient errors are not.
+            for err in [UNSUPPORTED, NO_VALUE] {
+                let v = OwnedValue(AXValueCreate(ERROR_VALUE, (&err as *const AXError).cast()));
+                let (role, next) = decode_ancestor(leaf.0, v.0).unwrap();
+                assert_eq!(role, "AXGroup");
+                assert!(next.is_none());
+            }
+            for err in [INVALID_ELEMENT, kAXErrorCannotComplete] {
+                let v = OwnedValue(AXValueCreate(ERROR_VALUE, (&err as *const AXError).cast()));
+                assert!(decode_ancestor(leaf.0, v.0).is_none());
+            }
+            assert!(press_meta(std::ptr::null_mut()).is_none());
         }
     }
     #[test]

@@ -62,11 +62,13 @@ impl Edits {
             let target = match action {
                 AgentAction::TypeText { .. }
                 | AgentAction::Hotkey { .. }
+                | AgentAction::KeyHold { .. }
                 | AgentAction::KeySequence { .. } => e.focused,
                 AgentAction::Edit { edit, .. } => e.id == edit.field,
-                AgentAction::SiteSearch { x, y } | AgentAction::RightClick { x, y, .. } => {
-                    e.covers(*x, *y)
-                }
+                AgentAction::SiteSearch { x, y }
+                | AgentAction::RightClick { x, y, .. }
+                | AgentAction::LongPress { x, y, .. }
+                | AgentAction::ModifierClick { x, y, .. } => e.covers(*x, *y),
                 AgentAction::Fill { x, y, .. }
                 | AgentAction::Click { x, y, .. }
                 | AgentAction::DoubleClick { x, y, .. }
@@ -383,8 +385,11 @@ impl Watch {
             }
             AgentAction::Click { .. }
             | AgentAction::DoubleClick { .. }
+            | AgentAction::LongPress { .. }
+            | AgentAction::ModifierClick { .. }
             | AgentAction::AxPress { .. }
             | AgentAction::Hotkey { .. }
+            | AgentAction::KeyHold { .. }
             | AgentAction::KeySequence { .. }
             | AgentAction::SiteSearch { .. }
             | AgentAction::Fill { .. }

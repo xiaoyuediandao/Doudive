@@ -84,7 +84,9 @@ impl History {
         let (x, y, label) = match action {
             AgentAction::Click { x, y, target }
             | AgentAction::DoubleClick { x, y, target }
-            | AgentAction::RightClick { x, y, target } => (*x, *y, target),
+            | AgentAction::RightClick { x, y, target }
+            | AgentAction::LongPress { x, y, target, .. }
+            | AgentAction::ModifierClick { x, y, target, .. } => (*x, *y, target),
             _ => return false,
         };
         let Some(s) = view else { return false };

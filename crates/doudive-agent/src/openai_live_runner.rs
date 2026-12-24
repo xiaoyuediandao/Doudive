@@ -372,6 +372,25 @@ fn action_history_label(action: &AgentAction) -> String {
     match action {
         AgentAction::Click { x, y, target } => format!("点击 {target} @({x:.0},{y:.0})"),
         AgentAction::DoubleClick { x, y, target } => format!("双击 {target} @({x:.0},{y:.0})"),
+        AgentAction::LongPress {
+            x,
+            y,
+            duration_ms,
+            right_button,
+            target,
+        } => format!(
+            "{}长按 {target} ({duration_ms}ms) @({x:.0},{y:.0})",
+            if *right_button { "右键" } else { "" }
+        ),
+        AgentAction::ModifierClick {
+            x,
+            y,
+            modifiers,
+            target,
+        } => format!(
+            "{}+点击 {target} @({x:.0},{y:.0})",
+            modifiers.join("+")
+        ),
         AgentAction::Fill {
             x,
             y,
@@ -391,6 +410,31 @@ fn action_oscillation_key(action: &AgentAction) -> String {
             (*x / 20.0).round() as i32,
             (*y / 20.0).round() as i32
         ),
+        AgentAction::LongPress {
+            x,
+            y,
+            right_button,
+            target,
+            ..
+        } => format!(
+            "longpress:{}:{}:{},{}",
+            if *right_button { "r" } else { "l" },
+            clip(target.trim(), 16),
+            (*x / 20.0).round() as i32,
+            (*y / 20.0).round() as i32
+        ),
+        AgentAction::ModifierClick {
+            x,
+            y,
+            modifiers,
+            target,
+        } => format!(
+            "modclick:{}:{}:{},{}",
+            modifiers.join("+"),
+            clip(target.trim(), 16),
+            (*x / 20.0).round() as i32,
+            (*y / 20.0).round() as i32
+        ),
         AgentAction::Fill { x, y, target, .. } => format!(
             "fill:{}:{},{}",
             clip(target.trim(), 16),
@@ -399,6 +443,7 @@ fn action_oscillation_key(action: &AgentAction) -> String {
         ),
         AgentAction::TypeText { content, .. } => format!("type:{}", clip(content, 16)),
         AgentAction::Hotkey { keys, .. } => format!("key:{keys}"),
+        AgentAction::KeyHold { keys, hold_ms, .. } => format!("keyhold:{keys}:{hold_ms}"),
         other => other.short_description(),
     }
 }
@@ -2412,6 +2457,12 @@ pub(crate) async fn run_openai_flagship_loop(
         let mut replan = false;
         let mut cleared_overlay_for_annotations = false;
         let ax_snap_for_step = snap.as_ref().and_then(|s| s.ax_snap.clone());
+        let stream_type_allowed = crate::stream_typing::global_stream_typing_enabled()
+            && settings.operating_mode == OperatingMode::Live
+            && !crate::safety::ask_each(&settings.custom_instructions)
+            && !crate::safety::ask_each(&current_goal);
+        let turn_front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+        let mut active_stream_typer: Option<crate::stream_typing::LiveStreamTyper> = None;
 
         loop {
             let ev = tokio::select! {
@@ -2432,13 +2483,58 @@ pub(crate) async fn run_openai_flagship_loop(
                 break;
             };
             if exec.token.load(Ordering::Acquire) {
+                if let Some(typer) = active_stream_typer.take() {
+                    let _ = typer.abort_without_return().await;
+                }
                 stream_task.abort();
                 remember_actions(exec, &action_history);
                 anyhow::bail!("INTERRUPTED_BY_USER");
             }
             let inv = match ev {
+                StreamEvent::TypeTextDelta { call_id, delta } => {
+                    let already_streaming = active_stream_typer
+                        .as_ref()
+                        .is_some_and(|t| t.call_id() == call_id && t.is_started());
+                    if stream_type_allowed
+                        && executed == 0
+                        && step_outputs.is_empty()
+                        && (already_streaming || user_updates.is_empty())
+                    {
+                        let typer = active_stream_typer.get_or_insert_with(|| {
+                            crate::stream_typing::LiveStreamTyper::new(call_id.clone())
+                        });
+                        if typer.call_id() == call_id {
+                            if let Some(first_chunk) = typer.feed_delta(&delta) {
+                                if let Some(f) = exec.frames.latest() {
+                                    before_sig = f.luma_sig.clone();
+                                }
+                                bridge::show_answer("");
+                                bridge::overlay_clear();
+                                bridge::set_status(PillStatusCode::Executing, "流式输入文本中…");
+                                typer.start_worker(
+                                    first_chunk,
+                                    crate::stream_typing::WorkerLaunch {
+                                        abort_flag: exec.token.clone(),
+                                        cfg: doudive_macos_sys::StreamTypeConfig {
+                                            frontmost_pid: turn_front_pid,
+                                            require_ax_focus: false,
+                                        },
+                                        pre_open: None,
+                                        guard_hold: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 StreamEvent::ToolCallReady(inv) => inv,
                 StreamEvent::InvalidCall(call_id, issue) => {
+                    if let Some(typer) = active_stream_typer.take() {
+                        if typer.abort_without_return().await {
+                            executed += 1;
+                        }
+                    }
                     bridge::append_log(&format!("[WARN] 工具参数无效，已要求模型修正: {issue}"));
                     step_outputs.push((
                         call_id,
@@ -2450,6 +2546,85 @@ pub(crate) async fn run_openai_flagship_loop(
                 }
                 _ => continue,
             };
+            let matching_stream_typer = if active_stream_typer
+                .as_ref()
+                .is_some_and(|t| t.call_id() == inv.call_id)
+            {
+                active_stream_typer.take()
+            } else {
+                if let Some(stale) = active_stream_typer.take() {
+                    if stale.abort_without_return().await {
+                        executed += 1;
+                    }
+                }
+                None
+            };
+            if let Some(typer) = matching_stream_typer {
+                if let AgentAction::TypeText { content, submit } = &inv.action {
+                    if let Err(err) = crate::live_runner::check_live_action_safety(&inv.action) {
+                        let posted = typer.abort_without_return().await;
+                        if posted {
+                            executed += 1;
+                        }
+                        bridge::append_log(&format!("[WARN] 安全规则已拦截流式输入: {err}"));
+                        let partial = if posted {
+                            " A benign prefix was already typed before blocking (Return was NOT pressed)."
+                        } else {
+                            ""
+                        };
+                        step_outputs.push((
+                            inv.call_id,
+                            format!(
+                                "ERROR: blocked by local safety policy ({err}).{partial} Inspect the updated screen."
+                            ),
+                        ));
+                        continue;
+                    }
+                    if typer.is_started() {
+                        bridge::show_answer("");
+                        bridge::overlay_clear();
+                        let desc = action_history_label(&inv.action);
+                        bridge::set_status(PillStatusCode::Executing, &desc);
+                        bridge::append_log(&format!("[ACT] 第 {step} 步 · {desc} (流式)"));
+                        match typer.finish(content, *submit).await {
+                            crate::stream_typing::StreamFinish::Completed => {
+                                executed += 1;
+                                recent_osc_keys.push_back(action_oscillation_key(&inv.action));
+                                while recent_osc_keys.len() > 6 {
+                                    recent_osc_keys.pop_front();
+                                }
+                                action_history.push(desc);
+                                step_outputs.push((
+                                    inv.call_id,
+                                    format!("Typed {} chars", content.chars().count()),
+                                ));
+                                continue;
+                            }
+                            crate::stream_typing::StreamFinish::NotStarted => {}
+                            crate::stream_typing::StreamFinish::Failed { err, posted } => {
+                                if posted {
+                                    executed += 1;
+                                }
+                                if exec.token.load(Ordering::Acquire) {
+                                    stream_task.abort();
+                                    remember_actions(exec, &action_history);
+                                    anyhow::bail!("INTERRUPTED_BY_USER");
+                                }
+                                bridge::append_log(&format!("[WARN] 流式输入失败: {err}"));
+                                step_outputs.push((
+                                    inv.call_id,
+                                    format!(
+                                        "ERROR: {err}. Inspect the updated screen and AX_TREE to self-correct."
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                } else if typer.abort_without_return().await {
+                    executed += 1;
+                }
+            }
             if let AgentAction::Done { summary } = &inv.action {
                 finished_summary = Some(summary.trim().to_owned());
                 step_outputs.push((inv.call_id, "Task completed.".into()));
@@ -2602,6 +2777,25 @@ pub(crate) async fn run_openai_flagship_loop(
                 bridge::overlay_clear();
             }
             let desc = action_history_label(&inv.action);
+            if settings.operating_mode == OperatingMode::Live
+                && inv.action.is_mutating_os_action()
+                && (crate::safety::ask_each(&settings.custom_instructions)
+                    || crate::safety::ask_each(&current_goal))
+            {
+                if let Err(err) = exec
+                    .confirm_input(
+                        "允许这次操作吗？",
+                        &format!("{desc} · 按你的要求逐步确认"),
+                        0.0,
+                        settings.confirm_countdown_secs,
+                    )
+                    .await
+                {
+                    stream_task.abort();
+                    remember_actions(exec, &action_history);
+                    return Err(err);
+                }
+            }
             bridge::set_status(PillStatusCode::Executing, &desc);
             bridge::append_log(&format!("[ACT] 第 {step} 步 · {desc}"));
             if let Some(f) = exec.frames.latest() {
@@ -2617,6 +2811,11 @@ pub(crate) async fn run_openai_flagship_loop(
                 ax_snap_for_step.clone(),
             )
             .await;
+            if exec.token.load(Ordering::Acquire) {
+                stream_task.abort();
+                remember_actions(exec, &action_history);
+                anyhow::bail!("INTERRUPTED_BY_USER");
+            }
             if inv.action.is_mutating_os_action() {
                 executed += 1;
                 recent_osc_keys.push_back(action_oscillation_key(&inv.action));
@@ -2666,6 +2865,12 @@ pub(crate) async fn run_openai_flagship_loop(
                         ),
                     ));
                 }
+            }
+        }
+
+        if let Some(typer) = active_stream_typer.take() {
+            if typer.abort_without_return().await {
+                executed += 1;
             }
         }
 

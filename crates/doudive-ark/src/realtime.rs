@@ -35,6 +35,7 @@ fn create_session(mode: OperatingMode, custom: &str) -> Value {
             function("gui_click","target","单击控件。target 只写 名称@x,y，例如 搜索框@360,120。"),
             function("gui_double_click","target","双击控件。target 写 名称@x,y。"),
             function("gui_right_click","target","右键点控件。target 写 名称@x,y。"),
+            function("gui_long_press","target","原地长按控件。target 写 名称@x,y 或 名称@x,y|毫秒数，例如 图标@360,420|800。"),
             function("gui_hover","target","将鼠标移到控件上悬停，不点击。target 写 名称@x,y。"),
             function("gui_drag","path","拖动目标到指定位置。path 写 名称@起点x,起点y->终点x,终点y，例如 滑块@80,520->480,520。"),
             function("gui_select","field","在下拉框选择一项，field 写 下拉框名称@x,y|选项原文。"),
@@ -131,6 +132,29 @@ impl RealtimeCall {
                     "gui_right_click" => AgentAction::RightClick { x, y, target },
                     "gui_hover" => AgentAction::Hover { x, y, target },
                     _ => AgentAction::Click { x, y, target },
+                }
+            }
+            "gui_long_press" => {
+                let raw = field(&v, "target")?;
+                let (head, duration_ms) = match raw.split_once(['|', '｜']) {
+                    Some((h, ms)) => (
+                        h,
+                        ms.trim()
+                            .parse::<i64>()
+                            .map(|n| n.clamp(150, 5000) as u64)
+                            .unwrap_or(600),
+                    ),
+                    None => (raw, 600),
+                };
+                let AgentAction::Click { x, y, target } = parse_target(head)? else {
+                    unreachable!()
+                };
+                AgentAction::LongPress {
+                    x,
+                    y,
+                    duration_ms,
+                    right_button: false,
+                    target,
                 }
             }
             "gui_drag" => {
@@ -588,6 +612,22 @@ mod tests {
             panic!()
         };
         assert!(matches!(&sm[0], AgentAction::Scroll { amount: 260, .. }));
+        let lp = call("gui_long_press", json!({"target":"图标@360,420|1200"}))
+            .decode((0., 0.))
+            .unwrap();
+        let Instruction::Actions(lpa) = lp else {
+            panic!()
+        };
+        assert!(matches!(
+            &lpa[0],
+            AgentAction::LongPress {
+                x: 360.,
+                y: 420.,
+                duration_ms: 1200,
+                right_button: false,
+                ..
+            }
+        ));
     }
 
     #[test]

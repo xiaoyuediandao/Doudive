@@ -607,6 +607,8 @@ pub(super) fn target_label(action: &AgentAction) -> Option<&str> {
         | AgentAction::Fill { target, .. }
         | AgentAction::Select { target, .. }
         | AgentAction::RightClick { target, .. }
+        | AgentAction::LongPress { target, .. }
+        | AgentAction::ModifierClick { target, .. }
         | AgentAction::Hover { target, .. }
         | AgentAction::AxPress { target, .. }
         | AgentAction::AxSetValue { target, .. } => Some(target),
@@ -944,6 +946,8 @@ pub(super) fn wrong_surface(
         AgentAction::Click { x, y, .. }
         | AgentAction::RightClick { x, y, .. }
         | AgentAction::DoubleClick { x, y, .. }
+        | AgentAction::LongPress { x, y, .. }
+        | AgentAction::ModifierClick { x, y, .. }
         | AgentAction::Fill { x, y, .. }
         | AgentAction::Select { x, y, .. }
         | AgentAction::Hover { x, y, .. } => {

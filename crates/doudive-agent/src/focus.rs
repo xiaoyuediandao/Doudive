@@ -1072,6 +1072,28 @@ impl Surface {
     pub(super) fn current(&self) -> bool {
         self.check_focus().is_ok()
     }
+    /// Verify window focus and (when present) live web document identity
+    /// without reading `AXFocusedWindow` twice when both share the same handle.
+    pub(super) fn current_with_document(
+        &self,
+        doc: Option<&doudive_macos_sys::ax::Document>,
+    ) -> bool {
+        let Some(doc) = doc else {
+            return self.current();
+        };
+        let foreground = || bridge::frontmost_app_info().is_some_and(|(pid, _)| pid == self.pid);
+        if !foreground() {
+            return false;
+        }
+        if let Some(matched) = self
+            .window
+            .as_ref()
+            .and_then(|w| w.matches_focused_document(doc))
+        {
+            return matched && foreground();
+        }
+        self.current() && doc.is_current()
+    }
     pub(super) fn check_focus(&self) -> std::result::Result<(), FocusLoss> {
         let foreground = || match bridge::frontmost_app_info() {
             Some((pid, _)) if pid == self.pid => Ok(()),

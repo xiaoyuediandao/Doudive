@@ -630,7 +630,7 @@ fn needs_tail_grace(text: &str, elapsed: u64, stamp: focus::Stamp, settings: &Se
 fn tool_origin<'a>(session: &'a AtomicBool, stamp: focus::Stamp, name: &str) -> Origin<'a> {
     use doudive_kernel::Action;
     let family = match name {
-        "gui_click" | "gui_double_click" | "gui_right_click" => Action::Press,
+        "gui_click" | "gui_double_click" | "gui_right_click" | "gui_long_press" => Action::Press,
         "gui_scroll" => Action::Scroll,
         "gui_drag" => Action::Drag,
         _ => return Origin::Voice(session, stamp),
@@ -2904,6 +2904,8 @@ impl Execution {
             AgentAction::Click { x, y, target }
             | AgentAction::DoubleClick { x, y, target }
             | AgentAction::RightClick { x, y, target }
+            | AgentAction::LongPress { x, y, target, .. }
+            | AgentAction::ModifierClick { x, y, target, .. }
             | AgentAction::Hover { x, y, target }
             | AgentAction::Select { x, y, target, .. }
             | AgentAction::Fill { x, y, target, .. } => (x, y, target.to_owned()),
@@ -3417,6 +3419,8 @@ impl Execution {
                             AgentAction::Click { .. }
                                 | AgentAction::RightClick { .. }
                                 | AgentAction::DoubleClick { .. }
+                                | AgentAction::LongPress { .. }
+                                | AgentAction::ModifierClick { .. }
                                 | AgentAction::Select { .. }
                                 | AgentAction::Drag { .. }
                                 | AgentAction::Hover { .. }

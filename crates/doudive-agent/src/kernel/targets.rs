@@ -145,6 +145,8 @@ pub(in crate::orchestrator) fn check_native_hit(
         AgentAction::Click { x, y, .. }
         | AgentAction::DoubleClick { x, y, .. }
         | AgentAction::RightClick { x, y, .. }
+        | AgentAction::LongPress { x, y, .. }
+        | AgentAction::ModifierClick { x, y, .. }
         | AgentAction::Fill { x, y, .. }
         | AgentAction::Select { x, y, .. } => (*x, *y),
         _ => return Ok(()),

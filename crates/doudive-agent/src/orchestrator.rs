@@ -331,6 +331,7 @@ pub(crate) struct Execution {
     scope: Scope,
     controller: Mutex<kernel::Controller>,
     field: Mutex<Option<FieldAnchor>>,
+    stream_typer: Mutex<Option<crate::stream_typing::LiveStreamTyper>>,
     marked: Option<Arc<guide::follow::Anchor>>,
     runtime: Arc<DoudiveRuntime>,
     pub(crate) token: Arc<AtomicBool>,
@@ -1666,6 +1667,7 @@ impl DoudiveRuntime {
             scope: Scope::Normal,
             controller: Mutex::new(kernel::Controller::for_turn(allowance)),
             field: Mutex::new(None),
+            stream_typer: Mutex::new(None),
             marked: None,
             runtime: me.clone(),
             token: token.clone(),
@@ -4442,7 +4444,7 @@ impl Execution {
             // Launch optional `Role::Compare` concurrently without blocking
             // SSE tool-call consumption. Aborted automatically on exit/replan.
             let mut compare_job = AbortOnDrop(monitor.spawn_compare(self, &context, &settings));
-            let mut outputs = Vec::new();
+            let mut outputs: Vec<(String, String)> = Vec::new();
             let mut finished = false;
             let mut pause_batch = false;
             let mut mutating = false;
@@ -4460,7 +4462,54 @@ impl Execution {
                     || settings.operating_mode == OperatingMode::Guide)
                     && !monitor.outstanding(),
             );
+            struct ClearStreamTyper<'a>(&'a Execution);
+            impl Drop for ClearStreamTyper<'_> {
+                fn drop(&mut self) {
+                    // Dropping LiveStreamTyper immediately sets its cancel flag
+                    // and closes the worker channel without blocking.
+                    let _ = self.0.stream_typer.lock().take();
+                }
+            }
+            let _clear_stream_typer = ClearStreamTyper(self);
+            let mut awaiting_stream_type_finish = false;
+            let stream_type_base_eligible =
+                crate::stream_typing::orchestrator_stream_typing_enabled()
+                    && settings.operating_mode == OperatingMode::Live
+                    && !self.has_fixture()
+                    && !revision_only
+                    && !edit_offered
+                    && !self.private.load(Ordering::Acquire)
+                    && !at_stop
+                    && copy_end.is_none()
+                    && reserved.is_none()
+                    && order.is_none()
+                    && rank.is_none()
+                    && research.is_none()
+                    && !crate::safety::ask_each(&settings.custom_instructions)
+                    && !crate::safety::ask_each(&context)
+                    && !grounding::page_request(&context);
+            let turn_front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
             loop {
+                if !awaiting_stream_type_finish {
+                    let leftover = self.stream_typer.lock().take();
+                    if let Some(leftover) = leftover {
+                        if leftover.abort_without_return().await {
+                            dispatched = true;
+                            mutating = true;
+                            pause_batch = true;
+                            if let Some((_, msg)) = outputs.last_mut() {
+                                msg.push_str(
+                                    "（注意：流式输入此前已发出部分前缀，未按回车，请先核对界面，切勿重发）",
+                                );
+                            }
+                        }
+                    }
+                }
+                let stream_typer_started = self
+                    .stream_typer
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|t| t.is_started());
                 let event = tokio::select! {
                     biased;
                     verdict = async { compare_job.0.as_mut().unwrap().await }, if compare_job.0.is_some() => {
@@ -4470,7 +4519,7 @@ impl Execution {
                         }
                         continue;
                     }
-                    _=self.feed.events().ready(), if monitor.outstanding() && interruptible && outputs.is_empty() && !dispatched => {
+                    _=self.feed.events().ready(), if monitor.outstanding() && interruptible && outputs.is_empty() && !dispatched && !stream_typer_started => {
                         // A subscribed outcome arrived while the model was
                         // thinking. Re-evaluate the agenda before admitting
                         // any input, even if the screen has reverted by now.
@@ -4488,7 +4537,7 @@ impl Execution {
                         desktop.applied();
                         continue 'control;
                     }
-                    change=revisions.changed(), if interruptible && outputs.is_empty() && !dispatched => {
+                    change=revisions.changed(), if interruptible && outputs.is_empty() && !dispatched && !stream_typer_started => {
                         let change=change?;
                         measure!(probe, "planner_stale", step=step, elapsed_ms=start.elapsed().as_millis(),
                             replaced=change==desktop::revision::Change::Replaced);
@@ -4586,7 +4635,118 @@ impl Execution {
                     answer_preview.push_delta(&delta, Instant::now());
                     continue;
                 }
+                if let StreamEvent::TypeTextDelta { call_id, delta } = ev {
+                    let already_streaming = self
+                        .stream_typer
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|t| t.call_id() == call_id && t.is_started());
+                    let can_accept = stream_type_base_eligible
+                        && !finished
+                        && !pause_batch
+                        && outputs.is_empty()
+                        && (already_streaming
+                            || (!dispatched
+                                && !monitor.outstanding()
+                                && self.field.lock().is_none()
+                                && prev_action.as_ref().is_none_or(|old| {
+                                    !matches!(old, AgentAction::TypeText { .. })
+                                })));
+                    if can_accept {
+                        let mut launch_chunk: Option<String> = None;
+                        {
+                            let mut slot = self.stream_typer.lock();
+                            let typer = slot.get_or_insert_with(|| {
+                                crate::stream_typing::LiveStreamTyper::new(call_id.clone())
+                            });
+                            if typer.call_id() == call_id {
+                                launch_chunk = typer.feed_delta(&delta);
+                            }
+                        }
+                        if let Some(first_chunk) = launch_chunk {
+                            let probe_action = AgentAction::TypeText {
+                                content: String::new(),
+                                submit: false,
+                            };
+                            let edits_for_worker = self.audit.lock().edits.clone();
+                            let can_start = !self.interrupt.changed_since(observed.began)
+                                && !self.watch.stale(&self.interrupt)
+                                && !guard.refuses(observed.controls.as_ref(), &probe_action)
+                                && self.current_proposal(origin, &probe_action)
+                                && !monitor.obstacle_must_be_checked(
+                                    &probe_action,
+                                    &context,
+                                    observed.controls.as_ref(),
+                                )
+                                && monitor
+                                    .unexpected_input(self, &observed, &probe_action, &settings)
+                                    .is_none()
+                                && self
+                                    .watch
+                                    .protect(self.observation.lock().as_ref(), &probe_action)
+                                    .is_ok()
+                                && edits_for_worker
+                                    .allow(
+                                        &self.ax,
+                                        observed.controls.as_ref(),
+                                        &probe_action,
+                                        false,
+                                    )
+                                    .is_ok();
+                            if !can_start {
+                                if let Some(typer) = self.stream_typer.lock().as_mut() {
+                                    typer.decline();
+                                }
+                            } else if let Ok(abort_flag) = self.input_token(false).await {
+                                if let Some(now) = self.frames.latest() {
+                                    if now.seq != frame.seq {
+                                        before_sig = now.luma_sig.clone();
+                                    }
+                                }
+                                answer_preview.on_tool_call();
+                                bridge::set_status(PillStatusCode::Executing, "流式输入文本中…");
+                                let feed_guard = self.feed.input();
+                                let ax_priority = self.ax.prioritize_input();
+                                let guard_copy = guard;
+                                if let Some(typer) = self.stream_typer.lock().as_mut() {
+                                    if typer.call_id() == call_id {
+                                        typer.start_worker(
+                                            first_chunk,
+                                            crate::stream_typing::WorkerLaunch {
+                                                abort_flag,
+                                                cfg: doudive_macos_sys::StreamTypeConfig {
+                                                    frontmost_pid: turn_front_pid,
+                                                    require_ax_focus: true,
+                                                },
+                                                pre_open: Some(Box::new(move || {
+                                                    edits_for_worker.keyboard(None, guard_copy)
+                                                })),
+                                                guard_hold: Some(Box::new((
+                                                    feed_guard,
+                                                    ax_priority,
+                                                ))),
+                                            },
+                                        );
+                                    }
+                                }
+                            } else if let Some(typer) = self.stream_typer.lock().as_mut() {
+                                typer.decline();
+                            }
+                        }
+                        awaiting_stream_type_finish = true;
+                    }
+                    continue;
+                }
                 if let StreamEvent::InvalidCall(id, issue) = ev {
+                    awaiting_stream_type_finish = false;
+                    let pending = self.stream_typer.lock().take();
+                    if let Some(typer) = pending {
+                        if typer.abort_without_return().await {
+                            dispatched = true;
+                            mutating = true;
+                            pause_batch = true;
+                        }
+                    }
                     answer_preview.on_tool_call();
                     if finished || pause_batch {
                         outputs.push((id, "Skipped after an earlier action.".into()));
@@ -4608,6 +4768,24 @@ impl Execution {
                     continue;
                 }
                 if let StreamEvent::ToolCallReady(mut inv) = ev {
+                    awaiting_stream_type_finish = false;
+                    let stale_typer = {
+                        let mut slot = self.stream_typer.lock();
+                        let matches_call = matches!(inv.action, AgentAction::TypeText { .. })
+                            && slot.as_ref().is_some_and(|t| t.call_id() == inv.call_id);
+                        if matches_call {
+                            None
+                        } else {
+                            slot.take()
+                        }
+                    };
+                    if let Some(typer) = stale_typer {
+                        if typer.abort_without_return().await {
+                            dispatched = true;
+                            mutating = true;
+                            pause_batch = true;
+                        }
+                    }
                     answer_preview.on_tool_call();
                     if finished || pause_batch {
                         outputs.push((
@@ -4624,6 +4802,16 @@ impl Execution {
                         && !dispatched
                         && outputs.is_empty()
                     {
+                        let pending = self.stream_typer.lock().take();
+                        if let Some(typer) = pending {
+                            if typer.abort_without_return().await {
+                                dispatched = true;
+                                mutating = true;
+                                pause_batch = true;
+                                outputs.push((inv.call_id, UNVERIFIED_POSTED_TEXT.into()));
+                                continue;
+                            }
+                        }
                         streams.abort_all();
                         self.wait_for_input(true).await?;
                         (turn, chain, chain_steps) = checkpoint.context("目标无法恢复")?;
@@ -5280,6 +5468,7 @@ impl Execution {
                         && matches!(
                             inv.action,
                             AgentAction::Hotkey { .. }
+                                | AgentAction::KeyHold { .. }
                                 | AgentAction::KeySequence { .. }
                                 | AgentAction::TypeText { .. }
                         )
@@ -5502,7 +5691,9 @@ impl Execution {
                     let signature = inv.operation_description();
                     let is_keyboard_nav = matches!(
                         inv.action,
-                        AgentAction::Hotkey { .. } | AgentAction::KeySequence { .. }
+                        AgentAction::Hotkey { .. }
+                            | AgentAction::KeyHold { .. }
+                            | AgentAction::KeySequence { .. }
                     );
                     let is_repeat_tracked = inv.action.is_mutating_os_action()
                         && !matches!(inv.action, AgentAction::Scroll { .. })
@@ -5634,6 +5825,20 @@ impl Execution {
                             },
                         )
                         .await;
+                    let leftover = self.stream_typer.lock().take();
+                    if let Some(leftover) = leftover {
+                        if leftover.abort_without_return().await {
+                            dispatched = true;
+                            mutating = true;
+                            pause_batch = true;
+                            if outcome
+                                .as_ref()
+                                .is_err_and(|e| e.is::<doudive_macos_sys::input::StaleClick>())
+                            {
+                                outcome = Err(doudive_macos_sys::input::PostedText.into());
+                            }
+                        }
+                    }
                     if let Some(press) = press {
                         press
                             .settle(self, &mut outcome, &mut desktop, &observed, press_origin)
@@ -5669,7 +5874,9 @@ impl Execution {
                                 list_scan.applied(list_before);
                                 if matches!(
                                     inv.action,
-                                    AgentAction::Hotkey { .. } | AgentAction::KeySequence { .. }
+                                    AgentAction::Hotkey { .. }
+                                        | AgentAction::KeyHold { .. }
+                                        | AgentAction::KeySequence { .. }
                                 ) {
                                     desktop.applied_fast();
                                 } else {
@@ -6095,6 +6302,13 @@ impl Execution {
                     }
                 }
             }
+            let leftover = self.stream_typer.lock().take();
+            if let Some(leftover) = leftover {
+                if leftover.abort_without_return().await {
+                    dispatched = true;
+                    mutating = true;
+                }
+            }
             // Locally committed input survives an SSE disconnect before
             // response.completed. Never reuse a partial model response.
             self.check()?;
@@ -6462,6 +6676,8 @@ impl Execution {
                     | AgentAction::Scroll { .. }
                     | AgentAction::RightClick { .. }
                     | AgentAction::DoubleClick { .. }
+                    | AgentAction::LongPress { .. }
+                    | AgentAction::ModifierClick { .. }
                     | AgentAction::Hover { .. }
                     | AgentAction::Drag { .. }
             ))
@@ -6578,7 +6794,7 @@ impl Execution {
         Ok(outcome)
     }
 
-    async fn confirm_input(
+    pub(crate) async fn confirm_input(
         &self,
         question: &str,
         detail: &str,
@@ -6836,6 +7052,8 @@ impl Execution {
                 AgentAction::Click { x, y, target }
                 | AgentAction::DoubleClick { x, y, target }
                 | AgentAction::RightClick { x, y, target }
+                | AgentAction::LongPress { x, y, target, .. }
+                | AgentAction::ModifierClick { x, y, target, .. }
                 | AgentAction::Hover { x, y, target }
                 | AgentAction::Fill { x, y, target, .. } => {
                     self.observation.lock().as_ref().and_then(|s| {
@@ -6900,6 +7118,8 @@ impl Execution {
                 AgentAction::Click { x, y, .. }
                 | AgentAction::DoubleClick { x, y, .. }
                 | AgentAction::RightClick { x, y, .. }
+                | AgentAction::LongPress { x, y, .. }
+                | AgentAction::ModifierClick { x, y, .. }
                 | AgentAction::Hover { x, y, .. }
                 | AgentAction::Fill { x, y, .. } => {
                     #[cfg(feature = "desktop-check")]
@@ -6963,6 +7183,8 @@ impl Execution {
             | AgentAction::Select { x, y, .. }
             | AgentAction::RightClick { x, y, .. }
             | AgentAction::DoubleClick { x, y, .. }
+            | AgentAction::LongPress { x, y, .. }
+            | AgentAction::ModifierClick { x, y, .. }
             | AgentAction::Hover { x, y, .. }
             | AgentAction::Scroll { x, y, .. } => Some((*x, *y)),
             AgentAction::Drag {
@@ -7055,6 +7277,8 @@ impl Execution {
                     );
                 }
                 AgentAction::Click { x, y, .. }
+                | AgentAction::LongPress { x, y, .. }
+                | AgentAction::ModifierClick { x, y, .. }
                 | AgentAction::Scroll { x, y, .. }
                 | AgentAction::Hover { x, y, .. }
                 | AgentAction::Fill { x, y, .. }
@@ -7290,6 +7514,8 @@ impl Execution {
                     AgentAction::Click { .. }
                         | AgentAction::DoubleClick { .. }
                         | AgentAction::RightClick { .. }
+                        | AgentAction::LongPress { .. }
+                        | AgentAction::ModifierClick { .. }
                         | AgentAction::Select { .. }
                         | AgentAction::Fill { .. }
                 ) && option.is_none()
@@ -7664,6 +7890,7 @@ impl Execution {
             if matches!(
                 action,
                 AgentAction::Hotkey { .. }
+                    | AgentAction::KeyHold { .. }
                     | AgentAction::KeySequence { .. }
                     | AgentAction::TypeText { .. }
             ) {
@@ -7861,7 +8088,9 @@ impl Execution {
                 | AgentAction::Fill { x, y, target, .. }
                 | AgentAction::Select { x, y, target, .. }
                 | AgentAction::DoubleClick { x, y, target }
-                | AgentAction::RightClick { x, y, target } => {
+                | AgentAction::RightClick { x, y, target }
+                | AgentAction::LongPress { x, y, target, .. }
+                | AgentAction::ModifierClick { x, y, target, .. } => {
                     let (lx, ly) = geom.norm_to_logical(*x, *y);
                     bridge::overlay_move_cursor(lx, ly, true);
                     bridge::overlay_add_box(
@@ -8498,6 +8727,72 @@ impl Execution {
                     sys_one_ms,
                 ))
             }
+            AgentAction::LongPress {
+                x,
+                y,
+                duration_ms,
+                right_button,
+                target,
+            } => {
+                bridge::set_status(
+                    PillStatusCode::Executing,
+                    &format!(
+                        "{}长按 {target}",
+                        if *right_button { "右键" } else { "" }
+                    ),
+                );
+                let (lx, ly) = geom.norm_to_logical(*x, *y);
+                let hold_ms = *duration_ms;
+                let right = *right_button;
+                self.run_blocking_input(
+                    settings.action_speed,
+                    settings.cursor_mode,
+                    move |ctl, spd| {
+                        bridge::overlay_click_ripple(lx, ly);
+                        ctl.long_press(lx, ly, hold_ms, right, spd)
+                    },
+                )
+                .await?;
+                Ok((
+                    format!(
+                        "Long-pressed ({x:.0}, {y:.0}) {target} ({} {hold_ms}ms)",
+                        if right { "right" } else { "left" }
+                    ),
+                    false,
+                    true,
+                    sys_one_ms,
+                ))
+            }
+            AgentAction::ModifierClick {
+                x,
+                y,
+                modifiers,
+                target,
+            } => {
+                let mods_label = modifiers.join("+");
+                bridge::set_status(
+                    PillStatusCode::Executing,
+                    &format!("{mods_label}+点击 {target}"),
+                );
+                let (lx, ly) = geom.norm_to_logical(*x, *y);
+                let mods = modifiers.clone();
+                let bundle = bridge::frontmost_bundle_id();
+                self.run_blocking_input(
+                    settings.action_speed,
+                    settings.cursor_mode,
+                    move |ctl, spd| {
+                        bridge::overlay_click_ripple(lx, ly);
+                        ctl.modifier_click(lx, ly, &mods, spd, bundle.as_deref())
+                    },
+                )
+                .await?;
+                Ok((
+                    format!("{mods_label}+clicked ({x:.0}, {y:.0}) {target}"),
+                    false,
+                    true,
+                    sys_one_ms,
+                ))
+            }
             AgentAction::Drag {
                 start_x,
                 start_y,
@@ -8733,6 +9028,28 @@ impl Execution {
                 bridge::set_status(PillStatusCode::Executing, "输入文本中…");
                 let txt = content.clone();
                 let sub = *submit;
+                let pending_stream = {
+                    let mut slot = self.stream_typer.lock();
+                    if slot.as_ref().is_some_and(|t| t.call_id() == inv.call_id) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(typer) = pending_stream {
+                    match typer.finish(&txt, sub).await {
+                        crate::stream_typing::StreamFinish::Completed => {
+                            return Ok(("Typed text".into(), false, true, sys_one_ms));
+                        }
+                        crate::stream_typing::StreamFinish::NotStarted => {}
+                        crate::stream_typing::StreamFinish::Failed { err, posted } => {
+                            if posted {
+                                return Err(err.context(doudive_macos_sys::input::PostedText));
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
                 self.blocking_input(
                     false,
                     settings.action_speed,
@@ -8765,6 +9082,26 @@ impl Execution {
                 )
                 .await?;
                 Ok((format!("Pressed key {keys}"), false, true, sys_one_ms))
+            }
+            AgentAction::KeyHold { keys, hold_ms, .. } => {
+                bridge::set_status(
+                    PillStatusCode::Executing,
+                    &format!("长按按键 {keys} ({hold_ms}ms)"),
+                );
+                let k = keys.clone();
+                let ms = *hold_ms;
+                let bundle = bridge::frontmost_bundle_id();
+                self.blocking_input(
+                    false,
+                    settings.action_speed,
+                    settings.cursor_mode,
+                    move |ctl, _| {
+                        edits.keyboard(Some(&k), guard)?;
+                        ctl.press_hotkey_hold(&k, ms, bundle.as_deref())
+                    },
+                )
+                .await?;
+                Ok((format!("Held key {keys} for {ms}ms"), false, true, sys_one_ms))
             }
             AgentAction::KeySequence {
                 keys, interval_ms, ..

@@ -116,12 +116,16 @@ impl Ledger {
                 let conflict = match action {
                     AgentAction::Click { x, y, .. }
                     | AgentAction::DoubleClick { x, y, .. }
+                    | AgentAction::LongPress { x, y, .. }
+                    | AgentAction::ModifierClick { x, y, .. }
                     | AgentAction::Scroll { x, y, .. }
                     | AgentAction::Fill { x, y, .. } => e.covers(*x, *y),
                     AgentAction::Drag {
                         start_x, start_y, ..
                     } => e.covers(*start_x, *start_y),
-                    AgentAction::Hotkey { keys, .. } => e.focused && slider_keys(keys),
+                    AgentAction::Hotkey { keys, .. } | AgentAction::KeyHold { keys, .. } => {
+                        e.focused && slider_keys(keys)
+                    }
                     AgentAction::KeySequence { keys, .. } => {
                         e.focused && keys.iter().any(|k| slider_keys(k))
                     }
@@ -136,7 +140,11 @@ impl Ledger {
         let target = match action {
             AgentAction::Fill { x, y, .. } => Some((*x, *y)),
             AgentAction::TypeText { .. } => None,
-            AgentAction::Hotkey { keys, .. } if editing_keys(keys) => None,
+            AgentAction::Hotkey { keys, .. } | AgentAction::KeyHold { keys, .. }
+                if editing_keys(keys) =>
+            {
+                None
+            }
             AgentAction::KeySequence { keys, .. } if keys.iter().any(|k| editing_keys(k)) => None,
             _ => return Ok(()),
         };

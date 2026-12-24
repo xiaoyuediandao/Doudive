@@ -101,8 +101,8 @@ impl PointAnchor {
         };
         unsafe {
             CFEqual(self.object.element.0, now.0)
-                && inspect_target(now.0).as_ref() == Some(&self.hit)
-                && copy_bool_attr(now.0, "AXEnabled") != Some(false)
+                && inspect_target_checked(now.0, 0.04)
+                    .is_some_and(|(hit, enabled)| hit == self.hit && enabled)
         }
     }
 

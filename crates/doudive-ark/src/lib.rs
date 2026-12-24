@@ -6,6 +6,7 @@ pub mod openai_tts;
 pub mod openai_webrtc;
 pub mod realtime;
 pub mod responses;
+pub mod stream_json;
 pub mod system_one;
 pub mod tools;
 pub mod types;

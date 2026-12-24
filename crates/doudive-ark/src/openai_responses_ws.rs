@@ -266,6 +266,7 @@ impl OpenAiResponsesWs {
                     }
                 }
                 "response.output_item.added"
+                | "response.function_call_arguments.delta"
                 | "response.function_call_arguments.done"
                 | "response.output_item.done" => {
                     tools.event(&ev, tx.as_ref())?;

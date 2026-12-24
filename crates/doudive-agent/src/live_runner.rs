@@ -279,6 +279,8 @@ pub(crate) fn is_pointer_action(action: &AgentAction) -> bool {
         AgentAction::Click { .. }
             | AgentAction::DoubleClick { .. }
             | AgentAction::RightClick { .. }
+            | AgentAction::LongPress { .. }
+            | AgentAction::ModifierClick { .. }
             | AgentAction::Hover { .. }
             | AgentAction::Drag { .. }
             | AgentAction::Scroll { .. }
@@ -449,6 +451,44 @@ fn prepare_pointer_pass_through(lx: f64, ly: f64) -> bridge::PillPassThrough {
     bridge::PillPassThrough::acquire()
 }
 
+/// Enforces local hard-block safety rules (extreme destructive shell commands
+/// and model-supplied `{{vault:...}}` placeholders) across every Live / Realtime
+/// / Gemini action before any OS input event is posted.
+pub(crate) fn check_live_action_safety(action: &AgentAction) -> Result<()> {
+    let risk = crate::safety::evaluate_local_risk(action);
+    if risk.hard_block_confirm {
+        anyhow::bail!("本地安全规则已拦截（{}）", risk.reason);
+    }
+    let contains_vault = |s: &str| s.to_ascii_lowercase().contains("{{vault:");
+    match action {
+        AgentAction::TypeText { content, .. }
+        | AgentAction::Fill { content, .. }
+        | AgentAction::Select {
+            option: content, ..
+        }
+        | AgentAction::AxSetValue { value: content, .. } => {
+            anyhow::ensure!(!contains_vault(content), "不能使用模型提供的凭据占位符");
+        }
+        AgentAction::Form { fields } => {
+            for field in fields {
+                anyhow::ensure!(
+                    !contains_vault(&field.value),
+                    "不能使用模型提供的凭据占位符"
+                );
+                let field_risk = crate::safety::evaluate_local_risk(&AgentAction::TypeText {
+                    content: field.value.clone(),
+                    submit: false,
+                });
+                if field_risk.hard_block_confirm {
+                    anyhow::bail!("本地安全规则已拦截（{}）", field_risk.reason);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(crate) async fn dispatch_live_action_raw(
     frames: &doudive_vision::FrameHub,
     token: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -457,6 +497,11 @@ pub(crate) async fn dispatch_live_action_raw(
     mode: OperatingMode,
     ax_snap: Option<std::sync::Arc<doudive_macos_sys::AxSnapshot>>,
 ) -> Result<String> {
+    if matches!(mode, OperatingMode::Live | OperatingMode::Background)
+        && action.is_mutating_os_action()
+    {
+        check_live_action_safety(action)?;
+    }
     let geom = frames
         .latest()
         .map(|f| f.geometry)
@@ -525,6 +570,15 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
+                if let Some((true, b)) = bridge::activate_window_at(lx, ly) {
+                    std::thread::sleep(Duration::from_millis(
+                        if b == "com.apple.ScreenContinuity" {
+                            90
+                        } else {
+                            55
+                        },
+                    ));
+                }
                 bridge::overlay_click_ripple(lx, ly);
                 ctl.double_click(lx, ly, speed)?;
                 Ok(format!("Double-clicked {target}"))
@@ -533,14 +587,88 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
+                let hit = bridge::activate_window_at(lx, ly);
+                let hit_mirror = hit
+                    .as_ref()
+                    .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
+                if hit.as_ref().is_some_and(|(switched, _)| *switched) {
+                    std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
+                }
+                let is_canvas = hit_mirror
+                    || bundle.as_deref() == Some("com.apple.ScreenContinuity")
+                    || snap_ref.is_none_or(|s| s.elements.len() <= 2);
                 bridge::overlay_click_ripple(lx, ly);
-                ctl.right_click(lx, ly, speed)?;
+                if is_canvas {
+                    ctl.right_click(lx, ly, doudive_config::ActionSpeed::Deliberate)?;
+                } else {
+                    ctl.right_click(lx, ly, speed)?;
+                }
                 Ok(format!("Right-clicked {target}"))
+            }
+            AgentAction::LongPress {
+                x,
+                y,
+                duration_ms,
+                right_button,
+                target,
+            } => {
+                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
+                let (lx, ly) = geom.norm_to_logical(sx, sy);
+                let _pass = prepare_pointer_pass_through(lx, ly);
+                if let Some((true, b)) = bridge::activate_window_at(lx, ly) {
+                    std::thread::sleep(Duration::from_millis(
+                        if b == "com.apple.ScreenContinuity" {
+                            90
+                        } else {
+                            55
+                        },
+                    ));
+                }
+                bridge::overlay_click_ripple(lx, ly);
+                ctl.long_press(lx, ly, duration_ms, right_button, speed)?;
+                Ok(format!(
+                    "Long-pressed {target} ({} {}ms) at ({sx:.0},{sy:.0})",
+                    if right_button { "right" } else { "left" },
+                    duration_ms
+                ))
+            }
+            AgentAction::ModifierClick {
+                x,
+                y,
+                modifiers,
+                target,
+            } => {
+                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
+                let (lx, ly) = geom.norm_to_logical(sx, sy);
+                let _pass = prepare_pointer_pass_through(lx, ly);
+                let hit = bridge::activate_window_at(lx, ly);
+                let hit_mirror = hit
+                    .as_ref()
+                    .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
+                if hit.as_ref().is_some_and(|(switched, _)| *switched) {
+                    std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
+                }
+                let cur_bundle = bridge::frontmost_bundle_id().or(bundle);
+                bridge::overlay_click_ripple(lx, ly);
+                ctl.modifier_click(lx, ly, &modifiers, speed, cur_bundle.as_deref())?;
+                Ok(format!(
+                    "{}+clicked {target} at ({sx:.0},{sy:.0})",
+                    modifiers.join("+")
+                ))
             }
             AgentAction::Hover { x, y, target } => {
                 let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
+                if let Some((true, b)) = bridge::activate_window_at(lx, ly) {
+                    std::thread::sleep(Duration::from_millis(
+                        if b == "com.apple.ScreenContinuity" {
+                            90
+                        } else {
+                            55
+                        },
+                    ));
+                }
                 ctl.move_smooth(lx, ly, speed)?;
                 Ok(format!("Hovered {target}"))
             }
@@ -662,6 +790,15 @@ pub(crate) async fn dispatch_live_action_raw(
                 let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
                 let (lx, ly) = geom.norm_to_logical(sx, sy);
                 let _pass = prepare_pointer_pass_through(lx, ly);
+                if let Some((true, b)) = bridge::activate_window_at(lx, ly) {
+                    std::thread::sleep(Duration::from_millis(
+                        if b == "com.apple.ScreenContinuity" {
+                            90
+                        } else {
+                            55
+                        },
+                    ));
+                }
                 bridge::overlay_click_ripple(lx, ly);
                 ctl.click(lx, ly, speed)?;
                 Ok(format!(
@@ -694,6 +831,11 @@ pub(crate) async fn dispatch_live_action_raw(
                 let cur_bundle = bridge::frontmost_bundle_id().or(bundle);
                 ctl.press_hotkey(&keys, cur_bundle.as_deref())?;
                 Ok(format!("Pressed {keys}"))
+            }
+            AgentAction::KeyHold { keys, hold_ms, .. } => {
+                let cur_bundle = bridge::frontmost_bundle_id().or(bundle);
+                ctl.press_hotkey_hold(&keys, hold_ms, cur_bundle.as_deref())?;
+                Ok(format!("Held {keys} for {hold_ms}ms"))
             }
             AgentAction::KeySequence {
                 keys, interval_ms, ..
@@ -939,6 +1081,8 @@ fn preview_action(action: &AgentAction, geom: doudive_vision::DisplayGeometry) {
         | AgentAction::Select { x, y, target, .. }
         | AgentAction::DoubleClick { x, y, target }
         | AgentAction::RightClick { x, y, target }
+        | AgentAction::LongPress { x, y, target, .. }
+        | AgentAction::ModifierClick { x, y, target, .. }
         | AgentAction::Hover { x, y, target } => {
             let (lx, ly) = geom.norm_to_logical(*x, *y);
             bridge::overlay_move_cursor(lx, ly, true);
@@ -968,5 +1112,87 @@ fn preview_action(action: &AgentAction, geom: doudive_vision::DisplayGeometry) {
             96.0,
             &format!("[Dry-Run] {}", other.short_description()),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_live_action_safety;
+    use doudive_ark::types::FieldEdit;
+    use doudive_ark::AgentAction;
+
+    #[test]
+    fn live_safety_gate_blocks_destructive_commands_and_vault_placeholders() {
+        for blocked in [
+            AgentAction::TypeText {
+                content: "rm -rf /".into(),
+                submit: false,
+            },
+            AgentAction::Fill {
+                x: 100.0,
+                y: 100.0,
+                target: "终端".into(),
+                content: "dd if=/dev/zero of=/dev/disk0".into(),
+                replace: true,
+            },
+            AgentAction::TypeText {
+                content: "secret={{vault:prod_token}}".into(),
+                submit: false,
+            },
+            AgentAction::Fill {
+                x: 100.0,
+                y: 100.0,
+                target: "密钥".into(),
+                content: "{{VAULT:api}}".into(),
+                replace: true,
+            },
+            AgentAction::Form {
+                fields: vec![FieldEdit {
+                    id: "e1".into(),
+                    value: "mkfs.ext4 /dev/sda".into(),
+                }],
+            },
+            AgentAction::Form {
+                fields: vec![FieldEdit {
+                    id: "e2".into(),
+                    value: "{{vault:pw}}".into(),
+                }],
+            },
+        ] {
+            assert!(
+                check_live_action_safety(&blocked).is_err(),
+                "must block {blocked:?}"
+            );
+        }
+
+        for allowed in [
+            AgentAction::LongPress {
+                x: 200.0,
+                y: 300.0,
+                duration_ms: 700,
+                right_button: false,
+                target: "图标".into(),
+            },
+            AgentAction::ModifierClick {
+                x: 200.0,
+                y: 300.0,
+                modifiers: vec!["cmd".into()],
+                target: "链接".into(),
+            },
+            AgentAction::KeyHold {
+                keys: "w".into(),
+                hold_ms: 800,
+                description: "前进".into(),
+            },
+            AgentAction::TypeText {
+                content: "普通搜索文本".into(),
+                submit: true,
+            },
+        ] {
+            assert!(
+                check_live_action_safety(&allowed).is_ok(),
+                "must allow {allowed:?}"
+            );
+        }
     }
 }

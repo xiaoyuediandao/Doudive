@@ -1075,6 +1075,7 @@ impl DoudiveRuntime {
             resumed: None,
             scope: Scope::Normal,
             field: Mutex::new(None),
+            stream_typer: Mutex::new(None),
             marked: None,
             runtime: self.clone(),
             token: self.interrupt.abort_flag(),

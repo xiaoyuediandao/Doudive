@@ -422,27 +422,28 @@ impl BoundClick for Press {
         lx: f64,
         ly: f64,
     ) -> bool {
-        if !surface.same_window(&self.scope.window) || !surface.current() {
+        if !surface.same_window(&self.scope.window) {
             return false;
         }
-        if self.scope.document.is_some() && !self.dependencies.is_empty() {
+        let waited = self.scope.document.is_some() && !self.dependencies.is_empty();
+        if waited {
+            if !surface.current() {
+                return false;
+            }
             // Give WebKit's main thread a full frame after pointer arrival to
             // dispatch `pointerenter` handlers before reading dependent values.
             std::thread::sleep(Duration::from_millis(8));
         }
         let e = &self.button;
-        let current = surface.current() && self.identity.matches_hit(lx, ly, &e.role, &e.title);
-        if !current {
+        if !surface.current_with_document(self.scope.document.as_deref()) {
+            #[cfg(feature = "desktop-check")]
+            eprintln!("KERNEL document or surface changed");
+            return false;
+        }
+        if !self.identity.matches_hit(lx, ly, &e.role, &e.title) {
             #[cfg(feature = "desktop-check")]
             eprintln!("KERNEL hover changed");
             return false;
-        }
-        if let Some(doc) = &self.scope.document {
-            if !doc.is_current() {
-                #[cfg(feature = "desktop-check")]
-                eprintln!("KERNEL document changed");
-                return false;
-            }
         }
         if !self.dependencies.iter().all(Dependency::is_live_current) {
             #[cfg(feature = "desktop-check")]

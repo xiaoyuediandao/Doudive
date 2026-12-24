@@ -722,6 +722,14 @@ impl FocusWindow {
             exact || Self::attached_dialog_of(self.pid, other.0, self.window.0)
         })
     }
+    /// Verify both this window's focus and `doc`'s live identity in one
+    /// `AXFocusedWindow` read whenever both refer to the exact same window.
+    pub fn matches_focused_document(&self, doc: &Document) -> Option<bool> {
+        if !doc.same_window_handle(self.pid, self.window.0) {
+            return None;
+        }
+        Some(doc.is_current())
+    }
     pub fn still_focused(&self) -> bool {
         self.matches_focus() == Some(true)
     }
@@ -816,10 +824,18 @@ impl ControlIdentity {
                 || copy_ax_attr(hit.0, "AXParent")
                     .map(RetainedAx)
                     .is_some_and(|p| CFEqual(p.0, target));
-            if !same
-                || copy_string_attr(target, "AXRole").as_deref() != Some("AXButton")
-                || copy_bool_attr(target, "AXEnabled") == Some(false)
-            {
+            let (role_ok, enabled_ok) = if let Some((role, enabled)) = press_meta(target) {
+                (
+                    role == "AXButton",
+                    enabled.or_else(|| copy_bool_attr(target, "AXEnabled")) != Some(false),
+                )
+            } else {
+                (
+                    copy_string_attr(target, "AXRole").as_deref() == Some("AXButton"),
+                    copy_bool_attr(target, "AXEnabled") != Some(false),
+                )
+            };
+            if !same || !role_ok || !enabled_ok {
                 return Err(crate::input::StaleClick.into());
             }
             ensure!(
@@ -865,12 +881,32 @@ impl PublicLink {
                 return false;
             };
             let target = self.element.0;
-            (CFEqual(target, actual.0)
+            let same = CFEqual(target, actual.0)
                 || copy_ax_attr(actual.0, "AXParent")
                     .map(RetainedAx)
-                    .is_some_and(|parent| CFEqual(target, parent.0)))
-                && control_name(target) == self.name
-                && copy_bool_attr(target, "AXEnabled") != Some(false)
+                    .is_some_and(|parent| CFEqual(target, parent.0));
+            if !same {
+                return false;
+            }
+            let (name, enabled_ok) = if let Some(meta) = target_meta(target) {
+                let name = meta.title.unwrap_or_else(|| {
+                    if meta.title_complete {
+                        title_from_label_element(target)
+                    } else {
+                        control_name(target)
+                    }
+                });
+                let enabled_ok =
+                    meta.enabled.or_else(|| copy_bool_attr(target, "AXEnabled")) != Some(false);
+                (name, enabled_ok)
+            } else {
+                (
+                    control_name(target),
+                    copy_bool_attr(target, "AXEnabled") != Some(false),
+                )
+            };
+            name == self.name
+                && enabled_ok
                 && element_url(target).as_ref() == Some(&self.destination)
         }
     }
@@ -1243,9 +1279,16 @@ impl AxEngine {
             // ascend from a hit in the front window and validate the PID.
             if web_areas.is_empty() {
                 if let Some(rect) = win_clip {
-                    if let Some(web) =
-                        web_area_from_hit(app_el, app_pid, rect, deadline, !buttons.is_empty())
-                    {
+                    let known_stops = [root_el, app_el];
+                    if let Some(web) = web_area_from_hit(
+                        app_el,
+                        app_pid,
+                        rect,
+                        deadline,
+                        !buttons.is_empty(),
+                        None,
+                        &known_stops,
+                    ) {
                         web_areas.push(web);
                     }
                 }
@@ -2285,21 +2328,29 @@ unsafe fn web_area_from_hit(
     rect: (f64, f64, f64, f64),
     deadline: Instant,
     merge: bool,
+    known_web: Option<AXUIElementRef>,
+    known_stops: &[AXUIElementRef],
 ) -> Option<RetainedAx> {
     let (x, y, r, b) = rect;
-    let mut hits = Vec::with_capacity(3);
+    let mut hits: Vec<RetainedAx> = Vec::with_capacity(3);
     let ascend = |frontier: Vec<RetainedAx>| {
         use ancestry::Step;
         ancestry::first(
             frontier,
             |el| {
+                if known_web.is_some_and(|web| CFEqual(el.0, web)) {
+                    return Some(Step::Match);
+                }
+                if known_stops.iter().any(|&stop| CFEqual(el.0, stop)) {
+                    return Some(Step::Stop);
+                }
                 if Instant::now() >= deadline {
                     return None;
                 }
                 AXUIElementSetMessagingTimeout(el.0, 0.025);
-                let (role, next) = match probe_ancestor(el.0) {
-                    Some((role, parent)) => (Some(role), parent),
-                    None => (copy_string_attr(el.0, "AXRole"), None),
+                let (role, next, authoritative) = match probe_ancestor(el.0) {
+                    Some((role, parent)) => (Some(role), parent, true),
+                    None => (copy_string_attr(el.0, "AXRole"), None, false),
                 };
                 Some(match role.as_deref() {
                     Some("AXWebArea") => {
@@ -2311,9 +2362,14 @@ unsafe fn web_area_from_hit(
                         }
                     }
                     Some("AXWindow" | "AXApplication") => Step::Stop,
-                    _ => next
-                        .or_else(|| copy_ax_attr(el.0, "AXParent").map(RetainedAx))
-                        .map_or(Step::Stop, Step::Parent),
+                    _ => {
+                        let parent = if authoritative {
+                            next
+                        } else {
+                            copy_ax_attr(el.0, "AXParent").map(RetainedAx)
+                        };
+                        parent.map_or(Step::Stop, Step::Parent)
+                    }
                 })
             },
             |a, b| CFEqual(a.0, b.0),
@@ -2340,7 +2396,9 @@ unsafe fn web_area_from_hit(
         }
         let hit = RetainedAx(raw);
         if merge {
-            hits.push(hit);
+            if !hits.iter().any(|prior| CFEqual(prior.0, hit.0)) {
+                hits.push(hit);
+            }
         } else if let Some(web) = ascend(vec![hit]) {
             return Some(web);
         }
@@ -3950,6 +4008,19 @@ unsafe fn inspect_target(el: AXUIElementRef) -> Option<HitTarget> {
 }
 
 unsafe fn inspect_target_with_timeout(el: AXUIElementRef, timeout: f32) -> Option<HitTarget> {
+    inspect_target_inner(el, timeout, false).map(|(hit, _)| hit)
+}
+
+/// Inspect target identity and `AXEnabled` in a single batched `target_meta` IPC.
+unsafe fn inspect_target_checked(el: AXUIElementRef, timeout: f32) -> Option<(HitTarget, bool)> {
+    inspect_target_inner(el, timeout, true)
+}
+
+unsafe fn inspect_target_inner(
+    el: AXUIElementRef,
+    timeout: f32,
+    need_enabled: bool,
+) -> Option<(HitTarget, bool)> {
     AXUIElementSetMessagingTimeout(el, timeout);
     let mut pid = 0;
     if AXUIElementGetPid(el, &mut pid) != kAXErrorSuccess || pid <= 0 {
@@ -3957,11 +4028,14 @@ unsafe fn inspect_target_with_timeout(el: AXUIElementRef, timeout: f32) -> Optio
     }
     if pid == std::process::id() as i32 {
         // Report the occluder to the input guard without inspecting it.
-        return Some(HitTarget {
-            pid,
-            role: String::new(),
-            label: String::new(),
-        });
+        return Some((
+            HitTarget {
+                pid,
+                role: String::new(),
+                label: String::new(),
+            },
+            false,
+        ));
     }
     // Do not request a field value when identifying a target.
     if let Some(meta) = target_meta(el) {
@@ -3983,11 +4057,19 @@ unsafe fn inspect_target_with_timeout(el: AXUIElementRef, timeout: f32) -> Optio
         {
             label = copy_string_attr(el, "AXValue").unwrap_or_default();
         }
-        return Some(HitTarget {
-            pid,
-            role,
-            label: truncate(&label, 112),
-        });
+        let enabled = if need_enabled {
+            meta.enabled.or_else(|| copy_bool_attr(el, "AXEnabled")) != Some(false)
+        } else {
+            true
+        };
+        return Some((
+            HitTarget {
+                pid,
+                role,
+                label: truncate(&label, 112),
+            },
+            enabled,
+        ));
     }
     let role = if copy_string_attr(el, "AXSubrole").as_deref() == Some("AXSwitch") {
         "AXSwitch".into()
@@ -4001,11 +4083,19 @@ unsafe fn inspect_target_with_timeout(el: AXUIElementRef, timeout: f32) -> Optio
     {
         label = copy_string_attr(el, "AXValue").unwrap_or_default();
     }
-    Some(HitTarget {
-        pid,
-        role,
-        label: truncate(&label, 112),
-    })
+    let enabled = if need_enabled {
+        copy_bool_attr(el, "AXEnabled") != Some(false)
+    } else {
+        true
+    };
+    Some((
+        HitTarget {
+            pid,
+            role,
+            label: truncate(&label, 112),
+        },
+        enabled,
+    ))
 }
 
 /// Candidate item inside an open native macOS `AXMenu` or web ARIA listbox/combobox popover.

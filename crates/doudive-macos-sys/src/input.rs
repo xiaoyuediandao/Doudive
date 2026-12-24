@@ -393,6 +393,18 @@ impl InputController {
         button: u32,
         click_state: i64,
     ) -> Result<()> {
+        self.post_mouse_with_flags(ev_type, x, y, button, click_state, 0)
+    }
+
+    fn post_mouse_with_flags(
+        &self,
+        ev_type: u32,
+        x: f64,
+        y: f64,
+        button: u32,
+        click_state: i64,
+        flags: CGEventFlags,
+    ) -> Result<()> {
         if ev_type == kCGEventLeftMouseDown || ev_type == kCGEventRightMouseDown {
             self.pointer_preflight(Ok(()))?;
             self.posted.store(true, Ordering::Release);
@@ -406,7 +418,7 @@ impl InputController {
             }
             anyhow::ensure!(!ev.is_null(), "无法创建鼠标事件");
             {
-                CGEventSetFlags(ev, 0);
+                CGEventSetFlags(ev, flags);
                 if click_state > 0 {
                     CGEventSetIntegerValueField(ev, kCGMouseEventClickState, click_state);
                 }
@@ -416,6 +428,18 @@ impl InputController {
             }
         }
         Ok(())
+    }
+
+    /// Sleeps up to `duration_ms` in 20ms slices so user abort stops any hold immediately.
+    fn sleep_interruptible(&self, duration_ms: u64) -> Result<()> {
+        let start = Instant::now();
+        let target = Duration::from_millis(duration_ms);
+        while start.elapsed() < target {
+            self.check_aborted()?;
+            let remain = target.saturating_sub(start.elapsed());
+            thread::sleep(remain.min(Duration::from_millis(20)));
+        }
+        self.check_aborted()
     }
 
     /// Smooth cubic-Bezier cursor glide (Skydive feel) that checks `abort_flag` every 6ms.
@@ -671,12 +695,149 @@ impl InputController {
     pub fn right_click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
         self.pointer_preflight(self.move_smooth(x, y, speed))?;
         self.post_mouse(kCGEventRightMouseDown, x, y, kCGMouseButtonRight, 1)?;
-        thread::sleep(Duration::from_millis(if speed == ActionSpeed::Fast {
-            10
-        } else {
-            24
+        thread::sleep(Duration::from_millis(match speed {
+            ActionSpeed::Fast => 10,
+            ActionSpeed::Balanced => 24,
+            ActionSpeed::Deliberate => 55,
         }));
         self.post_mouse(kCGEventRightMouseUp, x, y, kCGMouseButtonRight, 1)?;
+        Ok(())
+    }
+
+    /// Holds left or right mouse button at `(x, y)` for `duration_ms` (clamped `150..=5000`),
+    /// checking `abort_flag` every 20ms and guaranteeing button release via RAII Drop guard.
+    pub fn long_press(
+        &self,
+        x: f64,
+        y: f64,
+        duration_ms: u64,
+        right_button: bool,
+        speed: ActionSpeed,
+    ) -> Result<()> {
+        let hold_ms = duration_ms.clamp(150, 5000);
+        self.pointer_preflight(self.move_smooth(x, y, speed))?;
+        thread::sleep(Duration::from_millis(click_hover_ms(speed)));
+        self.pointer_preflight(Ok(()))?;
+        let (down_ev, up_ev, button) = if right_button {
+            (
+                kCGEventRightMouseDown,
+                kCGEventRightMouseUp,
+                kCGMouseButtonRight,
+            )
+        } else {
+            (
+                kCGEventLeftMouseDown,
+                kCGEventLeftMouseUp,
+                kCGMouseButtonLeft,
+            )
+        };
+        self.post_mouse(down_ev, x, y, button, 1)?;
+
+        struct HoldRelease<'a> {
+            ctl: &'a InputController,
+            up_ev: u32,
+            button: u32,
+            x: f64,
+            y: f64,
+            armed: bool,
+        }
+        impl Drop for HoldRelease<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self
+                        .ctl
+                        .post_mouse(self.up_ev, self.x, self.y, self.button, 1);
+                }
+            }
+        }
+        let mut release = HoldRelease {
+            ctl: self,
+            up_ev,
+            button,
+            x,
+            y,
+            armed: true,
+        };
+        self.sleep_interruptible(hold_ms)?;
+        self.post_mouse(up_ev, x, y, button, 1)?;
+        release.armed = false;
+        Ok(())
+    }
+
+    /// Performs a left click at `(x, y)` while holding hardware-style modifier keys
+    /// (e.g. `Cmd+Click`, `Shift+Click`, `Option+Click`) with RAII modifier & button cleanup.
+    pub fn modifier_click(
+        &self,
+        x: f64,
+        y: f64,
+        modifiers: &[String],
+        speed: ActionSpeed,
+        frontmost_bundle_id: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_input()?;
+        let flags = parse_modifier_flags(modifiers)?;
+        if flags == 0 {
+            return self.click(x, y, speed);
+        }
+        self.pointer_preflight(self.move_smooth(x, y, speed))?;
+        thread::sleep(Duration::from_millis(click_hover_ms(speed)));
+        self.pointer_preflight(Ok(()))?;
+
+        let (mods_guard, active_flags) = self.press_modifiers_raii(flags)?;
+        let hold_ms = if frontmost_bundle_id == Some("com.apple.ScreenContinuity") {
+            55
+        } else {
+            click_hold_ms(speed)
+        };
+
+        struct MouseRelease<'a> {
+            ctl: &'a InputController,
+            x: f64,
+            y: f64,
+            flags: CGEventFlags,
+            armed: bool,
+        }
+        impl Drop for MouseRelease<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.ctl.post_mouse_with_flags(
+                        kCGEventLeftMouseUp,
+                        self.x,
+                        self.y,
+                        kCGMouseButtonLeft,
+                        1,
+                        self.flags,
+                    );
+                }
+            }
+        }
+        self.post_mouse_with_flags(
+            kCGEventLeftMouseDown,
+            x,
+            y,
+            kCGMouseButtonLeft,
+            1,
+            active_flags,
+        )?;
+        let mut mouse_guard = MouseRelease {
+            ctl: self,
+            x,
+            y,
+            flags: active_flags,
+            armed: true,
+        };
+        thread::sleep(Duration::from_millis(hold_ms));
+        self.post_mouse_with_flags(
+            kCGEventLeftMouseUp,
+            x,
+            y,
+            kCGMouseButtonLeft,
+            1,
+            active_flags,
+        )?;
+        mouse_guard.armed = false;
+        thread::sleep(Duration::from_millis(16));
+        drop(mods_guard);
         Ok(())
     }
 
@@ -1057,6 +1218,20 @@ impl InputController {
             self.press_hotkey("return", None)?;
         }
         Ok("Typed directly via CGEvent (custom/canvas editor; inspect updated frame)".into())
+    }
+
+    /// Opens an incremental streaming typing session (`gui_type`) on the calling
+    /// blocking thread. Preflights permissions, password-field blocking, self-PID
+    /// blocking, bundle exclusions, and optional AX editable focus BEFORE any
+    /// character is posted.
+    pub fn open_stream_typer(
+        abort_flag: Arc<AtomicBool>,
+        cancel_flag: Arc<AtomicBool>,
+        cfg: StreamTypeConfig,
+        frontmost_pid: Box<dyn Fn() -> Option<i32> + Send>,
+        bundle_excluded: Box<dyn Fn() -> bool + Send>,
+    ) -> std::result::Result<StreamTyper, StreamOpenError> {
+        StreamTyper::open(abort_flag, cancel_flag, cfg, frontmost_pid, bundle_excluded)
     }
 
     /// Pastes text already staged on the system pasteboard via `Cmd+V` (used for iPhone Mirroring
@@ -1870,23 +2045,16 @@ impl InputController {
         Ok(())
     }
 
-    /// Sends a full hardware-style modifier chord (`kCGEventFlagsChanged` modifier press →
-    /// primary key down/up → `kCGEventFlagsChanged` modifier release with RAII drop safety).
-    /// Includes macOS Left-side device-dependent modifier bits (`NX_DEVICEL*KEYMASK`) and
-    /// `NX_NONCOALESCEDMASK` on a single shared `CGEventSource` so remote/mirrored HID
-    /// consumers such as `iPhone Mirroring` (`ScreenContinuity`) forward Left GUI/Ctrl/Alt/Shift
-    /// accurately to iOS instead of dropping modifiers and typing bare letters.
-    fn key_pair_with_modifier_chord(&self, kc: CGKeyCode, flags: CGEventFlags) -> Result<()> {
+    /// Presses hardware-style modifier keys (`kCGEventFlagsChanged` with device-dependent
+    /// Left modifier bits and `NX_NONCOALESCEDMASK`) and returns an RAII release guard plus
+    /// the combined active event flags.
+    fn press_modifiers_raii(&self, flags: CGEventFlags) -> Result<(ModifierChordGuard, CGEventFlags)> {
         const NX_DEVICELCTLKEYMASK: CGEventFlags = 0x0000_0001;
         const NX_DEVICELSHIFTKEYMASK: CGEventFlags = 0x0000_0002;
         const NX_DEVICELCMDKEYMASK: CGEventFlags = 0x0000_0008;
         const NX_DEVICELALTKEYMASK: CGEventFlags = 0x0000_0020;
         const NX_NONCOALESCEDMASK: CGEventFlags = 0x0000_0100;
 
-        anyhow::ensure!(
-            !reserved(i64::from(kc), flags, shortcuts()),
-            "当前按键是 Doudive 的快捷键，可在通用设置中更改"
-        );
         let mut mods: Vec<(CGKeyCode, CGEventFlags)> = Vec::new();
         if flags & kCGEventFlagMaskCommand != 0 {
             mods.push((55, kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK)); // kVK_Command
@@ -1900,68 +2068,50 @@ impl InputController {
         if flags & kCGEventFlagMaskShift != 0 {
             mods.push((56, kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK)); // kVK_Shift
         }
-        if mods.is_empty() {
-            return self.key_pair(kc, 0, &[]);
-        }
-
         let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
-        let post_mod = |mod_kc: CGKeyCode, down: bool, active_flags: CGEventFlags| unsafe {
-            let ev = CGEventCreateKeyboardEvent(src, mod_kc, down);
-            if !ev.is_null() {
-                CGEventSetType(ev, kCGEventFlagsChanged);
-                CGEventSetFlags(ev, active_flags | NX_NONCOALESCEDMASK);
-                CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
-                CGEventPost(kCGHIDEventTap, ev);
-                CFRelease(ev as CFTypeRef);
-            }
-        };
-
-        struct ModRelease {
-            src: CGEventSourceRef,
-            pressed: Vec<(CGKeyCode, CGEventFlags)>,
-        }
-        impl Drop for ModRelease {
-            fn drop(&mut self) {
-                let mut remaining: CGEventFlags =
-                    self.pressed.iter().fold(0, |acc, (_, f)| acc | *f);
-                for &(mod_kc, flag) in self.pressed.iter().rev() {
-                    remaining &= !flag;
-                    unsafe {
-                        let ev = CGEventCreateKeyboardEvent(self.src, mod_kc, false);
-                        if !ev.is_null() {
-                            CGEventSetType(ev, kCGEventFlagsChanged);
-                            CGEventSetFlags(ev, remaining | NX_NONCOALESCEDMASK);
-                            CGEventSetIntegerValueField(
-                                ev,
-                                kCGEventSourceUserData,
-                                DOUDIVE_EVENT_MAGIC,
-                            );
-                            CGEventPost(kCGHIDEventTap, ev);
-                            CFRelease(ev as CFTypeRef);
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(8));
-                }
-                if !self.src.is_null() {
-                    unsafe { CFRelease(self.src as CFTypeRef) };
-                }
-            }
-        }
-
-        let mut guard = ModRelease {
+        let mut guard = ModifierChordGuard {
             src,
             pressed: Vec::with_capacity(mods.len()),
         };
         let mut active: CGEventFlags = 0;
-        self.posted.store(true, Ordering::Release);
-        for (mod_kc, flag) in mods {
-            active |= flag;
-            post_mod(mod_kc, true, active);
-            guard.pressed.push((mod_kc, flag));
-            thread::sleep(Duration::from_millis(24));
+        if !mods.is_empty() {
+            self.posted.store(true, Ordering::Release);
+            for (mod_kc, flag) in mods {
+                active |= flag;
+                unsafe {
+                    let ev = CGEventCreateKeyboardEvent(src, mod_kc, true);
+                    if !ev.is_null() {
+                        CGEventSetType(ev, kCGEventFlagsChanged);
+                        CGEventSetFlags(ev, active | NX_NONCOALESCEDMASK);
+                        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+                        CGEventPost(kCGHIDEventTap, ev);
+                        CFRelease(ev as CFTypeRef);
+                    }
+                }
+                guard.pressed.push((mod_kc, flag));
+                thread::sleep(Duration::from_millis(24));
+            }
+        }
+        Ok((guard, if active == 0 { 0 } else { active | NX_NONCOALESCEDMASK }))
+    }
+
+    /// Sends a full hardware-style modifier chord (`kCGEventFlagsChanged` modifier press →
+    /// primary key down/up → `kCGEventFlagsChanged` modifier release with RAII drop safety).
+    /// Includes macOS Left-side device-dependent modifier bits (`NX_DEVICEL*KEYMASK`) and
+    /// `NX_NONCOALESCEDMASK` on a single shared `CGEventSource` so remote/mirrored HID
+    /// consumers such as `iPhone Mirroring` (`ScreenContinuity`) forward Left GUI/Ctrl/Alt/Shift
+    /// accurately to iOS instead of dropping modifiers and typing bare letters.
+    fn key_pair_with_modifier_chord(&self, kc: CGKeyCode, flags: CGEventFlags) -> Result<()> {
+        anyhow::ensure!(
+            !reserved(i64::from(kc), flags, shortcuts()),
+            "当前按键是 Doudive 的快捷键，可在通用设置中更改"
+        );
+        if flags == 0 {
+            return self.key_pair(kc, 0, &[]);
         }
 
-        let key_flags = active | NX_NONCOALESCEDMASK;
+        let (guard, key_flags) = self.press_modifiers_raii(flags)?;
+        let src = guard.src;
         unsafe {
             let down = CGEventCreateKeyboardEvent(src, kc, true);
             let up = CGEventCreateKeyboardEvent(src, kc, false);
@@ -1991,30 +2141,109 @@ impl InputController {
 
     pub fn press_hotkey(&self, keys: &str, frontmost_bundle_id: Option<&str>) -> Result<()> {
         self.ensure_input()?;
-        let normalized = normalize_macos_hotkey(keys, frontmost_bundle_id);
-        let mut flags = 0;
-        let mut primary = None;
-        for tok in normalized.split_whitespace() {
-            match tok {
-                "cmd" | "command" | "meta" | "super" => flags |= kCGEventFlagMaskCommand,
-                "ctrl" | "control" => flags |= kCGEventFlagMaskControl,
-                "alt" | "opt" | "option" => flags |= kCGEventFlagMaskAlternate,
-                "shift" => flags |= kCGEventFlagMaskShift,
-                key => {
-                    anyhow::ensure!(primary.is_none(), "快捷键只能包含一个主键");
-                    primary = Some(
-                        lookup_keycode(key)
-                            .ok_or_else(|| anyhow::anyhow!("无法识别的按键 {key}"))?,
-                    );
-                }
-            }
-        }
-        let kc = primary.ok_or_else(|| anyhow::anyhow!("快捷键缺少主键"))?;
+        let (kc, flags) = parse_hotkey_chord(keys, frontmost_bundle_id)?;
         self.check_aborted()?;
         if flags != 0 && frontmost_bundle_id == Some("com.apple.ScreenContinuity") {
             return self.key_pair_with_modifier_chord(kc, flags);
         }
         self.key_pair(kc, flags, &[])
+    }
+
+    /// Holds a single key or modifier chord down for `hold_ms` (clamped `50..=5000`),
+    /// polling `abort_flag` every 20ms and guaranteeing key-up & modifier release via RAII Drop.
+    pub fn press_hotkey_hold(
+        &self,
+        keys: &str,
+        hold_ms: u64,
+        frontmost_bundle_id: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_input()?;
+        let hold_ms = hold_ms.clamp(50, 5000);
+        let (kc, flags) = parse_hotkey_chord(keys, frontmost_bundle_id)?;
+        anyhow::ensure!(
+            !reserved(i64::from(kc), flags, shortcuts()),
+            "当前按键是 Doudive 的快捷键，可在通用设置中更改"
+        );
+        self.check_aborted()?;
+
+        let (mods_guard, key_flags) = if flags != 0 {
+            let (g, active) = self.press_modifiers_raii(flags)?;
+            (Some(g), active)
+        } else {
+            (None, 0)
+        };
+        let src = mods_guard
+            .as_ref()
+            .map(|g| g.src)
+            .unwrap_or_else(|| unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) });
+        let own_src = mods_guard.is_none();
+
+        let (down, up) = unsafe {
+            let down = CGEventCreateKeyboardEvent(src, kc, true);
+            let up = CGEventCreateKeyboardEvent(src, kc, false);
+            if down.is_null() || up.is_null() {
+                if !down.is_null() {
+                    CFRelease(down);
+                }
+                if !up.is_null() {
+                    CFRelease(up);
+                }
+                if own_src && !src.is_null() {
+                    CFRelease(src as CFTypeRef);
+                }
+                anyhow::bail!("无法创建键盘事件");
+            }
+            for event in [down, up] {
+                CGEventSetFlags(event, key_flags);
+                CGEventSetIntegerValueField(event, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+            }
+            (down, up)
+        };
+
+        struct KeyHoldGuard {
+            up: CGEventRef,
+            src: CGEventSourceRef,
+            own_src: bool,
+            armed: bool,
+        }
+        impl Drop for KeyHoldGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if self.armed && !self.up.is_null() {
+                        CGEventPost(kCGHIDEventTap, self.up);
+                    }
+                    if !self.up.is_null() {
+                        CFRelease(self.up);
+                    }
+                    if self.own_src && !self.src.is_null() {
+                        CFRelease(self.src as CFTypeRef);
+                    }
+                }
+            }
+        }
+
+        self.posted.store(true, Ordering::Release);
+        unsafe {
+            CGEventPost(kCGHIDEventTap, down);
+            CFRelease(down);
+        }
+        let mut key_guard = KeyHoldGuard {
+            up,
+            src,
+            own_src,
+            armed: true,
+        };
+        let wait_res = self.sleep_interruptible(hold_ms);
+        unsafe {
+            CGEventPost(kCGHIDEventTap, key_guard.up);
+        }
+        key_guard.armed = false;
+        drop(key_guard);
+        if mods_guard.is_some() {
+            thread::sleep(Duration::from_millis(16));
+            drop(mods_guard);
+        }
+        wait_res
     }
 
     /// Dispatches a fluid sequence of keyboard inputs (e.g. directional moves, navigation bursts)
@@ -2163,6 +2392,82 @@ pub fn is_terminal_app(bundle_id: Option<&str>) -> bool {
     TERMINAL_BUNDLES
         .iter()
         .any(|&t| bid.eq_ignore_ascii_case(t))
+}
+
+struct ModifierChordGuard {
+    src: CGEventSourceRef,
+    pressed: Vec<(CGKeyCode, CGEventFlags)>,
+}
+
+impl Drop for ModifierChordGuard {
+    fn drop(&mut self) {
+        const NX_NONCOALESCEDMASK: CGEventFlags = 0x0000_0100;
+        let mut remaining: CGEventFlags = self.pressed.iter().fold(0, |acc, (_, f)| acc | *f);
+        for &(mod_kc, flag) in self.pressed.iter().rev() {
+            remaining &= !flag;
+            unsafe {
+                let ev = CGEventCreateKeyboardEvent(self.src, mod_kc, false);
+                if !ev.is_null() {
+                    CGEventSetType(ev, kCGEventFlagsChanged);
+                    CGEventSetFlags(ev, remaining | NX_NONCOALESCEDMASK);
+                    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+                    CGEventPost(kCGHIDEventTap, ev);
+                    CFRelease(ev as CFTypeRef);
+                }
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        if !self.src.is_null() {
+            unsafe { CFRelease(self.src as CFTypeRef) };
+        }
+    }
+}
+
+pub fn parse_modifier_flags(modifiers: &[String]) -> Result<CGEventFlags> {
+    let mut flags: CGEventFlags = 0;
+    for raw in modifiers {
+        let expanded = raw
+            .replace('⌘', "cmd ")
+            .replace('⇧', "shift ")
+            .replace('⌥', "alt ")
+            .replace('⌃', "ctrl ")
+            .replace(['+', ',', '，'], " ");
+        for tok in expanded.split_whitespace() {
+            match tok.to_ascii_lowercase().as_str() {
+                "cmd" | "command" | "meta" | "super" => flags |= kCGEventFlagMaskCommand,
+                "ctrl" | "control" => flags |= kCGEventFlagMaskControl,
+                "alt" | "opt" | "option" => flags |= kCGEventFlagMaskAlternate,
+                "shift" => flags |= kCGEventFlagMaskShift,
+                other => anyhow::bail!("无法识别的修饰键 {other}"),
+            }
+        }
+    }
+    Ok(flags)
+}
+
+fn parse_hotkey_chord(
+    keys: &str,
+    frontmost_bundle_id: Option<&str>,
+) -> Result<(CGKeyCode, CGEventFlags)> {
+    let normalized = normalize_macos_hotkey(keys, frontmost_bundle_id);
+    let mut flags = 0;
+    let mut primary = None;
+    for tok in normalized.split_whitespace() {
+        match tok {
+            "cmd" | "command" | "meta" | "super" => flags |= kCGEventFlagMaskCommand,
+            "ctrl" | "control" => flags |= kCGEventFlagMaskControl,
+            "alt" | "opt" | "option" => flags |= kCGEventFlagMaskAlternate,
+            "shift" => flags |= kCGEventFlagMaskShift,
+            key => {
+                anyhow::ensure!(primary.is_none(), "快捷键只能包含一个主键");
+                primary = Some(
+                    lookup_keycode(key).ok_or_else(|| anyhow::anyhow!("无法识别的按键 {key}"))?,
+                );
+            }
+        }
+    }
+    let kc = primary.ok_or_else(|| anyhow::anyhow!("快捷键缺少主键"))?;
+    Ok((kc, flags))
 }
 
 pub fn normalize_macos_hotkey(raw: &str, frontmost_bundle_id: Option<&str>) -> String {
@@ -2314,6 +2619,302 @@ pub fn lookup_keycode(name: &str) -> Option<CGKeyCode> {
         _ => return None,
     };
     Some(kc)
+}
+
+/// Configuration for opening an incremental [`StreamTyper`] session.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamTypeConfig {
+    /// Expected foreground app PID captured when the current turn started.
+    /// If the live foreground PID differs when streaming opens, opening is
+    /// declined before any keystroke is posted.
+    pub frontmost_pid: Option<i32>,
+    /// When `true`, opening requires a verified editable Accessibility text
+    /// field (matching `type_text` / `fill_verified`). When `false`, non-AX
+    /// custom/canvas editors are allowed while still hard-blocking password
+    /// fields, Doudive self-focus, and foreground app switches.
+    pub require_ax_focus: bool,
+}
+
+/// Pre-posting outcome when opening a [`StreamTyper`] fails before any key is
+/// sent.
+#[derive(Debug)]
+pub enum StreamOpenError {
+    /// Safe pre-post decline (e.g. AX focus not yet ready or foreground app
+    /// shifted since turn start). Zero keystrokes were posted; caller may fall
+    /// back transparently to the standard atomic typing path.
+    Declined(anyhow::Error),
+    /// Hard safety block or user abort (password field, Doudive self-focus,
+    /// missing OS input permission, or user interrupt).
+    HardBlock(anyhow::Error),
+}
+
+/// Incremental Unicode streaming typer (`gui_type`) that runs on a dedicated
+/// blocking thread and enforces abort, per-session cancel, password-field,
+/// self-PID, and focus checks before every `<= 20` UTF-16 chunk and before
+/// optional Return.
+pub struct StreamTyper {
+    ctl: InputController,
+    cancel_flag: Arc<AtomicBool>,
+    before_ax: Option<crate::FocusedText>,
+    before_pid: Option<i32>,
+    own_pid: i32,
+    frontmost_pid: Box<dyn Fn() -> Option<i32> + Send>,
+}
+
+impl StreamTyper {
+    fn open(
+        abort_flag: Arc<AtomicBool>,
+        cancel_flag: Arc<AtomicBool>,
+        cfg: StreamTypeConfig,
+        frontmost_pid: Box<dyn Fn() -> Option<i32> + Send>,
+        bundle_excluded: Box<dyn Fn() -> bool + Send>,
+    ) -> std::result::Result<Self, StreamOpenError> {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(StreamOpenError::Declined(anyhow::anyhow!("流式输入已取消")));
+        }
+        let ctl = InputController::new(abort_flag, None);
+        if let Err(err) = ctl.ensure_input() {
+            return Err(StreamOpenError::HardBlock(err));
+        }
+        if (bundle_excluded)() {
+            return Err(StreamOpenError::Declined(anyhow::anyhow!(
+                "当前前台应用不支持流式输入"
+            )));
+        }
+        let own_pid = std::process::id() as i32;
+        if cfg.frontmost_pid == Some(own_pid) {
+            return Err(StreamOpenError::HardBlock(anyhow::anyhow!(
+                "焦点仍在 Doudive，已取消输入"
+            )));
+        }
+        let live_pid = (frontmost_pid)();
+        if live_pid == Some(own_pid) {
+            return Err(StreamOpenError::HardBlock(anyhow::anyhow!(
+                "焦点仍在 Doudive，已取消输入"
+            )));
+        }
+        if let (Some(expected), Some(cur)) = (cfg.frontmost_pid, live_pid) {
+            if cur != expected {
+                return Err(StreamOpenError::Declined(anyhow::anyhow!(
+                    "输入前应用焦点已切换（pid {expected} → {cur}），跳过流式输入"
+                )));
+            }
+        }
+
+        // Quick 35ms probe for editable AX focus (matching `fill_text_live`).
+        let probe_start = Instant::now();
+        let mut before_ax: Option<crate::FocusedText> = None;
+        loop {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(StreamOpenError::Declined(anyhow::anyhow!("流式输入已取消")));
+            }
+            if let Err(err) = ctl.check_aborted() {
+                return Err(StreamOpenError::HardBlock(err));
+            }
+            if let Some(field) = crate::ax::read_focused_text(false) {
+                if field.secure {
+                    return Err(StreamOpenError::HardBlock(anyhow::anyhow!(
+                        "已阻止向密码框输入"
+                    )));
+                }
+                if field.pid == own_pid {
+                    return Err(StreamOpenError::HardBlock(anyhow::anyhow!(
+                        "焦点仍在 Doudive，已取消输入"
+                    )));
+                }
+                if field.editable {
+                    if let Some(expected) = cfg.frontmost_pid {
+                        if field.pid != expected {
+                            return Err(StreamOpenError::Declined(anyhow::anyhow!(
+                                "输入前应用焦点已切换（pid {expected} → {}），跳过流式输入",
+                                field.pid
+                            )));
+                        }
+                    }
+                    before_ax = Some(field);
+                    break;
+                }
+            }
+            if probe_start.elapsed() >= Duration::from_millis(35) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(6));
+        }
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(StreamOpenError::Declined(anyhow::anyhow!("流式输入已取消")));
+        }
+
+        let before_pid = if let Some(ref field) = before_ax {
+            Some(field.pid)
+        } else {
+            if cfg.require_ax_focus {
+                return Err(StreamOpenError::Declined(InputBarrier::Unfocused.into()));
+            }
+            if let Some(field) = crate::ax::read_focused_text(false) {
+                if field.secure {
+                    return Err(StreamOpenError::HardBlock(anyhow::anyhow!(
+                        "已阻止向密码框输入"
+                    )));
+                }
+                if field.pid == own_pid {
+                    return Err(StreamOpenError::HardBlock(anyhow::anyhow!(
+                        "焦点仍在 Doudive，已取消输入"
+                    )));
+                }
+            }
+            let cur_pid = (frontmost_pid)();
+            if cur_pid == Some(own_pid) {
+                return Err(StreamOpenError::HardBlock(anyhow::anyhow!(
+                    "焦点仍在 Doudive，已取消输入"
+                )));
+            }
+            if let (Some(expected), Some(cur)) = (cfg.frontmost_pid, cur_pid) {
+                if cur != expected {
+                    return Err(StreamOpenError::Declined(anyhow::anyhow!(
+                        "输入前应用焦点已切换（pid {expected} → {cur}），跳过流式输入"
+                    )));
+                }
+            }
+            let locked = cur_pid.or(cfg.frontmost_pid);
+            if locked.is_none() {
+                return Err(StreamOpenError::Declined(anyhow::anyhow!(
+                    "未能确认前台应用，跳过流式输入"
+                )));
+            }
+            locked
+        };
+
+        // Re-check bundle exclusion and cancel right before locking the session
+        // (covers frontmost_pid == None or app switch during the 35ms probe).
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(StreamOpenError::Declined(anyhow::anyhow!("流式输入已取消")));
+        }
+        if (bundle_excluded)() {
+            return Err(StreamOpenError::Declined(anyhow::anyhow!(
+                "当前前台应用不支持流式输入"
+            )));
+        }
+
+        Ok(Self {
+            ctl,
+            cancel_flag,
+            before_ax,
+            before_pid,
+            own_pid,
+            frontmost_pid,
+        })
+    }
+
+    /// Returns `true` once any keyboard event has been posted to HID.
+    pub fn posted_any(&self) -> bool {
+        self.ctl.posted.load(Ordering::Acquire)
+    }
+
+    fn check_cancelled(&self) -> Result<()> {
+        if self.cancel_flag.load(Ordering::Acquire) {
+            anyhow::bail!("流式输入已取消");
+        }
+        Ok(())
+    }
+
+    fn check_focus(&self) -> Result<()> {
+        self.check_cancelled()?;
+        self.ctl.check_aborted()?;
+        let cur_front = (self.frontmost_pid)();
+        anyhow::ensure!(
+            cur_front != Some(self.own_pid),
+            "焦点仍在 Doudive，已取消输入"
+        );
+        if let (Some(expected), Some(cur)) = (self.before_pid, cur_front) {
+            anyhow::ensure!(
+                cur == expected,
+                "输入时应用焦点已切换（pid {expected} → {cur}），已停止后续输入"
+            );
+        }
+        if let Some(before) = &self.before_ax {
+            let retry_start = Instant::now();
+            loop {
+                self.check_cancelled()?;
+                self.ctl.check_aborted()?;
+                let deep = retry_start.elapsed() >= Duration::from_millis(12);
+                if let Some(cur) = crate::ax::read_focused_text(deep) {
+                    anyhow::ensure!(!cur.secure, "已阻止向密码框输入");
+                    anyhow::ensure!(cur.pid != self.own_pid, "焦点仍在 Doudive，已取消输入");
+                    anyhow::ensure!(
+                        cur.pid == before.pid && cur.editable,
+                        "输入时焦点已改变，已停止后续输入"
+                    );
+                    return Ok(());
+                }
+                if retry_start.elapsed() >= Duration::from_millis(45) {
+                    anyhow::bail!("输入时未能核实焦点，已停止，不会重发文字");
+                }
+                thread::sleep(Duration::from_millis(6));
+            }
+        } else {
+            if let Some(cur) = crate::ax::read_focused_text(false) {
+                anyhow::ensure!(!cur.secure, "已阻止向密码框输入");
+                anyhow::ensure!(cur.pid != self.own_pid, "焦点仍在 Doudive，已取消输入");
+            }
+            if self.before_pid.is_some() {
+                anyhow::ensure!(
+                    cur_front == self.before_pid,
+                    "输入时未能确认前台应用焦点，已停止后续输入"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Posts incremental text in `<= MAX_UNICODE_CHUNK_UTF16` chunks, verifying
+    /// abort state, per-session cancel, password-field blocking, and focus
+    /// stability before every chunk.
+    pub fn push_text(&mut self, text: &str) -> Result<()> {
+        self.check_cancelled()?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(!text.contains('\0'), "输入文本无效");
+        let mut chunk = Vec::with_capacity(MAX_UNICODE_CHUNK_UTF16);
+        for ch in text.chars() {
+            if chunk.len() + ch.len_utf16() > MAX_UNICODE_CHUNK_UTF16 {
+                self.check_focus()?;
+                self.check_cancelled()?;
+                self.ctl.unicode_chunk(&chunk)?;
+                chunk.clear();
+                thread::sleep(Duration::from_millis(4));
+            }
+            chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+        }
+        if !chunk.is_empty() {
+            self.check_focus()?;
+            self.check_cancelled()?;
+            self.ctl.unicode_chunk(&chunk)?;
+            thread::sleep(Duration::from_millis(4));
+        }
+        Ok(())
+    }
+
+    /// Flushes any trailing unposted text, then optionally presses Return after
+    /// re-verifying abort state, cancel state, and focus stability.
+    pub fn finish(&mut self, remaining: &str, submit: bool) -> Result<String> {
+        self.check_cancelled()?;
+        if !remaining.is_empty() {
+            self.push_text(remaining)?;
+        }
+        if submit {
+            thread::sleep(Duration::from_millis(6));
+            self.check_focus()?;
+            self.check_cancelled()?;
+            self.ctl.press_hotkey("return", None)?;
+        }
+        Ok(if self.before_ax.is_some() {
+            "Streamed text delivered via CGEvent (inspect updated frame)".into()
+        } else {
+            "Streamed directly via CGEvent (custom/canvas editor; inspect updated frame)".into()
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2866,5 +3467,21 @@ mod interrupted_gesture {
         assert!(ctl
             .press_key_sequence(&["left".into(), "down".into()], 40, None)
             .is_err());
+        assert!(ctl.long_press(100., 100., 600, false, ActionSpeed::Fast).is_err());
+        assert!(ctl
+            .modifier_click(100., 100., &["cmd".into()], ActionSpeed::Fast, None)
+            .is_err());
+        assert!(ctl.press_hotkey_hold("w", 500, None).is_err());
+    }
+
+    #[test]
+    fn modifier_flag_parser_handles_symbols_aliases_and_rejects_unknown() {
+        let flags = parse_modifier_flags(&["⌘+shift".into(), "opt".into()]).unwrap();
+        assert_ne!(flags & kCGEventFlagMaskCommand, 0);
+        assert_ne!(flags & kCGEventFlagMaskShift, 0);
+        assert_ne!(flags & kCGEventFlagMaskAlternate, 0);
+        assert_eq!(flags & kCGEventFlagMaskControl, 0);
+        assert_eq!(parse_modifier_flags(&[]).unwrap(), 0);
+        assert!(parse_modifier_flags(&["bogus".into()]).is_err());
     }
 }

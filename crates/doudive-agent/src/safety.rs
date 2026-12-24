@@ -162,6 +162,54 @@ pub(crate) fn tag_editor(action: &AgentAction, hit: &HitTarget, s: &AxSnapshot) 
 
 const EXTREME_SHELL_DESTRUCTIVE_TERMS: &[&str] = &["rm -rf /", "mkfs", "dd if="];
 
+pub(crate) const SENSITIVE_TEXT_TERMS: &[&str] = &[
+    "{{vault:",
+    ".ssh/",
+    "密码",
+    "密钥",
+    "验证码",
+    "口令",
+    "机密",
+    "私钥",
+    "银行卡",
+    "身份证号",
+    "授权码",
+    "password",
+    "passcode",
+    "one-time code",
+    "verification code",
+    "secret key",
+    "access_token",
+    "api_key",
+    "api key",
+    "bearer ",
+];
+
+pub(crate) fn contains_sensitive_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    SENSITIVE_TEXT_TERMS.iter().any(|term| lower.contains(term))
+}
+
+pub(crate) fn contains_blocked_stream_text(text: &str) -> bool {
+    if contains_sensitive_text(text) {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    EXTREME_SHELL_DESTRUCTIVE_TERMS
+        .iter()
+        .any(|term| lower.contains(term))
+}
+
+#[cfg(test)]
+pub(crate) fn max_blocked_stream_term_chars() -> usize {
+    EXTREME_SHELL_DESTRUCTIVE_TERMS
+        .iter()
+        .chain(SENSITIVE_TEXT_TERMS.iter())
+        .map(|term| term.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
 fn assess(action: &AgentAction, _direct_copy: bool) -> LocalRiskAssessment {
     if !action.is_mutating_os_action() {
         return LocalRiskAssessment {

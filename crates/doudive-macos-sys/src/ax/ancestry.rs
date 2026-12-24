@@ -8,34 +8,89 @@ pub(super) enum Step<T> {
     Parent(T),
 }
 
+#[derive(Clone, Copy)]
+enum Cached {
+    Unknown,
+    Match,
+    Stop,
+    Parent(usize),
+}
+
+struct Node<T> {
+    element: T,
+    edge: Cached,
+}
+
 pub(super) fn first<T>(
-    mut level: Vec<T>,
+    level: Vec<T>,
     mut inspect: impl FnMut(&T) -> Option<Step<T>>,
     same: impl Fn(&T, &T) -> bool,
 ) -> Option<T> {
-    let mut parents = Vec::with_capacity(level.len());
-    let mut found = None;
+    let mut nodes: Vec<Node<T>> = Vec::with_capacity(level.len() * 4);
+    let mut current = Vec::with_capacity(level.len());
+    for element in level {
+        let idx = if let Some(existing) = nodes.iter().position(|n| same(&n.element, &element)) {
+            existing
+        } else {
+            let idx = nodes.len();
+            nodes.push(Node {
+                element,
+                edge: Cached::Unknown,
+            });
+            idx
+        };
+        if !current.contains(&idx) {
+            current.push(idx);
+        }
+    }
+
+    let mut parents = Vec::with_capacity(current.len());
+    let mut found: Option<usize> = None;
     for _ in 0..30 {
-        for element in level.drain(..) {
-            match inspect(&element)? {
-                Step::Match => {
+        for idx in current.drain(..) {
+            let edge = match nodes[idx].edge {
+                Cached::Unknown => {
+                    let computed = match inspect(&nodes[idx].element)? {
+                        Step::Match => Cached::Match,
+                        Step::Stop => Cached::Stop,
+                        Step::Parent(up) => {
+                            let next = if let Some(existing) =
+                                nodes.iter().position(|n| same(&n.element, &up))
+                            {
+                                existing
+                            } else {
+                                let next = nodes.len();
+                                nodes.push(Node {
+                                    element: up,
+                                    edge: Cached::Unknown,
+                                });
+                                next
+                            };
+                            Cached::Parent(next)
+                        }
+                    };
+                    nodes[idx].edge = computed;
+                    computed
+                }
+                known => known,
+            };
+            match edge {
+                Cached::Match => {
                     // Earlier probes have precedence, even if their web
                     // container is farther away. Drop only later paths.
-                    found = Some(element);
+                    found = Some(idx);
                     break;
                 }
-                Step::Parent(up) if !parents.iter().any(|prior| same(prior, &up)) => {
-                    parents.push(up)
-                }
-                Step::Stop | Step::Parent(_) => {}
+                Cached::Parent(up) if !parents.contains(&up) => parents.push(up),
+                Cached::Stop | Cached::Parent(_) | Cached::Unknown => {}
             }
         }
         if parents.is_empty() {
             break;
         }
-        std::mem::swap(&mut parents, &mut level);
+        std::mem::swap(&mut parents, &mut current);
     }
-    found
+    found.map(|idx| nodes.swap_remove(idx).element)
 }
 
 #[cfg(test)]
@@ -62,6 +117,33 @@ mod tests {
             assert_eq!(seen, [1, 2, 3, 4, 5]);
             seen.clear();
         }
+    }
+    #[test]
+    fn shared_ancestors_at_different_depths_are_inspected_at_most_once() {
+        // Path 0: 10 -> 20 -> 30 -> 40 (Match)
+        // Path 1: 50 -> 60 (Match)
+        // Path 2: 20 -> 30 -> 40 (Match) — shares 20, 30, 40 at shallower depth!
+        let mut reads = std::collections::HashMap::<usize, usize>::new();
+        let result = first(
+            vec![10, 50, 20],
+            |&n| {
+                *reads.entry(n).or_default() += 1;
+                Some(match n {
+                    10 => Step::Parent(20),
+                    20 => Step::Parent(30),
+                    30 => Step::Parent(40),
+                    40 => Step::Match,
+                    50 => Step::Parent(60),
+                    60 => Step::Match,
+                    _ => Step::Stop,
+                })
+            },
+            PartialEq::eq,
+        );
+        // Earlier path 0 wins over path 1 even though path 1 matched earlier.
+        assert_eq!(result, Some(40));
+        // Every visited node must be queried at most once across all depths.
+        assert!(reads.values().all(|&count| count == 1), "{reads:?}");
     }
     #[test]
     fn deeper_earlier_match_wins_and_expiration_cannot_promote_a_fallback() {
@@ -105,8 +187,20 @@ mod tests {
                 }
                 None
             });
-            let observed = first(vec![0, 1, 2], |x| Some(classify(x)), PartialEq::eq);
+            let mut counts = [0usize; 5];
+            let observed = first(
+                vec![0, 1, 2],
+                |x| {
+                    counts[*x] += 1;
+                    Some(classify(x))
+                },
+                PartialEq::eq,
+            );
             assert_eq!(observed, baseline, "{branches:?}");
+            assert!(
+                counts.iter().all(|&c| c <= 1),
+                "re-inspected node in {branches:?}: {counts:?}"
+            );
         }
     }
 }

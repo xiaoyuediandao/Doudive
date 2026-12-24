@@ -162,6 +162,11 @@ impl std::error::Error for CallIssue {}
 pub enum StreamEvent {
     TextDelta(String),
     ReasoningDelta(String),
+    /// Decoded incremental UTF-8 prefix of a `gui_type` tool call's `content` argument.
+    TypeTextDelta {
+        call_id: String,
+        delta: String,
+    },
     ToolCallReady(ToolInvocation),
     InvalidCall(String, CallIssue),
     Completed(TurnCompletion),
@@ -243,6 +248,23 @@ pub enum AgentAction {
         #[serde(default)]
         target: String,
     },
+    LongPress {
+        x: f64,
+        y: f64,
+        #[serde(default = "default_long_press_ms")]
+        duration_ms: u64,
+        #[serde(default)]
+        right_button: bool,
+        #[serde(default)]
+        target: String,
+    },
+    ModifierClick {
+        x: f64,
+        y: f64,
+        modifiers: Vec<String>,
+        #[serde(default)]
+        target: String,
+    },
     Hover {
         x: f64,
         y: f64,
@@ -293,6 +315,12 @@ pub enum AgentAction {
     },
     Hotkey {
         keys: String,
+        #[serde(default)]
+        description: String,
+    },
+    KeyHold {
+        keys: String,
+        hold_ms: u64,
         #[serde(default)]
         description: String,
     },
@@ -424,6 +452,10 @@ fn default_key_interval_ms() -> u64 {
     45
 }
 
+fn default_long_press_ms() -> u64 {
+    600
+}
+
 fn default_callout_style() -> String {
     "both".to_owned()
 }
@@ -439,6 +471,8 @@ impl AgentAction {
                 | Self::SiteSearch { .. }
                 | Self::DoubleClick { .. }
                 | Self::RightClick { .. }
+                | Self::LongPress { .. }
+                | Self::ModifierClick { .. }
                 | Self::Hover { .. }
                 | Self::Drag { .. }
                 | Self::Scroll { .. }
@@ -448,6 +482,7 @@ impl AgentAction {
                 | Self::Select { .. }
                 | Self::TypeText { .. }
                 | Self::Hotkey { .. }
+                | Self::KeyHold { .. }
                 | Self::KeySequence { .. }
                 | Self::OpenApp { .. }
                 | Self::OpenUrl { .. }
@@ -476,6 +511,32 @@ impl AgentAction {
             Self::SiteSearch { .. } => "在网页内搜索".into(),
             Self::DoubleClick { x, y, target } => format!("双击 ({:.0}, {:.0}) {}", x, y, target),
             Self::RightClick { x, y, target } => format!("右键 ({:.0}, {:.0}) {}", x, y, target),
+            Self::LongPress {
+                x,
+                y,
+                duration_ms,
+                right_button,
+                target,
+            } => format!(
+                "{}长按 {}ms ({:.0}, {:.0}) {}",
+                if *right_button { "右键" } else { "" },
+                duration_ms,
+                x,
+                y,
+                target
+            ),
+            Self::ModifierClick {
+                x,
+                y,
+                modifiers,
+                target,
+            } => format!(
+                "{}+点击 ({:.0}, {:.0}) {}",
+                modifiers.join("+"),
+                x,
+                y,
+                target
+            ),
             Self::Hover { x, y, target } => format!("悬停 ({:.0}, {:.0}) {}", x, y, target),
             Self::Drag {
                 start_x,
@@ -508,6 +569,7 @@ impl AgentAction {
                 }
             }
             Self::Hotkey { keys, .. } => format!("按键 {}", keys),
+            Self::KeyHold { keys, hold_ms, .. } => format!("长按按键 {} ({}ms)", keys, hold_ms),
             Self::KeySequence {
                 keys, interval_ms, ..
             } => format!("连续按键 {} ({}ms)", keys.join("→"), interval_ms),
@@ -558,11 +620,30 @@ impl AgentAction {
 /// Parse a Responses API function call name + JSON arguments string into an `AgentAction`.
 pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentAction> {
     #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum KeyListInput {
+        Array(Vec<String>),
+        Text(String),
+    }
+    #[derive(Deserialize)]
     struct PointArgs {
         x: FlexF64,
         y: FlexF64,
         #[serde(default)]
         target: String,
+        #[serde(default)]
+        modifiers: Option<KeyListInput>,
+    }
+    #[derive(Deserialize)]
+    struct LongPressArgs {
+        x: FlexF64,
+        y: FlexF64,
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        duration_ms: Option<FlexI64>,
+        #[serde(default)]
+        button: Option<String>,
     }
     #[derive(Deserialize)]
     struct DragArgs {
@@ -607,13 +688,9 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
     struct HotkeyArgs {
         keys: String,
         #[serde(default)]
+        hold_ms: Option<FlexI64>,
+        #[serde(default)]
         description: String,
-    }
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum KeyListInput {
-        Array(Vec<String>),
-        Text(String),
     }
     #[derive(Deserialize)]
     struct KeySequenceArgs {
@@ -735,10 +812,50 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
     let action = match name {
         "gui_click" | "click" => {
             let a: PointArgs = serde_json::from_str(args_json)?;
-            AgentAction::Click {
-                x: a.x.0,
-                y: a.y.0,
-                target: a.target,
+            let modifiers: Vec<String> = match a.modifiers {
+                Some(KeyListInput::Array(items)) => items
+                    .into_iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                Some(KeyListInput::Text(text)) => text
+                    .replace(['+', ',', '，'], " ")
+                    .split_whitespace()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect(),
+                None => Vec::new(),
+            };
+            if modifiers.is_empty() {
+                AgentAction::Click {
+                    x: a.x.0,
+                    y: a.y.0,
+                    target: a.target,
+                }
+            } else {
+                for m in &modifiers {
+                    anyhow::ensure!(
+                        matches!(
+                            m.as_str(),
+                            "cmd"
+                                | "command"
+                                | "meta"
+                                | "super"
+                                | "ctrl"
+                                | "control"
+                                | "alt"
+                                | "opt"
+                                | "option"
+                                | "shift"
+                        ),
+                        "不支持的修饰键 {m}"
+                    );
+                }
+                AgentAction::ModifierClick {
+                    x: a.x.0,
+                    y: a.y.0,
+                    modifiers,
+                    target: a.target,
+                }
             }
         }
         "gui_edit" => {
@@ -789,6 +906,30 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             AgentAction::RightClick {
                 x: a.x.0,
                 y: a.y.0,
+                target: a.target,
+            }
+        }
+        "gui_long_press" | "long_press" => {
+            let a: LongPressArgs = serde_json::from_str(args_json)?;
+            let duration_ms = a
+                .duration_ms
+                .map(|v| v.0.clamp(150, 5000) as u64)
+                .unwrap_or_else(default_long_press_ms);
+            let right_button = match a
+                .button
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None | Some("left" | "LEFT" | "Left") => false,
+                Some("right" | "RIGHT" | "Right") => true,
+                Some(other) => anyhow::bail!("不支持的鼠标按键 {other}"),
+            };
+            AgentAction::LongPress {
+                x: a.x.0,
+                y: a.y.0,
+                duration_ms,
+                right_button,
                 target: a.target,
             }
         }
@@ -907,9 +1048,17 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
         }
         "gui_hotkey" | "hotkey" => {
             let a: HotkeyArgs = serde_json::from_str(args_json)?;
-            AgentAction::Hotkey {
-                keys: a.keys,
-                description: a.description,
+            if let Some(ms) = a.hold_ms.filter(|v| v.0 >= 50) {
+                AgentAction::KeyHold {
+                    keys: a.keys,
+                    hold_ms: ms.0.clamp(50, 5000) as u64,
+                    description: a.description,
+                }
+            } else {
+                AgentAction::Hotkey {
+                    keys: a.keys,
+                    description: a.description,
+                }
             }
         }
         "gui_keys" | "key_sequence" => {
@@ -1291,5 +1440,85 @@ mod tests {
                 ..
             } if tip == "这里输入关键词" && style == "arrow"
         ));
+    }
+
+    #[test]
+    fn parses_gui_long_press_modifier_click_and_hotkey_hold() {
+        let lp = parse_tool_call(
+            "gui_long_press",
+            r#"{"x": 320, "y": "440", "target": "微信图标", "duration_ms": 900, "button": "right"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lp,
+            AgentAction::LongPress {
+                x: 320.0,
+                y: 440.0,
+                duration_ms: 900,
+                right_button: true,
+                target: "微信图标".into(),
+            }
+        );
+        assert!(lp.is_mutating_os_action());
+
+        let lp_default = parse_tool_call(
+            "gui_long_press",
+            r#"{"x": 100, "y": 200, "target": "按钮"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lp_default,
+            AgentAction::LongPress {
+                x: 100.0,
+                y: 200.0,
+                duration_ms: 600,
+                right_button: false,
+                target: "按钮".into(),
+            }
+        );
+        assert!(parse_tool_call(
+            "gui_long_press",
+            r#"{"x": 100, "y": 200, "target": "按钮", "button": "middle"}"#,
+        )
+        .is_err());
+
+        let plain_click =
+            parse_tool_call("gui_click", r#"{"x": 10, "y": 20, "target": "确定"}"#).unwrap();
+        assert!(matches!(plain_click, AgentAction::Click { .. }));
+
+        let mod_click = parse_tool_call(
+            "gui_click",
+            r#"{"x": 10, "y": 20, "target": "链接", "modifiers": ["cmd", "shift"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mod_click,
+            AgentAction::ModifierClick {
+                x: 10.0,
+                y: 20.0,
+                modifiers: vec!["cmd".into(), "shift".into()],
+                target: "链接".into(),
+            }
+        );
+        assert!(parse_tool_call(
+            "gui_click",
+            r#"{"x": 10, "y": 20, "target": "链接", "modifiers": ["fn"]}"#,
+        )
+        .is_err());
+
+        let plain_key = parse_tool_call("gui_hotkey", r#"{"keys": "space"}"#).unwrap();
+        assert!(matches!(plain_key, AgentAction::Hotkey { .. }));
+
+        let hold_key =
+            parse_tool_call("gui_hotkey", r#"{"keys": "w", "hold_ms": 800, "description": "前进"}"#)
+                .unwrap();
+        assert_eq!(
+            hold_key,
+            AgentAction::KeyHold {
+                keys: "w".into(),
+                hold_ms: 800,
+                description: "前进".into(),
+            }
+        );
     }
 }

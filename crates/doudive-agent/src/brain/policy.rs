@@ -41,31 +41,7 @@ pub(super) fn enabled(settings: &Settings, goal: &str) -> bool {
 }
 
 pub(in crate::orchestrator) fn sensitive(t: &str) -> bool {
-    any(
-        &t.to_ascii_lowercase(),
-        &[
-            "{{vault:",
-            ".ssh/",
-            "密码",
-            "密钥",
-            "验证码",
-            "口令",
-            "机密",
-            "私钥",
-            "银行卡",
-            "身份证号",
-            "授权码",
-            "password",
-            "passcode",
-            "one-time code",
-            "verification code",
-            "secret key",
-            "access_token",
-            "api_key",
-            "api key",
-            "bearer ",
-        ],
-    )
+    crate::safety::contains_sensitive_text(t)
 }
 
 /// Do not promote a qualified, conditional or negative request to an

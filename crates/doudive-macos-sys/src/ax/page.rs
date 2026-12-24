@@ -98,6 +98,10 @@ impl Document {
             && unsafe { CFEqual(self.area.0 as _, other.area.0 as _) }
     }
 
+    pub(super) fn same_window_handle(&self, pid: i32, window: AXUIElementRef) -> bool {
+        self.pid == pid && unsafe { CFEqual(self.window.0 as _, window as _) }
+    }
+
     pub fn is_current(&self) -> bool {
         self.current_page(false)
     }
@@ -140,12 +144,15 @@ impl Document {
             if self.location != url {
                 return Some(false);
             }
+            let known_stops = [self.window.0, app.0];
             if let Some(current) = web_area_from_hit(
                 app.0,
                 self.pid,
                 self.viewport,
                 Instant::now() + Duration::from_millis(55),
                 false,
+                Some(self.area.0),
+                &known_stops,
             ) {
                 if !CFEqual(current.0 as _, self.area.0 as _) {
                     return Some(!strict && element_url(current.0)? == self.location);

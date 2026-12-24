@@ -243,7 +243,7 @@ impl Anchor {
         })
     }
     pub(crate) fn validates(&self, ax: &AxEngine, g: DisplayGeometry, x: f64, y: f64) -> bool {
-        if self.marked.elapsed() > LIMIT || !self.same_screen(g) {
+        if self.marked.elapsed() > LIMIT || !self.same_screen(g) || !self.surface.current() {
             return false;
         }
         let fresh = ax.isolated_read();

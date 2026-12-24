@@ -416,8 +416,7 @@ impl Point {
         })
     }
     pub fn validates(&self, x: f64, y: f64) -> bool {
-        self.surface.current()
-            && self.document.as_ref().is_none_or(|doc| doc.is_current())
+        self.surface.current_with_document(self.document.as_deref())
             && self.identity.matches_hit(x, y, &self.role, &self.title)
     }
 }
@@ -467,10 +466,7 @@ impl Commit {
         timing: &mut doudive_macos_sys::ax::ReadTimings,
     ) -> bool {
         *timing = Default::default();
-        if !self.surface.current() {
-            return false;
-        }
-        if !self.document.as_ref().is_none_or(|doc| doc.is_current()) {
+        if !self.surface.current_with_document(self.document.as_deref()) {
             return false;
         }
         if self

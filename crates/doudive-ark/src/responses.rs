@@ -966,6 +966,7 @@ impl ResponsesClient {
                         }
                     }
                     "response.output_item.added"
+                    | "response.function_call_arguments.delta"
                     | "response.function_call_arguments.done"
                     | "response.output_item.done" => {
                         tools.event(&ev, tx.as_ref())?;
@@ -1226,6 +1227,7 @@ pub(crate) fn error_code(body: &Value) -> String {
 #[derive(Default)]
 pub(crate) struct ToolStream {
     pending: HashMap<String, Value>,
+    type_deltas: HashMap<String, (String, crate::stream_json::JsonStringFieldExtractor)>,
     sent: HashSet<String>,
     pub(crate) calls: Vec<ToolInvocation>,
 }
@@ -1239,11 +1241,49 @@ impl ToolStream {
         match ev["type"].as_str() {
             Some("response.output_item.added") if ev["item"]["type"] == "function_call" => {
                 if let Some(id) = ev["item"]["id"].as_str() {
-                    self.pending.insert(id.into(), ev["item"].clone());
+                    let item = ev["item"].clone();
+                    if item["name"].as_str() == Some("gui_type") {
+                        if let Some(call_id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
+                            let mut extractor =
+                                crate::stream_json::JsonStringFieldExtractor::new("content");
+                            if let Some(initial) =
+                                item["arguments"].as_str().filter(|s| !s.is_empty())
+                            {
+                                let decoded = extractor.feed(initial);
+                                if !decoded.is_empty() {
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send(StreamEvent::TypeTextDelta {
+                                            call_id: call_id.to_owned(),
+                                            delta: decoded,
+                                        });
+                                    }
+                                }
+                            }
+                            self.type_deltas
+                                .insert(id.into(), (call_id.to_owned(), extractor));
+                        }
+                    }
+                    self.pending.insert(id.into(), item);
+                }
+            }
+            Some("response.function_call_arguments.delta") => {
+                if let (Some(id), Some(delta)) = (ev["item_id"].as_str(), ev["delta"].as_str()) {
+                    if let Some((call_id, extractor)) = self.type_deltas.get_mut(id) {
+                        let decoded = extractor.feed(delta);
+                        if !decoded.is_empty() {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(StreamEvent::TypeTextDelta {
+                                    call_id: call_id.clone(),
+                                    delta: decoded,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             Some("response.function_call_arguments.done") => {
                 if let (Some(id), Some(args)) = (ev["item_id"].as_str(), ev["arguments"].as_str()) {
+                    self.type_deltas.remove(id);
                     if let Some(mut item) = self.pending.remove(id) {
                         if item["call_id"].is_string() && item["name"].is_string() {
                             item["arguments"] = Value::String(args.to_owned());
@@ -1252,7 +1292,12 @@ impl ToolStream {
                     }
                 }
             }
-            Some("response.output_item.done") => self.emit(&ev["item"], tx)?,
+            Some("response.output_item.done") => {
+                if let Some(id) = ev["item"]["id"].as_str() {
+                    self.type_deltas.remove(id);
+                }
+                self.emit(&ev["item"], tx)?;
+            }
             _ => {}
         }
         Ok(())
@@ -1705,6 +1750,80 @@ mod tests {
             .unwrap();
         stream.emit(&item, Some(&tx)).unwrap();
         assert_eq!(stream.calls.len(), 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn streams_gui_type_content_deltas_only_and_matches_final_call() {
+        let mut stream = ToolStream::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let full_text =
+            "这是一段很长的流式打字测试内容，包含中文、标点与 Emoji 😀 以及换行\n第二行完成。";
+        let args = json!({"submit": true, "content": full_text}).to_string();
+
+        // Non-gui_type tool must never emit TypeTextDelta.
+        stream
+            .event(
+                &json!({"type":"response.output_item.added","item":{"type":"function_call","id":"i_click","call_id":"c_click","name":"gui_click","arguments":""}}),
+                Some(&tx),
+            )
+            .unwrap();
+        stream
+            .event(
+                &json!({"type":"response.function_call_arguments.delta","item_id":"i_click","delta":r#"{"content":"ignored","x":10,"y":20,"target":"ok"}"#}),
+                Some(&tx),
+            )
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+
+        // gui_type streams decoded content chunks incrementally as arguments.delta arrives.
+        stream
+            .event(
+                &json!({"type":"response.output_item.added","item":{"type":"function_call","id":"i_type","call_id":"c_type","name":"gui_type","arguments":""}}),
+                Some(&tx),
+            )
+            .unwrap();
+        let mut streamed = String::new();
+        let chars: Vec<char> = args.chars().collect();
+        for piece in chars.chunks(3) {
+            let delta: String = piece.iter().collect();
+            stream
+                .event(
+                    &json!({"type":"response.function_call_arguments.delta","item_id":"i_type","delta":delta}),
+                    Some(&tx),
+                )
+                .unwrap();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    StreamEvent::TypeTextDelta { call_id, delta } => {
+                        assert_eq!(call_id, "c_type");
+                        streamed.push_str(&delta);
+                    }
+                    other => panic!("unexpected event during delta: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(streamed, full_text);
+
+        stream
+            .event(
+                &json!({"type":"response.function_call_arguments.done","item_id":"i_type","arguments":args}),
+                Some(&tx),
+            )
+            .unwrap();
+        match rx.try_recv().unwrap() {
+            StreamEvent::ToolCallReady(inv) => {
+                assert_eq!(inv.call_id, "c_type");
+                assert_eq!(
+                    inv.action,
+                    crate::AgentAction::TypeText {
+                        content: full_text.to_owned(),
+                        submit: true,
+                    }
+                );
+            }
+            other => panic!("expected ToolCallReady, got {other:?}"),
+        }
         assert!(rx.try_recv().is_err());
     }
 }

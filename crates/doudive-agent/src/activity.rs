@@ -306,6 +306,19 @@ fn describe(a: &AgentAction) -> Option<String> {
         }
         AgentAction::DoubleClick { target, .. } => format!("双击了{}", control(target)),
         AgentAction::RightClick { target, .. } => format!("右键点击了{}", control(target)),
+        AgentAction::LongPress {
+            target,
+            duration_ms,
+            right_button,
+            ..
+        } => format!(
+            "{}长按了{} ({duration_ms}ms)",
+            if *right_button { "右键" } else { "" },
+            control(target)
+        ),
+        AgentAction::ModifierClick {
+            target, modifiers, ..
+        } => format!("按住 {} 点击了{}", modifiers.join("+"), control(target)),
         AgentAction::Hover { target, .. } => format!("把指针移到了{}", control(target)),
         AgentAction::Drag { target, .. } => format!("拖动了{}", control(target)),
         AgentAction::Scroll { direction, .. } => format!(
@@ -326,6 +339,7 @@ fn describe(a: &AgentAction) -> Option<String> {
         AgentAction::Select { .. } => "操作了下拉列表".into(),
         AgentAction::OpenUrl { .. } => "打开了网页".into(),
         AgentAction::Hotkey { .. } => "按下了按键".into(),
+        AgentAction::KeyHold { hold_ms, .. } => format!("长按了按键 ({hold_ms}ms)"),
         AgentAction::KeySequence { keys, .. } => format!("连续按下了 {} 个键", keys.len()),
         AgentAction::OpenApp { app_name } => format!("打开了{}", control(app_name)),
         _ => return None,

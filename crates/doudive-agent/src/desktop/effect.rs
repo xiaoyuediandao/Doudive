@@ -30,6 +30,8 @@ impl Effects {
                 | AgentAction::AxPress { .. }
                 | AgentAction::DoubleClick { .. }
                 | AgentAction::RightClick { .. }
+                | AgentAction::LongPress { .. }
+                | AgentAction::ModifierClick { .. }
                 | AgentAction::SiteSearch { .. }
                 | AgentAction::Scroll { .. }
                 | AgentAction::Drag { .. }
