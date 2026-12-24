@@ -73,11 +73,22 @@ def notices():
         label = f'{package["name"]} {package["version"]} ({package["license"]})'
         files = [f for f in sorted(root.iterdir()) if f.is_file()
                  and f.name.upper().startswith(("LICEN", "COPYR", "COPYING", "NOTICE"))]
+        licenses_dir = root / "LICENSES"
+        if not files and licenses_dir.is_dir():
+            files = [f for f in sorted(licenses_dir.iterdir()) if f.is_file()]
         # Earshot packages only src/. Include the upstream MIT notice for
         # the exact crates.io version and re-review it on the next upgrade.
         # https://github.com/pykeio/earshot/blob/6d3a4a0025cf94a20401bf55028755ad20b7b9a5/LICENSE-MIT
         if not files and package["name"] == "earshot" and package["version"] == "2.0.0":
             files = [ROOT / "scripts/release/licenses/earshot-2.0.0-MIT.txt"]
+        # str0m sub-crates in the same monorepo omit root LICENSE-MIT.txt in crates.io tarballs.
+        # https://github.com/algesten/str0m/blob/main/LICENSE-MIT.txt
+        if not files and (package["name"], package["version"]) in {
+            ("is", "0.12.1"),
+            ("str0m-apple-crypto", "0.7.0"),
+            ("str0m-proto", "0.8.0"),
+        }:
+            files = [ROOT / "scripts/release/licenses/str0m-MIT.txt"]
         require(files, f"Review missing notices for {label}")
         for f in files:
             sections.setdefault(f.read_text().strip(), []).append(label)

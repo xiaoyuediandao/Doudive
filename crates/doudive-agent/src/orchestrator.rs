@@ -8736,10 +8736,7 @@ impl Execution {
             } => {
                 bridge::set_status(
                     PillStatusCode::Executing,
-                    &format!(
-                        "{}长按 {target}",
-                        if *right_button { "右键" } else { "" }
-                    ),
+                    &format!("{}长按 {target}", if *right_button { "右键" } else { "" }),
                 );
                 let (lx, ly) = geom.norm_to_logical(*x, *y);
                 let hold_ms = *duration_ms;
@@ -9101,7 +9098,12 @@ impl Execution {
                     },
                 )
                 .await?;
-                Ok((format!("Held key {keys} for {ms}ms"), false, true, sys_one_ms))
+                Ok((
+                    format!("Held key {keys} for {ms}ms"),
+                    false,
+                    true,
+                    sys_one_ms,
+                ))
             }
             AgentAction::KeySequence {
                 keys, interval_ms, ..

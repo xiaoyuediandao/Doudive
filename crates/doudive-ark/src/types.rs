@@ -915,12 +915,7 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
                 .duration_ms
                 .map(|v| v.0.clamp(150, 5000) as u64)
                 .unwrap_or_else(default_long_press_ms);
-            let right_button = match a
-                .button
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            let right_button = match a.button.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 None | Some("left" | "LEFT" | "Left") => false,
                 Some("right" | "RIGHT" | "Right") => true,
                 Some(other) => anyhow::bail!("不支持的鼠标按键 {other}"),
@@ -1509,9 +1504,11 @@ mod tests {
         let plain_key = parse_tool_call("gui_hotkey", r#"{"keys": "space"}"#).unwrap();
         assert!(matches!(plain_key, AgentAction::Hotkey { .. }));
 
-        let hold_key =
-            parse_tool_call("gui_hotkey", r#"{"keys": "w", "hold_ms": 800, "description": "前进"}"#)
-                .unwrap();
+        let hold_key = parse_tool_call(
+            "gui_hotkey",
+            r#"{"keys": "w", "hold_ms": 800, "description": "前进"}"#,
+        )
+        .unwrap();
         assert_eq!(
             hold_key,
             AgentAction::KeyHold {

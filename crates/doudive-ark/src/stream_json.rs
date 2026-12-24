@@ -522,7 +522,10 @@ mod tests {
         ] {
             let (out, aborted) = extract_char_by_char(bad);
             assert!(aborted, "expected abort on {bad:?}");
-            assert!(out.is_empty(), "must not emit content on {bad:?}, got {out:?}");
+            assert!(
+                out.is_empty(),
+                "must not emit content on {bad:?}, got {out:?}"
+            );
         }
     }
 }

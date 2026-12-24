@@ -387,10 +387,7 @@ fn action_history_label(action: &AgentAction) -> String {
             y,
             modifiers,
             target,
-        } => format!(
-            "{}+点击 {target} @({x:.0},{y:.0})",
-            modifiers.join("+")
-        ),
+        } => format!("{}+点击 {target} @({x:.0},{y:.0})", modifiers.join("+")),
         AgentAction::Fill {
             x,
             y,

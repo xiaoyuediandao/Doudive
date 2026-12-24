@@ -2048,7 +2048,10 @@ impl InputController {
     /// Presses hardware-style modifier keys (`kCGEventFlagsChanged` with device-dependent
     /// Left modifier bits and `NX_NONCOALESCEDMASK`) and returns an RAII release guard plus
     /// the combined active event flags.
-    fn press_modifiers_raii(&self, flags: CGEventFlags) -> Result<(ModifierChordGuard, CGEventFlags)> {
+    fn press_modifiers_raii(
+        &self,
+        flags: CGEventFlags,
+    ) -> Result<(ModifierChordGuard, CGEventFlags)> {
         const NX_DEVICELCTLKEYMASK: CGEventFlags = 0x0000_0001;
         const NX_DEVICELSHIFTKEYMASK: CGEventFlags = 0x0000_0002;
         const NX_DEVICELCMDKEYMASK: CGEventFlags = 0x0000_0008;
@@ -2083,7 +2086,11 @@ impl InputController {
                     if !ev.is_null() {
                         CGEventSetType(ev, kCGEventFlagsChanged);
                         CGEventSetFlags(ev, active | NX_NONCOALESCEDMASK);
-                        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+                        CGEventSetIntegerValueField(
+                            ev,
+                            kCGEventSourceUserData,
+                            DOUDIVE_EVENT_MAGIC,
+                        );
                         CGEventPost(kCGHIDEventTap, ev);
                         CFRelease(ev as CFTypeRef);
                     }
@@ -2092,7 +2099,14 @@ impl InputController {
                 thread::sleep(Duration::from_millis(24));
             }
         }
-        Ok((guard, if active == 0 { 0 } else { active | NX_NONCOALESCEDMASK }))
+        Ok((
+            guard,
+            if active == 0 {
+                0
+            } else {
+                active | NX_NONCOALESCEDMASK
+            },
+        ))
     }
 
     /// Sends a full hardware-style modifier chord (`kCGEventFlagsChanged` modifier press →
@@ -3467,7 +3481,9 @@ mod interrupted_gesture {
         assert!(ctl
             .press_key_sequence(&["left".into(), "down".into()], 40, None)
             .is_err());
-        assert!(ctl.long_press(100., 100., 600, false, ActionSpeed::Fast).is_err());
+        assert!(ctl
+            .long_press(100., 100., 600, false, ActionSpeed::Fast)
+            .is_err());
         assert!(ctl
             .modifier_click(100., 100., &["cmd".into()], ActionSpeed::Fast, None)
             .is_err());
