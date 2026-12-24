@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   validate:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: 1.98.1

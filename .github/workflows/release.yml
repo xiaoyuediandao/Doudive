@@ -11,12 +11,9 @@ permissions:
   contents: read
 
 jobs:
-  checks:
-    uses: ./.github/workflows/ci.yml
   release:
-    needs: checks
-    runs-on: macos-15
-    timeout-minutes: 50
+    runs-on: macos-15-intel
+    timeout-minutes: 55
     environment: release
     permissions:
       contents: write
@@ -30,13 +27,25 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
-      - name: Validate release tag and source
+      - name: Validate release tag, source, metadata and offline benchmarks
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           python3 scripts/release/audit_source.py
+          python3 -B -m unittest discover -s scripts/check -p 'test_*.py'
+          python3 -B scripts/check/benchmark_summary.py --check
+          python3 -B scripts/check/paired/audit.py
+      - name: Set up Rust
+        run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test the workspace
+        run: cargo test --locked --workspace --all-features --all-targets
+      - name: Check lints
+        run: |
+          cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+          rm -rf target/debug
       - name: Build Apple silicon and Intel apps
         run: |
-          rustup toolchain install 1.98.1 --profile minimal
           scripts/release/prepare.sh
           scripts/release/build.sh
           for arch in arm64 x86_64; do
