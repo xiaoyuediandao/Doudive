@@ -23,6 +23,7 @@ struct RawCallbacks {
     on_test_connection: extern "C" fn(),
     on_confirm_decision: extern "C" fn(bool),
     on_settings_json: extern "C" fn(*const c_char),
+    on_memory_json: extern "C" fn(*const c_char),
     on_save_api_key: extern "C" fn(*const c_char),
     on_save_realtime_key: extern "C" fn(*const c_char),
     on_save_openai_key: extern "C" fn(*const c_char),
@@ -66,6 +67,19 @@ extern "C" {
         capacity: u32,
     ) -> u32;
     fn doudive_opus_enc_destroy(encoder: *mut c_void);
+    fn doudive_h264_enc_create(width: u32, height: u32, bitrate_bps: u32) -> *mut c_void;
+    fn doudive_h264_enc_encode_bgra(
+        encoder: *mut c_void,
+        bgra: *const u8,
+        src_width: u32,
+        src_height: u32,
+        src_bytes_per_row: u32,
+        force_keyframe: bool,
+        output: *mut u8,
+        capacity: u32,
+        out_is_keyframe: *mut bool,
+    ) -> u32;
+    fn doudive_h264_enc_destroy(encoder: *mut c_void);
     fn doudive_mic_permission_status() -> i32;
     fn doudive_mic_request_permission();
     fn doudive_tts_play_bytes(bytes: *const u8, len: usize) -> bool;
@@ -104,6 +118,8 @@ extern "C" {
         out_w: *mut f64,
         out_h: *mut f64,
     ) -> bool;
+    fn doudive_frontmost_window_id() -> u32;
+    fn doudive_screen_has_sensitive_window() -> bool;
     fn doudive_mouse_location(out_lx: *mut f64, out_ly: *mut f64) -> bool;
     fn doudive_clipboard_stage_paste(text: *const c_char) -> bool;
     fn doudive_trigger_menu_cmd(pid: i32, cmd_char: c_char) -> bool;
@@ -126,6 +142,8 @@ extern "C" {
     fn doudive_ui_set_telemetry(telemetry_line: *const c_char);
     fn doudive_ui_append_log(line: *const c_char);
     fn doudive_ui_answer(text: *const c_char);
+    fn doudive_ui_present_brief(snapshot_json: *const c_char);
+    fn doudive_ui_clear_session(new_session_gen: u64);
     fn doudive_ui_sync_settings_json(settings_json: *const c_char);
     fn doudive_ui_set_permissions(screen_ok: bool, ax_ok: bool, mic_ok: bool, monitor: bool);
     fn doudive_ui_show_confirm(
@@ -204,6 +222,7 @@ pub enum BridgeEvent {
     TestConnection,
     ConfirmDecision(bool),
     SettingsPatchJson(String),
+    MemoryActionJson(String),
     SaveApiKey(SecretKey),
     SaveRealtimeKey(SecretKey),
     SaveOpenAiKey(SecretKey),
@@ -328,6 +347,9 @@ extern "C" fn cb_confirm(ok: bool) {
 extern "C" fn cb_settings(s: *const c_char) {
     emit(BridgeEvent::SettingsPatchJson(cstr_to_string(s)));
 }
+extern "C" fn cb_memory(s: *const c_char) {
+    emit(BridgeEvent::MemoryActionJson(cstr_to_string(s)));
+}
 extern "C" fn cb_save_key(s: *const c_char) {
     emit(BridgeEvent::SaveApiKey(SecretKey::new(cstr_to_string(s))));
 }
@@ -383,6 +405,7 @@ where
         on_test_connection: cb_test_conn,
         on_confirm_decision: cb_confirm,
         on_settings_json: cb_settings,
+        on_memory_json: cb_memory,
         on_save_api_key: cb_save_key,
         on_save_realtime_key: cb_realtime_key,
         on_save_openai_key: cb_openai_key,
@@ -562,6 +585,84 @@ impl Drop for OpusStreamEncoder {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             unsafe { doudive_opus_enc_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Real-time hardware H.264 Annex-B encoder backed by macOS VideoToolbox (Baseline, zero B-frames).
+/// Prepends SPS/PPS automatically on IDR keyframes for WebRTC RTP packetization.
+pub struct H264StreamEncoder {
+    raw: *mut c_void,
+    width: u32,
+    height: u32,
+    out_buf: Vec<u8>,
+}
+
+// SAFETY: `DDH264Encoder` wraps an exclusive `VTCompressionSessionRef` accessed serially by owner.
+unsafe impl Send for H264StreamEncoder {}
+
+impl H264StreamEncoder {
+    pub fn new(width: u32, height: u32, bitrate_bps: u32) -> Option<Self> {
+        let w = width.clamp(64, 1920) & !1;
+        let h = height.clamp(64, 1200) & !1;
+        let raw = unsafe { doudive_h264_enc_create(w, h, bitrate_bps) };
+        if raw.is_null() {
+            return None;
+        }
+        Some(Self {
+            raw,
+            width: w,
+            height: h,
+            out_buf: vec![0u8; 512 * 1024],
+        })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Encodes one BGRA frame into an H.264 Annex-B access unit, returning `(annex_b_bytes, is_keyframe)`.
+    pub fn encode_bgra(
+        &mut self,
+        bgra: &[u8],
+        src_width: u32,
+        src_height: u32,
+        src_bytes_per_row: u32,
+        force_keyframe: bool,
+    ) -> Option<(Vec<u8>, bool)> {
+        if src_width == 0 || src_height == 0 || src_bytes_per_row < src_width.saturating_mul(4) {
+            return None;
+        }
+        let needed = (src_bytes_per_row as usize).saturating_mul(src_height as usize);
+        if bgra.len() < needed {
+            return None;
+        }
+        let mut is_keyframe = false;
+        let n = unsafe {
+            doudive_h264_enc_encode_bgra(
+                self.raw,
+                bgra.as_ptr(),
+                src_width,
+                src_height,
+                src_bytes_per_row,
+                force_keyframe,
+                self.out_buf.as_mut_ptr(),
+                self.out_buf.len() as u32,
+                &mut is_keyframe,
+            )
+        } as usize;
+        if n == 0 || n > self.out_buf.len() {
+            return None;
+        }
+        Some((self.out_buf[..n].to_vec(), is_keyframe))
+    }
+}
+
+impl Drop for H264StreamEncoder {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { doudive_h264_enc_destroy(self.raw) };
             self.raw = std::ptr::null_mut();
         }
     }
@@ -791,6 +892,19 @@ pub fn frontmost_window_rect() -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+/// Returns the macOS `CGWindowID` (`kCGWindowNumber`) of the frontmost normal visible window
+/// belonging to the frontmost non-self application, distinguishing multiple windows of one app.
+pub fn frontmost_window_id() -> Option<u32> {
+    let wid = unsafe { doudive_frontmost_window_id() };
+    (wid > 0).then_some(wid)
+}
+
+/// Returns `true` if ANY visible normal window on screen belongs to Keychain Access, System
+/// Passwords, 1Password, Bitwarden, or KeePass (including side-by-side non-frontmost windows).
+pub fn screen_has_sensitive_window() -> bool {
+    unsafe { doudive_screen_has_sensitive_window() }
+}
+
 /// Returns the user's live mouse cursor position `(lx, ly)` in macOS global top-left logical points.
 pub fn mouse_location() -> Option<(f64, f64)> {
     let (mut lx, mut ly) = (0.0, 0.0);
@@ -845,8 +959,66 @@ pub fn set_task_caption(text: Option<&'static str>) {
     }
 }
 
+/// Maps any caller status hint onto a closed, leak-free stage phrase so raw user speech,
+/// contact names, document titles, and coordinates can never appear on the Pill Bar.
+pub fn sanitize_pill_status_text(code: PillStatusCode, raw_hint: &str) -> &'static str {
+    match code {
+        PillStatusCode::Idle => "待命",
+        PillStatusCode::Listening => "Listening · 聆听中",
+        PillStatusCode::Guiding => "Guiding · 屏幕领航",
+        PillStatusCode::Confirming => "Paused · 需要确认",
+        PillStatusCode::Thinking => {
+            if raw_hint.contains("附件") || raw_hint.contains("微信") {
+                "Working · 查找附件"
+            } else if raw_hint.contains("原文")
+                || raw_hint.contains("读取")
+                || raw_hint.contains("文档")
+            {
+                "Working · 读取文档"
+            } else if raw_hint.contains("格式") || raw_hint.contains("样式") {
+                "Working · 核对格式"
+            } else if raw_hint.contains("放大")
+                || raw_hint.contains("等待")
+                || raw_hint.contains("观察")
+            {
+                "Working · 核对画面"
+            } else {
+                "Working · 规划中"
+            }
+        }
+        PillStatusCode::Executing => {
+            if raw_hint.starts_with("Done · 已保存") || raw_hint.contains("已保存修订稿")
+            {
+                "Done · 已保存修订稿"
+            } else if raw_hint.starts_with("Done ·") {
+                "Done · 已核验完成"
+            } else if raw_hint.contains("打开应用") {
+                "Working · 打开应用"
+            } else if raw_hint.contains("查找附件") || raw_hint.contains("附件") {
+                "Working · 查找附件"
+            } else if raw_hint.contains("读取文档") {
+                "Working · 读取文档"
+            } else if raw_hint.contains("修改正文") || raw_hint.contains("修订") {
+                "Working · 修改正文"
+            } else if raw_hint.contains("核对格式") || raw_hint.contains("加粗") {
+                "Working · 核对格式"
+            } else if raw_hint.contains("保存修订稿") || raw_hint.contains("保存") {
+                "Working · 保存修订稿"
+            } else if raw_hint.contains("滚动")
+                || raw_hint.contains("翻页")
+                || raw_hint.contains("导航")
+            {
+                "Working · 页面导航"
+            } else {
+                "Working · 执行操作"
+            }
+        }
+    }
+}
+
 pub fn set_status(code: PillStatusCode, text: &str) {
-    if let Ok(c) = CString::new(text) {
+    let safe = sanitize_pill_status_text(code, text);
+    if let Ok(c) = CString::new(safe) {
         unsafe { doudive_ui_set_status(code as i32, c.as_ptr()) };
     }
 }
@@ -979,6 +1151,22 @@ pub fn show_answer(text: &str) {
     if let Ok(c) = CString::new(clean) {
         unsafe { doudive_ui_answer(c.as_ptr()) };
     }
+}
+
+/// Pushes a Rust-authoritative full `BriefSnapshot` JSON to the native AppKit persistent
+/// in-place brief canvas (preserves scroll position, text selection, collapse state, and
+/// rejects stale `session_gen` / `display_rev` updates).
+pub fn present_brief_json(snapshot_json: &str) {
+    let clean = snapshot_json.replace('\0', "");
+    if let Ok(c) = CString::new(clean) {
+        unsafe { doudive_ui_present_brief(c.as_ptr()) };
+    }
+}
+
+/// Atomically clears session UI state (`lastAnswer`, persistent brief, reopen entry, TTS)
+/// and advances native `session_gen` so late callbacks from the old session cannot reopen it.
+pub fn clear_session_ui(new_session_gen: u64) {
+    unsafe { doudive_ui_clear_session(new_session_gen) };
 }
 
 pub fn show_confirm_banner(title: &str, detail: &str, risk_pct: f64, countdown_secs: i32) {

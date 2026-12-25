@@ -7,13 +7,17 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 mod checkpoint;
+pub mod memory;
 mod preferences;
 pub use checkpoint::Checkpoint;
+pub use memory::{
+    validate_memory_content, MemoryEntry, MemorySource, MemoryStore, MAX_MEMORIES, MAX_MEMORY_CHARS,
+};
 
 pub const DEFAULT_ARK_BASE_URL: &str = "https://ark.cn-beijing.volces.com/api/v3";
 pub const DEFAULT_SYSTEM_ONE_URL: &str = "https://ark.cn-beijing.volces.com/api/v1/systemone";
 /// Schema version for `config.toml` one-time migrations.
-pub const CURRENT_CONFIG_VERSION: u32 = 5;
+pub const CURRENT_CONFIG_VERSION: u32 = 6;
 /// Matches the maximum duration of a locally bounded realtime utterance.
 pub const MAX_REVIEW_SECONDS: usize = 90;
 /// Primary operational model for ultra-fast streaming visual + video + audio reactive execution.
@@ -496,6 +500,12 @@ pub struct Settings {
     pub enable_session_cache: bool,
     pub completion_tip: bool,
     pub enable_voice_reply: bool,
+    pub enable_auto_memory: bool,
+    pub enable_openai_steer: bool,
+    pub enable_openai_live_video: bool,
+    pub enable_openai_priority_tier: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_openai_steer_pref: Option<bool>,
     pub custom_instructions: String,
     pub overlay_theme: OverlayTheme,
     pub locked_display_id: Option<u32>,
@@ -534,6 +544,11 @@ impl Default for Settings {
             enable_session_cache: true,
             completion_tip: false,
             enable_voice_reply: false,
+            enable_auto_memory: true,
+            enable_openai_steer: false,
+            enable_openai_live_video: false,
+            enable_openai_priority_tier: false,
+            legacy_openai_steer_pref: None,
             custom_instructions: "在目标应用内完成操作，保留结果供检查。只在我提问时简短回答。"
                 .to_string(),
             overlay_theme: OverlayTheme::default(),
@@ -601,8 +616,19 @@ impl Settings {
                 self.audio_fallback_model = DEFAULT_MODEL_ID.to_string();
             }
         }
-        if self.config_version < 5 && self.openai_model == "gpt-6.1-terra" {
+        // Preserve explicit `gpt-6.1-terra` flagship selection when the user selected OpenAI;
+        // only update untouched background default slots when OpenAI was not the active backend.
+        if self.config_version < 5
+            && self.live_backend != LiveBackendKind::OpenAi
+            && self.openai_model == "gpt-6.1-terra"
+        {
             self.openai_model = DEFAULT_OPENAI_MODEL.to_string();
+        }
+        // v5 implicitly defaulted `enable_openai_steer` to true without explicit user trial opt-in.
+        // Preserve the raw v5 boolean in `legacy_openai_steer_pref` and gate effective default to false.
+        if self.config_version < 6 && self.enable_openai_steer {
+            self.legacy_openai_steer_pref = Some(true);
+            self.enable_openai_steer = false;
         }
         self.config_version = CURRENT_CONFIG_VERSION;
         true
@@ -1253,8 +1279,8 @@ active_model = "doubao-seed-2-2-turbo-261215"
         assert_eq!(migrated_v3.gemini_live_model, DEFAULT_GEMINI_LIVE_MODEL);
         assert_eq!(migrated_v3.openai_model, DEFAULT_OPENAI_MODEL);
 
-        // Legacy v4 config with gpt-6.1-terra upgrades to full-duplex gpt-realtime-2.1,
-        // while custom OpenAI models are preserved.
+        // Legacy v4 config where user explicitly selected OpenAI + gpt-6.1-terra MUST preserve
+        // their flagship Terra model choice rather than silently switching to Realtime!
         let legacy_v4 = dir.join("legacy_v4.toml");
         fs::write(
             &legacy_v4,
@@ -1267,8 +1293,73 @@ openai_model = "gpt-6.1-terra"
         .unwrap();
         let migrated_v4 = Settings::load_from_path(&legacy_v4);
         assert_eq!(migrated_v4.config_version, CURRENT_CONFIG_VERSION);
-        assert_eq!(migrated_v4.openai_model, "gpt-realtime-2.1");
-        assert!(is_openai_realtime_model(&migrated_v4.openai_model));
-        assert!(!is_openai_realtime_model("gpt-6.1-terra"));
+        assert_eq!(migrated_v4.openai_model, "gpt-6.1-terra");
+        assert!(!is_openai_realtime_model(&migrated_v4.openai_model));
+
+        // Experimental switch lifecycle: fresh install, missing keys, legacy v5 true, legacy v5 false,
+        // explicit enable + restart, explicit disable + restart, and unrelated UI edit + restart.
+        let fresh = Settings::default();
+        assert!(!fresh.enable_openai_steer);
+        assert!(!fresh.enable_openai_live_video);
+        assert!(!fresh.enable_openai_priority_tier);
+
+        let missing_keys = dir.join("missing_exp.toml");
+        fs::write(
+            &missing_keys,
+            "config_version = 6\nlive_backend = \"openai\"\n",
+        )
+        .unwrap();
+        let loaded_missing = Settings::load_from_path(&missing_keys);
+        assert!(!loaded_missing.enable_openai_steer);
+        assert!(!loaded_missing.enable_openai_live_video);
+
+        let legacy_v5_true = dir.join("legacy_v5_true.toml");
+        fs::write(
+            &legacy_v5_true,
+            "config_version = 5\nenable_openai_steer = true\n",
+        )
+        .unwrap();
+        let migrated_v5_true = Settings::load_from_path(&legacy_v5_true);
+        assert_eq!(migrated_v5_true.config_version, 6);
+        assert!(!migrated_v5_true.enable_openai_steer);
+        assert_eq!(migrated_v5_true.legacy_openai_steer_pref, Some(true));
+
+        let legacy_v5_false = dir.join("legacy_v5_false.toml");
+        fs::write(
+            &legacy_v5_false,
+            "config_version = 5\nenable_openai_steer = false\n",
+        )
+        .unwrap();
+        let migrated_v5_false = Settings::load_from_path(&legacy_v5_false);
+        assert!(!migrated_v5_false.enable_openai_steer);
+        assert_eq!(migrated_v5_false.legacy_openai_steer_pref, None);
+
+        let explicit_trial = dir.join("explicit_trial.toml");
+        let enabled = migrated_v5_true
+            .with_ui_patch(r#"{"enable_openai_steer":true,"enable_openai_live_video":true}"#)
+            .unwrap();
+        enabled.save_to_path(&explicit_trial).unwrap();
+        let reloaded_enabled = Settings::load_from_path(&explicit_trial);
+        assert!(reloaded_enabled.enable_openai_steer);
+        assert!(reloaded_enabled.enable_openai_live_video);
+
+        // Saving an unrelated option preserves explicit experimental flags across restart.
+        let after_unrelated = reloaded_enabled
+            .with_ui_patch(r#"{"completion_tip":true}"#)
+            .unwrap();
+        after_unrelated.save_to_path(&explicit_trial).unwrap();
+        let reloaded_after_unrelated = Settings::load_from_path(&explicit_trial);
+        assert!(reloaded_after_unrelated.enable_openai_steer);
+        assert!(reloaded_after_unrelated.enable_openai_live_video);
+        assert!(reloaded_after_unrelated.completion_tip);
+
+        // Explicit disable persists across restart.
+        let disabled = reloaded_after_unrelated
+            .with_ui_patch(r#"{"enable_openai_steer":false,"enable_openai_live_video":false}"#)
+            .unwrap();
+        disabled.save_to_path(&explicit_trial).unwrap();
+        let reloaded_disabled = Settings::load_from_path(&explicit_trial);
+        assert!(!reloaded_disabled.enable_openai_steer);
+        assert!(!reloaded_disabled.enable_openai_live_video);
     }
 }

@@ -523,12 +523,50 @@ void doudive_overlay_init(void) {
     });
 }
 
+// Repositions the single borderless overlay window onto whichever NSScreen contains `(lx, ly)`
+// in global top-left logical coordinates (supporting multi-display & negative offsets), and
+// returns the screen-local origin so callers convert `(lx, ly)` cleanly.
+static CGPoint DDOverlayOriginForPoint(double lx, double ly) {
+    if (!gOverlayWin || !gOverlayView) return CGPointZero;
+    NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+    if (!primary) return CGPointZero;
+    // Preserve custom/headless test bounds or single-display coordinates 1:1 when the point
+    // already falls inside the current overlay bounds.
+    if (NSScreen.screens.count <= 1 && NSPointInRect(NSMakePoint(lx, ly), gOverlayView.bounds)) {
+        return CGPointZero;
+    }
+    CGFloat primaryTop = NSMaxY(primary.frame);
+    NSPoint globalPt = NSMakePoint(lx, ly);
+    NSScreen *target = primary;
+    CGPoint origin = CGPointMake(NSMinX(primary.frame), 0.0);
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect f = screen.frame;
+        CGPoint scOrigin = CGPointMake(NSMinX(f), primaryTop - NSMaxY(f));
+        NSRect area = NSMakeRect(scOrigin.x, scOrigin.y, NSWidth(f), NSHeight(f));
+        if (NSPointInRect(globalPt, area)) {
+            target = screen;
+            origin = scOrigin;
+            break;
+        }
+    }
+    if (!NSEqualRects(gOverlayWin.frame, target.frame)) {
+        [gOverlayWin setFrame:target.frame display:NO];
+        NSRect bounds = NSMakeRect(0, 0, NSWidth(target.frame), NSHeight(target.frame));
+        gOverlayView.frame = bounds;
+        gOverlayView.annotationsRoot.frame = bounds;
+        gOverlayView.borderFlashLayer.frame = bounds;
+    }
+    return origin;
+}
+
 void doudive_overlay_move_cursor(double lx, double ly, bool visible) {
     // Skip redundant main-queue dispatches when hiding an already-hidden cursor.
     if (!visible && !atomic_load_explicit(&gOverlayCursorVisible, memory_order_acquire)) return;
     atomic_store_explicit(&gOverlayCursorVisible, visible, memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
+        CGPoint orig = visible ? DDOverlayOriginForPoint(lx, ly) : CGPointZero;
+        double sx = lx - orig.x, sy = ly - orig.y;
         [CATransaction begin];
         BOOL appear=visible && gOverlayView.cursorLayer.hidden;
         BOOL reduced=DDReducedMotion();
@@ -542,7 +580,7 @@ void doudive_overlay_move_cursor(double lx, double ly, bool visible) {
             [gOverlayView.halo addAnimation:light forKey:@"arrival"];
         }
         gOverlayView.cursorLayer.hidden = !visible;
-        gOverlayView.cursorLayer.position = CGPointMake(lx + 15, ly + 15);
+        gOverlayView.cursorLayer.position = CGPointMake(sx + 15, sy + 15);
         [CATransaction commit];
     });
 }
@@ -550,9 +588,11 @@ void doudive_overlay_move_cursor(double lx, double ly, bool visible) {
 void doudive_overlay_click_ripple(double lx, double ly) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
+        CGPoint orig = DDOverlayOriginForPoint(lx, ly);
+        double sx = lx - orig.x, sy = ly - orig.y;
         CAShapeLayer *ring = [CAShapeLayer layer];
         CGFloat r = 22;
-        ring.frame = CGRectMake(lx - r, ly - r, r * 2, r * 2);
+        ring.frame = CGRectMake(sx - r, sy - r, r * 2, r * 2);
         CGPathRef p = CGPathCreateWithEllipseInRect(CGRectMake(0, 0, r * 2, r * 2), NULL);
         ring.path = p;
         CGPathRelease(p);
@@ -586,9 +626,11 @@ void doudive_overlay_add_circle(double lx, double ly, double radius, const char 
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
+        CGPoint orig = DDOverlayOriginForPoint(lx, ly);
+        double sx = lx - orig.x, sy = ly - orig.y;
         CGFloat r = MAX(18.0, MIN(radius, 140.0));
         CAShapeLayer *circle = [CAShapeLayer layer];
-        circle.frame = CGRectMake(lx - r, ly - r, r * 2, r * 2);
+        circle.frame = CGRectMake(sx - r, sy - r, r * 2, r * 2);
         CGPathRef p = CGPathCreateWithEllipseInRect(CGRectMake(0, 0, r * 2, r * 2), NULL);
         circle.path = p;
         CGPathRelease(p);
@@ -637,7 +679,8 @@ void doudive_overlay_add_box(double lx1, double ly1, double lx2, double ly2, con
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
-        DDAddBox(DDOverlayBox(lx1, ly1, lx2, ly2, 24), lbl, dashed_dry_run);
+        CGPoint orig = DDOverlayOriginForPoint((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
+        DDAddBox(DDOverlayBox(lx1 - orig.x, ly1 - orig.y, lx2 - orig.x, ly2 - orig.y, 24), lbl, dashed_dry_run);
     });
 }
 
@@ -645,20 +688,22 @@ void doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, c
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
+        CGPoint orig = DDOverlayOriginForPoint((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
+        double sx1 = lx1 - orig.x, sy1 = ly1 - orig.y, sx2 = lx2 - orig.x, sy2 = ly2 - orig.y;
         CAShapeLayer *arrow = [CAShapeLayer layer];
         arrow.frame = gOverlayView.bounds;
         CGMutablePathRef path = CGPathCreateMutable();
-        CGPathMoveToPoint(path, NULL, lx1, ly1);
-        CGPathAddLineToPoint(path, NULL, lx2, ly2);
+        CGPathMoveToPoint(path, NULL, sx1, sy1);
+        CGPathAddLineToPoint(path, NULL, sx2, sy2);
 
-        double angle = atan2(ly2 - ly1, lx2 - lx1);
+        double angle = atan2(sy2 - sy1, sx2 - sx1);
         double headLen = 15.0;
         double a1 = angle + M_PI * 0.82;
         double a2 = angle - M_PI * 0.82;
-        CGPathMoveToPoint(path, NULL, lx2, ly2);
-        CGPathAddLineToPoint(path, NULL, lx2 + cos(a1) * headLen, ly2 + sin(a1) * headLen);
-        CGPathMoveToPoint(path, NULL, lx2, ly2);
-        CGPathAddLineToPoint(path, NULL, lx2 + cos(a2) * headLen, ly2 + sin(a2) * headLen);
+        CGPathMoveToPoint(path, NULL, sx2, sy2);
+        CGPathAddLineToPoint(path, NULL, sx2 + cos(a1) * headLen, sy2 + sin(a1) * headLen);
+        CGPathMoveToPoint(path, NULL, sx2, sy2);
+        CGPathAddLineToPoint(path, NULL, sx2 + cos(a2) * headLen, sy2 + sin(a2) * headLen);
 
         arrow.path = path;
         CGPathRelease(path);
@@ -679,7 +724,7 @@ void doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, c
         }
         [gOverlayView.annotationsRoot addSublayer:arrow];
 
-        [gOverlayView addCaption:lbl near:CGRectMake(lx2-18, ly2-18, 36, 36) preferBelow:ly1 < ly2];
+        [gOverlayView addCaption:lbl near:CGRectMake(sx2-18, sy2-18, 36, 36) preferBelow:sy1 < sy2];
         DDScheduleAnnotationAutoFade();
     });
 }
@@ -692,7 +737,8 @@ void doudive_overlay_add_callout(double lx1, double ly1, double lx2, double ly2,
     if (!lbl.length) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
-        CGRect rawTarget = DDOverlayBox(lx1, ly1, lx2, ly2, 28);
+        CGPoint orig = DDOverlayOriginForPoint((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
+        CGRect rawTarget = DDOverlayBox(lx1 - orig.x, ly1 - orig.y, lx2 - orig.x, ly2 - orig.y, 28);
         CGRect target = CGRectInset(rawTarget, -6, -6);
         CGFloat sw = CGRectGetWidth(gOverlayView.bounds);
         CGFloat sh = CGRectGetHeight(gOverlayView.bounds);
@@ -852,7 +898,7 @@ void doudive_overlay_add_callout(double lx1, double ly1, double lx2, double ly2,
         [gOverlayView.annotationsRoot addSublayer:card];
 
         // Subtle arrival pulse right where the leader arrow meets the target.
-        doudive_overlay_click_ripple(to.x, to.y);
+        doudive_overlay_click_ripple(to.x + orig.x, to.y + orig.y);
         DDScheduleAnnotationAutoFade();
         DDArmCalloutAutoDismiss(gAnnotationEpoch);
     });
@@ -862,7 +908,8 @@ void doudive_overlay_add_spotlight(double lx1, double ly1, double lx2, double ly
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
-        CGRect focus = CGRectInset(DDOverlayBox(lx1, ly1, lx2, ly2, 36), -8, -8);
+        CGPoint orig = DDOverlayOriginForPoint((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
+        CGRect focus = CGRectInset(DDOverlayBox(lx1 - orig.x, ly1 - orig.y, lx2 - orig.x, ly2 - orig.y, 36), -8, -8);
 
         CAShapeLayer *dim = [CAShapeLayer layer];
         dim.frame = gOverlayView.bounds;
@@ -901,7 +948,8 @@ void doudive_overlay_add_note(double lx, double ly, const char *text) {
     NSString *txt = text ? [NSString stringWithUTF8String:text] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
-        CALayer *badge = [gOverlayView makeSpeechBubble:txt atPoint:CGPointMake(lx, ly)];
+        CGPoint orig = DDOverlayOriginForPoint(lx, ly);
+        CALayer *badge = [gOverlayView makeSpeechBubble:txt atPoint:CGPointMake(lx - orig.x, ly - orig.y)];
         if (badge) {
             [gOverlayView.annotationsRoot addSublayer:badge];
             DDScheduleAnnotationAutoFade();

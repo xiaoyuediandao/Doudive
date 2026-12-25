@@ -3021,6 +3021,8 @@ unsafe fn walk_ax_tree(
                         let id = format!("e{}", out.len() + 1);
                         let effective_role = if subrole == "AXSwitch" {
                             "AXSwitch".to_string()
+                        } else if role == "AXTextField" && subrole == "AXSearchField" {
+                            "AXSearchField".to_string()
                         } else if in_listbox && role == "AXStaticText" {
                             "AXOption".to_string()
                         } else {

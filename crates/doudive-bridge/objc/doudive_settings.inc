@@ -16,26 +16,33 @@
     DDText(side,@"Doudive",NSMakeRect(63,47,83,38),18,NSFontWeightBold,nil);
     NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     DDText(side,version.length?version:@"开发版",NSMakeRect(143,47,42,38),10.5,NSFontWeightMedium,DDMuted());
-    NSArray *labels=@[@"通用",@"模型与连接",@"语音与画面",@"隐私与权限",@"运行记录",@"外观"];
-    NSArray *symbols=@[@"slider.horizontal.3",@"cpu",@"waveform",@"hand.raised",@"chart.xyaxis.line",@"paintpalette"];
+    NSArray *labels=@[@"通用",@"模型与连接",@"语音与画面",@"隐私与权限",@"运行记录",@"外观",@"记忆"];
+    NSArray *symbols=@[@"slider.horizontal.3",@"cpu",@"waveform",@"hand.raised",@"chart.xyaxis.line",@"paintpalette",@"brain"];
     NSMutableArray *nav=[NSMutableArray array];
     for(NSInteger i=0;i<(NSInteger)labels.count;i++){
-        // Keep the original tab IDs for shortcuts and the desktop-check fixture.
-        CGFloat y=i==4 ? 352 : 113+(i==5?4:i)*43;
+        // Keep the original 0..5 tab IDs intact for shortcuts and the desktop-check fixture;
+        // standalone Memory page sits cleanly at tag = 6 right below Appearance.
+        CGFloat y;
+        if (i == 4) y = 396;
+        else if (i == 5) y = 113 + 4 * 43;
+        else if (i == 6) y = 113 + 5 * 43;
+        else y = 113 + i * 43;
         DDNavButton *b=[[DDNavButton alloc]initWithFrame:NSMakeRect(12,y,163,38)];
         b.tag=i; b.title=@"";b.bordered=NO;b.target=self;b.action=@selector(onPage:);
         b.glyph=DDIcon(b,symbols[i],NSMakeRect(11,7,24,24),15,DDMuted());
         b.caption=DDText(b,labels[i],NSMakeRect(44,9,113,20),13,NSFontWeightMedium,nil);
         [b setAccessibilityLabel:labels[i]];[side addSubview:b];[nav addObject:b];
     }
-    DDDivider(side,337);
+    DDDivider(side,381);
     self.navItems=nav;
     self.readyDot=DDIcon(side,@"circle.fill",NSMakeRect(24,523,12,14),8,DDMuted());
     self.readyLabel=DDText(side,@"检查状态",NSMakeRect(42,519,133,22),12,NSFontWeightMedium,DDMuted());
     NSTabView *tabs=[[NSTabView alloc]initWithFrame:NSMakeRect(188,0,636,568)];
     tabs.tabViewType=NSNoTabsNoBorder;tabs.drawsBackground=NO;
     [root addSubview:tabs];self.tabs=tabs;
-    [self buildGeneralPage];[self buildModelPage];[self buildVoicePage];[self buildPermissionPage];[self buildLogPage];[self buildAppearancePage];
+    self.enableOpenAiSteer = NO;
+    self.enableOpenAiLiveVideo = NO;
+    [self buildGeneralPage];[self buildModelPage];[self buildVoicePage];[self buildPermissionPage];[self buildLogPage];[self buildAppearancePage];[self buildMemoryPage];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(themeChanged:) name:DDThemeDidChange object:nil];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(motionChanged:)
         name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
@@ -116,12 +123,19 @@
     border.stroke=DDAccent(); [border setNeedsDisplay:YES];
 }
 - (void)controlTextDidChange:(NSNotification *)note {
-    if (note.object==self.customPromptField) [(DDEntryPanel *)self.customPromptField.superview layoutField];
+    (void)note;
 }
 - (void)controlTextDidEndEditing:(NSNotification *)note {
     DDEntryPanel *border=(DDEntryPanel *)[note.object superview];
-    border.stroke=DDColor(DDBorder); [border setNeedsDisplay:YES];
-    if (note.object==self.customPromptField || note.object==self.openaiBaseUrlField) [self onSettingsChanged:note.object];
+    if ([border isKindOfClass:DDEntryPanel.class]) {
+        border.stroke=DDColor(DDBorder); [border setNeedsDisplay:YES];
+    }
+    if (note.object==self.openaiBaseUrlField) [self onSettingsChanged:note.object];
+}
+- (void)textDidEndEditing:(NSNotification *)note {
+    if (note.object == self.customPromptView) {
+        [self onSettingsChanged:self.customPromptView];
+    }
 }
 
 - (void)buildGeneralPage {
@@ -260,12 +274,6 @@
     [self button:@"保存" in:key frame:NSMakeRect(466,78,86,30) action:@selector(onSaveKeyClicked:)];
     self.connectionStatus=DDText(page,@"新密钥保存在本机钥匙串中。留空会沿用现有配置。",NSMakeRect(32,452,572,20),12,NSFontWeightRegular,DDMuted());
     self.connectionStatus.selectable=YES;
-    DDText(page,@"自定义指令",NSMakeRect(32,476,406,20),13.5,NSFontWeightSemibold,nil);
-    self.customPromptField=[self entry:@"例如，优先使用当前窗口，回答尽量简洁。" label:@"自定义指令" in:page frame:NSMakeRect(32,500,572,50) secret:NO];
-    self.customPromptField.usesSingleLineMode=NO;self.customPromptField.cell.scrollable=NO;
-    self.customPromptField.cell.wraps=YES;self.customPromptField.maximumNumberOfLines=2;
-    self.customPromptField.lineBreakMode=NSLineBreakByWordWrapping;
-    [(DDEntryPanel *)self.customPromptField.superview layoutField];
     self.modelStatus=DDWrap(page,@"",NSMakeRect(32,72,572,22),12.5);
 }
 
@@ -392,9 +400,174 @@
     DDRedraw(self.settingsWindow.contentView);
     DDRedraw(self.bar);
     DDRedraw(self.bar.indicator.contentView);
+    if (self.bar.typingStatusPanel) DDRedraw(self.bar.typingStatusPanel.contentView);
     DDRedraw(self.confirmPanel.contentView);
     [self rebuildFilteredLogs];
+    [self reloadMemoryListUI];
     [self.preview play:nil];
+}
+
+- (void)sendMemoryAction:(NSDictionary *)payload {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!json) return;
+    NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    DoudiveCallbacks cbs = doudive_get_callbacks();
+    if (cbs.on_memory_json) cbs.on_memory_json(str.UTF8String);
+}
+
+- (void)onAddMemoryClicked:(id)sender {
+    (void)sender;
+    NSString *raw = [self.memoryAddField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!raw.length) return;
+    self.memoryAddField.stringValue = @"";
+    [self sendMemoryAction:@{@"op": @"add", @"content": raw}];
+}
+
+- (void)onToggleMemoryRow:(NSButton *)sender {
+    NSString *memId = sender.identifier;
+    if (!memId.length) return;
+    BOOL en = (sender.state == NSControlStateValueOn);
+    [self sendMemoryAction:@{@"op": @"toggle", @"id": memId, @"enabled": @(en)}];
+}
+
+- (void)onDeleteMemoryRow:(NSButton *)sender {
+    NSString *memId = sender.identifier;
+    if (!memId.length) return;
+    [self sendMemoryAction:@{@"op": @"remove", @"id": memId}];
+}
+
+- (void)onClearLearnedMemoriesClicked:(id)sender {
+    (void)sender;
+    [self sendMemoryAction:@{@"op": @"clear_learned"}];
+}
+
+- (void)onClearAllMemoriesClicked:(id)sender {
+    (void)sender;
+    [self sendMemoryAction:@{@"op": @"clear_all"}];
+}
+
+- (void)reloadMemoryListUI {
+    if (!self.memoryListContainer || !self.memoryListScroll) return;
+    for (NSView *sub in [self.memoryListContainer.subviews copy]) {
+        [sub removeFromSuperview];
+    }
+    NSArray<NSDictionary *> *items = self.memoryEntries ?: @[];
+    self.memoryCountLabel.stringValue = [NSString stringWithFormat:@"%lu / 40 条", (unsigned long)items.count];
+    self.emptyMemoryLabel.hidden = (items.count > 0);
+
+    CGFloat rowH = 38.0;
+    CGFloat contentW = NSWidth(self.memoryListScroll.frame);
+    CGFloat totalH = MAX(NSHeight(self.memoryListScroll.frame), items.count * rowH);
+    self.memoryListContainer.frame = NSMakeRect(0, 0, contentW, totalH);
+
+    for (NSUInteger idx = 0; idx < items.count; idx++) {
+        NSDictionary *entry = items[idx];
+        NSString *memId = [entry[@"id"] isKindOfClass:NSString.class] ? entry[@"id"] : @"";
+        NSString *content = [entry[@"content"] isKindOfClass:NSString.class] ? entry[@"content"] : @"";
+        NSString *source = [entry[@"source"] isKindOfClass:NSString.class] ? entry[@"source"] : @"manual";
+        BOOL enabled = entry[@"enabled"] ? [entry[@"enabled"] boolValue] : YES;
+        BOOL isManual = [source isEqualToString:@"manual"];
+
+        CGFloat y = idx * rowH;
+        if (idx > 0) DDDivider(self.memoryListContainer, y);
+
+        NSButton *chk = [NSButton checkboxWithTitle:@"" target:self action:@selector(onToggleMemoryRow:)];
+        chk.frame = NSMakeRect(12, y + 9, 22, 20);
+        chk.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+        chk.identifier = memId;
+        [chk setAccessibilityLabel:@"启用此条记忆"];
+        [self.memoryListContainer addSubview:chk];
+
+        DDPane *tagPill = DDPanel(self.memoryListContainer, NSMakeRect(38, y + 9, 38, 20),
+                                  isManual ? DDColor(DDWash) : DDColor(DDControl), 5);
+        NSTextField *tagLbl = DDText(tagPill, isManual ? @"手动" : @"自动", NSMakeRect(0, 0, 38, 20),
+                                     10.5, NSFontWeightSemibold, isManual ? DDAccent() : DDMuted());
+        tagLbl.alignment = NSTextAlignmentCenter;
+
+        NSTextField *txt = DDText(self.memoryListContainer, content, NSMakeRect(84, y + 8, contentW - 144, 22),
+                                  12.5, NSFontWeightRegular, enabled ? DDColor(DDInk) : DDMuted());
+        txt.lineBreakMode = NSLineBreakByTruncatingTail;
+        txt.toolTip = content;
+
+        NSButton *del = [self button:@"删除" in:self.memoryListContainer frame:NSMakeRect(contentW - 54, y + 6, 44, 26)
+                              action:@selector(onDeleteMemoryRow:)];
+        del.identifier = memId;
+    }
+}
+
+- (void)buildMemoryPage {
+    DDPane *page = [self addPage:@"记忆" subtitle:@"常驻偏好与必检工作 SOP 跨任务持久生效，与单次任务状态隔离。"];
+
+    DDPane *topCard = DDCard(page, 104, 58);
+    self.autoMemoryCheck = [self toggle:@"从对话与纠偏中自动累积记忆"
+                                 detail:@"仅沉淀你的长期偏好与前置 SOP，绝不保存密码、密钥、验证码或网页内容"
+                                     in:topCard
+                                      y:0
+                              rowHeight:58];
+
+    DDText(page, @"常驻偏好", NSMakeRect(32, 172, 220, 20), 13.5, NSFontWeightSemibold, nil);
+    NSTextField *prefHint = DDText(page, @"多行可滚动 · 失焦自动保存", NSMakeRect(332, 172, 272, 20), 11.5, NSFontWeightRegular, DDMuted());
+    prefHint.alignment = NSTextAlignmentRight;
+
+    DDPane *prefCard = DDCard(page, 196, 98);
+    prefCard.tint = DDColor(DDInset);
+    NSScrollView *prefScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 8, 552, 82)];
+    prefScroll.drawsBackground = NO;
+    prefScroll.hasVerticalScroller = YES;
+    prefScroll.autohidesScrollers = YES;
+    NSTextView *tv = [[NSTextView alloc] initWithFrame:prefScroll.bounds];
+    tv.editable = YES;
+    tv.selectable = YES;
+    tv.richText = NO;
+    tv.importsGraphics = NO;
+    tv.allowsUndo = YES;
+    tv.drawsBackground = NO;
+    tv.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+    tv.textColor = DDColor(DDInk);
+    tv.insertionPointColor = DDAccent();
+    tv.verticallyResizable = YES;
+    tv.horizontallyResizable = NO;
+    tv.textContainer.widthTracksTextView = YES;
+    tv.autoresizingMask = NSViewWidthSizable;
+    tv.textContainerInset = NSMakeSize(4, 4);
+    tv.delegate = (id<NSTextViewDelegate>)self;
+    [tv setAccessibilityLabel:@"常驻偏好与自定义指令"];
+    self.customPromptView = tv;
+    prefScroll.documentView = tv;
+    [prefCard addSubview:prefScroll];
+
+    DDText(page, @"长期记忆与工作 SOP", NSMakeRect(32, 304, 240, 20), 13.5, NSFontWeightSemibold, nil);
+    self.memoryCountLabel = DDText(page, @"0 / 40 条", NSMakeRect(380, 304, 224, 20), 11.5, NSFontWeightMedium, DDMuted());
+    self.memoryCountLabel.alignment = NSTextAlignmentRight;
+
+    self.memoryAddField = [self entry:@"输入必检 SOP（如：访问 Google 前先检查 Shadowrocket 是否已连接）"
+                                label:@"新增长期记忆"
+                                   in:page
+                                frame:NSMakeRect(32, 328, 480, 30)
+                               secret:NO];
+    self.memoryAddField.action = @selector(onAddMemoryClicked:);
+    [self button:@"添加" in:page frame:NSMakeRect(520, 328, 84, 30) action:@selector(onAddMemoryClicked:)];
+
+    DDPane *listCard = DDCard(page, 366, 134);
+    listCard.tint = DDColor(DDInset);
+    NSScrollView *listScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(6, 4, 560, 126)];
+    listScroll.drawsBackground = NO;
+    listScroll.hasVerticalScroller = YES;
+    listScroll.autohidesScrollers = YES;
+    DDPane *listContainer = [[DDPane alloc] initWithFrame:NSMakeRect(0, 0, 560, 126)];
+    listScroll.documentView = listContainer;
+    [listCard addSubview:listScroll];
+    self.memoryListScroll = listScroll;
+    self.memoryListContainer = listContainer;
+    self.emptyMemoryLabel = DDText(listCard, @"暂无结构化 SOP 记忆，可在上方手动添加或在对话中让 Doudive 记住",
+                                   NSMakeRect(16, 48, 540, 30), 12.5, NSFontWeightRegular, DDMuted());
+    self.emptyMemoryLabel.alignment = NSTextAlignmentCenter;
+
+    [self button:@"清空自动记忆" in:page frame:NSMakeRect(32, 510, 114, 30) action:@selector(onClearLearnedMemoriesClicked:)];
+    [self button:@"全部清空" in:page frame:NSMakeRect(154, 510, 92, 30) action:@selector(onClearAllMemoriesClicked:)];
+    NSTextField *footNote = DDText(page, @"当前任务的临时会话上下文请在「运行记录」中清除",
+                                   NSMakeRect(254, 510, 350, 30), 11.5, NSFontWeightRegular, DDMuted());
+    footNote.alignment = NSTextAlignmentRight;
 }
 
 - (void)buildLogPage {

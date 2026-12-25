@@ -9,7 +9,7 @@ mod review;
 #[path = "document/scope.rs"]
 mod scope;
 use super::*;
-use doudive_documents::{Document, Edit, Placement, Plan, Revision};
+use doudive_documents::{DocVersion, Document, Edit, Placement, Plan, Revision};
 use doudive_macos_sys::ax::{open_documents, OpenDocument};
 use serde_json::json;
 use std::{collections::HashSet, path::PathBuf};
@@ -102,6 +102,13 @@ pub(super) fn requested(goal: &str) -> bool {
             "rewrite",
             "moveparagraph",
             "insertparagraph",
+            "加粗",
+            "粗体",
+            "斜体",
+            "下划线",
+            "bold",
+            "italic",
+            "underline",
         ],
     )
 }
@@ -811,6 +818,30 @@ fn check_plan(plan: &Plan, docs: &[Document], goal: &str, input: &Value) -> Resu
                                 .flat_map(|p| figures(&p.text))
                                 .eq(figures(text))))
             }
+            Edit::Format {
+                paragraph,
+                bold,
+                italic,
+                underline,
+                ..
+            } => {
+                destination(*paragraph)
+                    && (bold.is_some() || italic.is_some() || underline.is_some())
+                    && has(
+                        &goal,
+                        &[
+                            "加粗",
+                            "粗体",
+                            "斜体",
+                            "下划线",
+                            "格式",
+                            "样式",
+                            "bold",
+                            "italic",
+                            "underline",
+                        ],
+                    )
+            }
         };
         if !allowed {
             let reason = match edit {
@@ -823,6 +854,7 @@ fn check_plan(plan: &Plan, docs: &[Document], goal: &str, input: &Value) -> Resu
                 Edit::Move { .. } => "移动范围、原文段号或前后方向不符",
                 Edit::Insert { .. } => "插入位置、数字或内容无法核对",
                 Edit::ReplaceBody { .. } => "整篇替换的范围或数字无法核对",
+                Edit::Format { .. } => "格式样式目标段落或属性未获指令授权",
             };
             anyhow::bail!("第 {} 项{}，未写入", index + 1, reason);
         }
@@ -1004,6 +1036,968 @@ impl Execution {
         self.nack_context.lock().take();
         self.conversation.lock().take();
         Ok(true)
+    }
+
+    /// Mid-task Word inspection tool (`gui_word_doc` `action="inspect"`).
+    /// Discovers currently open `.docx` files in Microsoft Word (even if Word was opened mid-task
+    /// from WeChat), binds opaque temporary IDs (`d1`, `d2`) in `TaskLedger`, checks unsaved dirty
+    /// conflicts, and returns section/paragraph boundaries + effective styles (`bold/italic/underline`).
+    pub(crate) async fn word_doc_inspect(
+        &self,
+        goal: &str,
+        settings: &Settings,
+        target: Option<&str>,
+        query: Option<&str>,
+        around_paragraph: Option<usize>,
+    ) -> Result<String> {
+        ensure!(
+            settings.enable_document_edits && settings.enable_ax_tree,
+            "请先在「隐私与权限」中开启辅助功能信息与 Word 副本编辑"
+        );
+        let goal_owned = goal.to_owned();
+        let target_owned = target.map(str::to_owned);
+        let query_owned = query.map(str::to_owned);
+        let ledger = Arc::clone(&self.runtime.task_ledger);
+        let test_docs = self.runtime.test_word_open_docs.lock().clone();
+
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let visible = if let Some(injected) = test_docs {
+                injected
+            } else {
+                let pid = if bridge::frontmost_bundle_id().as_deref() == Some(WORD) {
+                    bridge::frontmost_app_info().map(|(p, _)| p).unwrap_or(0)
+                } else {
+                    bridge::running_native_pid("Microsoft Word").unwrap_or(0)
+                };
+                ensure!(
+                    pid > 0,
+                    "未检测到正在运行的 Microsoft Word，请先从微信或访达打开目标 .docx 文档"
+                );
+                open_documents(pid)?
+            };
+            inspect_open_word_documents(
+                &visible,
+                &goal_owned,
+                &ledger,
+                target_owned.as_deref(),
+                query_owned.as_deref(),
+                around_paragraph,
+            )
+        })
+        .await?
+    }
+
+    /// Mid-task Word structured copy-revision tool (`gui_word_doc` `action="edit"`).
+    /// Validates authorization & number preservation, merges text & target styles in a staging copy,
+    /// verifies round-trip effective styles, deduplicates retries via `TaskLedger`, publishes at most
+    /// one working revision copy without clobbering the original, and opens it for review.
+    pub(crate) async fn word_doc_edit(
+        &self,
+        goal: &str,
+        settings: &Settings,
+        target: &str,
+        edits_json: &str,
+        ticket: Option<&crate::task_ledger::WriteTicket>,
+    ) -> Result<(String, Option<crate::task_ledger::BriefSnapshot>)> {
+        ensure!(
+            settings.operating_mode == OperatingMode::Live,
+            "当前非 Live 执行模式，不写入修订稿文件"
+        );
+        ensure!(
+            settings.enable_document_edits && settings.enable_ax_tree,
+            "请先在「隐私与权限」中开启辅助功能信息与 Word 副本编辑"
+        );
+        ensure!(
+            self.runtime
+                .task_ledger
+                .current_capability()
+                .allows_word_edit(),
+            "当前处于只读/仅查看建议模式，未获授权写入 Word 修订稿"
+        );
+        let edits: Vec<Edit> = serde_json::from_str(edits_json)
+            .map_err(|_| anyhow::anyhow!("gui_word_doc edits 参数格式不合法"))?;
+        let plan = Plan {
+            target: target.to_owned(),
+            edits,
+        };
+        let goal_owned = goal.to_owned();
+        let ledger = Arc::clone(&self.runtime.task_ledger);
+        let token = Arc::clone(&self.token);
+        let test_docs = self.runtime.test_word_open_docs.lock().clone();
+        let test_open_hook = self.runtime.test_word_open_hook.lock().clone();
+        let suppress_open_app = test_docs.is_some() && test_open_hook.is_none();
+        let ticket_owned = ticket.cloned();
+        let ticket_for_open = ticket.cloned();
+
+        let (revision_file, working_sha_opt, outcome_msg, opened_needed, updated_brief) =
+            tokio::task::spawn_blocking(move || -> Result<WordToolEditOutcome> {
+                let visible = if let Some(injected) = test_docs {
+                    injected
+                } else {
+                    let pid = if bridge::frontmost_bundle_id().as_deref() == Some(WORD) {
+                        bridge::frontmost_app_info().map(|(p, _)| p).unwrap_or(0)
+                    } else {
+                        bridge::running_native_pid("Microsoft Word").unwrap_or(0)
+                    };
+                    ensure!(pid > 0, "未找到 Microsoft Word 进程");
+                    open_documents(pid)?
+                };
+                execute_word_tool_edit(
+                    &visible,
+                    &goal_owned,
+                    &plan,
+                    &ledger,
+                    &token,
+                    ticket_owned.as_ref(),
+                )
+            })
+            .await??;
+
+        if opened_needed {
+            if let Some(file) = &revision_file {
+                // Re-check FinalCommit immediately before launching `/usr/bin/open` (R4)!
+                if let Some(t) = ticket_for_open.as_ref() {
+                    let _ = self.runtime.task_ledger.authorize_write_full(
+                        t,
+                        crate::task_ledger::CheckStage::FinalCommit,
+                        None,
+                        None,
+                        &self.token,
+                    )?;
+                } else {
+                    ensure!(
+                        !self.token.load(Ordering::Acquire)
+                            && !self.runtime.task_ledger.is_hard_stopped()
+                            && !self.runtime.task_ledger.is_speech_frozen(),
+                        "打开修订稿前检测到停止或插话，已取消"
+                    );
+                }
+                if let Some(hook) = test_open_hook {
+                    hook(file)?;
+                } else if !suppress_open_app {
+                    let status = tokio::process::Command::new("/usr/bin/open")
+                        .arg("-b")
+                        .arg(WORD)
+                        .arg(file)
+                        .status()
+                        .await?;
+                    ensure!(status.success(), "已生成修订稿，但无法自动在 Word 中打开");
+                }
+                if let Some(sha) = working_sha_opt {
+                    self.runtime
+                        .task_ledger
+                        .record_working_copy_opened(target, sha);
+                }
+            }
+        }
+        if let Some(file) = &revision_file {
+            let fname = file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("修订稿.docx");
+            bridge::append_log(&format!(
+                "已核验并生成 Word 修订稿：{fname}（原件完整保留）"
+            ));
+        }
+        Ok((outcome_msg, updated_brief))
+    }
+}
+
+/// Enforces goal-level Word write/save authorization before any staging or publish (R4):
+/// rejects explicit `"别存"` / `"不要保存"` / `"先别保存"` / read-only instructions.
+pub(crate) fn is_word_edit_authorized_by_goal(goal: &str, has_checklist_scope: bool) -> Result<()> {
+    let active_turns = scope::effective_goal_clauses(goal);
+    let latest_c = compact(active_turns.last().copied().unwrap_or(goal));
+    let active_joined_c = compact(&active_turns.join("；"));
+    const SAVE_VETO: &[&str] = &[
+        "别存",
+        "先别存",
+        "不要存",
+        "不要保存",
+        "先别保存",
+        "别保存",
+        "不保存",
+        "不写入",
+        "别写入",
+        "不要写入",
+        "dontsave",
+        "donotsave",
+    ];
+    ensure!(
+        !has(&latest_c, SAVE_VETO),
+        "用户要求禁止保存或写入修订稿（已拦截发布，未写入文件）"
+    );
+    if has_checklist_scope {
+        return Ok(());
+    }
+    let cancel_bold_edit = has(&latest_c, &["取消加粗", "去掉加粗", "不加粗", "unbold"]);
+    ensure!(
+        cancel_bold_edit || requested(&active_joined_c),
+        "当前用户指令属于只读或未明确授权修改 Word 文档，已拒绝写入修订稿"
+    );
+    Ok(())
+}
+
+/// Resolves bound Word documents with permanent `(dev, ino) -> d1/d2` identity across focus swaps,
+/// filtering out already-created working revision copies so follow-up patches NEVER create
+/// `"A（修订稿）（修订稿）.docx"`, and enforcing attachment provenance on initial bind (R3).
+fn ensure_bound_word_documents(
+    visible: &[OpenDocument],
+    goal: &str,
+    ledger: &crate::task_ledger::TaskLedger,
+) -> Result<(Vec<crate::task_ledger::BoundWordDoc>, Option<Value>)> {
+    let existing_bounds = ledger.bound_word_documents();
+    if !existing_bounds.is_empty() {
+        for b in &existing_bounds {
+            if let Some(wp) = &b.working_copy {
+                if visible.iter().any(|v| v.path == *wp && v.edited) {
+                    return Err(continuity::Attention(
+                        "工作修订稿在 Word 中有未保存的手工修改，已暂停以免覆盖冲突".into(),
+                    )
+                    .into());
+                }
+            }
+            if visible.iter().any(|v| v.path == b.source_path && v.edited) {
+                return Err(continuity::Attention(
+                    "原 Word 文档有未保存的更改，请先保存后再继续".into(),
+                )
+                .into());
+            }
+        }
+        return Ok((existing_bounds, None));
+    }
+
+    // Filter out any already-known working copies before matching source documents.
+    let source_candidates: Vec<OpenDocument> = visible
+        .iter()
+        .filter(|item| !ledger.is_known_working_copy_path(&item.path))
+        .cloned()
+        .collect();
+    let visible_paths: Vec<PathBuf> = source_candidates.iter().map(|d| d.path.clone()).collect();
+    if let Err(prov_err) = ledger.verify_word_attachment_provenance(&visible_paths, goal) {
+        return Err(continuity::Attention(prov_err.to_string()).into());
+    }
+
+    let disamb = ledger.selected_disambiguation();
+    let selected = match select_documents_with_disambiguation(
+        &source_candidates,
+        goal,
+        disamb.as_deref(),
+    ) {
+        Ok(list) => list,
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("同名") && disamb.is_none() {
+                let candidates: Vec<Value> = source_candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let name = item
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("未命名.docx");
+                        let parent = item
+                            .path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        json!({
+                            "index": i + 1,
+                            "name": name,
+                            "folder": parent,
+                            "path": item.path.to_string_lossy(),
+                            "focused": item.focused,
+                        })
+                    })
+                    .collect();
+                return Ok((
+                    Vec::new(),
+                    Some(json!({
+                        "ambiguous": true,
+                        "reason": "检测到多份同名 Word 文档，未绑定编辑目标；请立即调用 ask_user(kind='disambiguate_file') 请用户确认要操作哪一份。",
+                        "candidates": candidates,
+                    })),
+                ));
+            }
+            if msg.contains("未保存") || msg.contains("同名") || msg.contains("说出两份") {
+                return Err(continuity::Attention(msg).into());
+            }
+            return Err(err);
+        }
+    };
+
+    let mut discovered = Vec::with_capacity(selected.len());
+    for (idx, item) in selected.iter().enumerate() {
+        let doc_id = format!("d{}", idx + 1);
+        let doc = Document::open(doc_id.clone(), &item.path)?;
+        discovered.push(crate::task_ledger::BoundWordDoc {
+            doc_id,
+            display_name: doc.name.clone(),
+            source_path: item.path.clone(),
+            original_version: doc.version(),
+            working_copy: None,
+            working_version: None,
+            opened_working_sha256: None,
+        });
+    }
+    let merged = ledger.bind_word_documents(discovered);
+    Ok((merged, None))
+}
+
+fn select_documents_with_disambiguation<'a>(
+    visible: &'a [OpenDocument],
+    goal: &str,
+    disambiguation: Option<&str>,
+) -> Result<Vec<&'a OpenDocument>> {
+    if let Some(chosen) = disambiguation {
+        let chosen_c = compact(chosen);
+        if !chosen_c.is_empty() {
+            let exact: Vec<&OpenDocument> = visible
+                .iter()
+                .filter(|item| {
+                    let path_s = item.path.to_string_lossy();
+                    let name_s = item.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    compact(name_s).contains(&chosen_c) || compact(&path_s).contains(&chosen_c)
+                })
+                .collect();
+            if exact.len() == 1 {
+                ensure!(
+                    !exact[0].edited,
+                    "目标 Word 文档有未保存的更改，请先保存后再继续"
+                );
+                return Ok(exact);
+            }
+        }
+        let augmented = format!("{goal} {chosen}");
+        if let Ok(list) = names(visible, &augmented) {
+            return Ok(list);
+        }
+    }
+    names(visible, goal)
+}
+
+pub(crate) fn inspect_open_word_documents(
+    visible: &[OpenDocument],
+    goal: &str,
+    ledger: &crate::task_ledger::TaskLedger,
+    target_filter: Option<&str>,
+    query: Option<&str>,
+    around_paragraph: Option<usize>,
+) -> Result<String> {
+    ensure!(
+        !visible.is_empty(),
+        "当前 Word 没有已保存到本地的 .docx 文档（若是微信只读临时预览，请先点「使用 Microsoft Word 打开」或保存到本地）"
+    );
+    let (merged_bound, ambiguous_json) = ensure_bound_word_documents(visible, goal, ledger)?;
+    if let Some(amb) = ambiguous_json {
+        return Ok(amb.to_string());
+    }
+
+    let q_compact = query.map(compact).filter(|s| !s.is_empty());
+    let mut doc_summaries = Vec::new();
+    for bstate in &merged_bound {
+        // Read from active working copy if one exists and still matches its bound DocVersion!
+        let read_path =
+            if let (Some(wp), Some(wv)) = (&bstate.working_copy, &bstate.working_version) {
+                if let Err(ver_err) = DocVersion::verify_matches(wp, wv) {
+                    return Err(continuity::Attention(ver_err.to_string()).into());
+                }
+                wp.as_path()
+            } else {
+                bstate.source_path.as_path()
+            };
+        let doc = Document::open(bstate.doc_id.clone(), read_path)?;
+        let focused = visible.iter().any(|v| {
+            v.focused
+                && (v.path == bstate.source_path
+                    || bstate.working_copy.as_deref() == Some(v.path.as_path()))
+        });
+        let paras = doc.paragraphs();
+        let total = paras.len();
+
+        // Populate InspectCache with ALL paragraphs so WS rebase / HTTP fallback at step 9+
+        // preserves full document knowledge (including paragraph 50) without re-inspecting (R9)!
+        ledger.cache_doc_inspection(crate::task_ledger::CachedDocInspection {
+            doc_id: doc.id.clone(),
+            name: bstate.display_name.clone(),
+            total_paragraphs: total,
+            paragraphs: paras
+                .iter()
+                .map(|p| (p.id, p.text.clone(), p.style.bold))
+                .collect(),
+        });
+
+        if let Some(tf) = target_filter {
+            if doc.id != tf {
+                continue;
+            }
+        }
+        let mut include_indices = std::collections::BTreeSet::new();
+        if let Some(q) = q_compact.as_deref() {
+            for (idx, p) in paras.iter().enumerate() {
+                if compact(&p.text).contains(q) {
+                    let start = idx.saturating_sub(2);
+                    let end = (idx + 6).min(total);
+                    for k in start..end {
+                        include_indices.insert(k);
+                    }
+                }
+            }
+        }
+        if let Some(center) = around_paragraph {
+            let c_idx = center.saturating_sub(1);
+            let start = c_idx.saturating_sub(6);
+            let end = (c_idx + 8).min(total);
+            for k in start..end {
+                include_indices.insert(k);
+            }
+        }
+        if include_indices.is_empty() {
+            // Default overview: first 36 paragraphs plus all short section headings and tail 4.
+            for (idx, p) in paras.iter().enumerate() {
+                let len = p.text.chars().count();
+                if idx < 36
+                    || idx + 4 >= total
+                    || (len > 0 && len <= 28 && p.style.bold == Some(true))
+                {
+                    include_indices.insert(idx);
+                }
+            }
+        }
+        let shown: Vec<Value> = include_indices
+            .into_iter()
+            .take(80)
+            .map(|i| {
+                let p = &paras[i];
+                json!({
+                    "p": p.id,
+                    "text": p.text,
+                    "editable": p.editable,
+                    "in_table": p.in_table,
+                    "bold": p.style.bold,
+                    "italic": p.style.italic,
+                    "underline": p.style.underline,
+                })
+            })
+            .collect();
+        doc_summaries.push(json!({
+            "id": doc.id,
+            "name": bstate.display_name,
+            "focused": focused,
+            "total_paragraphs": total,
+            "has_working_revision": bstate.working_copy.is_some(),
+            "paragraphs": shown,
+        }));
+    }
+    let out_json = serde_json::to_string(&json!({
+        "status": "ok",
+        "documents": doc_summaries,
+        "note": "仅使用文档 id（如 d1）和段号 p 调用 gui_word_doc(action='edit')。改写时必须逐字保留原文所有数字、金额与单位；需要加粗时同时添加 op='format', bold=true。"
+    }))?;
+    ledger.record_read_receipt("gui_word_doc(inspect)", &out_json);
+    Ok(out_json)
+}
+
+pub(crate) type WordToolEditOutcome = (
+    Option<PathBuf>,
+    Option<[u8; 32]>,
+    String,
+    bool,
+    Option<crate::task_ledger::BriefSnapshot>,
+);
+
+pub(crate) fn execute_word_tool_edit(
+    visible: &[OpenDocument],
+    goal: &str,
+    plan: &Plan,
+    ledger: &crate::task_ledger::TaskLedger,
+    abort_token: &AtomicBool,
+    ticket: Option<&crate::task_ledger::WriteTicket>,
+) -> Result<WordToolEditOutcome> {
+    ensure!(
+        !abort_token.load(Ordering::Acquire) && !ledger.is_hard_stopped(),
+        "任务已停止"
+    );
+    let active_cscope = ledger.active_checklist_scope();
+    is_word_edit_authorized_by_goal(goal, active_cscope.is_some())?;
+
+    let (resolved_bounds, ambiguous_json) = ensure_bound_word_documents(visible, goal, ledger)?;
+    if ambiguous_json.is_some() {
+        return Err(continuity::Attention(
+            "检测到多份同名 Word 文档，请先请用户确认要编辑哪一份".into(),
+        )
+        .into());
+    }
+
+    let mut docs = Vec::with_capacity(resolved_bounds.len());
+    for bound_entry in &resolved_bounds {
+        // Ensure original source file has not been deleted/modified unexpectedly AND any existing
+        // working copy still matches its exact bound DocVersion (mtime + nsec + SHA-256).
+        let base_path = if let (Some(wp), Some(expected_ver)) =
+            (&bound_entry.working_copy, &bound_entry.working_version)
+        {
+            if visible.iter().any(|v| v.path == *wp && v.edited) {
+                return Err(continuity::Attention(
+                    "工作修订稿在 Word 中有未保存的手工修改，已暂停以免覆盖冲突".into(),
+                )
+                .into());
+            }
+            if let Err(ver_err) = DocVersion::verify_matches(wp, expected_ver) {
+                return Err(continuity::Attention(ver_err.to_string()).into());
+            }
+            wp.as_path()
+        } else {
+            bound_entry.source_path.as_path()
+        };
+        let doc = Document::open(bound_entry.doc_id.clone(), base_path)?;
+        docs.push(doc);
+    }
+
+    let target_doc = docs
+        .iter()
+        .find(|d| d.id == plan.target)
+        .context("目标文档编号不存在，请先调用 gui_word_doc(action='inspect') 获取有效编号")?;
+    let target_bound = resolved_bounds
+        .iter()
+        .find(|b| b.doc_id == plan.target)
+        .context("目标文档未完成身份绑定，请先读取文档")?;
+
+    // Check deterministic deduplication receipt BEFORE re-validating `text != orig` against an
+    // already-updated working copy! Also handles crash-safe `publish ok + open failed` retry:
+    // if the published working copy wasn't opened yet, ONLY re-open it without rewriting disk!
+    let scope_identity_tag = active_cscope
+        .as_ref()
+        .map(|cs| {
+            let grants_sig: Vec<String> = cs
+                .grants
+                .iter()
+                .map(|g| {
+                    format!(
+                        "{}:{:?}:{:?}:{:?}",
+                        g.item_id, g.doc_target, g.paragraph, g.kind
+                    )
+                })
+                .collect();
+            format!("lr{}:{}", cs.list_rev, grants_sig.join(","))
+        })
+        .unwrap_or_else(|| "free".into());
+    let effective_rev = ticket
+        .map(|t| t.intent_rev)
+        .unwrap_or_else(|| ledger.current_ids().1);
+    let canonical_patch = serde_json::to_string(plan)?;
+    let dedup_key = format!(
+        "{:?}:v{}:{}:{}",
+        target_bound.original_version.content_sha256,
+        effective_rev,
+        scope_identity_tag,
+        canonical_patch
+    );
+    if let Some(existing) = ledger.lookup_verified_doc_receipt(&dedup_key) {
+        let sha = existing.working_version.content_sha256;
+        let reopen_needed = ledger.needs_working_copy_open(&plan.target, sha);
+        return Ok((
+            Some(existing.revision_path),
+            Some(sha),
+            format!(
+                "已复用已核验修订稿回执（未重复生成副本）：{}",
+                existing.summary
+            ),
+            reopen_needed,
+            ledger.current_brief(),
+        ));
+    }
+
+    // Check unsupported structures explicitly so we pause with a clear reason rather than falling
+    // back to blind full-page mouse drag-selection!
+    for edit in &plan.edits {
+        let check_pnos: Vec<usize> = match edit {
+            Edit::Rewrite { paragraph, .. }
+            | Edit::Replace { paragraph, .. }
+            | Edit::Format { paragraph, .. }
+            | Edit::Insert { paragraph, .. } => vec![*paragraph],
+            Edit::Move {
+                source, paragraph, ..
+            } => vec![*source, *paragraph],
+            Edit::Copy { paragraph, .. } => vec![*paragraph],
+            _ => Vec::new(),
+        };
+        for pno in check_pnos {
+            let p = target_doc
+                .paragraphs()
+                .get(pno.wrapping_sub(1))
+                .context("指定的段落编号超出文档范围")?;
+            if !p.editable {
+                return Err(continuity::Attention(format!(
+                    "第 {pno} 段包含复杂域、修订标记或受保护结构，无法保真自动写回，已安全暂停"
+                ))
+                .into());
+            }
+        }
+    }
+
+    // Enforce frozen per-item checklist grants when active (strict doc + version + paragraph + op),
+    // otherwise enforce goal-level scope with incremental already-rewritten awareness (R4)!
+    let goal_c = compact(goal);
+    let already_rewritten = ledger.verified_rewrite_paragraphs();
+    if let Some(cscope) = active_cscope.as_ref() {
+        scope::validate_checklist_scope(
+            plan,
+            cscope,
+            &target_bound.original_version.content_sha256,
+        )?;
+    } else {
+        scope::validate_with_completed(plan, &goal_c, &already_rewritten)?;
+    }
+
+    let mut did_rewrite = false;
+    let mut did_bold = false;
+    let mut touched_paragraphs: Vec<(usize, bool, bool)> = Vec::new();
+    let mut in_place_touched: HashSet<usize> = HashSet::new();
+    let mut changes_paragraph_count = false;
+    for (idx, edit) in plan.edits.iter().enumerate() {
+        match edit {
+            Edit::Rewrite { paragraph, text } => {
+                did_rewrite = true;
+                in_place_touched.insert(*paragraph);
+                touched_paragraphs.push((*paragraph, true, false));
+                let orig = &target_doc.paragraphs()[paragraph - 1].text;
+                ensure!(
+                    !text.trim().is_empty() && text != orig,
+                    "第 {} 项改写正文未发生变化",
+                    idx + 1
+                );
+                if !constraints::explicit_text(&goal_c, text) {
+                    ensure!(
+                        figures(orig) == figures(text),
+                        "第 {} 项改写改变了原文的数字、金额或计量单位（原文数字={:?}，新文本数字={:?}），请逐字保留所有数字和单位",
+                        idx + 1,
+                        figures(orig),
+                        figures(text)
+                    );
+                }
+            }
+            Edit::Replace {
+                paragraph,
+                find,
+                text,
+            } => {
+                did_rewrite = true;
+                in_place_touched.insert(*paragraph);
+                touched_paragraphs.push((*paragraph, true, false));
+                ensure!(
+                    *paragraph >= 1 && *paragraph <= target_doc.paragraphs().len(),
+                    "段落编号无效"
+                );
+                ensure!(
+                    !find.is_empty() && find != text,
+                    "第 {} 项替换参数无效",
+                    idx + 1
+                );
+                if !goal_c.contains(&compact(find)) && can_rewrite(&goal_c) {
+                    ensure!(
+                        figures(find) == figures(text),
+                        "第 {} 项片段改写改变了原文数字或单位，请逐字保留数字和单位",
+                        idx + 1
+                    );
+                }
+            }
+            Edit::ReplaceAll { find, text } => {
+                did_rewrite = true;
+                changes_paragraph_count = true;
+                ensure!(!find.is_empty() && find != text, "全文替换参数无效");
+            }
+            Edit::ReplaceBody { text } => {
+                did_rewrite = true;
+                changes_paragraph_count = true;
+                ensure!(!text.trim().is_empty(), "全文替换正文不能为空");
+                if !constraints::explicit_text(&goal_c, text) {
+                    let orig_figs: Vec<String> = target_doc
+                        .paragraphs()
+                        .iter()
+                        .flat_map(|p| figures(&p.text))
+                        .collect();
+                    ensure!(
+                        orig_figs == figures(text),
+                        "全文改写改变了原文的数字、金额或单位"
+                    );
+                }
+            }
+            Edit::Insert {
+                paragraph,
+                position,
+                text,
+            } => {
+                did_rewrite = true;
+                changes_paragraph_count = true;
+                ensure!(*position != Placement::Replace, "插入位置不能为 replace");
+                ensure!(
+                    *paragraph >= 1 && *paragraph <= target_doc.paragraphs().len(),
+                    "插入参考段落编号越界"
+                );
+                let authorized_figs = figures(&goal_c);
+                let new_figs = figures(text);
+                ensure!(
+                    new_figs.iter().all(|n| authorized_figs.contains(n)),
+                    "第 {} 项插入包含未在指令中授权的新数字或金额（{:?}）",
+                    idx + 1,
+                    new_figs
+                );
+            }
+            Edit::Copy {
+                from,
+                source,
+                paragraph,
+                ..
+            } => {
+                did_rewrite = true;
+                changes_paragraph_count = true;
+                let src_doc = docs
+                    .iter()
+                    .find(|d| d.id == *from)
+                    .context("复制来源文档不存在")?;
+                ensure!(
+                    *source >= 1 && *source <= src_doc.paragraphs().len(),
+                    "复制来源段号越界"
+                );
+                ensure!(
+                    *paragraph >= 1 && *paragraph <= target_doc.paragraphs().len(),
+                    "复制目标段号越界"
+                );
+            }
+            Edit::Move {
+                source, paragraph, ..
+            } => {
+                did_rewrite = true;
+                changes_paragraph_count = true;
+                ensure!(
+                    *source >= 1 && *source <= target_doc.paragraphs().len(),
+                    "移动来源段号越界"
+                );
+                ensure!(
+                    *paragraph >= 1 && *paragraph <= target_doc.paragraphs().len(),
+                    "移动目标段号越界"
+                );
+            }
+            Edit::Format {
+                paragraph, bold, ..
+            } => {
+                in_place_touched.insert(*paragraph);
+                if *bold == Some(true) {
+                    did_bold = true;
+                    touched_paragraphs.push((*paragraph, false, true));
+                }
+            }
+        }
+    }
+
+    match doudive_documents::revise_checked(&docs, plan)? {
+        doudive_documents::ReviseOutcome::AlreadySatisfied => {
+            let paras: Vec<usize> = touched_paragraphs.iter().map(|(p, _, _)| *p).collect();
+            let updated =
+                ledger.record_word_style_already_satisfied(effective_rev, did_bold, &paras);
+            Ok((
+                None,
+                None,
+                "目标段落的文字与有效样式已满足要求，无需更改。".into(),
+                false,
+                updated,
+            ))
+        }
+        doudive_documents::ReviseOutcome::Modified(rev) => {
+            // Round-trip re-parse staged bytes to double-verify paragraph count, non-target
+            // text & style consistency, figures, and full + substring bold/italic/underline (R4)!
+            let verify_doc = Document::from_bytes(
+                "verify".into(),
+                target_doc.name.clone(),
+                target_doc.path().to_owned(),
+                rev.bytes().to_vec(),
+            )?;
+            if !changes_paragraph_count {
+                ensure!(
+                    verify_doc.paragraphs().len() == target_doc.paragraphs().len(),
+                    "回读核验发现非预期的段落数量变化（{} -> {}）",
+                    target_doc.paragraphs().len(),
+                    verify_doc.paragraphs().len()
+                );
+                for (orig_p, new_p) in target_doc
+                    .paragraphs()
+                    .iter()
+                    .zip(verify_doc.paragraphs().iter())
+                {
+                    if !in_place_touched.contains(&orig_p.id) {
+                        ensure!(
+                            orig_p.text == new_p.text && orig_p.style == new_p.style,
+                            "回读核验发现非目标段落（第 {} 段）正文或样式被意外修改，已阻止写入",
+                            orig_p.id
+                        );
+                    }
+                }
+            }
+            let mut verified_paragraphs: Vec<(usize, bool, bool)> = Vec::new();
+            for edit in &plan.edits {
+                match edit {
+                    Edit::Rewrite { paragraph, text } => {
+                        let actual = verify_doc
+                            .paragraphs()
+                            .get(paragraph.wrapping_sub(1))
+                            .context("回读核验段落越界")?;
+                        ensure!(
+                            actual.text == *text,
+                            "回读核验发现第 {} 段改写正文与预期不一致",
+                            paragraph
+                        );
+                        verified_paragraphs.push((*paragraph, true, false));
+                    }
+                    Edit::Replace {
+                        paragraph, text, ..
+                    } => {
+                        let actual = verify_doc
+                            .paragraphs()
+                            .get(paragraph.wrapping_sub(1))
+                            .context("回读核验段落越界")?;
+                        ensure!(
+                            actual.text.contains(text),
+                            "回读核验发现第 {} 段片段替换未生效",
+                            paragraph
+                        );
+                        verified_paragraphs.push((*paragraph, true, false));
+                    }
+                    Edit::Format {
+                        paragraph,
+                        find,
+                        bold,
+                        italic,
+                        underline,
+                    } => {
+                        let p = verify_doc
+                            .paragraphs()
+                            .get(paragraph.wrapping_sub(1))
+                            .context("回读核验格式段落越界")?;
+                        let eff = if let Some(sub) = find.as_deref() {
+                            let start = p.text.find(sub).with_context(|| {
+                                format!("回读核验在第 {paragraph} 段未找到目标片段「{sub}」")
+                            })?;
+                            let end = start + sub.len();
+                            p.effective_style_in_range(start..end)
+                        } else {
+                            p.style
+                        };
+                        if let Some(want_b) = bold {
+                            ensure!(
+                                eff.bold == Some(*want_b),
+                                "回读核验发现第 {} 段有效加粗样式未达标（期望 {:?}，实际 {:?}）",
+                                paragraph,
+                                want_b,
+                                eff.bold
+                            );
+                            if *want_b {
+                                verified_paragraphs.push((*paragraph, false, true));
+                            }
+                        }
+                        if let Some(want_i) = italic {
+                            ensure!(
+                                eff.italic == Some(*want_i),
+                                "回读核验发现第 {} 段有效斜体样式未达标",
+                                paragraph
+                            );
+                        }
+                        if let Some(want_u) = underline {
+                            ensure!(
+                                eff.underline == Some(*want_u),
+                                "回读核验发现第 {} 段有效下划线样式未达标",
+                                paragraph
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let existing_working = match (&target_bound.working_copy, &target_bound.working_version)
+            {
+                (Some(wp), Some(wv)) => Some((wp.as_path(), wv)),
+                _ => None,
+            };
+
+            let (out_path, new_working_ver) = rev
+                .publish_bound_working(
+                    &target_bound.source_path,
+                    &target_bound.display_name,
+                    &target_bound.original_version,
+                    existing_working,
+                    || {
+                        if let Some(t) = ticket {
+                            ledger
+                                .authorize_write_full(
+                                    t,
+                                    crate::task_ledger::CheckStage::FinalCommit,
+                                    None,
+                                    None,
+                                    abort_token,
+                                )
+                                .map(|_| ())
+                        } else {
+                            ensure!(
+                                !abort_token.load(Ordering::Acquire)
+                                    && !ledger.is_hard_stopped()
+                                    && !ledger.is_speech_frozen(),
+                                "最终发布前检测到停止或用户插话，已取消写入"
+                            );
+                            ensure!(
+                                ledger.current_ids().1 == effective_rev,
+                                "最终发布前用户已更改指令，旧版本已作废"
+                            );
+                            Ok(())
+                        }
+                    },
+                )
+                .map_err(|err| {
+                    let msg = err.to_string();
+                    if msg.contains("已暂停")
+                        || msg.contains("同名")
+                        || msg.contains("已被用户")
+                        || msg.contains("外部变更")
+                    {
+                        anyhow::Error::from(continuity::Attention(msg))
+                    } else {
+                        err
+                    }
+                })?;
+
+            let fname = out_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("修订稿.docx")
+                .to_owned();
+            let summary = format!(
+                "已在独立修订稿「{fname}」中完成并回读核验 {} 处修改（原件未改动）",
+                rev.changes
+            );
+            let working_sha = new_working_ver.content_sha256;
+            let updated_brief = ledger.record_verified_doc_publish(
+                &plan.target,
+                dedup_key,
+                crate::task_ledger::PublishedDocReceipt {
+                    revision_path: out_path.clone(),
+                    working_version: new_working_ver,
+                    changes: rev.changes,
+                    summary: summary.clone(),
+                    intent_rev: effective_rev,
+                },
+                did_rewrite,
+                did_bold,
+                &verified_paragraphs,
+            );
+            Ok((
+                Some(out_path),
+                Some(working_sha),
+                summary,
+                true,
+                updated_brief,
+            ))
+        }
     }
 }
 

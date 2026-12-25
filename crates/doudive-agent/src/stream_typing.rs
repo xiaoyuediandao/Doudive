@@ -205,6 +205,7 @@ pub(crate) struct WorkerLaunch {
     pub(crate) abort_flag: Arc<AtomicBool>,
     pub(crate) cfg: StreamTypeConfig,
     pub(crate) pre_open: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+    pub(crate) pre_submit: Option<Box<dyn Fn() -> Result<()> + Send>>,
     pub(crate) guard_hold: Option<Box<dyn Any + Send>>,
 }
 
@@ -384,6 +385,17 @@ impl LiveStreamTyper {
                 if let Some((remaining, submit)) = pending_finish.take() {
                     if cancel_worker.load(Ordering::Acquire) {
                         break;
+                    }
+                    if submit {
+                        if let Some(gate) = launch.pre_submit.as_ref() {
+                            if let Err(err) = gate() {
+                                let any = typer.posted_any();
+                                if any {
+                                    posted_worker.store(true, Ordering::Release);
+                                }
+                                return WorkerOutcome::Failed { err, posted: any };
+                            }
+                        }
                     }
                     let res = typer.finish(&remaining, submit);
                     let any = typer.posted_any();
@@ -685,6 +697,7 @@ mod tests {
                     let _ = release_rx.recv();
                     Ok(())
                 })),
+                pre_submit: None,
                 guard_hold: None,
             },
         );

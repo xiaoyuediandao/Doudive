@@ -26,6 +26,10 @@ const EDITABLE: &[&str] = &[
     "parallel_speech",
     "require_wake_word",
     "pause_on_other_mic",
+    "enable_auto_memory",
+    "enable_openai_steer",
+    "enable_openai_live_video",
+    "enable_openai_priority_tier",
 ];
 
 impl Settings {
@@ -77,7 +81,7 @@ mod tests {
             .copied()
             .filter(|field| initial[*field].is_boolean())
             .collect();
-        assert_eq!(switches.len(), 10);
+        assert_eq!(switches.len(), 14);
         for field in switches {
             let before = initial[field].as_bool().unwrap();
             for value in [!before, before] {

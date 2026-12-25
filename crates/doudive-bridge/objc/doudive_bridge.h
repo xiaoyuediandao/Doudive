@@ -32,6 +32,7 @@ typedef struct {
     void (*on_test_connection)(void);
     void (*on_confirm_decision)(bool approved);
     void (*on_settings_json)(const char *json_utf8);
+    void (*on_memory_json)(const char *json_utf8);
     void (*on_save_api_key)(const char *api_key_utf8);
     void (*on_save_realtime_key)(const char *api_key_utf8);
     void (*on_save_openai_key)(const char *api_key_utf8);
@@ -81,6 +82,21 @@ void *doudive_opus_enc_create(uint32_t bitrate_bps);
 uint32_t doudive_opus_enc_encode(void *encoder, const float *pcm16k_320,
                                  uint8_t *output, uint32_t capacity);
 void doudive_opus_enc_destroy(void *encoder);
+
+// Real-time low-latency H.264 Annex-B encoder backed by macOS VideoToolbox (Baseline, zero B-frames)
+// for WebRTC video uplink (`gpt-live-1.2`). Automatically prepends SPS/PPS on IDR keyframes and
+// scales incoming BGRA frames into the session dimensions when needed.
+void *doudive_h264_enc_create(uint32_t width, uint32_t height, uint32_t bitrate_bps);
+uint32_t doudive_h264_enc_encode_bgra(void *encoder,
+                                      const uint8_t *bgra,
+                                      uint32_t src_width,
+                                      uint32_t src_height,
+                                      uint32_t src_bytes_per_row,
+                                      bool force_keyframe,
+                                      uint8_t *output,
+                                      uint32_t capacity,
+                                      bool *out_is_keyframe);
+void doudive_h264_enc_destroy(void *encoder);
 int32_t doudive_mic_permission_status(void); // 0=notDetermined, 1=denied, 2=authorized
 void doudive_mic_request_permission(void);
 bool doudive_tts_play_bytes(const uint8_t *bytes, size_t len);
@@ -103,6 +119,8 @@ bool doudive_open_or_activate_app(const char *query, int32_t *out_pid, char *out
 bool doudive_suggest_similar_apps(const char *query, char *buf, size_t buf_len);
 bool doudive_activate_window_at(double lx, double ly, bool *out_switched, char *bundle_buf, size_t bundle_len);
 bool doudive_frontmost_window_rect(double *out_x, double *out_y, double *out_w, double *out_h);
+uint32_t doudive_frontmost_window_id(void);
+bool doudive_screen_has_sensitive_window(void);
 bool doudive_mouse_location(double *out_lx, double *out_ly);
 bool doudive_clipboard_stage_paste(const char *text);
 bool doudive_trigger_menu_cmd(int32_t pid, char cmd_char);
@@ -126,6 +144,8 @@ void doudive_ui_set_waveform(const float *bars16);
 void doudive_ui_set_telemetry(const char *telemetry_line);
 void doudive_ui_append_log(const char *line);
 void doudive_ui_answer(const char *text);
+void doudive_ui_present_brief(const char *snapshot_json);
+void doudive_ui_clear_session(uint64_t new_session_gen);
 void doudive_ui_sync_settings_json(const char *settings_json);
 void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok, bool monitor);
 void doudive_ui_show_confirm(const char *title, const char *detail, double risk_pct, int32_t countdown_secs);

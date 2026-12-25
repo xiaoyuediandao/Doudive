@@ -124,6 +124,15 @@ pub struct PublicPlan {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InferenceOptions {
     pub fast_tier: bool,
+    /// Explicit backend indicator (`settings.live_backend == LiveBackendKind::OpenAi`),
+    /// enforcing `store: false` and stateless HTTP rules regardless of custom proxy URLs or model aliases.
+    pub openai_backend: bool,
+    /// Explicit opt-in for OpenAI Fast Mode (`service_tier: "priority"`), kept strictly separate
+    /// from Volcengine Ark's `fast_tier` so extra-cost OpenAI priority billing never turns on implicitly.
+    pub openai_priority_tier: bool,
+    /// Optional explicit OpenAI reasoning effort (`"none"`, `"low"`, `"medium"`, `"high"`) for
+    /// complex multi-constraint recovery while preserving user-selected `ModelSpeed::Deep` (`"high"`).
+    pub openai_reasoning_effort: Option<&'static str>,
     pub disable_thinking: bool,
     /// Forces `tool_choice: "required"` so Live-mode agents never narrate planned actions
     /// as plain prose instead of invoking an action tool or `done(summary)`.
@@ -134,6 +143,10 @@ pub struct InferenceOptions {
     /// Advertise early refresh only on executors that re-observe the desktop
     /// and discard the rest of a loading wait's tool batch.
     pub adaptive_loading_wait: bool,
+    /// When true (`InspectOnly` capability), restricts tools to locating/opening and reading
+    /// documents (`gui_word_doc(action='inspect')`), briefs, questions, and annotations —
+    /// strictly stripping text editing, form filling, hotkeys, and Word write actions.
+    pub inspect_only: bool,
 }
 
 impl InferenceOptions {
@@ -155,8 +168,18 @@ impl InferenceOptions {
     }
 
     fn apply(&self, body: &mut Value, base_url: &str, model: &str, speed: ModelSpeed) {
-        if is_openai_model_or_url(base_url, model) {
-            set_speed_for_url(body, base_url, model, speed);
+        if self.openai_backend || is_openai_model_or_url(base_url, model) {
+            set_speed_for_openai(
+                body,
+                base_url,
+                model,
+                speed,
+                self.openai_reasoning_effort,
+                self.openai_backend,
+            );
+            if self.openai_priority_tier {
+                body["service_tier"] = json!("priority");
+            }
             return;
         }
         if self.disable_thinking {
@@ -994,13 +1017,7 @@ impl ResponsesClient {
                     "response.completed" => {
                         let r = ev.get("response").context("方舟响应缺少结果")?;
                         response_id = r.get("id").and_then(Value::as_str).map(str::to_owned);
-                        service_tier = r
-                            .get("service_tier")
-                            .and_then(Value::as_str)
-                            .filter(|v| {
-                                matches!(*v, "fast" | "default" | "auto" | "standard" | "flex")
-                            })
-                            .map(str::to_owned);
+                        service_tier = parse_service_tier(r.get("service_tier"));
                         usage = parse_usage(r.get("usage"));
                         if let Some(items) = r.get("output").and_then(Value::as_array) {
                             for item in items {
@@ -1075,14 +1092,18 @@ pub(crate) fn build_turn_body(
 ) -> Result<Value> {
     let b64 = base64::engine::general_purpose::STANDARD;
 
+    let openai_mode = options.openai_backend || is_openai_model_or_url(base_url, &req.model);
     // A stateless HTTP request must not accidentally consume a previous
     // response or attach function outputs belonging to one. WebSocket mode
     // keeps `previous_response_id` in connection memory even with `store: false`.
+    // On OpenAI, HTTP fallback also strictly enforces `store: false` regardless of
+    // `enable_session_cache`, so stateless HTTP requests never send orphaned IDs.
+    let http_allows_chain = !openai_mode && req.enable_session_cache;
     anyhow::ensure!(
         for_websocket
-            || req.enable_session_cache
+            || http_allows_chain
             || (req.previous_response_id.is_none() && req.tool_outputs.is_empty()),
-        "本轮已关闭云端上下文，不可以续接旧响应"
+        "本轮已关闭云端持久化上下文，HTTP 无状态请求不可直接续接旧响应 ID 或孤立工具回执"
     );
     let program = req.mode == OperatingMode::Live
         && !req.read_only
@@ -1106,7 +1127,6 @@ pub(crate) fn build_turn_body(
         }));
     }
 
-    let openai_mode = is_openai_model_or_url(base_url, &req.model);
     let mut user_content: Vec<Value> = Vec::new();
     for part in &req.parts {
         match part {
@@ -1189,7 +1209,54 @@ pub(crate) fn build_turn_body(
         tools.retain(|t| !matches!(t["name"].as_str(), Some("gui_scroll" | "gui_hotkey")));
     }
     if req.read_only {
-        tools.retain(|t| matches!(t["name"].as_str(), Some("done" | "gui_zoom")));
+        tools.retain(|t| {
+            let name = t["name"].as_str().unwrap_or("");
+            name.starts_with("annotate_")
+                || matches!(
+                    name,
+                    "done"
+                        | "gui_zoom"
+                        | "present_brief"
+                        | "ask_user"
+                        | "set_overlay_theme"
+                        | "clear_annotations"
+                )
+        });
+    } else if options.inspect_only {
+        tools.extend(req.context_tools);
+        tools.retain(|t| {
+            let name = t["name"].as_str().unwrap_or("");
+            name.starts_with("annotate_")
+                || matches!(
+                    name,
+                    "done"
+                        | "gui_zoom"
+                        | "gui_wait"
+                        | "gui_scroll"
+                        | "gui_open_app"
+                        | "gui_click"
+                        | "gui_double_click"
+                        | "gui_word_doc"
+                        | "present_brief"
+                        | "ask_user"
+                        | "set_overlay_theme"
+                        | "clear_annotations"
+                        | "gui_memory"
+                )
+        });
+        for tool in &mut tools {
+            if tool["name"] == "gui_word_doc" {
+                if let Some(act) = tool.pointer_mut("/parameters/properties/action") {
+                    *act = json!({ "type": "string", "enum": ["inspect"] });
+                }
+                if let Some(props) = tool
+                    .pointer_mut("/parameters/properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    props.remove("edits");
+                }
+            }
+        }
     } else {
         tools.extend(req.context_tools);
     }
@@ -1207,7 +1274,7 @@ pub(crate) fn build_turn_body(
         json!({
             "model": req.model,
             "stream": true,
-            "store": req.enable_session_cache,
+            "store": if openai_mode { false } else { req.enable_session_cache },
             "tools": tools,
             "input": input_items,
         })
@@ -1402,17 +1469,69 @@ fn is_openai_model_or_url(base_url: &str, model: &str) -> bool {
         || m.starts_with("chatgpt-")
 }
 
+pub(crate) fn parse_service_tier(raw: Option<&Value>) -> Option<String> {
+    let s = raw.and_then(Value::as_str)?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if matches!(
+        s,
+        "fast" | "priority" | "default" | "auto" | "standard" | "flex"
+    ) {
+        Some(s.to_owned())
+    } else {
+        let clean: String = s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(32)
+            .collect();
+        Some(if clean.is_empty() {
+            "unknown".to_owned()
+        } else {
+            format!("unknown:{clean}")
+        })
+    }
+}
+
 pub(crate) fn set_speed_for_url(body: &mut Value, base_url: &str, model: &str, speed: ModelSpeed) {
-    if is_openai_model_or_url(base_url, model) {
+    set_speed_for_openai(body, base_url, model, speed, None, false);
+}
+
+pub(crate) fn set_speed_for_openai(
+    body: &mut Value,
+    base_url: &str,
+    model: &str,
+    speed: ModelSpeed,
+    effort_override: Option<&'static str>,
+    explicit_openai: bool,
+) {
+    if explicit_openai || is_openai_model_or_url(base_url, model) {
         let lower = model.to_ascii_lowercase();
-        if lower.starts_with("gpt-6") {
-            // Empirically verified on `gpt-6.1-terra`: supports `"none"` (zero hidden thinking
-            // tokens on Fastest for instant Skydive-class reactive tool calls), `"low"`, `"medium"`,
-            // and `"high"`.
-            let effort = match speed {
-                ModelSpeed::Fastest => "none",
-                ModelSpeed::Default => "low",
-                ModelSpeed::Deep => "high",
+        let is_legacy_non_reasoning = lower.starts_with("gpt-4")
+            || lower.contains("realtime")
+            || lower.contains("transcribe");
+        if lower.starts_with("gpt-6")
+            || (explicit_openai
+                && !is_legacy_non_reasoning
+                && !lower.starts_with("gpt-5")
+                && !lower.starts_with("o1")
+                && !lower.starts_with("o3")
+                && !lower.starts_with("o4"))
+        {
+            // Preserve user's explicit Deep ("high") choice; otherwise allow controlled escalation
+            // (e.g. "medium" on multi-constraint Word edits / conflict recovery).
+            let effort = if speed == ModelSpeed::Deep {
+                "high"
+            } else if let Some(ov) =
+                effort_override.filter(|e| matches!(*e, "none" | "low" | "medium" | "high"))
+            {
+                ov
+            } else {
+                match speed {
+                    ModelSpeed::Fastest => "none",
+                    ModelSpeed::Default => "low",
+                    ModelSpeed::Deep => "high",
+                }
             };
             body["reasoning"] = json!({ "effort": effort });
             return;
@@ -1422,10 +1541,18 @@ pub(crate) fn set_speed_for_url(body: &mut Value, base_url: &str, model: &str, s
             || lower.starts_with("o3")
             || lower.starts_with("o4");
         if is_reasoning_family {
-            let effort = match speed {
-                ModelSpeed::Fastest => "low",
-                ModelSpeed::Default => "medium",
-                ModelSpeed::Deep => "high",
+            let effort = if speed == ModelSpeed::Deep {
+                "high"
+            } else if let Some(ov) =
+                effort_override.filter(|e| matches!(*e, "low" | "medium" | "high"))
+            {
+                ov
+            } else {
+                match speed {
+                    ModelSpeed::Fastest => "low",
+                    ModelSpeed::Default => "medium",
+                    ModelSpeed::Deep => "high",
+                }
             };
             body["reasoning"] = json!({ "effort": effort });
         }
@@ -2213,6 +2340,70 @@ mod transport_tests {
             "name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFdemo\r\n"
         ));
         assert!(text.ends_with("--TESTBOUNDARY--\r\n"));
+    }
+
+    #[test]
+    fn r7_r11_explicit_openai_backend_forces_store_false_on_custom_proxy_and_maps_medium_effort() {
+        // Custom proxy domain + custom model alias + enable_session_cache=true:
+        // when `openai_backend = true`, HTTP body MUST still set `store: false` and reject orphaned IDs!
+        let proxy_url = "https://gateway.corp-proxy.internal/llm/v1";
+        let alias_model = "corp-flagship-alias-v2";
+
+        let stateless_req = ResponsesTurnRequest {
+            model: alias_model.into(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: String::new(),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: None,
+            enable_session_cache: true,
+            tool_outputs: vec![],
+            parts: vec![MultimodalPart::Text("edit doc".into())],
+            max_output_tokens: Some(1024),
+        };
+        let opts_medium = InferenceOptions {
+            openai_backend: true,
+            openai_reasoning_effort: Some("medium"),
+            openai_priority_tier: false,
+            ..Default::default()
+        };
+        let body = build_turn_body(proxy_url, stateless_req.clone(), opts_medium, false).unwrap();
+        assert_eq!(
+            body["store"],
+            json!(false),
+            "OpenAI backend over custom proxy + alias + cache=true must still emit store=false"
+        );
+        assert_eq!(body["reasoning"], json!({ "effort": "medium" }));
+        assert!(
+            body.get("service_tier").is_none(),
+            "paid priority tier must never turn on implicitly"
+        );
+
+        // Deep mode always preserves user's explicit "high" effort even when medium override is set!
+        let mut deep_req = stateless_req.clone();
+        deep_req.speed = ModelSpeed::Deep;
+        let deep_body = build_turn_body(proxy_url, deep_req, opts_medium, false).unwrap();
+        assert_eq!(deep_body["reasoning"], json!({ "effort": "high" }));
+
+        // Orphaned `previous_response_id` on HTTP with custom proxy + `openai_backend = true` MUST fail!
+        let mut chained_http_req = stateless_req;
+        chained_http_req.previous_response_id = Some("resp_orphan".into());
+        assert!(build_turn_body(proxy_url, chained_http_req, opts_medium, false).is_err());
+
+        // Service tier parser distinguishes priority, known tiers, and unknown values.
+        assert_eq!(
+            parse_service_tier(Some(&json!("priority"))).as_deref(),
+            Some("priority")
+        );
+        assert_eq!(
+            parse_service_tier(Some(&json!("experimental_tier"))).as_deref(),
+            Some("unknown:experimental_tier")
+        );
+        assert!(parse_service_tier(None).is_none());
     }
 }
 

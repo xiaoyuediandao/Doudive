@@ -160,9 +160,12 @@ static const CGFloat DDParagraphInset=12;
 @property(nonatomic,strong) DDCommandButton *dismiss;
 @property(nonatomic,strong) DDActivityMark *mark;
 @property(nonatomic,strong) NSPanel *indicator;
+@property(nonatomic,strong) NSPanel *typingStatusPanel;
+@property(nonatomic,strong) NSTextField *typingStatusLabel;
 @property(nonatomic,strong) NSView *badge;
 @property(nonatomic,strong) NSTextField *captionView;
 @property(nonatomic,copy) NSString *taskCaption;
+@property(nonatomic,copy) NSString *statusStage;
 @property(nonatomic,copy) NSString *waiting;
 @property(nonatomic,copy) NSString *voicePrompt;
 @property(nonatomic,copy) NSString *voiceNotice;
@@ -182,6 +185,7 @@ static const CGFloat DDParagraphInset=12;
 - (void)render:(BOOL)animated;
 - (void)syncActivity;
 - (void)setStatusCode:(int32_t)code;
+- (void)setStatusCode:(int32_t)code stage:(NSString *)stage;
 - (void)setVoiceProgress:(uint32_t)characters ended:(BOOL)ended;
 - (void)setVoiceStage:(uint32_t)stage;
 - (void)position;
@@ -288,6 +292,31 @@ static const CGFloat DDParagraphInset=12;
     [canvas addSubview:_mark];
     _captionView=[NSTextField labelWithString:@""];
     _taskCaption=@"";
+    _statusStage=nil;
+
+    // Non-interactive secondary status capsule shown beneath the 32x32 orb ONLY when the user is
+    // typing in the editor while a task is actively Working / Paused / Done, so task progress stays
+    // visible without altering the main bar or the standalone 32x32 indicator geometry.
+    _typingStatusPanel=[[NSPanel alloc]initWithContentRect:NSMakeRect(0,0,156,22)
+        styleMask:NSWindowStyleMaskNonactivatingPanel|NSWindowStyleMaskBorderless
+        backing:NSBackingStoreBuffered defer:NO];
+    _typingStatusPanel.backgroundColor=NSColor.clearColor;_typingStatusPanel.opaque=NO;
+    _typingStatusPanel.hasShadow=NO;_typingStatusPanel.ignoresMouseEvents=YES;
+    _typingStatusPanel.hidesOnDeactivate=NO;_typingStatusPanel.animationBehavior=NSWindowAnimationBehaviorNone;
+    _typingStatusPanel.level=NSFloatingWindowLevel+2;
+    _typingStatusPanel.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorIgnoresCycle;
+    DDPane *chip=[[DDPane alloc]initWithFrame:NSMakeRect(0,0,156,22)];
+    chip.tint=[DDColor(DDSurface) colorWithAlphaComponent:0.92];
+    chip.stroke=DDColor(DDBorder);
+    chip.radius=11;
+    _typingStatusLabel=[NSTextField labelWithString:@""];
+    _typingStatusLabel.font=[NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _typingStatusLabel.textColor=DDColor(DDInk);
+    _typingStatusLabel.alignment=NSTextAlignmentCenter;
+    _typingStatusLabel.frame=NSMakeRect(8,2,140,18);
+    [chip addSubview:_typingStatusLabel];
+    _typingStatusPanel.contentView=chip;
+
     _desired=NSMakeSize(DDCommandMinWidth,36);
     [self updateMic];
     return self;
@@ -308,7 +337,7 @@ static const CGFloat DDParagraphInset=12;
     [c removeObserver:self name:NSApplicationDidChangeScreenParametersNotification object:nil];
     NSNotificationCenter *wc=NSWorkspace.sharedWorkspace.notificationCenter;
     [wc removeObserver:self name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
-    if(!self.window){[self.lights invalidate];self.lights=nil;[self.indicator orderOut:nil];return;}
+    if(!self.window){[self.lights invalidate];self.lights=nil;[self.indicator orderOut:nil];[self.typingStatusPanel orderOut:nil];return;}
     [wc addObserver:self selector:@selector(keyChanged:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
     [c addObserver:self selector:@selector(screenChanged:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
 }
@@ -365,6 +394,13 @@ static const CGFloat DDParagraphInset=12;
     self.mark.frame=NSMakeRect(0,0,32,32);
     self.mark.bounds=NSMakeRect(0,0,32,32);
     self.ring.landingX=NSMinX(frame)-NSMinX(f)+NSMidX(self.mark.frame);
+    if (self.typingStatusPanel) {
+        CGFloat chipW=MIN(220,MAX(124,ceil(self.typingStatusLabel.intrinsicContentSize.width)+20));
+        NSRect chipFrame=NSMakeRect(round(NSMidX(f)-chipW*0.5),NSMinY(frame)-25,chipW,22);
+        [self.typingStatusPanel setFrame:chipFrame display:NO];
+        self.typingStatusPanel.contentView.frame=NSMakeRect(0,0,chipW,22);
+        self.typingStatusLabel.frame=NSMakeRect(10,2,chipW-20,18);
+    }
     DDUpdatePillGeometryCache(self.window,self.indicator,self.ring.focused);
 }
 - (void)syncActivity {
@@ -374,6 +410,18 @@ static const CGFloat DDParagraphInset=12;
         [self positionActivity];
         if(!self.indicator.visible)[self.indicator orderFrontRegardless];
     }else if(self.indicator.visible) [self.indicator orderOut:nil];
+    BOOL showTypingChip=show && self.editor.string.length>0 && (self.held || self.code>=2 || [self.statusStage hasPrefix:@"Done ·"]);
+    if(showTypingChip){
+        self.typingStatusPanel.appearance=self.window.appearance;
+        DDPane *chip=(DDPane *)self.typingStatusPanel.contentView;
+        chip.tint=[DDColor(DDSurface) colorWithAlphaComponent:0.94];
+        chip.stroke=DDColor(DDBorder);
+        self.typingStatusLabel.textColor=self.held?DDColor(DDWarning):DDColor(DDInk);
+        [chip setNeedsDisplay:YES];
+        if(!self.typingStatusPanel.visible)[self.typingStatusPanel orderFrontRegardless];
+    }else if(self.typingStatusPanel.visible){
+        [self.typingStatusPanel orderOut:nil];
+    }
     DDUpdatePillGeometryCache(self.window,self.indicator,self.ring.focused);
     if(self.activityChanged)self.activityChanged(show);
     self.ring.active=self.active;
@@ -451,16 +499,24 @@ static const CGFloat DDParagraphInset=12;
     [self refresh];
 }
 - (void)setStatusCode:(int32_t)code {
-    if(!self.voicePrompt && code==self.code && self.active==(self.held || self.voice || self.taskCaption.length>0 || code>0))return;
-    self.voicePrompt=nil;
-    self.code=code; [self refresh];
+    [self setStatusCode:code stage:nil];
+}
+- (void)setStatusCode:(int32_t)code stage:(NSString *)stage {
+    NSString *cleanStage = stage.length ? [stage copy] : nil;
+    if(!self.voicePrompt && code==self.code && ((cleanStage==self.statusStage) || [cleanStage isEqualToString:self.statusStage])
+       && self.active==(self.held || self.voice || self.taskCaption.length>0 || code>0)) return;
+    if (code <= 1) self.voicePrompt = nil;
+    self.code = code;
+    self.statusStage = (code >= 2 || [cleanStage hasPrefix:@"Done ·"]) ? cleanStage : nil;
+    [self refresh];
 }
 - (void)setVoiceProgress:(uint32_t)characters ended:(BOOL)ended {
     if(!self.voice)return;
     if(!characters && !ended)self.voiceNotice=nil;
-    if(self.held || self.taskCaption.length){[self refresh];return;}
-    NSString *prompt=characters?[NSString stringWithFormat:ended?@"已识别 %u 字":@"正在听 · %u 字",characters]:(ended?@"正在识别…":@"收音中…");
-    int32_t code=ended?2:1;
+    // Never overwrite an active task stage (code >= 2), a Done flash, or a Paused state!
+    if(self.held || self.taskCaption.length || self.code>=2){[self refresh];return;}
+    NSString *prompt=characters?[NSString stringWithFormat:ended?@"已识别 %u 字":@"正在听 · %u 字",characters]:(ended?@"正在识别…":@"Listening · 聆听中");
+    int32_t code=1;
     if(self.code==code && [self.voicePrompt isEqual:prompt])return;
     self.voicePrompt=prompt;
     self.code=code;
@@ -486,26 +542,59 @@ static const CGFloat DDParagraphInset=12;
 - (void)refresh {
     BOOL was=self.active;
     self.active=self.held || self.voice || self.taskCaption.length>0 || self.code>0;
-    int32_t state=self.held?6:(self.taskCaption.length && self.code<2?2:(self.code?:self.voice));
+    int32_t state=self.held?6:(self.taskCaption.length && self.code<2?2:(self.code?:(self.voice?1:0)));
     self.mark.stateCode=state;
-    NSString *info=@[@"就绪",@"正在聆听",@"正在处理",@"正在操作",@"正在标注",@"等待确认",@"已暂停"][MAX(0,MIN(state,6))];
-    NSString *listening=self.voiceNotice?:self.voicePrompt?:self.diagnosticLevel?:@"正在聆听";
-    if(self.voice && (self.voiceNotice || (!self.held && !self.taskCaption.length && self.voicePrompt)))info=listening;
-    if(self.waiting.length && state!=5)info=self.waiting;
-    if(self.taskCaption.length)info=[NSString stringWithFormat:@"%@，%@",info,self.taskCaption];
-    [self.mark setAccessibilityLabel:info];[self.mark setNeedsDisplay:YES];
-    self.placeholder.textColor=self.held?DDColor(DDWarning):(self.active?DDColor(DDInk):DDMuted());
-    NSString *statusFallback=(state==3?@"正在操作":(state==4?@"正在标注":(state==2?@"正在处理":@"操作电脑")));
-    self.placeholder.stringValue=(self.voice && self.voiceNotice)?self.voiceNotice:
-        (state==5?@"等待确认":(self.waiting?:(self.held?@"已暂停，输入「继续」":(self.voice?listening:statusFallback))));
-    [self.editor setAccessibilityPlaceholderValue:self.placeholder.stringValue];
+
+    // Generate visible status text and accessibility label from ONE unified sanitized state source.
+    // Task state (Paused / Confirming / Working / Guiding / Done) ALWAYS takes precedence over open-mic Listening!
+    NSString *listening=self.voicePrompt?:self.diagnosticLevel?:@"Listening · 聆听中";
+    NSString *taskText=nil;
+    if (state == 5) {
+        taskText = self.waiting.length ? [NSString stringWithFormat:@"Paused · %@", self.waiting] : @"Paused · 需要确认";
+    } else if (state == 6) {
+        taskText = self.waiting.length ? [NSString stringWithFormat:@"Paused · %@", self.waiting] : @"Paused · 需要确认";
+    } else if (self.statusStage.length && (state >= 2 || [self.statusStage hasPrefix:@"Done ·"])) {
+        taskText = self.statusStage;
+    } else if (state == 3) {
+        taskText = @"Working · 执行操作";
+    } else if (state == 4) {
+        taskText = @"Guiding · 屏幕领航";
+    } else if (state == 2) {
+        taskText = @"Working · 规划中";
+    }
+
+    NSString *displayStatus = nil;
+    if (self.voice && self.voiceNotice.length && !self.held && state < 2) {
+        displayStatus = self.voiceNotice;
+    } else if (taskText.length) {
+        displayStatus = taskText;
+    } else if (self.voice && self.voiceNotice.length) {
+        displayStatus = [NSString stringWithFormat:@"%@ · %@", taskText ?: @"Listening", self.voiceNotice];
+    } else if (self.voice) {
+        displayStatus = listening;
+    } else {
+        displayStatus = @"待命";
+    }
+
+    NSString *a11yInfo = displayStatus;
+    if (self.taskCaption.length && ![a11yInfo containsString:self.taskCaption]) {
+        a11yInfo = [NSString stringWithFormat:@"%@，%@", a11yInfo, self.taskCaption];
+    }
+    [self.mark setAccessibilityLabel:a11yInfo];
+    [self.mark setNeedsDisplay:YES];
+    self.placeholder.textColor=(self.held || state==5)?DDColor(DDWarning):(self.active?DDColor(DDInk):DDMuted());
+    self.placeholder.stringValue=displayStatus;
+    [self.editor setAccessibilityPlaceholderValue:displayStatus];
+    if (self.typingStatusLabel) {
+        self.typingStatusLabel.stringValue = taskText ?: displayStatus;
+    }
     if(was!=self.active) {
         if(self.taskActivityChanged)self.taskActivityChanged();
         [self render:YES];
     }
     [self syncActivity];
 }
-- (void)textDidChange:(NSNotification *)note { [self render:YES]; }
+- (void)textDidChange:(NSNotification *)note { [self render:YES]; [self syncActivity]; }
 
 
 // Reserve the trailing controls at every height. Short commands grow
@@ -607,6 +696,6 @@ static const CGFloat DDParagraphInset=12;
     [self setNeedsDisplay:YES];
     [CATransaction commit];
 }
-- (void)dealloc { [_transition invalidate]; [_indicator orderOut:nil]; }
+- (void)dealloc { [_transition invalidate]; [_indicator orderOut:nil]; [_typingStatusPanel orderOut:nil]; }
 @end
 

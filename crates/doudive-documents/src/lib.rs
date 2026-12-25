@@ -10,12 +10,16 @@ use std::{
     io::{Cursor, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::Mutex as StdMutex,
 };
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
+static BOUND_PUBLISH_LOCK: StdMutex<()> = StdMutex::new(());
+
 mod xml;
-pub use xml::Paragraph;
+pub use xml::{EffectiveStyle, Paragraph};
 const MAIN: &str = "word/document.xml";
+const STYLES: &str = "word/styles.xml";
 const MAX_PACKAGE: u64 = 64 << 20;
 const MAX_XML: u64 = 12 << 20;
 
@@ -61,6 +65,17 @@ pub enum Edit {
     ReplaceBody {
         text: String,
     },
+    Format {
+        paragraph: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        find: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bold: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        italic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        underline: Option<bool>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -82,25 +97,138 @@ pub struct Document {
     meta: Fingerprint,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocVersion {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime: i64,
+    pub nsec: i64,
+    pub content_sha256: [u8; 32],
+}
+
+impl DocVersion {
+    pub fn probe(path: &Path) -> Result<Self> {
+        let (_bytes, meta) = read_local(path)?;
+        Ok(meta.to_doc_version())
+    }
+
+    pub fn verify_matches(path: &Path, expected: &Self) -> Result<()> {
+        let actual = Self::probe(path).map_err(|_| {
+            anyhow::anyhow!("目标修订文档已被移动、删除或无法读取，已暂停并保留现场")
+        })?;
+        ensure!(
+            &actual == expected,
+            "目标文档在磁盘上已发生外部变更（包括同秒改写或手工保存），已暂停以免覆盖冲突"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Fingerprint {
     dev: u64,
     ino: u64,
     size: u64,
     mtime: i64,
     nsec: i64,
+    content_sha256: [u8; 32],
 }
-impl From<&fs::Metadata> for Fingerprint {
-    fn from(m: &fs::Metadata) -> Self {
+impl Fingerprint {
+    fn from_meta_and_bytes(m: &fs::Metadata, bytes: &[u8]) -> Self {
         Self {
             dev: m.dev(),
             ino: m.ino(),
             size: m.size(),
             mtime: m.mtime(),
             nsec: m.mtime_nsec(),
+            content_sha256: sha256_bytes(bytes),
+        }
+    }
+
+    fn to_doc_version(self) -> DocVersion {
+        DocVersion {
+            dev: self.dev,
+            ino: self.ino,
+            size: self.size,
+            mtime: self.mtime,
+            nsec: self.nsec,
+            content_sha256: self.content_sha256,
         }
     }
 }
+
+/// Pure-Rust FIPS 180-4 SHA-256 for exact sub-second / equal-length `.docx` tamper detection.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 fn read_local(path: &Path) -> Result<(Vec<u8>, Fingerprint)> {
     ensure!(
         path.is_absolute()
@@ -123,10 +251,15 @@ fn read_local(path: &Path) -> Result<(Vec<u8>, Fingerprint)> {
     let mut buf = Vec::with_capacity(attr.len() as usize);
     f.take(MAX_PACKAGE + 1).read_to_end(&mut buf)?;
     ensure!(buf.len() as u64 == attr.len(), "读取时文档已改变");
-    Ok((buf, Fingerprint::from(&attr)))
+    let fp = Fingerprint::from_meta_and_bytes(&attr, &buf);
+    Ok((buf, fp))
 }
 
 fn unpack(data: &[u8]) -> Result<String> {
+    Ok(unpack_with_styles(data)?.0)
+}
+
+fn unpack_with_styles(data: &[u8]) -> Result<(String, Option<String>)> {
     ensure!(data.len() as u64 <= MAX_PACKAGE, "文档过大");
     let mut zip = ZipArchive::new(Cursor::new(data)).context("Word 文件已加密或不是有效的 DOCX")?;
     ensure!(
@@ -148,12 +281,26 @@ fn unpack(data: &[u8]) -> Result<String> {
             "不处理加密、含宏、签名或非标准文件"
         );
     }
-    let main = zip.by_name(MAIN).context("找不到文档正文")?;
-    ensure!(main.size() <= MAX_XML, "正文过大，建议分卷编辑");
-    let mut text = String::new();
-    main.take(MAX_XML + 1).read_to_string(&mut text)?;
-    ensure!((text.len() as u64) <= MAX_XML, "正文超过限制");
-    Ok(text)
+    let text = {
+        let main = zip.by_name(MAIN).context("找不到文档正文")?;
+        ensure!(main.size() <= MAX_XML, "正文过大，建议分卷编辑");
+        let mut s = String::new();
+        main.take(MAX_XML + 1).read_to_string(&mut s)?;
+        ensure!((s.len() as u64) <= MAX_XML, "正文超过限制");
+        s
+    };
+    let styles_xml = if let Ok(st) = zip.by_name(STYLES) {
+        if st.size() <= MAX_XML {
+            let mut s = String::new();
+            let _ = st.take(MAX_XML + 1).read_to_string(&mut s);
+            ((s.len() as u64) <= MAX_XML && !s.is_empty()).then_some(s)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((text, styles_xml))
 }
 
 fn repack(original: &[u8], xml: &str) -> Result<Vec<u8>> {
@@ -179,7 +326,8 @@ fn repack(original: &[u8], xml: &str) -> Result<Vec<u8>> {
 impl Document {
     pub fn open(id: String, path: &Path) -> Result<Self> {
         let (data, meta) = read_local(path)?;
-        let body = xml::Body::parse(unpack(&data)?)?;
+        let (doc_xml, styles_xml) = unpack_with_styles(&data)?;
+        let body = xml::Body::parse_with_styles(doc_xml, styles_xml.as_deref())?;
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -193,6 +341,37 @@ impl Document {
             body,
             meta,
         })
+    }
+    pub fn from_bytes(id: String, name: String, path: PathBuf, data: Vec<u8>) -> Result<Self> {
+        let (doc_xml, styles_xml) = unpack_with_styles(&data)?;
+        let body = xml::Body::parse_with_styles(doc_xml, styles_xml.as_deref())?;
+        let digest = sha256_bytes(&data);
+        Ok(Self {
+            id,
+            name,
+            path,
+            data,
+            body,
+            meta: Fingerprint {
+                dev: 0,
+                ino: 0,
+                size: 0,
+                mtime: 0,
+                nsec: 0,
+                content_sha256: digest,
+            },
+        })
+    }
+    pub fn version(&self) -> DocVersion {
+        self.meta.to_doc_version()
+    }
+    pub fn fingerprint(&self) -> (u64, u64, u64, i64) {
+        (
+            self.meta.dev,
+            self.meta.ino,
+            self.meta.size,
+            self.meta.mtime,
+        )
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -216,7 +395,12 @@ pub struct Revision {
     data: Vec<u8>,
 }
 
-pub fn revise(open: &[Document], plan: &Plan) -> Result<Revision> {
+pub enum ReviseOutcome {
+    Modified(Revision),
+    AlreadySatisfied,
+}
+
+pub fn revise_checked(open: &[Document], plan: &Plan) -> Result<ReviseOutcome> {
     ensure!(
         (1..=32).contains(&plan.edits.len()),
         "没有明确且可核实的编辑指令"
@@ -225,16 +409,144 @@ pub fn revise(open: &[Document], plan: &Plan) -> Result<Revision> {
         .iter()
         .find(|d| d.id == plan.target)
         .context("没有找到指定的目标文档")?;
-    let (xml, changes) = target.body.apply(open, &plan.edits)?;
-    let data = repack(&target.data, &xml)?;
-    Ok(Revision {
-        target: target.id.clone(),
-        changes,
-        data,
-    })
+    match target.body.apply_checked(open, &plan.edits)? {
+        xml::ApplyOutcome::AlreadySatisfied => Ok(ReviseOutcome::AlreadySatisfied),
+        xml::ApplyOutcome::Modified { xml, changes } => {
+            let data = repack(&target.data, &xml)?;
+            Ok(ReviseOutcome::Modified(Revision {
+                target: target.id.clone(),
+                changes,
+                data,
+            }))
+        }
+    }
+}
+
+pub fn revise(open: &[Document], plan: &Plan) -> Result<Revision> {
+    match revise_checked(open, plan)? {
+        ReviseOutcome::Modified(rev) => Ok(rev),
+        ReviseOutcome::AlreadySatisfied => bail!("目标文本或样式已满足要求，无需修改"),
+    }
 }
 
 impl Revision {
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Publishes into the single task-bound working revision copy while keeping `original_path`,
+    /// `edit_base`, and `working_copy` strictly separated (R3):
+    /// - First publish (`existing_working == None`): atomically creates `<original_stem>（修订稿）.docx`
+    ///   via `hard_link`. If an external file already occupies that exact path, pauses with ZERO
+    ///   overwrites and ZERO fallback `修订稿 2` proliferation!
+    /// - Incremental publish (`existing_working == Some((wp, expected_ver))`): verifies `wp != original_path`,
+    ///   verifies both `original_path` (`original_expected`) and `wp` (`expected_ver`, including
+    ///   sub-second `nsec` + `content_sha256`) are untouched on disk, re-checks `authorize_commit()`
+    ///   under `BOUND_PUBLISH_LOCK` immediately before `fs::rename`, and returns `(wp, new_ver)`.
+    pub fn publish_bound_working(
+        &self,
+        original_path: &Path,
+        original_stem: &str,
+        original_expected: &DocVersion,
+        existing_working: Option<(&Path, &DocVersion)>,
+        authorize_commit: impl Fn() -> Result<()>,
+    ) -> Result<(PathBuf, DocVersion)> {
+        authorize_commit()?;
+        let parent = original_path.parent().context("原文档目录无效")?;
+        let stem: String = original_stem.chars().take(68).collect();
+        ensure!(!stem.trim().is_empty(), "原文档名称无效");
+
+        DocVersion::verify_matches(original_path, original_expected)
+            .context("原文档在编辑期间已发生变化，已安全停止写入")?;
+
+        let nonce = getrandom::u64().map_err(|_| anyhow::anyhow!("无法创建唯一的临时文件名"))?;
+        let scratch = parent.join(format!(".doudive-work-{nonce:016x}.tmp"));
+        let mut pending = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&scratch)
+            .context("无法在目标目录写入工作修订稿临时文件")?;
+        struct ScratchGuard(PathBuf);
+        impl Drop for ScratchGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _guard = ScratchGuard(scratch.clone());
+
+        pending.write_all(&self.data)?;
+        pending.sync_all()?;
+        use std::io::Seek;
+        pending.rewind()?;
+        let mut check = Vec::new();
+        (&mut pending)
+            .take(self.data.len() as u64 + 1)
+            .read_to_end(&mut check)?;
+        let fd_meta = pending.metadata()?;
+        drop(pending);
+        ensure!(check == self.data, "工作修订稿临时文件回读校验失败，未发布");
+        let link_meta = fs::symlink_metadata(&scratch)?;
+        ensure!(
+            link_meta.is_file()
+                && fd_meta.dev() == link_meta.dev()
+                && fd_meta.ino() == link_meta.ino(),
+            "工作修订稿临时文件身份异常，未发布"
+        );
+
+        let _lock = BOUND_PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DocVersion::verify_matches(original_path, original_expected)
+            .context("原文档在最终提交前发生变化，已停止写入")?;
+
+        match existing_working {
+            None => {
+                let target_path = parent.join(format!("{stem}（修订稿）.docx"));
+                ensure!(
+                    target_path != original_path,
+                    "工作修订稿路径不得与原文档相同"
+                );
+                if target_path.try_exists()? {
+                    bail!(
+                        "目标目录已存在同名「{}（修订稿）.docx」，为防止覆盖已有文件或生成多份重复修订稿，已暂停并保留现场",
+                        stem
+                    );
+                }
+                authorize_commit()?;
+                match fs::hard_link(&scratch, &target_path) {
+                    Ok(()) => {
+                        let new_ver = DocVersion::probe(&target_path)?;
+                        Ok((target_path, new_ver))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        bail!(
+                            "目标目录已存在同名「{}（修订稿）.docx」，已暂停并保留现场",
+                            stem
+                        )
+                    }
+                    Err(e) => Err(e).context("无法安全创建工作修订稿文件"),
+                }
+            }
+            Some((wp, expected_wp_ver)) => {
+                ensure!(
+                    wp != original_path && wp.parent() == Some(parent),
+                    "工作修订稿路径越界或与原件冲突，已拒绝写入"
+                );
+                let is_rev_name = wp
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains("修订稿") && n.ends_with(".docx"));
+                ensure!(is_rev_name, "绑定的工作修订稿文件名不合法");
+                DocVersion::verify_matches(wp, expected_wp_ver).context(
+                    "工作修订稿已被用户删除、手工修改或外部替换，已暂停并保留现场（未新建或覆盖任何文件）",
+                )?;
+                authorize_commit()?;
+                fs::rename(&scratch, wp).context("原子替换工作修订稿失败")?;
+                let new_ver = DocVersion::probe(wp)?;
+                Ok((wp.to_path_buf(), new_ver))
+            }
+        }
+    }
     /// Write once, verify, then publish without clobbering a user file.
     /// Use a hidden sibling and link(2), which atomically fails if occupied.
     pub fn publish(&self, open: &[Document], cancelled: impl Fn() -> bool) -> Result<PathBuf> {

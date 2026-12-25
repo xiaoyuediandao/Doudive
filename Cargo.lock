@@ -439,6 +439,7 @@ dependencies = [
  "doudive-macos-sys",
  "doudive-vision",
  "flate2",
+ "futures-util",
  "html5gum",
  "parking_lot",
  "reqwest",

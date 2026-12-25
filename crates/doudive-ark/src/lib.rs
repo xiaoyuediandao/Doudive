@@ -1,5 +1,6 @@
 pub mod gemini_live;
 pub mod live_backend;
+pub mod openai_live_session;
 pub mod openai_realtime;
 pub mod openai_responses_ws;
 pub mod openai_tts;

@@ -90,6 +90,41 @@ impl ToolInvocation {
                 .and_then(|a| a.get("final")?.as_bool())
                 .unwrap_or(false)
     }
+
+    /// Parses structured completion evidence (`observed_ids`, `observed`, `state_button`) from
+    /// a `done(...)` invocation without discarding model-cited evidence fields.
+    pub fn done_evidence(&self) -> (Vec<i64>, Vec<String>, Option<String>) {
+        if !matches!(self.action, AgentAction::Done { .. }) {
+            return (Vec::new(), Vec::new(), None);
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&self.arguments_raw) else {
+            return (Vec::new(), Vec::new(), None);
+        };
+        let ids = v
+            .get("observed_ids")
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_i64()).take(6).collect())
+            .unwrap_or_default();
+        let observed = v
+            .get("observed")
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let state_button = v
+            .get("state_button")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        (ids, observed, state_button)
+    }
 }
 
 /// A closed set of repair signals. Raw parser errors can echo rejected
@@ -160,6 +195,37 @@ impl std::error::Error for CallIssue {}
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
+    /// Emitted when `response.created` provides the active response ID (usable for `response.steer`).
+    ResponseCreated {
+        response_id: String,
+    },
+    /// Emitted ONLY when a `response.created` is causally attributed to an immediately preceding
+    /// `response.incomplete(reason="steered")` parent response on the same connection epoch.
+    SteeredSuccessorCreated {
+        response_id: String,
+        parent_response_id: String,
+        corr_id: Option<u64>,
+    },
+    /// Emitted when `response.steer.accepted` confirms the server queued a steering update.
+    SteerAccepted {
+        steer_id: String,
+        previous_response_id: String,
+    },
+    /// Emitted when an in-flight response ends early at a safe boundary (`incomplete_details.reason == "steered"`)
+    /// and the server automatically transitions to a successor response on the same WebSocket.
+    ResponseSteered {
+        previous_response_id: String,
+    },
+    /// Emitted when `response.steer.pending` indicates queued steering awaits client tool outputs/approvals.
+    SteerPending {
+        previous_response_id: Option<String>,
+        required_input: serde_json::Value,
+    },
+    /// Emitted when `response.steer.failed` (or steering rejection) returns uncommitted steering input.
+    SteerFailed {
+        code: String,
+        uncommitted_input: Option<serde_json::Value>,
+    },
     TextDelta(String),
     ReasoningDelta(String),
     /// Decoded incremental UTF-8 prefix of a `gui_type` tool call's `content` argument.
@@ -430,6 +496,36 @@ pub enum AgentAction {
     },
     ClearAnnotations,
 
+    // --- Structured Word Document & User SOP Memory ---
+    WordDocInspect {
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        around_paragraph: Option<usize>,
+    },
+    WordDocEdit {
+        target: String,
+        edits_json: String,
+    },
+    Memory {
+        action: String,
+        content: String,
+    },
+
+    // --- Structured In-Place Brief & User Questioning ---
+    PresentBrief {
+        payload_json: String,
+    },
+    AskUser {
+        question_kind: String,
+        question: String,
+        options_json: String,
+        #[serde(default = "default_true")]
+        keep_brief: bool,
+    },
+
     // --- Voice / Session Control ---
     Done {
         summary: String,
@@ -488,6 +584,7 @@ impl AgentAction {
                 | Self::OpenUrl { .. }
                 | Self::AxPress { .. }
                 | Self::AxSetValue { .. }
+                | Self::WordDocEdit { .. }
         )
     }
 
@@ -591,6 +688,15 @@ impl AgentAction {
             ),
             Self::ZoomRegion { reason, .. } => format!("放大局部查看 {}", reason),
             Self::Wait { ms } => format!("等待 {}ms", ms),
+            Self::WordDocInspect { .. } => "读取文档结构与样式".into(),
+            Self::WordDocEdit { target, .. } => format!("修改正文与格式 ({target})"),
+            Self::Memory { action, .. } => {
+                if action == "forget" {
+                    "移除长期记忆规则".into()
+                } else {
+                    "记录长期偏好与 SOP".into()
+                }
+            }
             Self::AnnotateCallout {
                 tip,
                 step_number,
@@ -612,6 +718,8 @@ impl AgentAction {
             Self::AnnotateNote { text, .. } => format!("悬浮提示卡「{}」", text),
             Self::SetOverlayTheme { bg_hex, .. } => format!("切换标注配色 {}", bg_hex),
             Self::ClearAnnotations => "清空屏幕标注".to_string(),
+            Self::PresentBrief { .. } => "展示原位简报与清单".to_string(),
+            Self::AskUser { question, .. } => format!("向用户确认：{}", question),
             Self::Done { .. } => "任务结束".to_string(),
         }
     }
@@ -807,6 +915,15 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
     struct DoneArgs {
         #[serde(default)]
         summary: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        observed_ids: Vec<FlexI64>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        observed: Vec<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        state_button: Option<String>,
     }
 
     let action = match name {
@@ -1247,6 +1364,127 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             }
         }
         "clear_annotations" => AgentAction::ClearAnnotations,
+        "gui_word_doc" => {
+            #[derive(Deserialize)]
+            struct WordDocArgs {
+                action: String,
+                #[serde(default)]
+                target: Option<String>,
+                #[serde(default)]
+                query: Option<String>,
+                #[serde(default)]
+                around_paragraph: Option<FlexI64>,
+                #[serde(default)]
+                edits: Option<serde_json::Value>,
+            }
+            let a: WordDocArgs = serde_json::from_str(args_json)?;
+            if let Some(t) = a.target.as_deref() {
+                let trimmed = t.trim();
+                anyhow::ensure!(
+                    !trimmed.contains('/')
+                        && !trimmed.contains('\\')
+                        && !trimmed.contains("..")
+                        && trimmed.len() <= 16,
+                    "gui_word_doc target 仅接受 inspect 返回的临时引用编号（如 d1），禁止传入文件路径"
+                );
+            }
+            match a.action.trim().to_ascii_lowercase().as_str() {
+                "inspect" => AgentAction::WordDocInspect {
+                    target: a
+                        .target
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    query: a
+                        .query
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    around_paragraph: a
+                        .around_paragraph
+                        .and_then(|n| (n.0 > 0).then_some(n.0 as usize)),
+                },
+                "edit" => {
+                    let target = a
+                        .target
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("gui_word_doc edit 缺少 target 文档编号"))?;
+                    anyhow::ensure!(
+                        target.starts_with('d') && target[1..].chars().all(|c| c.is_ascii_digit()),
+                        "target 必须为 d1、d2 等已绑定文档编号"
+                    );
+                    let edits_val = a
+                        .edits
+                        .ok_or_else(|| anyhow::anyhow!("gui_word_doc edit 缺少 edits 数组"))?;
+                    let arr = edits_val
+                        .as_array()
+                        .ok_or_else(|| anyhow::anyhow!("edits 必须为数组"))?;
+                    anyhow::ensure!((1..=32).contains(&arr.len()), "edits 数量须在 1..=32 之间");
+                    AgentAction::WordDocEdit {
+                        target,
+                        edits_json: serde_json::to_string(&edits_val)?,
+                    }
+                }
+                _ => anyhow::bail!(CallIssue::Fields),
+            }
+        }
+        "gui_memory" => {
+            #[derive(Deserialize)]
+            struct MemoryArgs {
+                action: String,
+                content: String,
+            }
+            let a: MemoryArgs = serde_json::from_str(args_json)?;
+            let act = a.action.trim().to_ascii_lowercase();
+            anyhow::ensure!(
+                matches!(act.as_str(), "save" | "forget"),
+                "gui_memory action 仅支持 save 或 forget"
+            );
+            let content = a.content.trim().to_owned();
+            anyhow::ensure!(
+                !content.is_empty() && content.chars().count() <= 180,
+                "gui_memory content 不能为空且不超过 180 字"
+            );
+            AgentAction::Memory {
+                action: act,
+                content,
+            }
+        }
+        "present_brief" => {
+            let val: serde_json::Value = serde_json::from_str(args_json)?;
+            anyhow::ensure!(val.is_object(), "present_brief 参数必须为 JSON 对象");
+            AgentAction::PresentBrief {
+                payload_json: serde_json::to_string(&val)?,
+            }
+        }
+        "ask_user" => {
+            #[derive(Deserialize)]
+            struct AskUserArgs {
+                question: String,
+                #[serde(default)]
+                kind: Option<String>,
+                #[serde(default)]
+                options: Option<serde_json::Value>,
+                #[serde(default = "default_true")]
+                keep_brief: bool,
+            }
+            let a: AskUserArgs = serde_json::from_str(args_json)?;
+            let question = a.question.trim().to_owned();
+            anyhow::ensure!(!question.is_empty(), "ask_user question 不能为空");
+            let options_json = match a.options {
+                Some(v) if v.is_array() => serde_json::to_string(&v)?,
+                _ => "[]".to_owned(),
+            };
+            AgentAction::AskUser {
+                question_kind: a
+                    .kind
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "clarify".into()),
+                question,
+                options_json,
+                keep_brief: a.keep_brief,
+            }
+        }
         "done" => {
             let a: DoneArgs = serde_json::from_str(args_json)?;
             AgentAction::Done { summary: a.summary }

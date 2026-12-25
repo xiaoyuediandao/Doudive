@@ -143,7 +143,6 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
         check(@"key state",352,635,137,20,NO);
         check(@"key input",423,247,198,26,NO);
         check(@"save key",423,696,66,19,NO);
-        check(@"custom prompt",525,229,544,34,NO);
         NSColor *cardBg=DDPaletteColor(DDCurrentPalette(),DDSurface,dark);
         CGFloat segH=paintedHeight(rep,NSMakeRect(520,112,256,38),cardBg);
         CGFloat popH=paintedHeight(rep,NSMakeRect(520,166,256,38),cardBg);
@@ -177,6 +176,15 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
         check(@"empty history",373,433,147,23,NO);
         check(@"clear marks",521,228,104,18,NO);
         check(@"clear memory",521,356,104,18,NO);
+    }
+    if ([name isEqual:@"memory"]) {
+        check(@"auto memory toggle",133,240,390,46,NO);
+        check(@"preferences heading",182,220,160,22,NO);
+        check(@"sop heading",314,220,200,22,NO);
+        check(@"add memory input",343,230,280,26,NO);
+        check(@"add memory button",343,716,68,20,NO);
+        check(@"clear learned",525,230,96,20,NO);
+        check(@"clear all",525,350,76,20,NO);
     }
     if ([name isEqual:@"mark"] || [name isEqual:@"waveform"]) {
         check(name,rep.size.height/2,0,rep.size.width,rep.size.height,NO);
@@ -499,8 +507,13 @@ int main(int argc, char **argv) {
         gUI.canHear=NO;
         gUI.arkStatusText=@"已配置 · macOS 钥匙串";
         gUI.arkKeyLabel.stringValue=gUI.realtimeLabel.stringValue=@"已配置 · macOS 钥匙串";
-        gUI.customPromptField.stringValue=@"在目标应用内完成操作，保留结果供检查。只在我提问时简短回答。";
-        [(DDEntryPanel *)gUI.customPromptField.superview layoutField];
+        gUI.autoMemoryCheck.state=NSControlStateValueOn;
+        gUI.customPromptView.string=@"在目标应用内完成操作，保留结果供检查。只在我提问时简短回答。\n访问 Google 前先检查 Shadowrocket 是否已连接。";
+        gUI.memoryEntries=@[
+            @{@"id": @"mem_1", @"content": @"访问 Google 前先检查 Shadowrocket 是否已连接", @"source": @"manual", @"enabled": @YES},
+            @{@"id": @"mem_2", @"content": @"修改 Word 文档后先展示修订稿，未经明确要求不自动发送", @"source": @"learned", @"enabled": @YES},
+        ];
+        [gUI reloadMemoryListUI];
         [gUI updateSettingsLabels];
         require(gUI.parallelSpeechCheck.enabled,@"parallel speech with configured live key");
         gUI.parallelSpeechCheck.state=NSControlStateValueOn;
@@ -512,10 +525,10 @@ int main(int argc, char **argv) {
         gUI.captureModeSeg.selectedSegment=1;
         gUI.parallelSpeechCheck.state=NSControlStateValueOff;
         [gUI updateSettingsLabels];
-        require(gUI.tabs.numberOfTabViewItems==6,@"six tabs");
+        require(gUI.tabs.numberOfTabViewItems==7,@"seven tabs");
         require(gUI.appearanceMode.segmentCount==DDModeCount,@"mode choices");
         require(gUI.paletteButtons.count==DDPaletteCount,@"palette choices");
-        require(fabs(NSMidY(gUI.customPromptField.frame)-NSMidY(gUI.customPromptField.superview.bounds))<.1,@"prompt alignment");
+        require(gUI.customPromptView.isVerticallyResizable && gUI.memoryListContainer.subviews.count>=6,@"scrollable memory views");
         require(DDMenuMark().isTemplate,@"menu template");
         require(gUI.appearanceMode.action==@selector(changeMode:),@"mode target");
         [gUI.completionCheck performClick:nil];
@@ -547,7 +560,7 @@ int main(int argc, char **argv) {
         NSWindow *markWindow=[[NSWindow alloc] initWithContentRect:logo.bounds
               styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         markWindow.contentView=logo;
-        NSArray *names=@[@"general",@"models",@"voice",@"privacy",@"logs",@"appearance"];
+        NSArray *names=@[@"general",@"models",@"voice",@"privacy",@"logs",@"appearance",@"memory"];
         for(NSInteger dark=0;dark<=1;dark++) {
             for(NSInteger palette=0;palette<DDPaletteCount;palette++) @autoreleasepool {
                 DDApplyAppearance(palette,dark?DDDarkMode:DDLight,nil);
@@ -624,6 +637,111 @@ int main(int argc, char **argv) {
             }
         }
         comparisonSheet([NSString stringWithUTF8String:argv[1]]);
+
+        // Real AppKit verification of persistent in-place brief lifecycle:
+        // in-place reuse preserving scroll & text selection, monotonic display_rev/session_gen,
+        // collapse/reopen, copy without auto-hide, and hard session clear rejecting late replay!
+        {
+            [gUI.floatingPanel orderFrontRegardless];
+            NSString *longBody = [@"第一段分析内容保留用于测试滚动和选区保持。\n" stringByPaddingToLength:1400 withString:@"详细比对条款与依据说明内容。\n" startingAtIndex:0];
+            NSDictionary *snap1 = @{
+                @"session_gen": @1,
+                @"display_rev": @1,
+                @"brief_id": @"brief_1_1",
+                @"list_rev": @1,
+                @"title": @"两版区别",
+                @"style": @{ @"font_scale": @1.0, @"theme": @"light", @"anchor": @"right" },
+                @"sections": @[ @{ @"heading": @"核心结论", @"body": longBody } ],
+                @"checklist": @[
+                    @{ @"id": @"item_1", @"number": @1, @"label": @"改写开头段落", @"detail": @"", @"status": @"selected" },
+                    @{ @"id": @"item_2", @"number": @2, @"label": @"加粗交付日期", @"detail": @"", @"status": @"in_progress" },
+                    @{ @"id": @"item_3", @"number": @3, @"label": @"统一落款格式", @"detail": @"", @"status": @"skipped" }
+                ],
+                @"sources": @[ @{ @"id": @"s1", @"number": @1, @"label": @"第一行报价单" } ],
+                @"status_note": @"只读了列表，未打开或修改文件。",
+                @"ephemeral": @NO,
+                @"collapsed": @NO
+            };
+            NSString *json1 = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:snap1 options:0 error:nil] encoding:NSUTF8StringEncoding];
+            [gUI presentBriefFromJson:json1 forceReopen:NO];
+            require(gUI.answerPanel != nil && gUI.answerTextView != nil, @"persistent brief panel created");
+            require(gUI.briefPersistent && gUI.answerProgressTimer == nil, @"persistent brief must not auto-hide");
+            NSPanel *origPanel = gUI.answerPanel;
+            NSTextView *origText = gUI.answerTextView;
+            NSRange chosenSel = NSMakeRange(10, 12);
+            [origText setSelectedRange:chosenSel];
+            [gUI.answerScrollView.contentView scrollToPoint:NSMakePoint(0, 60)];
+            [gUI.answerScrollView reflectScrolledClipView:gUI.answerScrollView.contentView];
+            CGFloat scrollBefore = gUI.answerScrollView.contentView.bounds.origin.y;
+
+            // In-place update (display_rev=2): same panel & textView reused, scroll & selection preserved!
+            NSMutableDictionary *snap2 = [snap1 mutableCopy];
+            snap2[@"display_rev"] = @2;
+            snap2[@"checklist"] = @[
+                @{ @"id": @"item_1", @"number": @1, @"label": @"改写开头段落", @"detail": @"", @"status": @"saved_revision" },
+                @{ @"id": @"item_2", @"number": @2, @"label": @"加粗交付日期", @"detail": @"", @"status": @"cancelled" },
+                @{ @"id": @"item_3", @"number": @3, @"label": @"统一落款格式", @"detail": @"", @"status": @"skipped" }
+            ];
+            NSString *json2 = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:snap2 options:0 error:nil] encoding:NSUTF8StringEncoding];
+            [gUI presentBriefFromJson:json2 forceReopen:NO];
+            require(gUI.answerPanel == origPanel && gUI.answerTextView == origText, @"in-place update must reuse panel without rebuild");
+            require(NSEqualRanges(gUI.answerTextView.selectedRange, chosenSel), @"in-place update must preserve selection");
+            require(fabs(gUI.answerScrollView.contentView.bounds.origin.y - scrollBefore) < 2.0, @"in-place update must preserve scroll offset");
+            require([gUI.answerTextView.string containsString:@"修订稿已保存"], @"verified tick rendered");
+            require([gUI.answerTextView.string containsString:@"已取消"], @"cancelled item rendered");
+
+            // Real copyAnswer: click copies text to pasteboard AND keeps persistent brief visible!
+            NSButton *copyBtn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 24, 24)];
+            [gUI copyAnswer:copyBtn];
+            NSString *copied = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+            require(copied.length > 0 && [copied containsString:@"修订稿已保存"], @"copyAnswer must populate pasteboard");
+            require(gUI.answerPanel != nil && gUI.answerPanel.isVisible && gUI.answerProgressTimer == nil, @"copyAnswer must never auto-hide persistent brief");
+
+            // Stale out-of-order display_rev=1 must be ignored!
+            [gUI presentBriefFromJson:json1 forceReopen:NO];
+            require(gUI.briefDisplayRev == 2 && [gUI.answerTextView.string containsString:@"修订稿已保存"], @"stale display_rev dropped");
+
+            // Snapshot collapse (rev=3, collapsed=YES) -> snapshot reopen (rev=4, collapsed=NO) restores visibility!
+            NSMutableDictionary *snapCollapse = [snap2 mutableCopy];
+            snapCollapse[@"display_rev"] = @3;
+            snapCollapse[@"collapsed"] = @YES;
+            NSString *jsonCollapse = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:snapCollapse options:0 error:nil] encoding:NSUTF8StringEncoding];
+            [gUI presentBriefFromJson:jsonCollapse forceReopen:NO];
+            require(!gUI.answerPanel.isVisible && gUI.briefCollapsedByUser && gUI.briefDisplayRev == 3, @"snapshot collapse hides panel");
+
+            NSMutableDictionary *snapReopen = [snap2 mutableCopy];
+            snapReopen[@"display_rev"] = @4;
+            snapReopen[@"collapsed"] = @NO;
+            snapReopen[@"reopen"] = @YES;
+            NSString *jsonReopen = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:snapReopen options:0 error:nil] encoding:NSUTF8StringEncoding];
+            [gUI presentBriefFromJson:jsonReopen forceReopen:NO];
+            require(gUI.answerPanel != nil && gUI.answerPanel.isVisible && !gUI.briefCollapsedByUser && gUI.briefDisplayRev == 4, @"snapshot reopen restores visibility");
+
+            // Local close-button collapse -> background update (reopen=NO) stays hidden -> explicit reopen (reopen=YES) & menu reopen restore!
+            [gUI dismissAnswer:gUI.answerPanel];
+            require(gUI.briefCollapsedByUser && gUI.answerPanel == nil, @"user collapse sets collapsed flag");
+            NSMutableDictionary *snapBg = [snap2 mutableCopy];
+            snapBg[@"display_rev"] = @5;
+            snapBg[@"collapsed"] = @NO;
+            snapBg[@"reopen"] = @NO;
+            snapBg[@"status_note"] = @"后台更新已保存";
+            NSString *jsonBg = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:snapBg options:0 error:nil] encoding:NSUTF8StringEncoding];
+            [gUI presentBriefFromJson:jsonBg forceReopen:NO];
+            require(gUI.answerPanel == nil && gUI.briefDisplayRev == 5, @"locally collapsed brief stays hidden on background update");
+            [gUI reopenAnswer:nil];
+            require(gUI.answerPanel != nil && gUI.answerPanel.isVisible && [gUI.answerTextView.string containsString:@"后台更新已保存"], @"menu reopen restores latest brief");
+
+            // Session clear -> wipes reopenable state AND blocks late replay from old session_gen=1!
+            [gUI clearSessionBriefAndAnswers:2];
+            require(gUI.answerPanel == nil && gUI.lastAnswer == nil && gUI.lastBriefJson == nil, @"session clear wipes brief & lastAnswer");
+            NSMutableDictionary *staleReplay = [snapBg mutableCopy];
+            staleReplay[@"session_gen"] = @1;
+            staleReplay[@"display_rev"] = @99;
+            NSString *staleJson = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:staleReplay options:0 error:nil] encoding:NSUTF8StringEncoding];
+            [gUI presentBriefFromJson:staleJson forceReopen:NO];
+            require(gUI.answerPanel == nil && gUI.lastBriefJson == nil, @"stale session_gen replay rejected");
+            puts("persistent-brief-lifecycle PASS");
+        }
     }
     return 0;
 }

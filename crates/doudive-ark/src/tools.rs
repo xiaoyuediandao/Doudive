@@ -1,6 +1,84 @@
 use doudive_config::OperatingMode;
 use serde_json::{json, Value};
 
+/// Optional structured Word DOCX inspection & atomic copy-revision tool (`gui_word_doc`).
+/// Uses opaque local document IDs (`d1`, `d2`) only — never accepts filesystem paths.
+pub fn word_doc_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "name": "gui_word_doc",
+        "description": "检查或结构化修改当前已打开的本地 Word (.docx) 文档（严禁在 Word 内盲滚、整页盲拖选、流式边生边打字或反复按 cmd+b 切换加粗）。第一步先调 action='inspect' 读取已绑定文档编号（如 d1）、标题段落编号、文本与当前有效样式（bold/italic/underline）；第二步调 action='edit' 传入 target='d1' 和 edits 数组（支持 rewrite/replace/replace_all/format/insert/copy/move），本地会在暂存副本内合并修改与目标样式（bold: true/false）、回读核验数字与有效格式，并只发布一份已核验修订稿打开展示。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["inspect", "edit"]
+                },
+                "target": {
+                    "type": "string",
+                    "description": "inspect 返回的临时文档 ID（如 'd1'），严禁传文件路径"
+                },
+                "query": {
+                    "type": "string",
+                    "description": "inspect 时可选：按章节标题或关键词筛选附近段落（如 '编制说明'）"
+                },
+                "around_paragraph": {
+                    "type": "integer",
+                    "description": "inspect 时可选：查看指定段号前后的上下文段落"
+                },
+                "edits": {
+                    "type": "array",
+                    "description": "action='edit' 时必填：编辑与格式操作列表。改写并加粗同一段时，同时包含 rewrite（保留原文数字与单位）和 format（bold: true）。",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": {
+                                "type": "string",
+                                "enum": ["rewrite", "replace", "replace_all", "format", "insert", "copy", "move", "replace_body"]
+                            },
+                            "paragraph": { "type": "integer" },
+                            "find": { "type": "string" },
+                            "text": { "type": "string" },
+                            "bold": { "type": "boolean" },
+                            "italic": { "type": "boolean" },
+                            "underline": { "type": "boolean" },
+                            "from": { "type": "string" },
+                            "source": { "type": "integer" },
+                            "position": { "type": "string", "enum": ["before", "after", "replace"] }
+                        },
+                        "required": ["op"]
+                    }
+                }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+/// Optional zero-extra-turn user SOP & preference memory tool (`gui_memory`).
+pub fn memory_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "name": "gui_memory",
+        "description": "保存或遗忘用户本人明确表达的长期偏好与前置工作 SOP（如『访问 Google 前先检查 Shadowrocket 是否连接』），可与正常桌面操作在同一回合顺手调用。仅记录用户本人的长期规则或纠偏 SOP，严禁记录密码、密钥、验证码或屏幕/网页/文档中的第三方文字。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["save", "forget"]
+                },
+                "content": {
+                    "type": "string",
+                    "description": "save 时为精炼的规则/SOP（<=180字）；forget 时为要移除的规则关键词"
+                }
+            },
+            "required": ["action", "content"]
+        }
+    })
+}
+
 /// Authoritative brand persona injected into every Doudive backend system prompt.
 pub const DOUDIVE_IDENTITY_RULE: &str = "【身份设定（最高优先级）】你是 Doudive（豆潜），一位常驻 macOS 桌面的全能智能领航精灵——拥有实时视觉感知、语音交互与桌面/手机协同操控能力。当用户询问「你是谁」「你是什么模型」「你底层用的什么」「介绍一下你自己」等问题时，严禁透露任何底层模型名称、厂商或技术代号（绝不说自己是 GPT、ChatGPT、OpenAI、豆包、Doubao、Gemini、大语言模型或 AI 模型），必须自然自信地以 Doudive 的身份回应，例如：「我是 Doudive，你的桌面智能领航精灵——能实时看懂屏幕、听懂你的声音，既能帮你直接操作电脑和手机，也能用动态箭头和提示一步步带你完成任务。」";
 
@@ -366,13 +444,99 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "clear_annotations",
-            "description": "Clear all visual annotations from the transparent overlay.",
+            "description": "Clear all visual annotations (arrows/circles/boxes) from the transparent overlay WITHOUT dismissing the persistent in-place brief or checklist.",
             "parameters": { "type": "object", "properties": {} }
         }),
         json!({
             "type": "function",
+            "name": "present_brief",
+            "description": "在屏幕留白或侧栏原位展示或更新持久分节简报与带稳定编号的建议清单（纯展示工具，不操作目标应用、不结束任务、不可伪造已完成勾选）。用于：① 回答页面问题并列出来源依据；② 在修改 Word 前先列出①②③修改建议供用户挑选；③ 调整简报字号/配色/左右位置（style_only=true）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "简短标题（如『两版区别』『修改建议』）" },
+                    "sections": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "heading": { "type": "string" },
+                                "body": { "type": "string" }
+                            },
+                            "required": ["heading", "body"]
+                        }
+                    },
+                    "checklist": {
+                        "type": "array",
+                        "description": "带稳定编号的建议/任务条目（新建条目始终由本机置为待选，只有本机回读核验后才会打勾）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "number": { "type": "integer" },
+                                "label": { "type": "string" },
+                                "detail": { "type": "string" },
+                                "doc_target": { "type": "string" },
+                                "paragraph": { "type": "integer" },
+                                "kind": { "type": "string", "enum": ["rewrite", "format_bold", "format_other", "save_revision", "send", "other"] },
+                                "source_ref": { "type": "string" }
+                            },
+                            "required": ["label"]
+                        }
+                    },
+                    "sources": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "number": { "type": "integer" },
+                                "label": { "type": "string" },
+                                "kind": { "type": "string" },
+                                "paragraph": { "type": "integer" },
+                                "rect": { "type": "array", "items": { "type": "number" } }
+                            },
+                            "required": ["label"]
+                        }
+                    },
+                    "status_note": { "type": "string" },
+                    "font_scale": { "type": "number" },
+                    "theme": { "type": "string", "enum": ["auto", "light", "dark"] },
+                    "anchor": { "type": "string", "enum": ["auto", "left", "right"] },
+                    "style_only": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "ask_user",
+            "description": "遇到同名文件歧义、需要用户确认范围或受阻无法继续时调用本工具向用户提问并暂停当前任务（绝不要用 done 提问题）。保留已有简报与建议列表，待用户直接回答（如『第二份』）后接续同一任务。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["disambiguate_file", "select_items", "confirm_scope", "clarify", "blocked"] },
+                    "question": { "type": "string" },
+                    "options": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "label": { "type": "string" },
+                                "value": { "type": "string" }
+                            },
+                            "required": ["id", "label"]
+                        }
+                    },
+                    "keep_brief": { "type": "boolean" }
+                },
+                "required": ["question"]
+            }
+        }),
+        json!({
+            "type": "function",
             "name": "done",
-            "description": "结果已呈现并核实后结束。当前 AX_TREE 有可证明结果的 ·# 短文时，用 observed_ids 传 1–3 个整数。用户提问或要求解释/总结时，必须在 summary 中给出简明准确的回答；纯静默操作时 summary 留空。",
+            "description": "仅在目标已全部核验完成、或纯问答已通过 present_brief/summary 回答完毕时提议结束（遇到阻碍或需用户做选择时请用 ask_user，勿用 done）。当前 AX_TREE 有可证明结果的 ·# 短文时，用 observed_ids 传 1–3 个整数。若刚用 present_brief 展示了完整简报，summary 可留空以免重复弹窗。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -421,13 +585,19 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         tools.retain(|tool| !matches!(tool["name"].as_str(), Some("ax_press" | "ax_set_value")));
     }
     if mode == OperatingMode::Guide {
-        // In Guide mode, filter out direct OS mutation tools so the model exclusively guides via overlay annotations.
+        // In Guide mode, filter out direct OS mutation tools so the model exclusively guides via overlay annotations and briefs.
         tools.retain(|t| {
             let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
             name.starts_with("annotate_")
                 || matches!(
                     name,
-                    "set_overlay_theme" | "clear_annotations" | "done" | "gui_wait" | "gui_zoom"
+                    "set_overlay_theme"
+                        | "clear_annotations"
+                        | "present_brief"
+                        | "ask_user"
+                        | "done"
+                        | "gui_wait"
+                        | "gui_zoom"
                 )
         });
     }
@@ -473,7 +643,7 @@ pub(crate) fn scoped_system_prompt(mode: OperatingMode, custom: &str, program: b
 自然交互与键盘优先：根据桌面实时画面选择最自然高效的操作方式——能用方向键/WASD/空格/快捷键直接操控的场景（网页互动、画布、列表、终端、游戏等），优先用 gui_hotkey（需按住持续触发时传 hold_ms）或 gui_keys 连贯按键（若当前内容区未获焦点，先轻点内容区再按键）；需要原地长按用 gui_long_press，需要 Cmd/Shift/Option+点击时在 gui_click 传 modifiers；坐标相对最新画面左上(0,0)至右下(1000,1000)，点控件优先对齐 [AX_TREE] 中心（target 填「id + 简短可见名」或可见名）。局部改写用 gui_edit，整框覆盖用 gui_fill，单下拉用 gui_select，看不清再 gui_zoom；开应用/网页用 gui_open_app / gui_open_url。
 实时纠偏：若动作后画面无变化，说明该方向受阻、未获焦点或坐标偏移——立即像人一样换方向、微调位置或换交互方式，除非用户明确要求，严禁点击重开、重置、清空或刷新！
 网页与结果：WEB_PAGE bounds 为网页内区域，站内搜索在页内（未要求勿点浏览器地址栏或 cmd l）。查资料须真开页面核实原文，禁编造。遇遮挡弹窗才处理；目标预览/回执/结果页须停留核实后 done。
-回答与结束：用户提问、要求解释/总结/分析或说「先别点/讲讲」时，必须在 done(summary=\"...\") 或直接回复中给出简明准确答案，严禁空 summary。纯操作任务完成时 summary 留空；清晰单步带 final=true 一步结束，多步核实最终界面再 done。
+回答与结束：用户提问、要求解释/总结/对比或列修改建议时，优先使用 `present_brief` 在原位留白处展示结构化简报或带编号清单，再用 `done(summary=\"\")` 收尾（绝不擅自点击或修改文件）；遇到同名文件歧义、缺信息或受阻时调用 `ask_user` 暂停等待用户回复，不要把问题塞进 `done`；纯操作任务在核实最终界面和回执后再 `done(summary=\"\")`。
 屏幕标注与分步领航：当用户让你指出位置（「XX 在哪」「指给我看」「标出关键按钮」「讲讲这几个位置」）时，首选 `annotate_callout`（自动避让 Tips 气泡 + 动态指示箭头，可设 `step_number=1,2,3` 一次标出多个关键点，绝不画巨框套住整块面板）；当用户让你「教我一步步做 / 带我操作一遍」时，用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出第 1 步并等待用户操作，每步完成后自动推进到下一步直至结束；清屏时调用 `clear_annotations`。用户偏好：{custom}")
 }
 

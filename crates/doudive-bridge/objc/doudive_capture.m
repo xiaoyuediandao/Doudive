@@ -513,3 +513,222 @@ void doudive_capture_append_audio_pcm16(const int16_t *samples, uint32_t count) 
         [gCapture appendAudioPCM16:samples count:count];
     }
 }
+
+typedef struct {
+    VTCompressionSessionRef session;
+    uint32_t width;
+    uint32_t height;
+    int64_t frameIndex;
+} DDH264Encoder;
+
+void *doudive_h264_enc_create(uint32_t width, uint32_t height, uint32_t bitrate_bps) {
+    uint32_t w = (width < 64 ? 64 : (width > 1920 ? 1920 : width)) & ~1u;
+    uint32_t h = (height < 64 ? 64 : (height > 1200 ? 1200 : height)) & ~1u;
+    uint32_t bps = bitrate_bps < 120000 ? 120000 : (bitrate_bps > 4000000 ? 4000000 : bitrate_bps);
+
+    NSDictionary *pixAttrs = @{
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (NSString *)kCVPixelBufferWidthKey: @(w),
+        (NSString *)kCVPixelBufferHeightKey: @(h),
+    };
+    VTCompressionSessionRef session = NULL;
+    OSStatus status = VTCompressionSessionCreate(
+        kCFAllocatorDefault,
+        (int32_t)w,
+        (int32_t)h,
+        kCMVideoCodecType_H264,
+        NULL,
+        (__bridge CFDictionaryRef)pixAttrs,
+        kCFAllocatorDefault,
+        NULL,
+        NULL,
+        &session
+    );
+    if (status != noErr || !session) {
+        return NULL;
+    }
+
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bps));
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(24));
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@(2.0));
+    VTCompressionSessionPrepareToEncodeFrames(session);
+
+    DDH264Encoder *enc = (DDH264Encoder *)calloc(1, sizeof(DDH264Encoder));
+    if (!enc) {
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+        return NULL;
+    }
+    enc->session = session;
+    enc->width = w;
+    enc->height = h;
+    enc->frameIndex = 0;
+    return enc;
+}
+
+static bool dd_append_annexb(uint8_t *dst, uint32_t cap, uint32_t *offset, const uint8_t *nalu, size_t len) {
+    if (!nalu || len == 0 || *offset + 4 + len > cap) return false;
+    uint32_t pos = *offset;
+    dst[pos] = 0x00;
+    dst[pos + 1] = 0x00;
+    dst[pos + 2] = 0x00;
+    dst[pos + 3] = 0x01;
+    memcpy(dst + pos + 4, nalu, len);
+    *offset = pos + 4 + (uint32_t)len;
+    return true;
+}
+
+uint32_t doudive_h264_enc_encode_bgra(void *encoder,
+                                      const uint8_t *bgra,
+                                      uint32_t src_width,
+                                      uint32_t src_height,
+                                      uint32_t src_bytes_per_row,
+                                      bool force_keyframe,
+                                      uint8_t *output,
+                                      uint32_t capacity,
+                                      bool *out_is_keyframe) {
+    if (out_is_keyframe) *out_is_keyframe = false;
+    if (!encoder || !bgra || !output || capacity < 64 || src_width == 0 || src_height == 0) {
+        return 0;
+    }
+    if (src_bytes_per_row < src_width * 4) {
+        return 0;
+    }
+    DDH264Encoder *enc = (DDH264Encoder *)encoder;
+    if (!enc->session) return 0;
+
+    CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(enc->session);
+    CVPixelBufferRef pix = NULL;
+    OSStatus st = noErr;
+    if (pool) {
+        st = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pix);
+    } else {
+        st = CVPixelBufferCreate(kCFAllocatorDefault, enc->width, enc->height,
+                                 kCVPixelFormatType_32BGRA, NULL, &pix);
+    }
+    if (st != noErr || !pix) return 0;
+
+    CVPixelBufferLockBaseAddress(pix, 0);
+    uint8_t *dstBase = (uint8_t *)CVPixelBufferGetBaseAddress(pix);
+    size_t dstBpr = CVPixelBufferGetBytesPerRow(pix);
+    if (!dstBase) {
+        CVPixelBufferUnlockBaseAddress(pix, 0);
+        CVPixelBufferRelease(pix);
+        return 0;
+    }
+
+    if (src_width == enc->width && src_height == enc->height) {
+        size_t rowBytes = (size_t)enc->width * 4;
+        for (uint32_t y = 0; y < enc->height; y++) {
+            memcpy(dstBase + (size_t)y * dstBpr, bgra + (size_t)y * src_bytes_per_row, rowBytes);
+        }
+    } else {
+        // Fast nearest/box downscale into target BGRA buffer without CoreGraphics color-space overhead.
+        for (uint32_t y = 0; y < enc->height; y++) {
+            uint32_t sy = (uint32_t)(((uint64_t)y * src_height) / enc->height);
+            const uint8_t *srcRow = bgra + (size_t)sy * src_bytes_per_row;
+            uint8_t *dstRow = dstBase + (size_t)y * dstBpr;
+            for (uint32_t x = 0; x < enc->width; x++) {
+                uint32_t sx = (uint32_t)(((uint64_t)x * src_width) / enc->width);
+                memcpy(dstRow + (size_t)x * 4, srcRow + (size_t)sx * 4, 4);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pix, 0);
+
+    int64_t idx = enc->frameIndex++;
+    CMTime pts = CMTimeMake(idx, 15);
+    CMTime dur = CMTimeMake(1, 15);
+    NSDictionary *frameProps = (force_keyframe || idx == 0)
+        ? @{ (NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES }
+        : nil;
+
+    __block uint32_t written = 0;
+    __block bool keyframe = false;
+    VTEncodeInfoFlags infoFlags = 0;
+    st = VTCompressionSessionEncodeFrameWithOutputHandler(
+        enc->session,
+        pix,
+        pts,
+        dur,
+        (__bridge CFDictionaryRef)frameProps,
+        &infoFlags,
+        ^(OSStatus encodeStatus, VTEncodeInfoFlags flags, CMSampleBufferRef sbuf) {
+            (void)flags;
+            if (encodeStatus != noErr || !sbuf || !CMSampleBufferDataIsReady(sbuf)) return;
+            bool notSync = false;
+            CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, false);
+            if (atts && CFArrayGetCount(atts) > 0) {
+                CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
+                CFBooleanRef ns = (CFBooleanRef)CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync);
+                if (ns && CFBooleanGetValue(ns)) notSync = true;
+            }
+            keyframe = !notSync;
+            uint32_t offset = 0;
+            CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sbuf);
+            size_t paramCount = 0;
+            int nalHeaderLen = 4;
+            if (fmt) {
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    fmt, 0, NULL, NULL, &paramCount, &nalHeaderLen);
+            }
+            if (keyframe && fmt && paramCount > 0) {
+                for (size_t i = 0; i < paramCount; i++) {
+                    const uint8_t *psPtr = NULL;
+                    size_t psLen = 0;
+                    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                            fmt, i, &psPtr, &psLen, NULL, NULL) == noErr && psPtr && psLen > 0) {
+                        if (!dd_append_annexb(output, capacity, &offset, psPtr, psLen)) {
+                            written = 0;
+                            return;
+                        }
+                    }
+                }
+            }
+            CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sbuf);
+            if (!block) return;
+            size_t totalLen = 0;
+            char *dataPtr = NULL;
+            if (CMBlockBufferGetDataPointer(block, 0, NULL, &totalLen, &dataPtr) != noErr || !dataPtr) {
+                return;
+            }
+            size_t cursor = 0;
+            size_t hdr = (nalHeaderLen >= 1 && nalHeaderLen <= 4) ? (size_t)nalHeaderLen : 4;
+            while (cursor + hdr <= totalLen) {
+                uint32_t naluLen = 0;
+                for (size_t b = 0; b < hdr; b++) {
+                    naluLen = (naluLen << 8) | (uint8_t)dataPtr[cursor + b];
+                }
+                cursor += hdr;
+                if (naluLen == 0 || cursor + naluLen > totalLen) break;
+                if (!dd_append_annexb(output, capacity, &offset, (const uint8_t *)(dataPtr + cursor), naluLen)) {
+                    written = 0;
+                    return;
+                }
+                cursor += naluLen;
+            }
+            written = offset;
+        }
+    );
+    CVPixelBufferRelease(pix);
+    if (st != noErr) return 0;
+    VTCompressionSessionCompleteFrames(enc->session, pts);
+    if (written > 0 && out_is_keyframe) {
+        *out_is_keyframe = keyframe;
+    }
+    return written;
+}
+
+void doudive_h264_enc_destroy(void *encoder) {
+    if (!encoder) return;
+    DDH264Encoder *enc = (DDH264Encoder *)encoder;
+    if (enc->session) {
+        VTCompressionSessionInvalidate(enc->session);
+        CFRelease(enc->session);
+        enc->session = NULL;
+    }
+    free(enc);
+}

@@ -567,7 +567,15 @@ impl focus::Work {
             return false;
         }
         let audit = self.audit.lock();
+        let reviewable_pause = error.is_some_and(|e| {
+            e.chain().any(|c| {
+                c.is::<continuity::Exhausted>()
+                    || c.is::<continuity::Attention>()
+                    || c.is::<continuity::Ambiguous>()
+            })
+        });
         (self.surface.is_some() && audit.resumable(goal))
+            || (!audit.scope_changed && reviewable_pause)
             // The OS may fail to confirm the first launch before a window
             // can be bound. Offer an explicit, short-lived review only.
             || (self.journey.is_none()
@@ -661,18 +669,17 @@ mod tests {
             let error = Some(&disconnected);
             continuity::Hold::decide(error, stopped, false, false, w.resumable_after(error))
         };
-        // Non-explicit network/review errors never lock the pill into a paused state.
         assert_eq!(hold(&w, false), None);
         w.planning = true;
         assert!(w.resumable_after(Some(&disconnected)));
-        assert_eq!(hold(&w, false), None);
+        assert_eq!(hold(&w, false), Some(continuity::Hold::Network));
         assert_eq!(hold(&w, true), None);
         assert!(!w.resumable_after(Some(&anyhow::anyhow!("bad parameters"))));
         assert!(Record::capture(&w).is_none());
         w.planning = false;
         w.audit.lock().wait_for_entry();
         assert!(w.resumable_after(Some(&disconnected)));
-        assert_eq!(hold(&w, false), None);
+        assert_eq!(hold(&w, false), Some(continuity::Hold::Network));
         w.private.store(true, Ordering::Release);
         assert_eq!(hold(&w, false), None);
         w.private.store(false, Ordering::Release);

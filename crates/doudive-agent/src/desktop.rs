@@ -24,7 +24,7 @@ pub(super) mod readiness;
 #[path = "desktop/revision.rs"]
 pub(super) mod revision;
 #[path = "desktop/scroll.rs"]
-pub(super) mod scroll;
+pub(crate) mod scroll;
 #[path = "desktop/settle.rs"]
 pub(super) mod settle;
 #[path = "desktop/transition.rs"]

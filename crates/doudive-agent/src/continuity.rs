@@ -119,7 +119,7 @@ impl std::error::Error for Attention {}
 /// A bounded recovery loop ran out of safe proposals. Keep an existing
 /// non-private checkpoint, never the proposal or coordinates themselves.
 #[derive(Debug)]
-pub(super) struct Exhausted(pub &'static str);
+pub(crate) struct Exhausted(pub(crate) &'static str);
 impl std::fmt::Display for Exhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
@@ -128,7 +128,7 @@ impl std::fmt::Display for Exhausted {
 impl std::error::Error for Exhausted {}
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(super) enum Hold {
+pub(crate) enum Hold {
     Explicit,
     #[allow(dead_code)]
     Scope,
@@ -138,17 +138,41 @@ pub(super) enum Hold {
     Review,
 }
 impl Hold {
-    pub(super) fn decide(
-        _error: Option<&anyhow::Error>,
+    pub(crate) fn decide(
+        error: Option<&anyhow::Error>,
         stopped: bool,
         cancelled: bool,
-        _scope_changed: bool,
-        _progress: bool,
+        scope_changed: bool,
+        progress: bool,
     ) -> Option<Self> {
         if stopped {
             return None;
         }
-        cancelled.then_some(Self::Explicit)
+        if cancelled {
+            return Some(Self::Explicit);
+        }
+        let err = error?;
+        if scope_changed {
+            return Some(Self::Scope);
+        }
+        // Never hold unconfirmed OS launches or partially posted unverified text for blind resume.
+        if err.chain().any(|c| {
+            c.is::<doudive_macos_sys::input::UnconfirmedLaunch>()
+                || c.is::<doudive_macos_sys::input::PostedText>()
+        }) {
+            return None;
+        }
+        if doudive_ark::responses::transport_interrupted(err) && progress {
+            return Some(Self::Network);
+        }
+        if err
+            .chain()
+            .any(|c| c.is::<Exhausted>() || c.is::<Attention>() || c.is::<Ambiguous>())
+            && progress
+        {
+            return Some(Self::Review);
+        }
+        None
     }
 }
 
@@ -637,12 +661,16 @@ mod tests {
         let attention = anyhow::Error::new(Attention("review".into()));
         assert_eq!(
             Hold::decide(Some(&attention), false, false, false, true),
+            Some(Hold::Review)
+        );
+        assert_eq!(
+            Hold::decide(Some(&attention), false, false, false, false),
             None
         );
         let blocked = anyhow::Error::new(Exhausted("目标未核实")).context("执行中");
         assert_eq!(
             Hold::decide(Some(&blocked), false, false, false, true),
-            None
+            Some(Hold::Review)
         );
         for cancelled in [true, false] {
             for scope in [true, false] {

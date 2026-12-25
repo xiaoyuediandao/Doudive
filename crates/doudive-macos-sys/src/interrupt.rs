@@ -86,6 +86,7 @@ struct PhysicalInput {
     // No listener on launch is different from losing it mid-gesture.
     listening: bool,
     suspended: bool,
+    takeover_epoch: u64,
 }
 impl PhysicalInput {
     fn lose_listener(&mut self) {
@@ -99,6 +100,7 @@ impl PhysicalInput {
         self.other.store(true, Ordering::Release);
     }
     fn yield_input(&mut self, reason: InterruptReason, now: Instant) -> bool {
+        self.takeover_epoch = self.takeover_epoch.wrapping_add(1);
         let first = !self.pointer.swap(true, Ordering::AcqRel);
         if reason == InterruptReason::HumanMouseMove {
             self.pointer_until = Some(now + Duration::from_millis(COOLDOWN_POINTER_MS));
@@ -114,6 +116,7 @@ impl PhysicalInput {
         first
     }
     fn invalidate(&mut self, now: Instant, delay: u64, confirmed: bool) {
+        self.takeover_epoch = self.takeover_epoch.wrapping_add(1);
         self.revoke();
         self.release.changed(now);
         self.changed = Some(now);
@@ -180,6 +183,16 @@ pub struct HumanInterruptMonitor {
 }
 
 impl HumanInterruptMonitor {
+    /// Inert monitor without a physical `CGEventTap` thread (for isolated automated tests).
+    pub fn inert() -> Self {
+        Self {
+            physical: Arc::default(),
+            agent_executing: Arc::new(AtomicBool::new(false)),
+            interrupted: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
+            last_reason: Arc::new(Mutex::new(None)),
+        }
+    }
+
     pub fn spawn(on_interrupt: Option<InterruptCallback>) -> Self {
         let physical: Arc<Mutex<PhysicalInput>> = Arc::default();
         let agent_executing = Arc::new(AtomicBool::new(false));
@@ -293,7 +306,9 @@ impl HumanInterruptMonitor {
     pub fn cancel(&self) {
         let owner = self.interrupted.lock();
         owner.store(true, Ordering::Release);
-        self.physical.lock().revoke();
+        let mut state = self.physical.lock();
+        state.takeover_epoch = state.takeover_epoch.wrapping_add(1);
+        state.revoke();
     }
 
     pub fn trigger_manual_stop(&self) {
@@ -399,6 +414,44 @@ impl HumanInterruptMonitor {
             return None;
         }
         self.physical.lock().acquire(pointer, Instant::now())
+    }
+
+    /// Monotonic human-takeover generation. Increments on every mouse move, click, gesture,
+    /// keypress, focus invalidation, or manual/Double-Esc stop.
+    pub fn takeover_epoch(&self) -> u64 {
+        self.physical.lock().takeover_epoch
+    }
+
+    /// Issues a one-shot physical input permit ONLY if no human takeover (including a mouse move
+    /// whose 140ms cooldown already elapsed) has occurred since `expected_epoch` was observed.
+    pub fn input_flag_for_epoch(
+        &self,
+        owner: &Arc<AtomicBool>,
+        pointer: bool,
+        expected_epoch: u64,
+    ) -> Option<Arc<AtomicBool>> {
+        let current = self.interrupted.lock();
+        if !Arc::ptr_eq(owner, &current) || owner.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut state = self.physical.lock();
+        if state.takeover_epoch != expected_epoch {
+            return None;
+        }
+        state.acquire(pointer, Instant::now())
+    }
+
+    /// Records a synthetic or programmatic human takeover event (used by deterministic R1 tests
+    /// to verify takeover during confirmation wait, post-confirmation, mid-typing, and post-cooldown).
+    pub fn record_human_takeover(&self, reason: InterruptReason) {
+        if reason == InterruptReason::DoubleEscape || reason == InterruptReason::ManualStop {
+            self.trigger_manual_stop();
+            return;
+        }
+        let mut state = self.physical.lock();
+        state.yield_input(reason, Instant::now());
+        // Also revoke any active non-pointer permit so mid-typing/Return in the stale batch halts!
+        state.other.store(true, Ordering::Release);
     }
 
     pub fn abort_flag(&self) -> Arc<AtomicBool> {

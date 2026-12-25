@@ -29,11 +29,12 @@ typedef struct {
     BOOL focused;
     CGRect panelRect;
     CGRect indicatorRect;
+    CGRect answerRect;
 } DDPillGeometryCache;
 static os_unfair_lock gPillBoundsLock = OS_UNFAIR_LOCK_INIT;
 static DDPillGeometryCache gPillCache = {0};
 
-static void DDUpdatePillGeometryCache(NSWindow *panel, NSWindow *indicator, BOOL focused) {
+static void DDUpdatePillGeometryCacheWithAnswer(NSWindow *panel, NSWindow *indicator, NSWindow *answerPanel, BOOL focused) {
     if (!panel) return;
     NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
     CGFloat top = primary ? NSMaxY(primary.frame) : 0;
@@ -44,12 +45,22 @@ static void DDUpdatePillGeometryCache(NSWindow *panel, NSWindow *indicator, BOOL
         NSRect inf = indicator.frame;
         cgInd = CGRectMake(NSMinX(inf), top - NSMaxY(inf), NSWidth(inf), NSHeight(inf));
     }
+    CGRect cgAns = CGRectZero;
+    if (answerPanel && answerPanel.isVisible) {
+        NSRect af = answerPanel.frame;
+        cgAns = CGRectMake(NSMinX(af), top - NSMaxY(af), NSWidth(af), NSHeight(af));
+    }
     os_unfair_lock_lock(&gPillBoundsLock);
-    gPillCache.visible = panel.isVisible;
+    gPillCache.visible = panel.isVisible || (answerPanel && answerPanel.isVisible);
     gPillCache.focused = focused || panel.isKeyWindow;
     gPillCache.panelRect = cgPanel;
     gPillCache.indicatorRect = cgInd;
+    gPillCache.answerRect = cgAns;
     os_unfair_lock_unlock(&gPillBoundsLock);
+}
+
+static void DDUpdatePillGeometryCache(NSWindow *panel, NSWindow *indicator, BOOL focused) {
+    DDUpdatePillGeometryCacheWithAnswer(panel, indicator, nil, focused);
 }
 
 static DoudiveCallbacks gCallbacks = {0};
@@ -178,6 +189,21 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic,strong) NSMenuItem *modeMenu;
 @property (nonatomic,strong) NSMenuItem *modelMenu;
 @property (nonatomic, strong) DoudiveFloatingPanel *answerPanel;
+@property (nonatomic, strong) NSTextView *answerTextView;
+@property (nonatomic, strong) NSScrollView *answerScrollView;
+@property (nonatomic, strong) NSTextField *answerTitleLabel;
+@property (nonatomic, strong) DDPane *answerBodyPane;
+@property (nonatomic, copy) NSString *currentBriefId;
+@property (nonatomic, copy) NSString *lastBriefJson;
+@property (nonatomic, copy) NSString *briefBoundBundleId;
+@property (nonatomic, copy) NSString *briefAnchor;
+@property (nonatomic) uint64_t briefSessionGen;
+@property (nonatomic) uint64_t briefDisplayRev;
+@property (nonatomic) BOOL briefPersistent;
+@property (nonatomic) BOOL briefCollapsedByUser;
+@property (nonatomic) BOOL briefSnapshotCollapsed;
+@property (nonatomic) BOOL briefHiddenByAppSwitch;
+@property (nonatomic, strong) id briefAppSwitchObserver;
 @property (nonatomic, copy) NSString *lastAnswer;
 @property (nonatomic) NSUInteger answerVersion;
 @property (nonatomic, strong) DoudiveFloatingPanel *confirmPanel;
@@ -261,7 +287,16 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) DDToggle *parallelSpeechCheck;
 @property (nonatomic, strong) DDToggle *wakeCheck;
 @property (nonatomic, strong) DDToggle *sharedMicCheck;
-@property (nonatomic, strong) NSTextField *customPromptField;
+@property (nonatomic, strong) DDToggle *autoMemoryCheck;
+@property (nonatomic, strong) NSTextView *customPromptView;
+@property (nonatomic, strong) NSTextField *memoryAddField;
+@property (nonatomic, strong) NSTextField *memoryCountLabel;
+@property (nonatomic, strong) NSTextField *emptyMemoryLabel;
+@property (nonatomic, strong) NSScrollView *memoryListScroll;
+@property (nonatomic, strong) DDPane *memoryListContainer;
+@property (nonatomic, copy) NSArray<NSDictionary *> *memoryEntries;
+@property (nonatomic, assign) BOOL enableOpenAiSteer;
+@property (nonatomic, assign) BOOL enableOpenAiLiveVideo;
 @property (nonatomic, strong) NSTextField *permScreenLabel;
 @property (nonatomic, strong) NSTextField *permAxLabel;
 @property (nonatomic, strong) NSTextField *permMicLabel;
@@ -281,6 +316,9 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 - (void)syncStopShortcut;
 - (void)flushPendingLogs;
 - (void)syncPillGeometryCache;
+- (void)presentBriefFromJson:(NSString *)jsonStr forceReopen:(BOOL)forceReopen;
+- (void)clearSessionBriefAndAnswers:(uint64_t)newSessionGen;
+- (void)positionBriefPanelWithAnchor:(NSString *)anchor;
 @end
 
 static DoudiveUIController *gUI = nil;
@@ -356,7 +394,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 #import "doudive_updates.inc"
 
 - (void)syncPillGeometryCache {
-    DDUpdatePillGeometryCache(self.floatingPanel, self.bar.indicator, self.bar.ring.focused);
+    DDUpdatePillGeometryCacheWithAnswer(self.floatingPanel, self.bar.indicator, self.answerPanel, self.bar.ring.focused);
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
@@ -982,7 +1020,8 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     if(self.bar.editor.hasMarkedText)return;
     NSString *txt=[self.bar.editor.string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if(!txt.length)return;
-    [self dismissAnswer:nil];
+    // Keep persistent in-place briefs & checklists visible across follow-up turns!
+    if (!self.briefPersistent) [self dismissAnswer:nil];
     self.bar.editor.string=@"";
     [self.bar.editor.undoManager removeAllActions];
     // AppKit can restore the field editor during the Return key event when
@@ -1021,7 +1060,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
         [self returnKeyboardToTarget];
         [self.floatingPanel orderFrontRegardless];
     }
-    if (self.voiceMode!=voice) [self displayAnswer:nil];
+    if (self.voiceMode!=voice && !self.briefPersistent) [self displayAnswer:nil];
     self.voiceMode=voice;
     self.bar.voice=voice;
     if(!voice){
@@ -1130,7 +1169,8 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
         @"pause_on_other_mic": self.sharedMicCheck.settingValue,
         @"prefer_realtime": self.realtimeCheck.settingValue,
         @"parallel_speech": self.parallelSpeechCheck.settingValue,
-        @"custom_instructions": self.customPromptField.stringValue ?: @"",
+        @"enable_auto_memory": self.autoMemoryCheck ? self.autoMemoryCheck.settingValue : @YES,
+        @"custom_instructions": self.customPromptView.string ?: @"",
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
     if (json) {
@@ -2173,6 +2213,81 @@ bool doudive_frontmost_window_rect(double *out_x, double *out_y, double *out_w, 
     }
 }
 
+uint32_t doudive_frontmost_window_id(void) {
+    @autoreleasepool {
+        pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
+        pid_t frontPid = [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier;
+        if (frontPid <= 0 || frontPid == selfPid) return 0;
+        CFArrayRef wins = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID);
+        if (!wins) return 0;
+        uint32_t winId = 0;
+        CFIndex count = CFArrayGetCount(wins);
+        for (CFIndex i = 0; i < count; i++) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wins, i);
+            NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
+            NSNumber *ownerPid = info[(__bridge NSString *)kCGWindowOwnerPID];
+            NSNumber *num = info[(__bridge NSString *)kCGWindowNumber];
+            NSDictionary *boundsDict = info[(__bridge NSString *)kCGWindowBounds];
+            if (!layer || layer.intValue != 0 || !ownerPid || !num || !boundsDict) continue;
+            if (ownerPid.intValue != frontPid) continue;
+            CGRect rect = CGRectZero;
+            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
+            if (rect.size.width < 80.0 || rect.size.height < 80.0) continue;
+            winId = num.unsignedIntValue;
+            break;
+        }
+        CFRelease(wins);
+        return winId;
+    }
+}
+
+bool doudive_screen_has_sensitive_window(void) {
+    @autoreleasepool {
+        CFArrayRef wins = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID);
+        if (!wins) return false;
+        bool sensitive = false;
+        CFIndex count = CFArrayGetCount(wins);
+        for (CFIndex i = 0; i < count; i++) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wins, i);
+            NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
+            NSNumber *ownerPid = info[(__bridge NSString *)kCGWindowOwnerPID];
+            NSDictionary *boundsDict = info[(__bridge NSString *)kCGWindowBounds];
+            if (!layer || layer.intValue != 0 || !ownerPid || !boundsDict) continue;
+            CGRect rect = CGRectZero;
+            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
+            if (rect.size.width < 60.0 || rect.size.height < 40.0) continue;
+            NSString *ownerName = [(info[(__bridge NSString *)kCGWindowOwnerName] ?: @"") lowercaseString];
+            NSString *winName = [(info[(__bridge NSString *)kCGWindowName] ?: @"") lowercaseString];
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:ownerPid.intValue];
+            NSString *bundle = [(app.bundleIdentifier ?: @"") lowercaseString];
+            if ([bundle containsString:@"keychainaccess"] ||
+                [bundle containsString:@"com.apple.passwords"] ||
+                [bundle containsString:@"1password"] ||
+                [bundle containsString:@"onepassword"] ||
+                [bundle containsString:@"bitwarden"] ||
+                [bundle containsString:@"keepass"] ||
+                [ownerName isEqualToString:@"钥匙串访问"] ||
+                [ownerName isEqualToString:@"keychain access"] ||
+                [ownerName isEqualToString:@"密码"] ||
+                [ownerName isEqualToString:@"passwords"] ||
+                [ownerName containsString:@"1password"] ||
+                [ownerName containsString:@"bitwarden"] ||
+                [ownerName containsString:@"keepassxc"] ||
+                [winName containsString:@"钥匙串访问"] ||
+                [winName containsString:@"1password"]) {
+                sensitive = true;
+                break;
+            }
+        }
+        CFRelease(wins);
+        return sensitive;
+    }
+}
+
 bool doudive_mouse_location(double *out_lx, double *out_ly) {
     if (!out_lx || !out_ly) return false;
     CGEventRef ev = CGEventCreate(NULL);
@@ -2318,30 +2433,36 @@ bool doudive_trigger_menu_cmd(int32_t pid, char cmd_char) {
 bool doudive_pill_avoid(double x, double y) {
     if (!atomic_load_explicit(&gUIInitialized, memory_order_acquire)) return false;
     os_unfair_lock_lock(&gPillBoundsLock);
-    BOOL mayOverlap = gPillCache.visible && !gPillCache.focused &&
-        (CGRectContainsPoint(CGRectInset(gPillCache.panelRect, -2, -2), CGPointMake(x, y)) ||
-         (!CGRectIsEmpty(gPillCache.indicatorRect) &&
-          CGRectContainsPoint(CGRectInset(gPillCache.indicatorRect, -2, -2), CGPointMake(x, y))));
+    BOOL mayOverlap = gPillCache.visible &&
+        ((!gPillCache.focused &&
+          (CGRectContainsPoint(CGRectInset(gPillCache.panelRect, -2, -2), CGPointMake(x, y)) ||
+           (!CGRectIsEmpty(gPillCache.indicatorRect) &&
+            CGRectContainsPoint(CGRectInset(gPillCache.indicatorRect, -2, -2), CGPointMake(x, y))))) ||
+         (!CGRectIsEmpty(gPillCache.answerRect) &&
+          CGRectContainsPoint(CGRectInset(gPillCache.answerRect, -4, -4), CGPointMake(x, y))));
     os_unfair_lock_unlock(&gPillBoundsLock);
     if (!mayOverlap) return false;
     __block BOOL moved=NO;
     void (^apply)(void)=^{
-        NSWindow *panel=gUI.floatingPanel;
-        if (!panel.isVisible || panel.isKeyWindow || gUI.bar.ring.focused) {
-            [gUI syncPillGeometryCache];
-            return;
-        }
         NSPoint point=NSMakePoint(x,NSMaxY(NSScreen.screens.firstObject.frame)-y);
-        if (!NSPointInRect(point,panel.frame) && !NSPointInRect(point,gUI.bar.indicator.frame)) {
-            [gUI syncPillGeometryCache];
-            return;
+        // Move interactive brief panel away from target click point so physical clicks never hit our own controls.
+        if (gUI.answerPanel && gUI.answerPanel.isVisible && NSPointInRect(point, NSInsetRect(gUI.answerPanel.frame, -4, -4))) {
+            NSScreen *ascreen = gUI.answerPanel.screen ?: NSScreen.mainScreen;
+            NSString *alt = point.x < NSMidX(ascreen.visibleFrame) ? @"right" : @"left";
+            [gUI positionBriefPanelWithAnchor:alt];
+            moved = !NSPointInRect(point, gUI.answerPanel.frame);
         }
-        NSScreen *screen=panel.screen ?: NSScreen.mainScreen;
-        NSInteger previous=gUI.bar.alignment;
-        gUI.bar.alignment=point.x < NSMidX(screen.visibleFrame) ? 1 : -1;
-        [gUI.bar position];
-        moved=!NSPointInRect(point,panel.frame) && !NSPointInRect(point,gUI.bar.indicator.frame);
-        if (!moved) {gUI.bar.alignment=previous;[gUI.bar position];}
+        NSWindow *panel=gUI.floatingPanel;
+        if (panel.isVisible && !panel.isKeyWindow && !gUI.bar.ring.focused &&
+            (NSPointInRect(point,panel.frame) || NSPointInRect(point,gUI.bar.indicator.frame))) {
+            NSScreen *screen=panel.screen ?: NSScreen.mainScreen;
+            NSInteger previous=gUI.bar.alignment;
+            gUI.bar.alignment=point.x < NSMidX(screen.visibleFrame) ? 1 : -1;
+            [gUI.bar position];
+            BOOL pillMoved=!NSPointInRect(point,panel.frame) && !NSPointInRect(point,gUI.bar.indicator.frame);
+            if (!pillMoved) {gUI.bar.alignment=previous;[gUI.bar position];}
+            moved = moved || pillMoved;
+        }
         [gUI syncPillGeometryCache];
     };
     if(NSThread.isMainThread) apply(); else dispatch_sync(dispatch_get_main_queue(),apply);
@@ -2368,6 +2489,7 @@ void doudive_pill_pass_through(bool enabled) {
         if (!gUI || !gUI.floatingPanel) return;
         if (atomic_load_explicit(&gPassThroughUsers, memory_order_seq_cst) > 0) {
             if (!gUI.floatingPanel.ignoresMouseEvents) gUI.floatingPanel.ignoresMouseEvents = YES;
+            if (gUI.answerPanel && !gUI.answerPanel.ignoresMouseEvents) gUI.answerPanel.ignoresMouseEvents = YES;
             atomic_store_explicit(&gPassThroughState, true, memory_order_seq_cst);
         } else {
             // Dekker barrier: publish false before re-reading users so a concurrent
@@ -2378,6 +2500,7 @@ void doudive_pill_pass_through(bool enabled) {
                 return;
             }
             if (gUI.floatingPanel.ignoresMouseEvents) gUI.floatingPanel.ignoresMouseEvents = NO;
+            if (gUI.answerPanel && gUI.answerPanel.ignoresMouseEvents) gUI.answerPanel.ignoresMouseEvents = NO;
         }
     };
     if (NSThread.isMainThread) {
@@ -2394,7 +2517,7 @@ void doudive_ui_toggle_pill(void) {
         if (!gUI || !gUI.floatingPanel) return;
         if (gUI.floatingPanel.isVisible) {
             [gUI.floatingPanel makeFirstResponder:nil];
-            [gUI dismissAnswer:nil];
+            if (!gUI.briefPersistent) [gUI dismissAnswer:nil];
             [gUI.floatingPanel orderOut:nil];
         } else {
             [gUI.floatingPanel makeKeyAndOrderFront:nil];
@@ -2410,21 +2533,31 @@ void doudive_ui_answer(const char *text) {
     dispatch_async(dispatch_get_main_queue(), ^{ [gUI displayAnswer:reply]; });
 }
 
+void doudive_ui_present_brief(const char *snapshot_json) {
+    NSString *json = snapshot_json && *snapshot_json ? [NSString stringWithUTF8String:snapshot_json] : nil;
+    if (!json.length) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ [gUI presentBriefFromJson:json forceReopen:NO]; });
+}
+
+void doudive_ui_clear_session(uint64_t new_session_gen) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [gUI clearSessionBriefAndAnswers:new_session_gen]; });
+}
+
 void doudive_ui_set_task_caption(const char *caption) {
     NSString *value=caption?[NSString stringWithUTF8String:caption]:@"";
     dispatch_async(dispatch_get_main_queue(), ^{
-        if(value.length) [gUI dismissAnswer:nil];
+        if(value.length && !gUI.briefPersistent) [gUI dismissAnswer:nil];
         gUI.bar.taskCaption=value;
         [gUI syncPillGeometryCache];
     });
 }
 
 void doudive_ui_set_status(int32_t state_code, const char *status_text) {
-    // Keep the actual command and every intermediate step off the display.
-    // User-facing answers, errors and approvals have separate channels.
-    (void)status_text;
+    // Only closed, Rust-sanitized stage labels reach this boundary (never transcripts,
+    // contact names, filenames, or coordinates).
+    NSString *stage = (status_text && *status_text) ? [NSString stringWithUTF8String:status_text] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [gUI.bar setStatusCode:state_code];
+        [gUI.bar setStatusCode:state_code stage:stage];
         [gUI syncPillGeometryCache];
     });
 }
@@ -2709,9 +2842,19 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
         NSString *effectiveModel = backend == 1 ? gUI.openaiModelId : (backend == 2 ? gUI.geminiModelId : gUI.arkModelId);
         if (effectiveModel.length) doudive_ui_set_model_label(effectiveModel.UTF8String);
         NSString *cp = d[@"custom_instructions"];
-        if (cp) {
-            gUI.customPromptField.stringValue = cp;
-            [(DDEntryPanel *)gUI.customPromptField.superview layoutField];
+        if ([cp isKindOfClass:NSString.class] && gUI.customPromptView) {
+            if (![gUI.customPromptView.string isEqualToString:cp]) {
+                gUI.customPromptView.string = cp;
+            }
+        }
+        if (d[@"enable_auto_memory"] && gUI.autoMemoryCheck) {
+            gUI.autoMemoryCheck.state = [d[@"enable_auto_memory"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        gUI.enableOpenAiSteer = d[@"enable_openai_steer"] ? [d[@"enable_openai_steer"] boolValue] : NO;
+        gUI.enableOpenAiLiveVideo = d[@"enable_openai_live_video"] ? [d[@"enable_openai_live_video"] boolValue] : NO;
+        if ([d[@"memories"] isKindOfClass:NSArray.class]) {
+            gUI.memoryEntries = d[@"memories"];
+            [gUI reloadMemoryListUI];
         }
         NSString *ms = d[@"model_speed"];
         if ([ms isEqualToString:@"default"]) gUI.modelSpeedSeg.selectedSegment = 1;
@@ -2856,9 +2999,14 @@ bool doudive_fixture_preview(const char *dir, int page, bool dark) {
                 (page==15 && (!bar.wrapped || NSHeight(bar.glass.frame)>180 || NSHeight(bar.editor.frame)<=NSHeight(bar.scroll.frame))) ||
                 (page==5 && (NSWidth(bar.glass.frame)!=240 || NSHeight(bar.glass.frame)!=36)))return;
             if(bar.active && fabs(NSMidX(bar.indicator.frame)-NSMidX(bar.window.frame))>1)return;
-            if(page==13 && (bar.badge.hidden || ![bar.captionView.stringValue isEqualToString:@"筛选并核对预览"] ||
-                bar.captionView.intrinsicContentSize.width>NSWidth(bar.captionView.frame)+1))return;
-            if(page==12 && (!bar.badge.hidden || NSWidth(bar.indicator.frame)!=32))return;
+            // Verify actual mounted on-screen status text, typing draft chip, and VoiceOver labels
+            // instead of unmounted legacy caption/badge subviews.
+            if(page==11 && (!bar.typingStatusPanel.visible || ![bar.editor.string isEqualToString:@"只看今年的发布记录"] ||
+                !bar.typingStatusLabel.stringValue.length))return;
+            if(page==13 && (!bar.placeholder.stringValue.length ||
+                ![bar.mark.accessibilityLabel containsString:@"筛选并核对预览"] ||
+                NSWidth(bar.indicator.frame)!=32))return;
+            if(page==12 && (![bar.placeholder.stringValue containsString:@"Listening"] || NSWidth(bar.indicator.frame)!=32))return;
             view=page==13?bar.indicator.contentView:bar;
                 }else if(page==8){
             view=gUI.statusItem.button;
