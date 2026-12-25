@@ -13,7 +13,7 @@
 
 use crate::live_runner::{
     callout_logical_rect, callout_style_code, collect_callout_obstacles, dispatch_live_action_raw,
-    is_pointer_action,
+    effective_step_budget, is_pointer_action, live_wait_ms, sleep_abortable_ms, LiveConfirmGate,
 };
 use crate::orchestrator::{DoudiveRuntime, Execution};
 use anyhow::Result;
@@ -51,9 +51,6 @@ const MAX_AX_CONTEXT_CHARS: usize = 2400;
 /// Reuse warm typed Realtime sessions & standby WebSockets for up to 75s of inactivity
 /// to skip the 2–3s cross-border handshake on cold and warm starts alike.
 const WARM_SESSION_TTL: Duration = Duration::from_secs(75);
-
-/// Maximum continuous steps in one flagship streaming run.
-const FLAGSHIP_MIN_STEP_BUDGET: usize = 120;
 
 /// Rebase the `previous_response_id` chain periodically so server-side KV cache stays hot across
 /// consecutive steps while keeping total image history bounded.
@@ -120,12 +117,12 @@ pub(crate) fn build_openai_realtime_prompt(
 fn build_flagship_custom_instructions(user_custom: &str) -> String {
     let core = format!(
         "{DOUDIVE_IDENTITY_RULE}\n\
-【桌面执行器核心原则】\n\
-1. 行动优先：你是 Doudive（macOS 桌面智能领航精灵与操控执行器），不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控任意桌面 App 或游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。若用户提到的桌面应用当前不在画面中（例如在 `[运行中应用]` 的后台/其他空间或已安装），立即调用 `gui_open_app` 切到前台再操作，绝不要声称“看不到该应用”，也不要误操作同名的浏览器网页标签。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
-2. 持续自主推进：切勿做一两步就调用 `done` 等待催促，也不要用 `done` 复述当前画面或状态来代替行动。只要目标尚未达成，就持续依据最新画面与 `[AX_TREE]` 推进和纠错。\n\
-3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入，可能还没说完。若明显是旁人闲聊、视频声、口头禅或未对你说的话，直接忽略并继续当前任务（无活跃任务时静默 `done(summary=\"\")` 绝不弹窗）；若是补充、纠正、换任务或停止，立即服从；前半句已足以确定第一步（如先打开某应用）就立刻动手。\n\
-4. 精准定位与指哪问哪（全桌面 App 与手机镜像通用）：上下文附带的 `[用户鼠标位置]` 记录了用户当前鼠标坐标及悬停控件，当用户说「这个是干嘛的」「帮我点这里」「翻译这行」时直接依据它定位；若用户说「点你刚才指的」，参考记忆中刚标注过的坐标直接点击。点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）；若目标为 iPhone 镜像、游戏、Electron/自绘/终端等无 AX 控件的视觉画面，直接依据最新画面坐标点击、拖拽滑动（`gui_drag`）和输入（`gui_fill`/`gui_type`），绝不要因“缺少输入焦点”而放弃；若附带了 `[聚焦小窗口原图特写]`，直接按其外框全局 0–1000 X/Y 刻度读取精确坐标，避免误触相邻小按钮（如清除/取消）；若上一步效果不符，立刻核对最新画面调整坐标，绝不反复来回点击。\n\
-5. Skydive 级 Tips+箭头标注、交互式分步领航与回答排版：需要指出位置、标记按钮或讲解界面时，首选 `annotate_callout`（悬浮 Tips 气泡 + 自动避让动态指示箭头，自动吸附 `target` 控件框；多点讲解可设 `step_number=1,2,3` 一次标 1–3 个具体小目标，绝不画巨框套住整块面板）；当用户让你「教我一步步做 / 带我操作一遍」时，使用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出当前步并等待用户亲自点击，待画面变化后自动推进到第 2、3 步直到完成！需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` ``），纯操作任务完成后 `summary` 留空。"
+    【桌面执行器核心原则】\n\
+    1. 行动优先：你是 Doudive（macOS 桌面智能领航精灵与操控执行器），不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控任意桌面 App 或游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。若用户提到的桌面应用当前不在画面中（例如在 `[运行中应用]` 的后台/其他空间或已安装），立即调用 `gui_open_app` 切到前台再操作，绝不要声称“看不到该应用”，也不要误操作同名的浏览器网页标签。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
+    2. 持续自主推进与同屏连贯派发：切勿做一两步就调用 `done` 等待催促，也不要用 `done` 复述当前画面或状态来代替行动。只要目标尚未达成，就持续依据最新画面与 `[AX_TREE]` 推进和纠错。同屏确定、低风险的连续动作优先单轮合并发 2–3 个工具减少往返停顿（例如 `gui_fill` 后直接跟 `gui_hotkey(\"return\")`、`gui_click` 点输入框/画布后接 `gui_type(submit=true)` 或 `gui_keys`、多字段表单一次用 `gui_form`）；遇到页面跳转、弹窗、联动菜单或布局不确定时只发 1 个工具；仅等待页面/面板加载完成时单独调用 `gui_wait(ms, until_stable=true)`。\n\
+    3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入，可能还没说完。若明显是旁人闲聊、视频声、口头禅或未对你说的话，直接忽略并继续当前任务（无活跃任务时静默 `done(summary=\"\")` 绝不弹窗）；若是补充、纠正、换任务或停止，立即服从；前半句已足以确定第一步（如先打开某应用）就立刻动手。\n\
+    4. 精准定位与指哪问哪（全桌面 App 与手机镜像通用）：上下文附带的 `[用户鼠标位置]` 记录了用户当前鼠标坐标及悬停控件，当用户说「这个是干嘛的」「帮我点这里」「翻译这行」时直接依据它定位；若用户说「点你刚才指的」，参考记忆中刚标注过的坐标直接点击。点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）；若目标为 iPhone 镜像、游戏、Electron/自绘/终端等无 AX 控件的视觉画面，直接依据最新画面坐标点击、拖拽滑动（`gui_drag`）和输入（`gui_fill`/`gui_type`），绝不要因“缺少输入焦点”而放弃；若附带了 `[聚焦小窗口原图特写]`，直接按其外框全局 0–1000 X/Y 刻度读取精确坐标，避免误触相邻小按钮（如清除/取消）；若上一步效果不符，立刻核对最新画面调整坐标，绝不反复来回点击。\n\
+    5. Skydive 级 Tips+箭头标注、交互式分步领航与回答排版：需要指出位置、标记按钮或讲解界面时，首选 `annotate_callout`（悬浮 Tips 气泡 + 自动避让动态指示箭头，自动吸附 `target` 控件框；多点讲解可设 `step_number=1,2,3` 一次标 1–3 个具体小目标，绝不画巨框套住整块面板）；当用户让你「教我一步步做 / 带我操作一遍」时，使用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出当前步并等待用户亲自点击，待画面变化后自动推进到第 2、3 步直到完成！需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` ``），纯操作任务完成后 `summary` 留空。"
     );
     if user_custom.trim().is_empty() {
         core
@@ -196,6 +193,102 @@ fn remember_actions(rt: &DoudiveRuntime, history: &[String]) {
         .map(String::as_str)
         .collect();
     remember(rt, format!("已执行：{}", recent.join(" → ")));
+}
+
+/// Consume in arrival order at the last synchronous point before building
+/// the request. Compute confirmation policy before clipping the rolling goal.
+fn drain_flagship_updates(
+    inbox: &mut mpsc::UnboundedReceiver<String>,
+    updates: &mut Vec<String>,
+    mut remember_new: impl FnMut(&str),
+) -> bool {
+    while let Ok(m) = inbox.try_recv() {
+        remember_new(&m);
+        updates.push(m);
+    }
+    updates.iter().any(|m| crate::safety::ask_each(m))
+}
+
+/// An optional loading wait can only be the first tool of a fresh live
+/// observation. Ordinary waits (including explicit delays) keep their duration.
+fn loading_wait_ms(
+    inv: &doudive_ark::ToolInvocation,
+    mode: OperatingMode,
+    first_tool: bool,
+) -> Option<u64> {
+    if !first_tool || mode != OperatingMode::Live || inv.name != "gui_wait" {
+        return None;
+    }
+    let AgentAction::Wait { ms } = inv.action else {
+        return None;
+    };
+    let args: serde_json::Value = serde_json::from_str(&inv.arguments_raw).ok()?;
+    (args["until_stable"] == true && args["ms"].as_u64() == Some(ms)).then_some(live_wait_ms(ms))
+}
+
+// A focus ring or a caret is useful evidence for a click, but insufficient
+// evidence of a page transition. Require at least 80 of 16,000 luma samples.
+const MIN_TRANSITION_RATIO: f32 = 0.005;
+
+async fn observe_loading(
+    frames: &FrameHub,
+    before: &[u8],
+    canvas: bool,
+    limit_ms: u64,
+    abort: &AtomicBool,
+) -> u64 {
+    let start = Instant::now();
+    // Compare to the frame supplied to the model. Loading may have already
+    // finished while the call was being generated. No change -> full timeout.
+    let quiet = if canvas { 220 } else { 160 };
+    let wait_abort = async {
+        while !abort.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let settled_ok = if before.is_empty() {
+        false
+    } else {
+        tokio::select! {
+            biased;
+            _ = wait_abort => return start.elapsed().as_millis() as u64,
+            res = frames.wait_for_settle(before, 100, quiet, limit_ms) => {
+                res.is_some_and(|s| {
+                    !s.stalled
+                        && s.diff_from_before >= MIN_TRANSITION_RATIO
+                        && s.frame.luma_sig.len() == before.len()
+                        && s.frame.received.elapsed() <= Duration::from_millis(500)
+                })
+            }
+        }
+    };
+    if !settled_ok {
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let remain_ms = limit_ms.saturating_sub(elapsed_ms);
+        if remain_ms > 0 {
+            let _ = sleep_abortable_ms(remain_ms, abort).await;
+        }
+    }
+    start.elapsed().as_millis() as u64
+}
+
+// OpenApp already waits for 70 ms of quiet after activation. Credit that
+// observation only when even the most recent capture/idle confirmation is
+// old enough and the desktop visibly changed. A new frame invalidates it.
+fn settled_open_frame(frames: &FrameHub, before: &[u8]) -> Option<u64> {
+    let frame = frames.latest()?;
+    if before.is_empty()
+        || before.len() != frame.luma_sig.len()
+        || !(70..=500).contains(&frame.received.elapsed().as_millis())
+    {
+        return None;
+    }
+    let (global, _) = luma_change_metrics(before, &frame.luma_sig);
+    (global >= MIN_TRANSITION_RATIO).then_some(frame.pixel_seq)
+}
+
+fn reuse_open_settle(frames: &FrameHub, settled: Option<u64>, canvas: bool) -> bool {
+    !canvas && settled.is_some_and(|seq| frames.latest().is_some_and(|f| f.pixel_seq == seq))
 }
 
 /// Splits streamed transcript text into clauses at sentence or pause punctuation.
@@ -339,20 +432,17 @@ struct LiveSnapshot {
     is_zero_ax_visual: bool,
 }
 
-/// Elevates `ModelSpeed::Fastest` (`reasoning: "none"` on `gpt-6*`) to `ModelSpeed::Default`
-/// (`reasoning: "low"`) when operating on zero-AX pure-vision surfaces (e.g. iPhone Mirroring,
-/// games, remote canvases), zoomed detail views, or repeated/oscillating steps so visual spatial
-/// grounding and self-correction stay sharp without slowing normal AX-grounded desktop clicks.
+/// Keeps `ModelSpeed::Fastest` (`reasoning: "none"` on `gpt-6*`) across normal
+/// desktop AND pure-vision / iPhone Mirroring / game surfaces (which already receive
+/// high-detail ruled focus crops) for Skydive-grade responsiveness. Elevates to
+/// `ModelSpeed::Default` (`reasoning: "low"`) only when the model explicitly zoomed
+/// into fine detail (`has_manual_zoom`) or got stuck repeating/oscillating (`is_oscillating`).
 fn effective_flagship_speed(
     configured: ModelSpeed,
-    is_zero_ax_visual: bool,
-    has_focus_crop: bool,
     has_manual_zoom: bool,
     is_oscillating: bool,
 ) -> ModelSpeed {
-    if configured == ModelSpeed::Fastest
-        && (is_zero_ax_visual || has_focus_crop || has_manual_zoom || is_oscillating)
-    {
+    if configured == ModelSpeed::Fastest && (has_manual_zoom || is_oscillating) {
         ModelSpeed::Default
     } else {
         configured
@@ -368,8 +458,31 @@ fn is_action_oscillating(recent: &VecDeque<String>) -> bool {
     n >= 4 && recent[n - 1] == recent[n - 3] && recent[n - 2] == recent[n - 4]
 }
 
+/// Builds the Realtime tool list, omitting `gui_form` when `AX_TREE` snapshots
+/// are disabled (since `gui_form` relies strictly on `AX_TREE` element IDs).
+pub(crate) fn realtime_tools_schema(
+    mode: OperatingMode,
+    enable_ax: bool,
+) -> Vec<serde_json::Value> {
+    let mut tools = skydive_tools_schema(mode);
+    if !enable_ax {
+        tools.retain(|t| t["name"].as_str() != Some("gui_form"));
+    }
+    tools
+}
+
+fn content_fingerprint(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 fn action_history_label(action: &AgentAction) -> String {
     match action {
+        AgentAction::Wait { ms } => format!("等待 {}ms", live_wait_ms(*ms)),
         AgentAction::Click { x, y, target } => format!("点击 {target} @({x:.0},{y:.0})"),
         AgentAction::DoubleClick { x, y, target } => format!("双击 {target} @({x:.0},{y:.0})"),
         AgentAction::LongPress {
@@ -394,7 +507,10 @@ fn action_history_label(action: &AgentAction) -> String {
             target,
             content,
             ..
-        } => format!("输入「{}」到 {target} @({x:.0},{y:.0})", clip(content, 16)),
+        } => format!(
+            "填写 {target}（{} 字）@({x:.0},{y:.0})",
+            content.chars().count()
+        ),
         other => other.short_description(),
     }
 }
@@ -438,7 +554,11 @@ fn action_oscillation_key(action: &AgentAction) -> String {
             (*x / 20.0).round() as i32,
             (*y / 20.0).round() as i32
         ),
-        AgentAction::TypeText { content, .. } => format!("type:{}", clip(content, 16)),
+        AgentAction::TypeText { content, .. } => format!(
+            "type:{}:{:016x}",
+            content.chars().count(),
+            content_fingerprint(content)
+        ),
         AgentAction::Hotkey { keys, .. } => format!("key:{keys}"),
         AgentAction::KeyHold { keys, hold_ms, .. } => format!("keyhold:{keys}:{hold_ms}"),
         other => other.short_description(),
@@ -705,9 +825,96 @@ pub(crate) struct WarmOpenAiRealtime {
 /// Reusable warm OpenAI Responses WebSocket (`wss://api.openai.com/v1/responses`) for
 /// flagship models (`gpt-6.1-terra`, `gpt-6.2-sol`, etc.) so turns skip TLS/HTTP setup.
 pub(crate) struct WarmResponsesWs {
-    pub(crate) base_url: String,
-    pub(crate) ws: OpenAiResponsesWs,
-    pub(crate) last_used: Instant,
+    base_url: String,
+    socket: StandbySocket,
+    last_used: Instant,
+}
+
+enum StandbySocket {
+    Ready(Box<OpenAiResponsesWs>),
+    Opening(tokio::sync::oneshot::Receiver<Result<OpenAiResponsesWs>>),
+}
+
+impl WarmResponsesWs {
+    fn ready(base_url: String, ws: OpenAiResponsesWs) -> Self {
+        Self {
+            base_url,
+            socket: StandbySocket::Ready(Box::new(ws)),
+            last_used: Instant::now(),
+        }
+    }
+
+    fn fresh(&self, url: &str) -> bool {
+        self.base_url == url && self.last_used.elapsed() < WARM_SESSION_TTL
+    }
+
+    fn opening(handle: &tokio::runtime::Handle, key: SecretKey, base_url: String) -> Self {
+        let (mut tx, rx) = tokio::sync::oneshot::channel();
+        let url = base_url.clone();
+        handle.spawn(async move {
+            // Clearing the session or replacing the slot cancels an unused handshake.
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {}
+                res = OpenAiResponsesWs::connect(&key, &url) => { let _ = tx.send(res); }
+            }
+        });
+        Self {
+            base_url,
+            socket: StandbySocket::Opening(rx),
+            last_used: Instant::now(),
+        }
+    }
+
+    async fn claim(self, key: &SecretKey) -> Result<OpenAiResponsesWs> {
+        match self.socket {
+            StandbySocket::Ready(ws) => Ok(*ws),
+            StandbySocket::Opening(mut rx) => match rx.try_recv() {
+                Ok(Ok(ws)) => Ok(ws),
+                // An idle connection attempt may have failed long before
+                // submission. Give the foreground request its normal chance.
+                Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    OpenAiResponsesWs::connect(key, &self.base_url).await
+                }
+                // No second handshake (or second timeout) when joining an
+                // active attempt. Its error goes straight to HTTP fallback.
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => rx.await?,
+            },
+        }
+    }
+}
+
+/// Overlap only the authenticated handshake with typing or a partial speech
+/// clause. Never send an image, text, audio or response.create on this path.
+pub(crate) fn begin_flagship_input(rt: &DoudiveRuntime) {
+    if cfg!(test) || rt.prewarming_openai.load(Ordering::Acquire) || rt.agent_inbox.lock().is_some()
+    {
+        return;
+    }
+    let settings = rt.settings.read();
+    if settings.live_backend != doudive_config::LiveBackendKind::OpenAi
+        || !settings.enable_session_cache
+        || doudive_config::is_openai_realtime_model(&settings.openai_model)
+    {
+        return;
+    }
+    let Ok(mut slot) = rt.warm_responses_ws.try_lock() else {
+        return;
+    };
+    if slot
+        .as_ref()
+        .is_some_and(|w| w.fresh(&settings.openai_base_url))
+    {
+        return;
+    }
+    let key = rt.openai_key.read().0.clone();
+    if !key.is_empty() {
+        *slot = Some(WarmResponsesWs::opening(
+            &rt.rt_handle,
+            key,
+            settings.openai_base_url.clone(),
+        ));
+    }
 }
 
 /// Pre-connected, virgin standby OpenAI live-transcription WebSocket (`gpt-live-transcribe`).
@@ -729,9 +936,7 @@ async fn ensure_warm_responses_ws(
     let warm_url = settings.openai_base_url.clone();
     let needs_connect = {
         let guard = rt.warm_responses_ws.lock().await;
-        guard
-            .as_ref()
-            .is_none_or(|w| w.base_url != warm_url || w.last_used.elapsed() >= WARM_SESSION_TTL)
+        guard.as_ref().is_none_or(|w| !w.fresh(&warm_url))
     };
     if !needs_connect {
         return;
@@ -743,9 +948,11 @@ async fn ensure_warm_responses_ws(
             disable_thinking: false,
             require_tool_call: settings.operating_mode == OperatingMode::Live,
             strip_final_flag: true,
+            adaptive_loading_wait: settings.operating_mode == OperatingMode::Live,
         };
-        // Best-effort 0-token pre-warm primes OpenAI's server-side instruction/tool context.
-        let _ = ws
+        // A timed-out socket can deliver its *prewarm* completion to the next task.
+        // Never put a socket of unknown protocol state back into the standby slot.
+        if ws
             .prewarm(
                 &settings.openai_model,
                 settings.operating_mode,
@@ -753,13 +960,19 @@ async fn ensure_warm_responses_ws(
                 settings.model_speed,
                 opts,
             )
-            .await;
+            .await
+            .is_err()
+        {
+            return;
+        }
         let mut guard = rt.warm_responses_ws.lock().await;
-        *guard = Some(WarmResponsesWs {
-            base_url: warm_url,
-            ws,
-            last_used: Instant::now(),
-        });
+        if rt.settings.read().openai_base_url != warm_url
+            || rt.openai_key.read().0.expose() != api_key.expose()
+            || guard.as_ref().is_some_and(|w| w.fresh(&warm_url))
+        {
+            return;
+        }
+        *guard = Some(WarmResponsesWs::ready(warm_url, ws));
     }
 }
 
@@ -829,6 +1042,7 @@ struct ToolCompletion {
     call_id: String,
     is_done: bool,
     done_summary: String,
+    confirm_denied: Option<String>,
     output: String,
     post_snapshot: Option<LiveSnapshot>,
 }
@@ -855,6 +1069,7 @@ struct ToolExecEnv {
     view: Option<LiveSnapshot>,
     /// Not the first call executed for the current response.
     queued: bool,
+    confirm: LiveConfirmGate,
 }
 
 /// Active OpenAI voice pipeline: either all-in-one full-duplex (`gpt-realtime-2.1*`)
@@ -993,6 +1208,7 @@ fn spawn_tool_execution(
         rtt_ms,
         view,
         queued,
+        confirm,
     } = env;
     let abort_exec = abort.clone();
     let call_id = call.id.clone();
@@ -1004,6 +1220,7 @@ fn spawn_tool_execution(
                 call_id: call.id,
                 is_done: true,
                 done_summary: summary.trim().to_owned(),
+                confirm_denied: None,
                 output: "Task completed.".into(),
                 post_snapshot: None,
             });
@@ -1057,6 +1274,7 @@ fn spawn_tool_execution(
                 call_id: call.id,
                 is_done: false,
                 done_summary: String::new(),
+                confirm_denied: None,
                 output: output.into(),
                 post_snapshot: crop_snap,
             });
@@ -1076,6 +1294,7 @@ fn spawn_tool_execution(
                 call_id: call.id,
                 is_done: false,
                 done_summary: String::new(),
+                confirm_denied: None,
                 output: SKIP_SCREEN_MOVED.into(),
                 post_snapshot,
             });
@@ -1092,6 +1311,7 @@ fn spawn_tool_execution(
             .unwrap_or_default();
 
         let ax_snap = view.as_ref().and_then(|v| v.ax_snap.clone());
+        let gate = confirm.with_luma_sig(view.as_ref().map(|v| v.luma_sig.clone()));
         let res = dispatch_live_action_raw(
             &frames,
             abort_exec.clone(),
@@ -1099,10 +1319,30 @@ fn spawn_tool_execution(
             speed,
             mode,
             ax_snap,
+            gate,
         )
         .await;
         if abort_exec.load(Ordering::Acquire) {
             return;
+        }
+
+        if let Err(err) = &res {
+            if err
+                .chain()
+                .any(|c| c.is::<crate::orchestrator::continuity::Attention>())
+            {
+                let msg = err.to_string();
+                let _ = done_tx.send(ToolCompletion {
+                    generation,
+                    call_id: call.id,
+                    is_done: false,
+                    done_summary: String::new(),
+                    confirm_denied: Some(msg.clone()),
+                    output: format!("ERROR: {msg}"),
+                    post_snapshot: None,
+                });
+                return;
+            }
         }
 
         if !before_sig.is_empty() && !matches!(call.action, AgentAction::Wait { .. }) {
@@ -1128,6 +1368,7 @@ fn spawn_tool_execution(
             call_id: call.id,
             is_done: false,
             done_summary: String::new(),
+            confirm_denied: None,
             output,
             post_snapshot,
         });
@@ -1164,11 +1405,13 @@ enum DoneOutcome {
     Stale,
     Continue,
     Finished(String),
+    ConfirmDenied(String),
+    BudgetExceeded,
 }
 
 /// Tool scheduling for one Realtime session. Keeps every call bound to the snapshot the model
-/// saw, holds queued calls while the user is speaking, and never issues `response.create` while
-/// a response is still streaming.
+/// saw, holds queued calls while the user is speaking, enforces per-turn step limits and
+/// step-by-step confirmation, and never issues `response.create` while a response is still streaming.
 struct RtDriver {
     transport: OpenAiRealtimeTransport,
     frames: FrameHub,
@@ -1178,6 +1421,9 @@ struct RtDriver {
     enable_ax: bool,
     done_tx: mpsc::UnboundedSender<ToolCompletion>,
     abort: AbortSource,
+    confirm: LiveConfirmGate,
+    actions_executed: usize,
+    max_actions: usize,
     /// Last snapshot sent to the server: what the model currently sees.
     latest_snap: Arc<parking_lot::Mutex<Option<LiveSnapshot>>>,
     pending: VecDeque<BoundCall>,
@@ -1201,10 +1447,33 @@ impl RtDriver {
             rtt_ms: self.transport.rtt_ms(),
             view,
             queued,
+            confirm: self.confirm.clone(),
         }
     }
 
-    fn spawn(&mut self, bound: BoundCall) {
+    fn set_confirm(&mut self, confirm: LiveConfirmGate) {
+        self.confirm = confirm;
+    }
+
+    fn reset_turn_budget(&mut self) {
+        self.actions_executed = 0;
+    }
+
+    /// Attempts to spawn `bound`. Returns `false` when the per-turn action
+    /// budget has already been exhausted (leaving `bound` unexecuted).
+    fn try_spawn(&mut self, bound: BoundCall) -> bool {
+        let is_done = matches!(bound.call.action, AgentAction::Done { .. });
+        if !is_done {
+            if self.actions_executed >= self.max_actions {
+                let _ = self.transport.send_tool_output(
+                    bound.call.id,
+                    "Max action limit reached.",
+                    false,
+                );
+                return false;
+            }
+            self.actions_executed += 1;
+        }
         let queued = self.calls_in_response > 0;
         self.calls_in_response += 1;
         let env = self.exec_env(bound.view, queued);
@@ -1216,6 +1485,7 @@ impl RtDriver {
             self.done_tx.clone(),
             abort,
         ));
+        true
     }
 
     /// A new model response starts now (the caller sends the trigger).
@@ -1232,14 +1502,20 @@ impl RtDriver {
         let _ = self.transport.send_desktop_snapshot(jpeg, ctx, trigger);
     }
 
-    fn on_tool_call(&mut self, call: LiveToolCall) {
+    /// Enqueues or immediately starts a tool call. Returns `true` when the
+    /// per-turn action budget was exceeded and remaining work was cancelled.
+    fn on_tool_call(&mut self, call: LiveToolCall) -> bool {
         let view = self.latest_snap.lock().clone();
         let bound = BoundCall { call, view };
         if self.running.is_none() && !self.held {
-            self.spawn(bound);
+            if !self.try_spawn(bound) {
+                self.cancel("Max action limit reached.");
+                return true;
+            }
         } else {
             self.pending.push_back(bound);
         }
+        false
     }
 
     fn on_tool_done(&mut self, done: ToolCompletion) -> DoneOutcome {
@@ -1247,6 +1523,12 @@ impl RtDriver {
             return DoneOutcome::Stale;
         }
         self.running = None;
+        if let Some(reason) = done.confirm_denied {
+            let _ = self
+                .transport
+                .send_tool_output(done.call_id, done.output, false);
+            return DoneOutcome::ConfirmDenied(reason);
+        }
         if done.is_done {
             let _ = self
                 .transport
@@ -1275,8 +1557,16 @@ impl RtDriver {
             let _ = self
                 .transport
                 .send_tool_output(done.call_id, done.output, false);
-            self.spawn(next);
+            if !self.try_spawn(next) {
+                return DoneOutcome::BudgetExceeded;
+            }
             return DoneOutcome::Continue;
+        }
+        if self.actions_executed >= self.max_actions {
+            let _ = self
+                .transport
+                .send_tool_output(done.call_id, done.output, false);
+            return DoneOutcome::BudgetExceeded;
         }
         // Batch finished: show the model the result, then ask for the next step.
         if let Some(snap) = self.post.take() {
@@ -1372,7 +1662,7 @@ async fn run_persistent_voice_session(
             settings.operating_mode,
             &settings.custom_instructions,
         ),
-        tools: skydive_tools_schema(settings.operating_mode),
+        tools: realtime_tools_schema(settings.operating_mode, settings.enable_ax_tree),
         enable_audio_input: true,
         auto_create_response: false,
         require_tool_call: settings.operating_mode == OperatingMode::Live,
@@ -1412,6 +1702,8 @@ async fn run_persistent_voice_session(
         let _ = transport.send_audio_f32_16k(&early_audio);
     }
 
+    let base_ask_each = crate::safety::ask_each(&settings.custom_instructions);
+    let max_actions = effective_step_budget(settings.max_steps_per_turn);
     let (tool_done_tx, mut tool_done_rx) = mpsc::unbounded_channel::<ToolCompletion>();
     let mut driver = RtDriver {
         transport: transport.clone(),
@@ -1422,6 +1714,13 @@ async fn run_persistent_voice_session(
         enable_ax: settings.enable_ax_tree,
         done_tx: tool_done_tx,
         abort: AbortSource::PerTool(shared_abort),
+        confirm: LiveConfirmGate::for_runtime_voice(
+            Arc::clone(&rt),
+            base_ask_each,
+            settings.confirm_countdown_secs,
+        ),
+        actions_executed: 0,
+        max_actions,
         latest_snap: Arc::new(parking_lot::Mutex::new(None)),
         pending: VecDeque::new(),
         running: None,
@@ -1436,6 +1735,12 @@ async fn run_persistent_voice_session(
     let mut pending_text = String::new();
     let mut disconnect_reason: Option<String> = None;
     if let Some(text) = early_texts.into_iter().last() {
+        driver.set_confirm(LiveConfirmGate::for_runtime_voice(
+            Arc::clone(&rt),
+            base_ask_each || crate::safety::ask_each(&text),
+            settings.confirm_countdown_secs,
+        ));
+        driver.reset_turn_budget();
         let _ = transport.send_user_text(&text, true);
         driver.begin_response();
     }
@@ -1450,6 +1755,12 @@ async fn run_persistent_voice_session(
                     }
                     Some(LiveUserCmd::Text(text)) => {
                         driver.cancel("Interrupted by user message. Obey the latest user intent.");
+                        driver.set_confirm(LiveConfirmGate::for_runtime_voice(
+                            Arc::clone(&rt),
+                            base_ask_each || crate::safety::ask_each(&text),
+                            settings.confirm_countdown_secs,
+                        ));
+                        driver.reset_turn_budget();
                         bridge::show_answer("");
                         pending_text.clear();
                         bridge::set_status(PillStatusCode::Thinking, "理解并观察桌面");
@@ -1484,7 +1795,27 @@ async fn run_persistent_voice_session(
                 };
                 match driver.on_tool_done(done) {
                     DoneOutcome::Stale => {}
+                    DoneOutcome::ConfirmDenied(reason) => {
+                        driver.cancel(&reason);
+                        bridge::append_log(&format!("[SYS] OpenAI 实时 · {reason}"));
+                        pending_text.clear();
+                        bridge::set_status(PillStatusCode::Listening, "OpenAI 全双工 · 聆听中");
+                    }
+                    DoneOutcome::BudgetExceeded => {
+                        bridge::append_log(&format!(
+                            "已达单次任务最大动作上限（{}），自动结束",
+                            driver.max_actions
+                        ));
+                        driver.cancel("Max action limit reached.");
+                        pending_text.clear();
+                        bridge::set_status(PillStatusCode::Listening, "OpenAI 全双工 · 聆听中");
+                    }
                     DoneOutcome::Finished(summary) => {
+                        driver.set_confirm(LiveConfirmGate::for_runtime_voice(
+                            Arc::clone(&rt),
+                            base_ask_each,
+                            settings.confirm_countdown_secs,
+                        ));
                         let reply = if summary.is_empty() {
                             pending_text.trim().to_owned()
                         } else {
@@ -1542,6 +1873,7 @@ async fn run_persistent_voice_session(
                     OpenAiRealtimeEvent::SpeechStopped => {
                         driver.held = false;
                         driver.cancel("Paused while the user spoke. Re-plan with the user's latest words; if it was only noise, continue the task.");
+                        driver.reset_turn_budget();
                         pending_text.clear();
                         bridge::set_status(PillStatusCode::Thinking, "理解并执行中");
                         driver.begin_response();
@@ -1591,6 +1923,13 @@ async fn run_persistent_voice_session(
                     }
                     OpenAiRealtimeEvent::InputTranscript { text, is_final } => {
                         if is_final {
+                            if crate::safety::ask_each(&text) {
+                                driver.set_confirm(LiveConfirmGate::for_runtime_voice(
+                                    Arc::clone(&rt),
+                                    true,
+                                    settings.confirm_countdown_secs,
+                                ));
+                            }
                             bridge::append_log(&format!("[VOICE] {text}"));
                         }
                     }
@@ -1598,7 +1937,17 @@ async fn run_persistent_voice_session(
                         pending_text.push_str(&delta);
                     }
                     OpenAiRealtimeEvent::ToolCallReady(call) => {
-                        driver.on_tool_call(call);
+                        if driver.on_tool_call(call) {
+                            bridge::append_log(&format!(
+                                "已达单次任务最大动作上限（{}），自动结束",
+                                driver.max_actions
+                            ));
+                            pending_text.clear();
+                            bridge::set_status(
+                                PillStatusCode::Listening,
+                                "OpenAI 全双工 · 聆听中",
+                            );
+                        }
                     }
                     OpenAiRealtimeEvent::ResponseDone { status } => {
                         if driver.on_response_done(&status) && !driver.held {
@@ -2016,6 +2365,9 @@ async fn run_streaming_ears_session(
                         }
                         OpenAiRealtimeEvent::InputTranscript { text, is_final } => {
                             if live && !is_final {
+                                if clause.trim().is_empty() && text.chars().any(char::is_alphanumeric) {
+                                    begin_flagship_input(&rt);
+                                }
                                 clause.push_str(&text);
                                 last_delta = Instant::now();
                                 while let Some(done) = take_clause(&mut clause) {
@@ -2215,13 +2567,14 @@ pub(crate) async fn run_openai_flagship_loop(
 ) -> Result<()> {
     let _interaction = bridge::InteractionRate::request();
     let client = exec.ark.read().clone();
-    let max_steps = settings.max_steps_per_turn.max(FLAGSHIP_MIN_STEP_BUDGET);
+    let max_steps = effective_step_budget(settings.max_steps_per_turn);
     let custom_instructions = build_flagship_custom_instructions(&settings.custom_instructions);
     let opts = InferenceOptions {
         fast_tier: false,
         disable_thinking: false,
         require_tool_call: settings.operating_mode == OperatingMode::Live,
         strip_final_flag: true,
+        adaptive_loading_wait: settings.operating_mode == OperatingMode::Live,
     };
 
     let loop_id = AGENT_LOOP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2250,47 +2603,67 @@ pub(crate) async fn run_openai_flagship_loop(
     let mut empty_text_nudges: usize = 0;
     let mut retries: usize = 0;
     let mut user_updates: Vec<String> = Vec::new();
+    let mut require_confirmation =
+        crate::safety::ask_each(goal) || crate::safety::ask_each(&settings.custom_instructions);
     let mut inbox_open = true;
+    let mut total_actions: usize = 0;
+    let mut budget_exhausted = false;
 
     // Prefer persistent `wss://api.openai.com/v1/responses` (TCP_NODELAY, zero per-turn HTTP setup),
     // automatically degrading to HTTP `ResponsesClient` if a custom proxy does not support WS mode.
     let ws_api_key = exec.openai_key.read().0.clone();
     let mut ws_disabled = ws_api_key.is_empty();
-    let mut ws_conn: Option<OpenAiResponsesWs> = if ws_disabled {
-        None
-    } else {
-        let mut guard = exec.warm_responses_ws.lock().await;
-        match guard.take() {
-            Some(warm)
-                if warm.base_url == settings.openai_base_url
-                    && warm.last_used.elapsed() < WARM_SESSION_TTL =>
-            {
-                Some(warm.ws)
-            }
-            _ => None,
-        }
-    };
+    let mut standby = exec
+        .warm_responses_ws
+        .lock()
+        .await
+        .take()
+        .filter(|w| !ws_disabled && w.fresh(&settings.openai_base_url));
+    let mut ws_conn: Option<OpenAiResponsesWs> = None;
     let mut last_used_ws = false;
+    let record_step = exec.openai_step_recorder();
+    let mut previous_settle_ms = 0;
 
     for step in 1..=max_steps {
+        let step_start = Instant::now();
+        let had_socket = standby.is_some() || ws_conn.is_some();
         if exec.token.load(Ordering::Acquire) {
             remember_actions(exec, &action_history);
             anyhow::bail!("INTERRUPTED_BY_USER");
         }
-        while let Ok(m) = inbox.try_recv() {
-            remember(exec, format!("用户：{m}"));
-            user_updates.push(m);
-        }
-
         if chain_steps >= FLAGSHIP_KV_REBASE_STEPS {
             prev_response_id = None;
             pending_outputs.clear();
             chain_steps = 0;
         }
 
-        // Open a persistent Responses WebSocket if we don't hold one yet.
-        if !ws_disabled && ws_conn.is_none() {
-            match OpenAiResponsesWs::connect(&ws_api_key, &settings.openai_base_url).await {
+        // Overlap WebSocket connection/claim with desktop capture + AX read so cold or
+        // in-flight handshakes never delay reading the current screen.
+        let (connect_ms, snap, snapshot_ms) = if !ws_disabled && ws_conn.is_none() {
+            let pending = standby.take();
+            let ws_fut = async {
+                let t0 = Instant::now();
+                let res = match pending {
+                    Some(warm) => warm.claim(&ws_api_key).await,
+                    None => {
+                        OpenAiResponsesWs::connect(&ws_api_key, &settings.openai_base_url).await
+                    }
+                };
+                (res, t0.elapsed().as_millis() as i64)
+            };
+            let snap_fut = async {
+                let t0 = Instant::now();
+                let s = capture_live_desktop_snapshot(
+                    &exec.frames,
+                    &exec.live_ax,
+                    250,
+                    settings.enable_ax_tree,
+                )
+                .await;
+                (s, t0.elapsed().as_millis() as i64)
+            };
+            let ((connection, conn_ms), (snap, snap_ms)) = tokio::join!(ws_fut, snap_fut);
+            match connection {
                 Ok(ws) => {
                     // A fresh WS connection does not carry prior connection-local `store: false` IDs.
                     if last_used_ws {
@@ -2312,16 +2685,19 @@ pub(crate) async fn run_openai_flagship_loop(
                     }
                 }
             }
-        }
-        let wire_rtt_ms = ws_conn.as_ref().map(|w| w.connect_rtt_ms()).unwrap_or(250);
-
-        let snap = capture_live_desktop_snapshot(
-            &exec.frames,
-            &exec.live_ax,
-            wire_rtt_ms,
-            settings.enable_ax_tree,
-        )
-        .await;
+            (conn_ms, snap, snap_ms)
+        } else {
+            let wire_rtt_ms = ws_conn.as_ref().map(|w| w.connect_rtt_ms()).unwrap_or(250);
+            let t0 = Instant::now();
+            let snap = capture_live_desktop_snapshot(
+                &exec.frames,
+                &exec.live_ax,
+                wire_rtt_ms,
+                settings.enable_ax_tree,
+            )
+            .await;
+            (0, snap, t0.elapsed().as_millis() as i64)
+        };
 
         let mut parts: Vec<MultimodalPart> = Vec::with_capacity(5);
         // Always use high-detail vision so small buttons, dense settings, and phone-mirroring
@@ -2351,13 +2727,8 @@ pub(crate) async fn run_openai_flagship_loop(
             }
         }
         let oscillating = is_action_oscillating(&recent_osc_keys);
-        let effective_speed = effective_flagship_speed(
-            settings.model_speed,
-            snap.as_ref().is_some_and(|s| s.is_zero_ax_visual),
-            snap.as_ref().is_some_and(|s| s.focus_crop.is_some()),
-            has_manual_zoom,
-            oscillating,
-        );
+        let effective_speed =
+            effective_flagship_speed(settings.model_speed, has_manual_zoom, oscillating);
 
         let mut prompt = String::new();
         if prev_response_id.is_none() {
@@ -2383,6 +2754,12 @@ pub(crate) async fn run_openai_flagship_loop(
                 "[第 {step} 步最新画面] 请依据最新画面和控件继续完成用户目标；未完全达成前勿调用 done。\n"
             ));
         }
+        // Include speech that arrived during the handshake, capture or AX read
+        // in this request. There must be no await between this drain and spawn.
+        require_confirmation |= drain_flagship_updates(&mut inbox, &mut user_updates, |m| {
+            remember(exec, format!("用户：{m}"));
+        });
+
         if !user_updates.is_empty() {
             let joined = user_updates.join("；");
             // Keep `current_goal` up to date across KV rebases so later steps don't revert
@@ -2444,6 +2821,8 @@ pub(crate) async fn run_openai_flagship_loop(
             })
         };
 
+        let mut first_tool_ms = -1;
+        let mut first_dispatch_ms = -1;
         let mut step_outputs: Vec<(String, String)> = Vec::new();
         let mut finished_summary: Option<String> = None;
         let mut before_sig = snap
@@ -2452,11 +2831,14 @@ pub(crate) async fn run_openai_flagship_loop(
             .unwrap_or_default();
         let mut executed: usize = 0;
         let mut replan = false;
+        let mut settled_open_pixels = None;
+        let mut refresh_after_wait = false;
+        let mut loading_elapsed_ms = 0;
         let mut cleared_overlay_for_annotations = false;
         let ax_snap_for_step = snap.as_ref().and_then(|s| s.ax_snap.clone());
         let stream_type_allowed = crate::stream_typing::global_stream_typing_enabled()
             && settings.operating_mode == OperatingMode::Live
-            && !crate::safety::ask_each(&settings.custom_instructions)
+            && !require_confirmation
             && !crate::safety::ask_each(&current_goal);
         let turn_front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
         let mut active_stream_typer: Option<crate::stream_typing::LiveStreamTyper> = None;
@@ -2464,10 +2846,19 @@ pub(crate) async fn run_openai_flagship_loop(
         loop {
             let ev = tokio::select! {
                 biased;
-                ev = ev_rx.recv() => ev,
+                // Give queued corrections priority over a simultaneously ready tool.
                 m = inbox.recv(), if inbox_open => {
                     match m {
                         Some(m) => {
+                            if crate::safety::ask_each(&m) {
+                                require_confirmation = true;
+                                if let Some(typer) = active_stream_typer.take() {
+                                    if typer.abort_without_return().await {
+                                        executed += 1;
+                                        total_actions += 1;
+                                    }
+                                }
+                            }
                             remember(exec, format!("用户：{m}"));
                             user_updates.push(m);
                         }
@@ -2475,6 +2866,7 @@ pub(crate) async fn run_openai_flagship_loop(
                     }
                     continue;
                 }
+                ev = ev_rx.recv() => ev,
             };
             let Some(ev) = ev else {
                 break;
@@ -2492,7 +2884,8 @@ pub(crate) async fn run_openai_flagship_loop(
                     let already_streaming = active_stream_typer
                         .as_ref()
                         .is_some_and(|t| t.call_id() == call_id && t.is_started());
-                    if stream_type_allowed
+                    if !refresh_after_wait
+                        && stream_type_allowed
                         && executed == 0
                         && step_outputs.is_empty()
                         && (already_streaming || user_updates.is_empty())
@@ -2508,6 +2901,7 @@ pub(crate) async fn run_openai_flagship_loop(
                                 bridge::show_answer("");
                                 bridge::overlay_clear();
                                 bridge::set_status(PillStatusCode::Executing, "流式输入文本中…");
+                                first_dispatch_ms = step_start.elapsed().as_millis() as i64;
                                 typer.start_worker(
                                     first_chunk,
                                     crate::stream_typing::WorkerLaunch {
@@ -2525,7 +2919,12 @@ pub(crate) async fn run_openai_flagship_loop(
                     }
                     continue;
                 }
-                StreamEvent::ToolCallReady(inv) => inv,
+                StreamEvent::ToolCallReady(inv) => {
+                    if first_tool_ms < 0 {
+                        first_tool_ms = step_start.elapsed().as_millis() as i64;
+                    }
+                    inv
+                }
                 StreamEvent::InvalidCall(call_id, issue) => {
                     if let Some(typer) = active_stream_typer.take() {
                         if typer.abort_without_return().await {
@@ -2543,6 +2942,15 @@ pub(crate) async fn run_openai_flagship_loop(
                 }
                 _ => continue,
             };
+            if refresh_after_wait {
+                // Never run a queued click, key, streamed type or done based on
+                // the screen that was still loading. Keep the WS chain valid.
+                step_outputs.push((
+                    inv.call_id,
+                    "Skipped after loading wait. Inspect the new screen first.".into(),
+                ));
+                continue;
+            }
             let matching_stream_typer = if active_stream_typer
                 .as_ref()
                 .is_some_and(|t| t.call_id() == inv.call_id)
@@ -2578,6 +2986,12 @@ pub(crate) async fn run_openai_flagship_loop(
                         continue;
                     }
                     if typer.is_started() {
+                        if total_actions >= max_steps {
+                            let _ = typer.abort_without_return().await;
+                            budget_exhausted = true;
+                            stream_task.abort();
+                            break;
+                        }
                         bridge::show_answer("");
                         bridge::overlay_clear();
                         let desc = action_history_label(&inv.action);
@@ -2586,6 +3000,7 @@ pub(crate) async fn run_openai_flagship_loop(
                         match typer.finish(content, *submit).await {
                             crate::stream_typing::StreamFinish::Completed => {
                                 executed += 1;
+                                total_actions += 1;
                                 recent_osc_keys.push_back(action_oscillation_key(&inv.action));
                                 while recent_osc_keys.len() > 6 {
                                     recent_osc_keys.pop_front();
@@ -2601,6 +3016,7 @@ pub(crate) async fn run_openai_flagship_loop(
                             crate::stream_typing::StreamFinish::Failed { err, posted } => {
                                 if posted {
                                     executed += 1;
+                                    total_actions += 1;
                                 }
                                 if exec.token.load(Ordering::Acquire) {
                                     stream_task.abort();
@@ -2670,6 +3086,12 @@ pub(crate) async fn run_openai_flagship_loop(
                 ..
             } = &inv.action
             {
+                if total_actions >= max_steps {
+                    budget_exhausted = true;
+                    stream_task.abort();
+                    break;
+                }
+                total_actions += 1;
                 bridge::show_answer("");
                 bridge::overlay_clear();
                 cleared_overlay_for_annotations = true;
@@ -2766,6 +3188,43 @@ pub(crate) async fn run_openai_flagship_loop(
                 break;
             }
 
+            if total_actions >= max_steps {
+                budget_exhausted = true;
+                stream_task.abort();
+                break;
+            }
+            if let Some((ms, view)) = loading_wait_ms(
+                &inv,
+                settings.operating_mode,
+                executed == 0 && step_outputs.is_empty(),
+            )
+            .zip(snap.as_ref())
+            {
+                bridge::set_status(PillStatusCode::Thinking, "等待画面更新");
+                bridge::append_log(&format!("[ACT] 第 {step} 步 · 观察加载（上限 {ms}ms）"));
+                let elapsed = observe_loading(
+                    &exec.frames,
+                    &view.luma_sig,
+                    view.is_zero_ax_visual,
+                    ms,
+                    &exec.token,
+                )
+                .await;
+                if exec.token.load(Ordering::Acquire) {
+                    stream_task.abort();
+                    remember_actions(exec, &action_history);
+                    anyhow::bail!("INTERRUPTED_BY_USER");
+                }
+                loading_elapsed_ms = elapsed as i64;
+                action_history.push(format!("观察加载 {elapsed}ms（上限 {ms}ms）"));
+                step_outputs.push((
+                    inv.call_id,
+                    format!("Observed for {elapsed}ms. Verify loading on the new screen."),
+                ));
+                total_actions += 1;
+                refresh_after_wait = true;
+                continue;
+            }
             bridge::show_answer("");
             if is_overlay_annotation(&inv.action) && !cleared_overlay_for_annotations {
                 bridge::overlay_clear();
@@ -2774,31 +3233,21 @@ pub(crate) async fn run_openai_flagship_loop(
                 bridge::overlay_clear();
             }
             let desc = action_history_label(&inv.action);
-            if settings.operating_mode == OperatingMode::Live
-                && inv.action.is_mutating_os_action()
-                && (crate::safety::ask_each(&settings.custom_instructions)
-                    || crate::safety::ask_each(&current_goal))
-            {
-                if let Err(err) = exec
-                    .confirm_input(
-                        "允许这次操作吗？",
-                        &format!("{desc} · 按你的要求逐步确认"),
-                        0.0,
-                        settings.confirm_countdown_secs,
-                    )
-                    .await
-                {
-                    stream_task.abort();
-                    remember_actions(exec, &action_history);
-                    return Err(err);
-                }
-            }
+            let ask_each_now = require_confirmation
+                || crate::safety::ask_each(&current_goal)
+                || user_updates.iter().any(|u| crate::safety::ask_each(u));
+            let confirm_gate =
+                LiveConfirmGate::for_execution(exec, ask_each_now, settings.confirm_countdown_secs)
+                    .with_luma_sig(snap.as_ref().map(|s| s.luma_sig.clone()));
             bridge::set_status(PillStatusCode::Executing, &desc);
             bridge::append_log(&format!("[ACT] 第 {step} 步 · {desc}"));
             if let Some(f) = exec.frames.latest() {
                 before_sig = f.luma_sig.clone();
             }
 
+            if inv.action.is_mutating_os_action() && first_dispatch_ms < 0 {
+                first_dispatch_ms = step_start.elapsed().as_millis() as i64;
+            }
             let res = dispatch_live_action_raw(
                 &exec.frames,
                 exec.token.clone(),
@@ -2806,13 +3255,33 @@ pub(crate) async fn run_openai_flagship_loop(
                 settings.action_speed,
                 settings.operating_mode,
                 ax_snap_for_step.clone(),
+                confirm_gate,
             )
             .await;
+            if let Err(err) = &res {
+                if err
+                    .chain()
+                    .any(|c| c.is::<crate::orchestrator::continuity::Attention>())
+                {
+                    stream_task.abort();
+                    remember_actions(exec, &action_history);
+                    return Err(res.unwrap_err());
+                }
+            }
+            settled_open_pixels = if res.is_ok()
+                && matches!(inv.action, AgentAction::OpenApp { .. })
+                && settings.operating_mode == OperatingMode::Live
+            {
+                settled_open_frame(&exec.frames, &before_sig)
+            } else {
+                None
+            };
             if exec.token.load(Ordering::Acquire) {
                 stream_task.abort();
                 remember_actions(exec, &action_history);
                 anyhow::bail!("INTERRUPTED_BY_USER");
             }
+            total_actions += 1;
             if inv.action.is_mutating_os_action() {
                 executed += 1;
                 recent_osc_keys.push_back(action_oscillation_key(&inv.action));
@@ -2868,7 +3337,12 @@ pub(crate) async fn run_openai_flagship_loop(
         if let Some(typer) = active_stream_typer.take() {
             if typer.abort_without_return().await {
                 executed += 1;
+                total_actions += 1;
             }
+        }
+
+        if budget_exhausted {
+            break;
         }
 
         if replan {
@@ -2914,6 +3388,32 @@ pub(crate) async fn run_openai_flagship_loop(
             }
         };
         retries = 0;
+        // Times measured from step entry and transport times overlap. A
+        // zoom / wait / done can have a tool timestamp but no OS dispatch.
+        record_step(&[
+            ("step", step as i64),
+            ("standby_or_reused", had_socket as i64),
+            ("ws", last_used_ws as i64),
+            ("connect_ms", connect_ms),
+            ("snapshot_ms", snapshot_ms),
+            (
+                "previous_settle_ms",
+                std::mem::take(&mut previous_settle_ms),
+            ),
+            ("ttft_ms", comp.ttft_ms.round() as i64),
+            ("first_tool_ms", first_tool_ms),
+            ("first_dispatch_ms", first_dispatch_ms),
+            ("stream_ms", comp.total_ms.round() as i64),
+            ("input_tokens", comp.usage.input_tokens as i64),
+            ("cached_tokens", comp.usage.cached_tokens as i64),
+            (
+                "speed_raised",
+                (effective_speed != settings.model_speed) as i64,
+            ),
+            ("zoom", pending_zoom_crop.is_some() as i64),
+            ("loading_ms", loading_elapsed_ms),
+            ("calls", comp.tool_calls.len() as i64),
+        ]);
         bridge::set_telemetry(&format!(
             "{} · 第 {step} 步 · 首包 {:.0}ms · 输入 {} 词元",
             settings.openai_model, comp.ttft_ms, comp.usage.input_tokens
@@ -2962,11 +3462,7 @@ pub(crate) async fn run_openai_flagship_loop(
                 remember_actions(exec, &action_history);
                 if let Some(ws) = ws_conn.take() {
                     let mut warm = exec.warm_responses_ws.lock().await;
-                    *warm = Some(WarmResponsesWs {
-                        base_url: settings.openai_base_url.clone(),
-                        ws,
-                        last_used: Instant::now(),
-                    });
+                    *warm = Some(WarmResponsesWs::ready(settings.openai_base_url.clone(), ws));
                 }
                 return Ok(());
             }
@@ -2990,11 +3486,7 @@ pub(crate) async fn run_openai_flagship_loop(
                 remember_actions(exec, &action_history);
                 if let Some(ws) = ws_conn.take() {
                     let mut warm = exec.warm_responses_ws.lock().await;
-                    *warm = Some(WarmResponsesWs {
-                        base_url: settings.openai_base_url.clone(),
-                        ws,
-                        last_used: Instant::now(),
-                    });
+                    *warm = Some(WarmResponsesWs::ready(settings.openai_base_url.clone(), ws));
                 }
                 return Ok(());
             }
@@ -3015,6 +3507,7 @@ pub(crate) async fn run_openai_flagship_loop(
         }
 
         if executed > 0 && !before_sig.is_empty() {
+            let settle_start = Instant::now();
             let is_canvas_or_mirror = ax_snap_for_step
                 .as_ref()
                 .is_none_or(|s| s.elements.len() <= 2)
@@ -3023,9 +3516,10 @@ pub(crate) async fn run_openai_flagship_loop(
                 // Phone mirroring / remote streams need ~350-500ms for a tap + iOS transition
                 // animation round-trip; exits early once pixels update and stay quiet for 110ms.
                 let _ = exec.frames.wait_for_settle(&before_sig, 60, 110, 560).await;
-            } else {
+            } else if !reuse_open_settle(&exec.frames, settled_open_pixels, is_canvas_or_mirror) {
                 let _ = exec.frames.wait_for_settle(&before_sig, 20, 40, 180).await;
             }
+            previous_settle_ms = settle_start.elapsed().as_millis() as i64;
         }
         bridge::set_status(PillStatusCode::Thinking, "观察桌面并继续");
     }
@@ -3085,7 +3579,7 @@ pub(crate) async fn run_openai_realtime_goal(
                 settings.operating_mode,
                 &settings.custom_instructions,
             ),
-            tools: skydive_tools_schema(settings.operating_mode),
+            tools: realtime_tools_schema(settings.operating_mode, settings.enable_ax_tree),
             enable_audio_input: false,
             auto_create_response: false,
             require_tool_call: settings.operating_mode == OperatingMode::Live,
@@ -3094,6 +3588,9 @@ pub(crate) async fn run_openai_realtime_goal(
         openai_realtime::connect(&api_key, cfg).await?
     };
 
+    let ask_each =
+        crate::safety::ask_each(&settings.custom_instructions) || crate::safety::ask_each(goal);
+    let max_actions = effective_step_budget(settings.max_steps_per_turn);
     let transport = session.transport.clone();
     let (tool_done_tx, mut tool_done_rx) = mpsc::unbounded_channel::<ToolCompletion>();
     let mut driver = RtDriver {
@@ -3105,6 +3602,9 @@ pub(crate) async fn run_openai_realtime_goal(
         enable_ax: settings.enable_ax_tree,
         done_tx: tool_done_tx,
         abort: AbortSource::Shared(exec.token.clone()),
+        confirm: LiveConfirmGate::for_execution(exec, ask_each, settings.confirm_countdown_secs),
+        actions_executed: 0,
+        max_actions,
         latest_snap: Arc::new(parking_lot::Mutex::new(None)),
         pending: VecDeque::new(),
         running: None,
@@ -3130,8 +3630,6 @@ pub(crate) async fn run_openai_realtime_goal(
     driver.begin_response();
     bridge::set_status(PillStatusCode::Thinking, "实时观看并执行");
 
-    let mut steps = 0usize;
-    let max_actions = settings.max_steps_per_turn.max(FLAGSHIP_MIN_STEP_BUDGET);
     let mut text_buf = String::new();
     let mut idle_ticks = 0u32;
     let mut session_healthy = true;
@@ -3149,16 +3647,20 @@ pub(crate) async fn run_openai_realtime_goal(
                     break Ok(());
                 };
                 idle_ticks = 0;
-                let was_done = done.is_done;
-                if !was_done && done.generation == driver.generation {
-                    steps += 1;
-                    if steps >= max_actions {
-                        bridge::append_log("已达单次任务最大动作上限，自动结束");
+                match driver.on_tool_done(done) {
+                    DoneOutcome::ConfirmDenied(reason) => {
+                        driver.cancel(&reason);
+                        session_healthy = false;
+                        break Err(crate::orchestrator::continuity::Attention(reason).into());
+                    }
+                    DoneOutcome::BudgetExceeded => {
+                        bridge::append_log(&format!(
+                            "已达单次任务最大动作上限（{}），自动结束",
+                            driver.max_actions
+                        ));
                         driver.cancel("Max action limit reached.");
                         break Ok(());
                     }
-                }
-                match driver.on_tool_done(done) {
                     DoneOutcome::Finished(summary) => {
                         let reply = if summary.is_empty() {
                             text_buf.trim().to_owned()
@@ -3202,7 +3704,13 @@ pub(crate) async fn run_openai_realtime_goal(
                     }
                     Ok(Some(OpenAiRealtimeEvent::ToolCallReady(call))) => {
                         idle_ticks = 0;
-                        driver.on_tool_call(call);
+                        if driver.on_tool_call(call) {
+                            bridge::append_log(&format!(
+                                "已达单次任务最大动作上限（{}），自动结束",
+                                driver.max_actions
+                            ));
+                            break Ok(());
+                        }
                     }
                     Ok(Some(OpenAiRealtimeEvent::ResponseDone { status })) => {
                         if driver.on_response_done(&status) {
@@ -3252,6 +3760,206 @@ pub(crate) async fn run_openai_realtime_goal(
 mod tests {
     use super::*;
 
+    fn put_test_frame(hub: &FrameHub, value: u8) {
+        hub.push_bgra(
+            160,
+            100,
+            640,
+            Default::default(),
+            vec![value; 160 * 100 * 4],
+        );
+    }
+
+    #[tokio::test]
+    async fn input_connects_once_before_submission_without_sending_a_turn() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let key = SecretKey::new("fixture");
+        let pending =
+            WarmResponsesWs::opening(&tokio::runtime::Handle::current(), key.clone(), url.clone());
+        assert!(pending.fresh(&url));
+        assert!(!pending.fresh("https://different.invalid/v1"));
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        // Join the in-flight handshake, before the test server sends 101.
+        let (socket, ws) =
+            tokio::join!(tokio_tungstenite::accept_async(stream), pending.claim(&key));
+        let mut server = socket.unwrap();
+        use tokio::io::AsyncReadExt;
+        let mut byte = [0u8; 1];
+        let mut ready = WarmResponsesWs::ready(url.clone(), ws.unwrap());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), server.get_mut().read(&mut byte))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+        ready.last_used -= WARM_SESSION_TTL;
+        assert!(!ready.fresh(&url));
+    }
+
+    #[tokio::test]
+    async fn discarding_a_pending_input_cancels_its_handshake() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let pending = WarmResponsesWs::opening(
+            &tokio::runtime::Handle::current(),
+            SecretKey::new("fixture"),
+            url,
+        );
+        let (mut stream, _) = listener.accept().await.unwrap();
+        drop(pending);
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!bytes.windows(15).any(|w| w == b"response.create"));
+    }
+
+    #[test]
+    fn late_clauses_join_the_current_request_once_and_keep_confirmation() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let mut updates = vec!["a".repeat(300)];
+        tx.send("补充要求".into()).unwrap();
+        tx.send("请在每次操作前让我确认".into()).unwrap();
+        let mut seen = Vec::new();
+        assert!(drain_flagship_updates(&mut rx, &mut updates, |m| seen.push(m.to_owned())));
+        assert_eq!(seen, ["补充要求", "请在每次操作前让我确认"]);
+        assert_eq!(&updates[1..], seen.as_slice());
+        updates.clear();
+        assert!(!drain_flagship_updates(&mut rx, &mut updates, |_| panic!()));
+    }
+
+    #[test]
+    fn loading_is_opt_in_and_never_shortens_an_ordinary_wait() {
+        let mut inv = doudive_ark::ToolInvocation {
+            call_id: "one".into(),
+            name: "gui_wait".into(),
+            arguments_raw: r#"{"ms":1200,"until_stable":true}"#.into(),
+            action: AgentAction::Wait { ms: 1200 },
+        };
+        assert_eq!(loading_wait_ms(&inv, OperatingMode::Live, true), Some(1200));
+        assert_eq!(loading_wait_ms(&inv, OperatingMode::Live, false), None);
+        assert_eq!(loading_wait_ms(&inv, OperatingMode::DryRun, true), None);
+        assert_eq!(loading_wait_ms(&inv, OperatingMode::Guide, true), None);
+        for args in [
+            r#"{"ms":1200}"#,
+            r#"{"ms":1200,"until_stable":false}"#,
+            r#"{"ms":1200,"until_stable":"true"}"#,
+            r#"{"ms":500,"until_stable":true}"#,
+            "invalid",
+        ] {
+            inv.arguments_raw = args.into();
+            assert_eq!(loading_wait_ms(&inv, OperatingMode::Live, true), None);
+        }
+        assert_eq!(
+            action_history_label(&AgentAction::Wait { ms: 5000 }),
+            "等待 3000ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_open_only_applies_to_same_desktop_pixels() {
+        let hub = FrameHub::new();
+        put_test_frame(&hub, 0);
+        let before = hub.latest().unwrap().luma_sig.clone();
+        put_test_frame(&hub, 64);
+        assert!(settled_open_frame(&hub, &before).is_none());
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let seq = settled_open_frame(&hub, &before);
+        assert!(seq.is_some());
+        assert!(settled_open_frame(&hub, &hub.latest().unwrap().luma_sig).is_none());
+        assert!(!reuse_open_settle(&hub, None, false));
+        assert!(!reuse_open_settle(&hub, seq, true));
+        assert!(reuse_open_settle(&hub, seq, false));
+        hub.confirm_unchanged();
+        assert!(reuse_open_settle(&hub, seq, false));
+        put_test_frame(&hub, 120);
+        assert!(!reuse_open_settle(&hub, seq, false));
+        hub.clear();
+        assert!(!reuse_open_settle(&hub, seq, false));
+    }
+
+    #[tokio::test]
+    async fn loading_refresh_requires_a_stable_transition() {
+        let hub = FrameHub::new();
+        let abort = AtomicBool::new(false);
+        put_test_frame(&hub, 0);
+        let before = hub.latest().unwrap().luma_sig.clone();
+        put_test_frame(&hub, 255);
+        let (elapsed, ()) =
+            tokio::join!(observe_loading(&hub, &before, false, 1500, &abort), async {
+                tokio::time::sleep(Duration::from_millis(65)).await;
+                put_test_frame(&hub, 96);
+            });
+        assert!((220..1500).contains(&elapsed), "observed {elapsed}ms");
+        let mirrored = observe_loading(&hub, &before, true, 1500, &abort).await;
+        assert!((220..1500).contains(&mirrored));
+    }
+
+    #[tokio::test]
+    async fn a_caret_is_not_a_page_transition() {
+        let hub = FrameHub::new();
+        let abort = AtomicBool::new(false);
+        put_test_frame(&hub, 0);
+        let before = hub.latest().unwrap().luma_sig.clone();
+        let mut blink = vec![0; 160 * 100 * 4];
+        blink[..8 * 4].fill(255);
+        hub.push_bgra(160, 100, 640, Default::default(), blink);
+        let (g, t) = luma_change_metrics(&before, &hub.latest().unwrap().luma_sig);
+        assert!(is_significant_change(g, t) && g < MIN_TRANSITION_RATIO);
+        assert!(observe_loading(&hub, &before, false, 240, &abort).await >= 240);
+        assert_eq!(settled_open_frame(&hub, &before), None);
+    }
+
+    #[tokio::test]
+    async fn loading_keeps_deadline_when_unchanged_or_capture_lost() {
+        let hub = FrameHub::new();
+        let abort = AtomicBool::new(false);
+        put_test_frame(&hub, 0);
+        let before = hub.latest().unwrap().luma_sig.clone();
+        assert!(observe_loading(&hub, &before, false, 230, &abort).await >= 230);
+        put_test_frame(&hub, 255);
+        let (elapsed, ()) =
+            tokio::join!(observe_loading(&hub, &before, false, 240, &abort), async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                hub.clear();
+            });
+        assert!(elapsed >= 240);
+    }
+
+    #[tokio::test]
+    async fn observe_loading_exits_promptly_on_abort() {
+        let hub = FrameHub::new();
+        put_test_frame(&hub, 0);
+        let before = hub.latest().unwrap().luma_sig.clone();
+        let abort = Arc::new(AtomicBool::new(false));
+        let trip = Arc::clone(&abort);
+        let (elapsed, ()) = tokio::join!(
+            observe_loading(&hub, &before, false, 2000, &abort),
+            async move {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                trip.store(true, Ordering::Release);
+            }
+        );
+        assert!(
+            elapsed < 250,
+            "observe_loading took {elapsed}ms after abort"
+        );
+    }
+
     #[test]
     fn waveform_from_samples_bounds_and_scales_cleanly() {
         assert_eq!(waveform_from_samples(&[]), [0.0; 16]);
@@ -3269,6 +3977,8 @@ mod tests {
 
         let flag_prompt = build_flagship_custom_instructions("保持简洁");
         assert!(flag_prompt.contains("桌面执行器核心原则"));
+        assert!(flag_prompt.contains("同屏连贯派发"));
+        assert!(flag_prompt.contains("until_stable=true"));
         assert!(flag_prompt.contains("用户刚刚说"));
         assert!(flag_prompt.contains("保持简洁"));
         assert!(flag_prompt.contains("Doudive"));
@@ -3443,27 +4153,23 @@ mod tests {
 
     #[test]
     fn adaptive_speed_and_oscillation_guard_behave_cleanly() {
-        // Normal AX-grounded desktop keeps Fastest (effort "none")
+        // Normal desktop AND pure-vision/mirroring steps keep Fastest (effort "none")
         assert_eq!(
-            effective_flagship_speed(ModelSpeed::Fastest, false, false, false, false),
+            effective_flagship_speed(ModelSpeed::Fastest, false, false),
             ModelSpeed::Fastest
         );
-        // Zero-AX visual surfaces, focus crops, manual zooms, or oscillation upgrade to Default ("low")
+        // Only explicit manual zoom or detected oscillation elevate Fastest -> Default ("low")
         assert_eq!(
-            effective_flagship_speed(ModelSpeed::Fastest, true, false, false, false),
+            effective_flagship_speed(ModelSpeed::Fastest, true, false),
             ModelSpeed::Default
         );
         assert_eq!(
-            effective_flagship_speed(ModelSpeed::Fastest, false, true, false, false),
-            ModelSpeed::Default
-        );
-        assert_eq!(
-            effective_flagship_speed(ModelSpeed::Fastest, false, false, false, true),
+            effective_flagship_speed(ModelSpeed::Fastest, false, true),
             ModelSpeed::Default
         );
         // Deep mode is never downgraded
         assert_eq!(
-            effective_flagship_speed(ModelSpeed::Deep, true, true, true, true),
+            effective_flagship_speed(ModelSpeed::Deep, true, true),
             ModelSpeed::Deep
         );
 
@@ -3481,6 +4187,111 @@ mod tests {
         dup.push_back("fill:搜索框:11,6".to_owned());
         dup.push_back("fill:搜索框:11,6".to_owned());
         assert!(is_action_oscillating(&dup));
+    }
+
+    #[test]
+    fn action_history_and_oscillation_keys_never_leak_form_plaintext() {
+        let secret = "DEMO-FIELD-12345-SECRET-VALUE";
+        let fill = AgentAction::Fill {
+            x: 240.0,
+            y: 360.0,
+            target: "收件邮箱".into(),
+            content: secret.into(),
+            replace: true,
+        };
+        let label = action_history_label(&fill);
+        assert!(!label.contains("DEMO"), "label leaked plaintext: {label}");
+        assert!(!label.contains("12345"), "label leaked plaintext: {label}");
+        assert!(label.contains("填写"));
+        assert!(label.contains("收件邮箱"));
+        assert!(label.contains(&format!("{} 字", secret.chars().count())));
+
+        let typed_a = AgentAction::TypeText {
+            content: secret.into(),
+            submit: true,
+        };
+        let typed_b = AgentAction::TypeText {
+            content: "OTHER-SECRET-99999".into(),
+            submit: true,
+        };
+        let type_label = action_history_label(&typed_a);
+        assert!(!type_label.contains("DEMO"));
+        let osc_a = action_oscillation_key(&typed_a);
+        let osc_b = action_oscillation_key(&typed_b);
+        assert!(!osc_a.contains("DEMO"));
+        assert_eq!(osc_a, action_oscillation_key(&typed_a));
+        assert_ne!(osc_a, osc_b);
+    }
+
+    #[test]
+    fn realtime_tools_schema_hides_gui_form_when_ax_disabled() {
+        let with_ax = realtime_tools_schema(OperatingMode::Live, true);
+        let without_ax = realtime_tools_schema(OperatingMode::Live, false);
+        assert!(with_ax.iter().any(|t| t["name"] == "gui_form"));
+        assert!(!without_ax.iter().any(|t| t["name"] == "gui_form"));
+    }
+
+    #[tokio::test]
+    async fn openai_realtime_spawn_tool_execution_enforces_confirm_gate_before_input() {
+        let frames = FrameHub::new();
+        frames.push_bgra(
+            16,
+            16,
+            64,
+            doudive_vision::DisplayGeometry::default(),
+            vec![0u8; 16 * 64],
+        );
+        let live_ax = Arc::new(AxEngine::new());
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+
+        // Simulate "每步先问我" + user rejection on a Click call.
+        let confirm_called = Arc::new(AtomicBool::new(false));
+        let called_ref = Arc::clone(&confirm_called);
+        let deny_gate = LiveConfirmGate::with_mock(
+            true,
+            Arc::new(move |_q, _d, _abort| {
+                called_ref.store(true, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(crate::orchestrator::continuity::Attention(
+                        "未获确认，这一步没有执行".into(),
+                    )
+                    .into())
+                })
+            }),
+        );
+        let env = ToolExecEnv {
+            frames,
+            live_ax,
+            speed: ActionSpeed::Fast,
+            mode: OperatingMode::Live,
+            enable_ax: false,
+            rtt_ms: 40,
+            view: None,
+            queued: false,
+            confirm: deny_gate,
+        };
+        let call = LiveToolCall {
+            id: "rt-1".into(),
+            name: "gui_click".into(),
+            arguments_raw: "{}".into(),
+            action: AgentAction::Click {
+                x: 500.0,
+                y: 500.0,
+                target: "确认按钮".into(),
+            },
+        };
+        let running = spawn_tool_execution(1, call, env, done_tx, Arc::new(AtomicBool::new(false)));
+        let completion = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+            .await
+            .expect("completion within timeout")
+            .expect("completion item");
+        let _ = running.handle.await;
+        assert!(confirm_called.load(Ordering::SeqCst));
+        assert_eq!(completion.call_id, "rt-1");
+        assert!(
+            completion.confirm_denied.is_some(),
+            "denied confirmation must short-circuit before posting OS input"
+        );
     }
 
     #[tokio::test]

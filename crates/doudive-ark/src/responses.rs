@@ -131,9 +131,29 @@ pub struct InferenceOptions {
     /// Removes the single-step `final` boolean from GUI tool schemas so multi-step
     /// continuous loops only terminate on explicit `done(...)`.
     pub strip_final_flag: bool,
+    /// Advertise early refresh only on executors that re-observe the desktop
+    /// and discard the rest of a loading wait's tool batch.
+    pub adaptive_loading_wait: bool,
 }
 
 impl InferenceOptions {
+    pub(crate) fn configure_tools(&self, tools: &mut [Value]) {
+        for tool in tools {
+            if self.strip_final_flag {
+                if let Some(props) = tool
+                    .pointer_mut("/parameters/properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    props.remove("final");
+                }
+            }
+            if self.adaptive_loading_wait && tool["name"] == "gui_wait" {
+                tool["description"] = json!("Wait 100-3000 ms. For loading or animation only, send this tool alone with until_stable=true to refresh early after a visible change settles. For a requested time delay omit until_stable.");
+                tool["parameters"]["properties"]["until_stable"] = json!({"type":"boolean"});
+            }
+        }
+    }
+
     fn apply(&self, body: &mut Value, base_url: &str, model: &str, speed: ModelSpeed) {
         if is_openai_model_or_url(base_url, model) {
             set_speed_for_url(body, base_url, model, speed);
@@ -1173,16 +1193,7 @@ pub(crate) fn build_turn_body(
     } else {
         tools.extend(req.context_tools);
     }
-    if options.strip_final_flag {
-        for tool in &mut tools {
-            if let Some(props) = tool
-                .pointer_mut("/parameters/properties")
-                .and_then(Value::as_object_mut)
-            {
-                props.remove("final");
-            }
-        }
-    }
+    options.configure_tools(&mut tools);
 
     let mut body = if for_websocket {
         json!({

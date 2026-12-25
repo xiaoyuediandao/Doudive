@@ -54,16 +54,7 @@ pub fn build_prewarm_payload(
     options: InferenceOptions,
 ) -> Value {
     let mut tools = skydive_tools_schema(mode);
-    if options.strip_final_flag {
-        for tool in &mut tools {
-            if let Some(props) = tool
-                .pointer_mut("/parameters/properties")
-                .and_then(Value::as_object_mut)
-            {
-                props.remove("final");
-            }
-        }
-    }
+    options.configure_tools(&mut tools);
     let mut body = json!({
         "type": "response.create",
         "model": model,
@@ -157,7 +148,8 @@ impl OpenAiResponsesWs {
             else {
                 anyhow::bail!("OpenAI Responses WS 预热期间连接关闭");
             };
-            match frame.context("读取 OpenAI Responses WS 预热帧失败")? {
+            let frame = frame.context("读取 OpenAI Responses WS 预热帧失败")?;
+            match frame {
                 Message::Ping(p) => {
                     let _ = self.ws.send(Message::Pong(p)).await;
                 }
@@ -165,31 +157,22 @@ impl OpenAiResponsesWs {
                 Message::Close(c) => {
                     anyhow::bail!("OpenAI Responses WS 关闭: {c:?}");
                 }
-                Message::Text(text) => {
-                    let ev: Value = serde_json::from_str(&text)
+                Message::Text(_) | Message::Binary(_) => {
+                    let ev: Value = serde_json::from_slice(&frame.into_data())
                         .context("解析 OpenAI Responses WS 预热 JSON 失败")?;
                     match ev.get("type").and_then(Value::as_str).unwrap_or_default() {
                         "response.completed" => {
                             let id = ev
                                 .pointer("/response/id")
                                 .and_then(Value::as_str)
+                                .filter(|id| !id.trim().is_empty())
                                 .context("预热响应缺少 response.id")?;
                             return Ok(id.to_owned());
                         }
-                        "error" | "response.failed" => {
+                        "error" | "response.failed" | "response.incomplete" => {
                             anyhow::bail!("OpenAI Responses WS 预热失败 ({})", error_code(&ev));
                         }
                         _ => {}
-                    }
-                }
-                Message::Binary(bin) => {
-                    let text = String::from_utf8_lossy(&bin);
-                    if let Ok(ev) = serde_json::from_str::<Value>(&text) {
-                        if ev.get("type").and_then(Value::as_str) == Some("response.completed") {
-                            if let Some(id) = ev.pointer("/response/id").and_then(Value::as_str) {
-                                return Ok(id.to_owned());
-                            }
-                        }
                     }
                 }
             }
@@ -337,6 +320,73 @@ mod tests {
     use super::*;
     use crate::responses::MultimodalPart;
 
+    #[tokio::test]
+    async fn prewarm_accepts_only_a_completed_response_on_text_and_binary_sockets() {
+        for (payload, valid) in [
+            (
+                json!({"type":"response.completed","response":{"id":"ready"}}),
+                true,
+            ),
+            (
+                json!({"type":"response.completed","response":{"id":""}}),
+                false,
+            ),
+            (json!({"type":"response.failed"}), false),
+            (json!({"type":"response.incomplete"}), false),
+            (json!({"type":"error"}), false),
+        ] {
+            for binary in [false, true] {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let url = format!("http://{}/v1", listener.local_addr().unwrap());
+                let text = payload.to_string();
+                let server = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let req = socket.next().await.unwrap().unwrap();
+                    let req: Value = serde_json::from_slice(&req.into_data()).unwrap();
+                    assert_eq!(req["generate"], false);
+                    socket
+                        .send(if binary {
+                            Message::Binary(text.into_bytes().into())
+                        } else {
+                            Message::Text(text.into())
+                        })
+                        .await
+                        .unwrap();
+                    // A terminal error must not wait for another event or consume
+                    // a later response on the same connection.
+                    if !valid {
+                        let _ = socket
+                            .send(Message::Text(
+                                r#"{"type":"response.completed","response":{"id":"late"}}"#.into(),
+                            ))
+                            .await;
+                    }
+                });
+                let mut ws = OpenAiResponsesWs::connect(&SecretKey::new("fixture"), &url)
+                    .await
+                    .unwrap();
+                let id = ws
+                    .prewarm(
+                        "test",
+                        OperatingMode::Live,
+                        "",
+                        ModelSpeed::Fastest,
+                        Default::default(),
+                    )
+                    .await;
+                if valid {
+                    assert_eq!(id.unwrap(), "ready");
+                } else {
+                    assert!(id.is_err());
+                }
+                server.await.unwrap();
+            }
+        }
+    }
+
     #[test]
     fn responses_ws_url_maps_http_and_https_cleanly() {
         assert_eq!(
@@ -370,6 +420,15 @@ mod tests {
         assert_eq!(payload["store"], false);
         assert_eq!(payload["input"], json!([]));
         assert_eq!(payload["tool_choice"], "required");
+        let wait = payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "gui_wait")
+            .unwrap();
+        assert!(wait
+            .pointer("/parameters/properties/until_stable")
+            .is_none());
         assert!(payload["tools"]
             .as_array()
             .unwrap()
@@ -401,6 +460,7 @@ mod tests {
             InferenceOptions {
                 require_tool_call: true,
                 strip_final_flag: true,
+                adaptive_loading_wait: true,
                 ..Default::default()
             },
             true,
@@ -411,5 +471,16 @@ mod tests {
         assert_eq!(body["store"], false);
         assert_eq!(body["previous_response_id"], "resp_prewarm_1");
         assert_eq!(body["tool_choice"], "required");
+        let wait = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "gui_wait")
+            .unwrap();
+        assert_eq!(
+            wait["parameters"]["properties"]["until_stable"]["type"],
+            "boolean"
+        );
+        assert_eq!(wait["parameters"]["required"], json!(["ms"]));
     }
 }

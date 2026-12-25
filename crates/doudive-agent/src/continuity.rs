@@ -108,7 +108,7 @@ impl std::error::Error for Ambiguous {}
 /// A precise unresolved item. Unlike cancellation it never terminates
 /// concurrent readers or claims the whole task was explicitly paused.
 #[derive(Debug)]
-pub(super) struct Attention(pub String);
+pub(crate) struct Attention(pub String);
 impl std::fmt::Display for Attention {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)

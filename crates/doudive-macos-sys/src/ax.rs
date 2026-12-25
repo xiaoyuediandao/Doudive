@@ -3492,7 +3492,110 @@ impl EmptyEditor {
     }
 }
 
+/// Captured read-only identity of a focused editor used to distinguish a
+/// legitimate in-place control remount (e.g. React/WebKit/AppKit recreating an
+/// input node on first keystroke) from focus jumping to a different field in
+/// the same application.
+pub(crate) struct EditorIdentity {
+    window: RetainedAx,
+    subrole: Option<String>,
+    name: Option<String>,
+}
+
+impl EditorIdentity {
+    pub(crate) fn capture(field: &FocusedText) -> Option<Self> {
+        let owner = field.owner.as_ref()?;
+        let window = unsafe { RetainedAx(copy_ax_attr(owner.0, "AXWindow")?) };
+        let subrole = unsafe { copy_string_attr(owner.0, "AXSubrole") };
+        let name = field.field_name();
+        Some(Self {
+            window,
+            subrole,
+            name,
+        })
+    }
+
+    pub(crate) fn matches_rebuilt(&self, before: &FocusedText, after: &FocusedText) -> bool {
+        if before.pid != after.pid
+            || before.role != after.role
+            || before.secure
+            || after.secure
+            || !before.editable
+            || !after.editable
+        {
+            return false;
+        }
+        // Only treat a different AXUIElement as an in-place rebuild when the
+        // original control was actually destroyed/unmounted. If the original
+        // element is still alive, focus moved to a sibling field.
+        if before.owner_is_alive() {
+            return false;
+        }
+        let same_frame =
+            before
+                .frame
+                .zip(after.frame)
+                .is_some_and(|((x, y, w, h), (a, b, c, d))| {
+                    let height_ok = if before.role == "AXTextArea" {
+                        d >= h - 4.0
+                    } else {
+                        (h - d).abs() <= 4.0
+                    };
+                    w > 0.0
+                        && h > 0.0
+                        && c > 0.0
+                        && d > 0.0
+                        && (x - a).abs() <= 4.0
+                        && (y - b).abs() <= 4.0
+                        && (w - c).abs() <= 4.0
+                        && height_ok
+                });
+        if !same_frame {
+            return false;
+        }
+        let Some(owner) = &after.owner else {
+            return false;
+        };
+        unsafe {
+            copy_ax_attr(owner.0, "AXWindow")
+                .map(RetainedAx)
+                .is_some_and(|w| CFEqual(w.0, self.window.0))
+                && self.subrole == copy_string_attr(owner.0, "AXSubrole")
+                && self.name == after.field_name()
+        }
+    }
+}
+
 impl FocusedText {
+    #[cfg(test)]
+    pub(crate) fn synthetic(
+        pid: i32,
+        role: &str,
+        frame: Option<(f64, f64, f64, f64)>,
+        editable: bool,
+        secure: bool,
+        value: Option<&str>,
+        selection: Option<(isize, isize)>,
+    ) -> Self {
+        Self {
+            owner: None,
+            pid,
+            role: role.to_owned(),
+            secure,
+            editable,
+            value: value.map(str::to_owned),
+            selection,
+            frame,
+        }
+    }
+
+    fn owner_is_alive(&self) -> bool {
+        let Some(owner) = &self.owner else {
+            return false;
+        };
+        unsafe { copy_string_attr(owner.0, "AXRole").is_some() }
+    }
+
     fn empty_line(&self) -> bool {
         self.pid > 0
             && self.editable

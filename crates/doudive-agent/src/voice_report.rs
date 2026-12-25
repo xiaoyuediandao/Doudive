@@ -333,6 +333,13 @@ impl DoudiveRuntime {
         self.voice_report.lock().clone()
     }
 
+    /// Bind to this diagnostic session. A late result must not reach a
+    /// subsequent report. Only fixed field names and integers are accepted.
+    pub(crate) fn openai_step_recorder(&self) -> impl Fn(&[(&'static str, i64)]) + 'static {
+        let probe = self.diagnostic();
+        move |fields| probe.event("openai_step", fields)
+    }
+
     // Called under voice_change. A timer or worker from a previous diagnosis
     // can neither close a newly opened mic nor write into the next report.
     pub(super) fn start_diagnosis(

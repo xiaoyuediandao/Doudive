@@ -128,16 +128,145 @@ enum ChunkFocus {
 }
 
 fn check_post_delivery_focus(
-    _verified: bool,
-    _same_editor: Option<bool>,
+    verified: bool,
+    same_editor: Option<bool>,
     secure: bool,
-    _before_role: &str,
-    _after_role: &str,
+    before_role: &str,
+    after_role: &str,
 ) -> Result<()> {
     if secure {
         anyhow::bail!("已阻止向密码框输入");
     }
+    if !verified && same_editor == Some(false) {
+        anyhow::bail!(
+            "输入后焦点已改变（{} → {}），未核实输入结果",
+            before_role,
+            after_role
+        );
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorCheck {
+    Same,
+    Secure,
+    Moved,
+}
+
+/// Tracks the originally focused AX editor across chunks and submit,
+/// blocking same-app jumps to sibling inputs while permitting verified
+/// in-place control remounts when the original AX element was destroyed.
+struct TrackedEditor<'a> {
+    initial: &'a crate::FocusedText,
+    initial_identity: Option<crate::ax::EditorIdentity>,
+    rebuilt: Option<(crate::FocusedText, Option<crate::ax::EditorIdentity>)>,
+}
+
+impl<'a> TrackedEditor<'a> {
+    fn new(initial: &'a crate::FocusedText) -> Self {
+        Self {
+            initial,
+            initial_identity: crate::ax::EditorIdentity::capture(initial),
+            rebuilt: None,
+        }
+    }
+
+    fn current(&self) -> &crate::FocusedText {
+        self.rebuilt
+            .as_ref()
+            .map(|(field, _)| field)
+            .unwrap_or(self.initial)
+    }
+
+    fn check(&mut self, after: &crate::FocusedText) -> EditorCheck {
+        if after.secure {
+            return EditorCheck::Secure;
+        }
+        let (anchor, ident) = match &self.rebuilt {
+            Some((field, id)) => (field, id.as_ref()),
+            None => (self.initial, self.initial_identity.as_ref()),
+        };
+        if anchor.same_editor(after) {
+            return EditorCheck::Same;
+        }
+        if ident.is_some_and(|id| id.matches_rebuilt(anchor, after)) {
+            return EditorCheck::Same;
+        }
+        EditorCheck::Moved
+    }
+
+    fn check_and_track(&mut self, after: crate::FocusedText) -> EditorCheck {
+        if after.secure {
+            return EditorCheck::Secure;
+        }
+        let (anchor, ident) = match &self.rebuilt {
+            Some((field, id)) => (field, id.as_ref()),
+            None => (self.initial, self.initial_identity.as_ref()),
+        };
+        if anchor.same_editor(&after) {
+            return EditorCheck::Same;
+        }
+        if ident.is_some_and(|id| id.matches_rebuilt(anchor, &after)) {
+            let next_ident = crate::ax::EditorIdentity::capture(&after);
+            self.rebuilt = Some((after, next_ident));
+            return EditorCheck::Same;
+        }
+        EditorCheck::Moved
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChordStep {
+    ModDown(CGKeyCode, CGEventFlags),
+    ModUp(CGKeyCode, CGEventFlags),
+    PrimaryDown(CGEventFlags),
+    PrimaryUp(CGEventFlags),
+}
+
+const NX_DEVICELCTLKEYMASK: CGEventFlags = 0x0000_0001;
+const NX_DEVICELSHIFTKEYMASK: CGEventFlags = 0x0000_0002;
+const NX_DEVICELCMDKEYMASK: CGEventFlags = 0x0000_0008;
+const NX_DEVICELALTKEYMASK: CGEventFlags = 0x0000_0020;
+const NX_NONCOALESCEDMASK: CGEventFlags = 0x0000_0100;
+
+fn modifier_keys_for_flags(flags: CGEventFlags) -> Vec<(CGKeyCode, CGEventFlags)> {
+    let mut mods = Vec::new();
+    if flags & kCGEventFlagMaskCommand != 0 {
+        mods.push((55, kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK)); // kVK_Command
+    }
+    if flags & kCGEventFlagMaskControl != 0 {
+        mods.push((59, kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK)); // kVK_Control
+    }
+    if flags & kCGEventFlagMaskAlternate != 0 {
+        mods.push((58, kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK)); // kVK_Option
+    }
+    if flags & kCGEventFlagMaskShift != 0 {
+        mods.push((56, kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK)); // kVK_Shift
+    }
+    mods
+}
+
+fn validate_key_sequence(
+    keys: &[String],
+    frontmost_bundle_id: Option<&str>,
+    registered_shortcuts: u64,
+) -> Result<Vec<(CGKeyCode, CGEventFlags)>> {
+    anyhow::ensure!(!keys.is_empty(), "按键序列不能为空");
+    anyhow::ensure!(keys.len() <= 24, "按键序列最多支持 24 组按键");
+    let mut parsed = Vec::with_capacity(keys.len());
+    for (idx, chord) in keys.iter().enumerate() {
+        let (kc, flags) = parse_hotkey_chord(chord, frontmost_bundle_id)
+            .map_err(|e| anyhow::anyhow!("第 {} 个按键「{}」无效：{}", idx + 1, chord, e))?;
+        anyhow::ensure!(
+            !reserved(i64::from(kc), flags, registered_shortcuts),
+            "第 {} 个按键「{}」是 Doudive 的快捷键，可在通用设置中更改",
+            idx + 1,
+            chord
+        );
+        parsed.push((kc, flags));
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn click_hold_ms(speed: ActionSpeed) -> u64 {
@@ -765,7 +894,7 @@ impl InputController {
     }
 
     /// Performs a left click at `(x, y)` while holding hardware-style modifier keys
-    /// (e.g. `Cmd+Click`, `Shift+Click`, `Option+Click`) with RAII modifier & button cleanup.
+    /// (e.g. `Cmd+Click`, `Shift+Click`, `Option+Click`) with interrupt-safe RAII modifier & button cleanup.
     pub fn modifier_click(
         &self,
         x: f64,
@@ -783,62 +912,40 @@ impl InputController {
         thread::sleep(Duration::from_millis(click_hover_ms(speed)));
         self.pointer_preflight(Ok(()))?;
 
-        let (mods_guard, active_flags) = self.press_modifiers_raii(flags)?;
         let hold_ms = if frontmost_bundle_id == Some("com.apple.ScreenContinuity") {
             55
         } else {
             click_hold_ms(speed)
         };
-
-        struct MouseRelease<'a> {
-            ctl: &'a InputController,
-            x: f64,
-            y: f64,
-            flags: CGEventFlags,
-            armed: bool,
-        }
-        impl Drop for MouseRelease<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let _ = self.ctl.post_mouse_with_flags(
-                        kCGEventLeftMouseUp,
-                        self.x,
-                        self.y,
-                        kCGMouseButtonLeft,
-                        1,
-                        self.flags,
-                    );
-                }
+        let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
+        let res = self.execute_chord_with(flags, hold_ms, 24, 16, |step| match step {
+            ChordStep::ModDown(mod_kc, active_flags) => {
+                self.post_modifier_flag_event(src, mod_kc, true, active_flags)
             }
+            ChordStep::ModUp(mod_kc, remaining_flags) => {
+                self.post_modifier_flag_event(src, mod_kc, false, remaining_flags)
+            }
+            ChordStep::PrimaryDown(active_flags) => self.post_mouse_with_flags(
+                kCGEventLeftMouseDown,
+                x,
+                y,
+                kCGMouseButtonLeft,
+                1,
+                active_flags,
+            ),
+            ChordStep::PrimaryUp(active_flags) => self.post_mouse_with_flags(
+                kCGEventLeftMouseUp,
+                x,
+                y,
+                kCGMouseButtonLeft,
+                1,
+                active_flags,
+            ),
+        });
+        if !src.is_null() {
+            unsafe { CFRelease(src as CFTypeRef) };
         }
-        self.post_mouse_with_flags(
-            kCGEventLeftMouseDown,
-            x,
-            y,
-            kCGMouseButtonLeft,
-            1,
-            active_flags,
-        )?;
-        let mut mouse_guard = MouseRelease {
-            ctl: self,
-            x,
-            y,
-            flags: active_flags,
-            armed: true,
-        };
-        thread::sleep(Duration::from_millis(hold_ms));
-        self.post_mouse_with_flags(
-            kCGEventLeftMouseUp,
-            x,
-            y,
-            kCGMouseButtonLeft,
-            1,
-            active_flags,
-        )?;
-        mouse_guard.armed = false;
-        thread::sleep(Duration::from_millis(16));
-        drop(mods_guard);
-        Ok(())
+        res
     }
 
     pub fn drag(&self, sx: f64, sy: f64, ex: f64, ey: f64, speed: ActionSpeed) -> Result<()> {
@@ -1211,10 +1318,18 @@ impl InputController {
         }
         if !chunk.is_empty() {
             self.check_aborted()?;
+            if let Some(field) = crate::ax::read_focused_text(false) {
+                anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+                anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+            }
             self.unicode_chunk(&chunk)?;
         }
         if submit {
             self.check_aborted()?;
+            if let Some(field) = crate::ax::read_focused_text(false) {
+                anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+                anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+            }
             self.press_hotkey("return", None)?;
         }
         Ok("Typed directly via CGEvent (custom/canvas editor; inspect updated frame)".into())
@@ -1505,19 +1620,26 @@ impl InputController {
 
         // Final password-field & focus-identity safety check right before posting keystrokes
         // whenever selection/clearing ran (otherwise `before` was just verified <1ms ago).
+        let mut tracked = TrackedEditor::new(&before);
         let mut last_value = before.value.clone();
         let mut last_selection = before.selection;
         if mutated_before_type {
             if let Some(current) = crate::ax::read_focused_text(false) {
-                anyhow::ensure!(!current.secure, "已阻止向密码框输入");
-                anyhow::ensure!(
-                    current.pid == before.pid,
-                    "输入前应用焦点已切换（pid {} → {}），未发送文字",
-                    before.pid,
-                    current.pid
-                );
-                last_value = current.value;
-                last_selection = current.selection;
+                let current_role = current.role.clone();
+                let next_val = current.value.clone();
+                let next_sel = current.selection;
+                match tracked.check_and_track(current) {
+                    EditorCheck::Secure => anyhow::bail!("已阻止向密码框输入"),
+                    EditorCheck::Moved => anyhow::bail!(
+                        "输入前焦点已改变（{} → {}），未发送文字",
+                        before.role,
+                        current_role
+                    ),
+                    EditorCheck::Same => {
+                        last_value = next_val;
+                        last_selection = next_sel;
+                    }
+                }
             }
         }
 
@@ -1536,20 +1658,21 @@ impl InputController {
                     let Some(after) = crate::ax::read_focused_text(retry) else {
                         return Ok(ChunkFocus::Unavailable);
                     };
-                    if after.secure {
-                        return Ok(ChunkFocus::Secure);
-                    }
-                    if after.pid != before.pid || !after.editable {
-                        return Ok(ChunkFocus::Moved);
-                    }
                     let progressed = before.confirms_prefix(&after, prefix, replace)
                         || (last_value.is_some() && after.value != last_value)
                         || (last_value.is_none()
                             && last_selection.is_some()
                             && after.selection != last_selection);
+                    let next_val = after.value.clone();
+                    let next_sel = after.selection;
+                    match tracked.check_and_track(after) {
+                        EditorCheck::Secure => return Ok(ChunkFocus::Secure),
+                        EditorCheck::Moved => return Ok(ChunkFocus::Moved),
+                        EditorCheck::Same => {}
+                    }
                     if progressed {
-                        last_value = after.value;
-                        last_selection = after.selection;
+                        last_value = next_val;
+                        last_selection = next_sel;
                     }
                     Ok(ChunkFocus::Same { progressed })
                 },
@@ -1601,26 +1724,33 @@ impl InputController {
             }
             if !verified {
                 if let Some(after) = crate::ax::read_focused_text(false) {
+                    let after_role = after.role.clone();
+                    let same = tracked.check(&after) == EditorCheck::Same;
                     check_post_delivery_focus(
                         false,
-                        Some(before.same_editor(&after)),
+                        Some(same),
                         after.secure,
-                        &before.role,
-                        &after.role,
+                        &tracked.current().role,
+                        &after_role,
                     )?;
                 }
             }
             if submit {
                 self.check_aborted()?;
-                if let Some(current) = crate::ax::read_focused_text(false) {
-                    anyhow::ensure!(!current.secure, "已阻止向密码框输入");
-                    if current.pid != before.pid {
-                        anyhow::bail!(
-                            "输入后应用焦点已切换（pid {} → {}），已取消回车",
-                            before.pid,
-                            current.pid
-                        );
-                    }
+                let current = crate::ax::read_focused_text(false)
+                    .or_else(|| crate::ax::read_focused_text(true));
+                let Some(current) = current else {
+                    anyhow::bail!("输入后未能核实原输入框焦点，已取消回车，请核对当前内容");
+                };
+                let current_role = current.role.clone();
+                match tracked.check_and_track(current) {
+                    EditorCheck::Secure => anyhow::bail!("已阻止向密码框输入"),
+                    EditorCheck::Moved => anyhow::bail!(
+                        "输入后焦点已改变（{} → {}），已取消回车，请核对当前内容",
+                        tracked.current().role,
+                        current_role
+                    ),
+                    EditorCheck::Same => {}
                 }
                 self.press_hotkey("return", None)?;
             }
@@ -2045,72 +2175,126 @@ impl InputController {
         Ok(())
     }
 
-    /// Presses hardware-style modifier keys (`kCGEventFlagsChanged` with device-dependent
-    /// Left modifier bits and `NX_NONCOALESCEDMASK`) and returns an RAII release guard plus
-    /// the combined active event flags.
-    fn press_modifiers_raii(
+    fn post_modifier_flag_event(
+        &self,
+        src: CGEventSourceRef,
+        mod_kc: CGKeyCode,
+        down: bool,
+        flags: CGEventFlags,
+    ) -> Result<()> {
+        unsafe {
+            let ev = CGEventCreateKeyboardEvent(src, mod_kc, down);
+            anyhow::ensure!(!ev.is_null(), "无法创建修饰键事件");
+            CGEventSetType(ev, kCGEventFlagsChanged);
+            CGEventSetFlags(ev, flags);
+            CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+            if down {
+                self.posted.store(true, Ordering::Release);
+            }
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev as CFTypeRef);
+        }
+        Ok(())
+    }
+
+    fn post_key_event(
+        &self,
+        src: CGEventSourceRef,
+        kc: CGKeyCode,
+        down: bool,
+        flags: CGEventFlags,
+    ) -> Result<()> {
+        unsafe {
+            let ev = CGEventCreateKeyboardEvent(src, kc, down);
+            anyhow::ensure!(!ev.is_null(), "无法创建键盘事件");
+            CGEventSetFlags(ev, flags);
+            CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+            if down {
+                self.posted.store(true, Ordering::Release);
+            }
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev as CFTypeRef);
+        }
+        Ok(())
+    }
+
+    /// Interrupt-safe chord executor shared by modifier-click, iPhone Mirroring
+    /// chords, and keyboard holds. Checks `abort_flag` before every modifier
+    /// down and before primary down, sleeps interruptibly between presses, and
+    /// unconditionally releases any pressed primary key and modifiers in reverse
+    /// order before returning.
+    fn execute_chord_with(
         &self,
         flags: CGEventFlags,
-    ) -> Result<(ModifierChordGuard, CGEventFlags)> {
-        const NX_DEVICELCTLKEYMASK: CGEventFlags = 0x0000_0001;
-        const NX_DEVICELSHIFTKEYMASK: CGEventFlags = 0x0000_0002;
-        const NX_DEVICELCMDKEYMASK: CGEventFlags = 0x0000_0008;
-        const NX_DEVICELALTKEYMASK: CGEventFlags = 0x0000_0020;
-        const NX_NONCOALESCEDMASK: CGEventFlags = 0x0000_0100;
-
-        let mut mods: Vec<(CGKeyCode, CGEventFlags)> = Vec::new();
-        if flags & kCGEventFlagMaskCommand != 0 {
-            mods.push((55, kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK)); // kVK_Command
-        }
-        if flags & kCGEventFlagMaskControl != 0 {
-            mods.push((59, kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK)); // kVK_Control
-        }
-        if flags & kCGEventFlagMaskAlternate != 0 {
-            mods.push((58, kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK)); // kVK_Option
-        }
-        if flags & kCGEventFlagMaskShift != 0 {
-            mods.push((56, kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK)); // kVK_Shift
-        }
-        let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
-        let mut guard = ModifierChordGuard {
-            src,
-            pressed: Vec::with_capacity(mods.len()),
-        };
+        hold_ms: u64,
+        post_mod_delay_ms: u64,
+        release_gap_ms: u64,
+        mut emit: impl FnMut(ChordStep) -> Result<()>,
+    ) -> Result<()> {
+        let mods = modifier_keys_for_flags(flags);
+        let mut pressed: Vec<(CGKeyCode, CGEventFlags)> = Vec::with_capacity(mods.len());
         let mut active: CGEventFlags = 0;
-        if !mods.is_empty() {
-            self.posted.store(true, Ordering::Release);
-            for (mod_kc, flag) in mods {
-                active |= flag;
-                unsafe {
-                    let ev = CGEventCreateKeyboardEvent(src, mod_kc, true);
-                    if !ev.is_null() {
-                        CGEventSetType(ev, kCGEventFlagsChanged);
-                        CGEventSetFlags(ev, active | NX_NONCOALESCEDMASK);
-                        CGEventSetIntegerValueField(
-                            ev,
-                            kCGEventSourceUserData,
-                            DOUDIVE_EVENT_MAGIC,
-                        );
-                        CGEventPost(kCGHIDEventTap, ev);
-                        CFRelease(ev as CFTypeRef);
-                    }
+        let mut primary_down = false;
+        let mut active_key_flags: CGEventFlags = 0;
+
+        let cleanup = |emit: &mut dyn FnMut(ChordStep) -> Result<()>,
+                       primary_down: &mut bool,
+                       key_flags: CGEventFlags,
+                       pressed: &mut Vec<(CGKeyCode, CGEventFlags)>,
+                       release_gap_ms: u64| {
+            if *primary_down {
+                let _ = emit(ChordStep::PrimaryUp(key_flags));
+                *primary_down = false;
+                if !pressed.is_empty() && release_gap_ms > 0 {
+                    thread::sleep(Duration::from_millis(release_gap_ms));
                 }
-                guard.pressed.push((mod_kc, flag));
-                thread::sleep(Duration::from_millis(24));
             }
-        }
-        Ok((
-            guard,
-            if active == 0 {
+            let mut remaining: CGEventFlags = pressed.iter().fold(0, |acc, (_, f)| acc | *f);
+            for &(mod_kc, flag) in pressed.iter().rev() {
+                remaining &= !flag;
+                let _ = emit(ChordStep::ModUp(mod_kc, remaining | NX_NONCOALESCEDMASK));
+                thread::sleep(Duration::from_millis(8));
+            }
+            pressed.clear();
+        };
+
+        let result = (|| -> Result<()> {
+            self.check_aborted()?;
+            for (mod_kc, flag) in mods {
+                self.check_aborted()?;
+                active |= flag;
+                emit(ChordStep::ModDown(mod_kc, active | NX_NONCOALESCEDMASK))?;
+                pressed.push((mod_kc, flag));
+                if post_mod_delay_ms > 0 {
+                    self.sleep_interruptible(post_mod_delay_ms)?;
+                }
+            }
+            active_key_flags = if active == 0 {
                 0
             } else {
                 active | NX_NONCOALESCEDMASK
-            },
-        ))
+            };
+            self.check_aborted()?;
+            emit(ChordStep::PrimaryDown(active_key_flags))?;
+            primary_down = true;
+            if hold_ms > 0 {
+                self.sleep_interruptible(hold_ms)?;
+            }
+            Ok(())
+        })();
+
+        cleanup(
+            &mut emit,
+            &mut primary_down,
+            active_key_flags,
+            &mut pressed,
+            release_gap_ms,
+        );
+        result
     }
 
     /// Sends a full hardware-style modifier chord (`kCGEventFlagsChanged` modifier press →
-    /// primary key down/up → `kCGEventFlagsChanged` modifier release with RAII drop safety).
+    /// primary key down/up → `kCGEventFlagsChanged` modifier release with interrupt-safe cleanup).
     /// Includes macOS Left-side device-dependent modifier bits (`NX_DEVICEL*KEYMASK`) and
     /// `NX_NONCOALESCEDMASK` on a single shared `CGEventSource` so remote/mirrored HID
     /// consumers such as `iPhone Mirroring` (`ScreenContinuity`) forward Left GUI/Ctrl/Alt/Shift
@@ -2123,34 +2307,21 @@ impl InputController {
         if flags == 0 {
             return self.key_pair(kc, 0, &[]);
         }
-
-        let (guard, key_flags) = self.press_modifiers_raii(flags)?;
-        let src = guard.src;
-        unsafe {
-            let down = CGEventCreateKeyboardEvent(src, kc, true);
-            let up = CGEventCreateKeyboardEvent(src, kc, false);
-            if down.is_null() || up.is_null() {
-                if !down.is_null() {
-                    CFRelease(down);
-                }
-                if !up.is_null() {
-                    CFRelease(up);
-                }
-                anyhow::bail!("无法创建键盘事件");
+        let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
+        let res = self.execute_chord_with(flags, 36, 24, 24, |step| match step {
+            ChordStep::ModDown(mod_kc, active_flags) => {
+                self.post_modifier_flag_event(src, mod_kc, true, active_flags)
             }
-            for event in [down, up] {
-                CGEventSetFlags(event, key_flags);
-                CGEventSetIntegerValueField(event, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+            ChordStep::ModUp(mod_kc, remaining_flags) => {
+                self.post_modifier_flag_event(src, mod_kc, false, remaining_flags)
             }
-            CGEventPost(kCGHIDEventTap, down);
-            thread::sleep(Duration::from_millis(36));
-            CGEventPost(kCGHIDEventTap, up);
-            CFRelease(down);
-            CFRelease(up);
+            ChordStep::PrimaryDown(key_flags) => self.post_key_event(src, kc, true, key_flags),
+            ChordStep::PrimaryUp(key_flags) => self.post_key_event(src, kc, false, key_flags),
+        });
+        if !src.is_null() {
+            unsafe { CFRelease(src as CFTypeRef) };
         }
-        thread::sleep(Duration::from_millis(24));
-        drop(guard);
-        Ok(())
+        res
     }
 
     pub fn press_hotkey(&self, keys: &str, frontmost_bundle_id: Option<&str>) -> Result<()> {
@@ -2164,7 +2335,7 @@ impl InputController {
     }
 
     /// Holds a single key or modifier chord down for `hold_ms` (clamped `50..=5000`),
-    /// polling `abort_flag` every 20ms and guaranteeing key-up & modifier release via RAII Drop.
+    /// polling `abort_flag` every 20ms and guaranteeing key-up & modifier release on abort.
     pub fn press_hotkey_hold(
         &self,
         keys: &str,
@@ -2180,104 +2351,61 @@ impl InputController {
         );
         self.check_aborted()?;
 
-        let (mods_guard, key_flags) = if flags != 0 {
-            let (g, active) = self.press_modifiers_raii(flags)?;
-            (Some(g), active)
-        } else {
-            (None, 0)
-        };
-        let src = mods_guard
-            .as_ref()
-            .map(|g| g.src)
-            .unwrap_or_else(|| unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) });
-        let own_src = mods_guard.is_none();
-
-        let (down, up) = unsafe {
-            let down = CGEventCreateKeyboardEvent(src, kc, true);
-            let up = CGEventCreateKeyboardEvent(src, kc, false);
-            if down.is_null() || up.is_null() {
-                if !down.is_null() {
-                    CFRelease(down);
-                }
-                if !up.is_null() {
-                    CFRelease(up);
-                }
-                if own_src && !src.is_null() {
-                    CFRelease(src as CFTypeRef);
-                }
-                anyhow::bail!("无法创建键盘事件");
+        let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
+        let res = self.execute_chord_with(flags, hold_ms, 24, 16, |step| match step {
+            ChordStep::ModDown(mod_kc, active_flags) => {
+                self.post_modifier_flag_event(src, mod_kc, true, active_flags)
             }
-            for event in [down, up] {
-                CGEventSetFlags(event, key_flags);
-                CGEventSetIntegerValueField(event, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
+            ChordStep::ModUp(mod_kc, remaining_flags) => {
+                self.post_modifier_flag_event(src, mod_kc, false, remaining_flags)
             }
-            (down, up)
-        };
-
-        struct KeyHoldGuard {
-            up: CGEventRef,
-            src: CGEventSourceRef,
-            own_src: bool,
-            armed: bool,
+            ChordStep::PrimaryDown(key_flags) => self.post_key_event(src, kc, true, key_flags),
+            ChordStep::PrimaryUp(key_flags) => self.post_key_event(src, kc, false, key_flags),
+        });
+        if !src.is_null() {
+            unsafe { CFRelease(src as CFTypeRef) };
         }
-        impl Drop for KeyHoldGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    if self.armed && !self.up.is_null() {
-                        CGEventPost(kCGHIDEventTap, self.up);
-                    }
-                    if !self.up.is_null() {
-                        CFRelease(self.up);
-                    }
-                    if self.own_src && !self.src.is_null() {
-                        CFRelease(self.src as CFTypeRef);
-                    }
-                }
-            }
-        }
-
-        self.posted.store(true, Ordering::Release);
-        unsafe {
-            CGEventPost(kCGHIDEventTap, down);
-            CFRelease(down);
-        }
-        let mut key_guard = KeyHoldGuard {
-            up,
-            src,
-            own_src,
-            armed: true,
-        };
-        let wait_res = self.sleep_interruptible(hold_ms);
-        unsafe {
-            CGEventPost(kCGHIDEventTap, key_guard.up);
-        }
-        key_guard.armed = false;
-        drop(key_guard);
-        if mods_guard.is_some() {
-            thread::sleep(Duration::from_millis(16));
-            drop(mods_guard);
-        }
-        wait_res
+        res
     }
 
     /// Dispatches a fluid sequence of keyboard inputs (e.g. directional moves, navigation bursts)
-    /// with human-like pacing while honoring abort interrupts between every key.
+    /// with atomic upfront validation of all keys and reserved shortcuts before any key is posted,
+    /// interruptible pacing between keys, and explicit progress reporting on mid-sequence failure.
     pub fn press_key_sequence(
         &self,
         keys: &[String],
         interval_ms: u64,
         frontmost_bundle_id: Option<&str>,
     ) -> Result<usize> {
-        anyhow::ensure!(!keys.is_empty(), "按键序列不能为空");
-        let capped = keys.len().min(24);
-        let pace = Duration::from_millis(interval_ms.clamp(15, 500));
+        self.ensure_input()?;
+        let parsed = validate_key_sequence(keys, frontmost_bundle_id, shortcuts())?;
+        let pace_ms = interval_ms.clamp(15, 500);
+        let total = parsed.len();
+        let mirror = frontmost_bundle_id == Some("com.apple.ScreenContinuity");
         let mut count = 0usize;
-        for (idx, chord) in keys.iter().take(capped).enumerate() {
-            self.check_aborted()?;
-            self.press_hotkey(chord, frontmost_bundle_id)?;
+        for (idx, (kc, flags)) in parsed.into_iter().enumerate() {
+            if let Err(err) = self.check_aborted() {
+                if count > 0 {
+                    anyhow::bail!("已执行 {count}/{total} 个按键后中断：{err}");
+                }
+                return Err(err);
+            }
+            let send_res = if flags != 0 && mirror {
+                self.key_pair_with_modifier_chord(kc, flags)
+            } else {
+                self.key_pair(kc, flags, &[])
+            };
+            if let Err(err) = send_res {
+                if count > 0 {
+                    anyhow::bail!("已执行 {count}/{total} 个按键后失败：{err}");
+                }
+                return Err(err);
+            }
             count += 1;
-            if idx + 1 < capped {
-                std::thread::sleep(pace);
+            if idx + 1 < total {
+                if let Err(err) = self.sleep_interruptible(pace_ms) {
+                    anyhow::bail!("已执行 {count}/{total} 个按键后中断：{err}");
+                }
             }
         }
         Ok(count)
@@ -2406,35 +2534,6 @@ pub fn is_terminal_app(bundle_id: Option<&str>) -> bool {
     TERMINAL_BUNDLES
         .iter()
         .any(|&t| bid.eq_ignore_ascii_case(t))
-}
-
-struct ModifierChordGuard {
-    src: CGEventSourceRef,
-    pressed: Vec<(CGKeyCode, CGEventFlags)>,
-}
-
-impl Drop for ModifierChordGuard {
-    fn drop(&mut self) {
-        const NX_NONCOALESCEDMASK: CGEventFlags = 0x0000_0100;
-        let mut remaining: CGEventFlags = self.pressed.iter().fold(0, |acc, (_, f)| acc | *f);
-        for &(mod_kc, flag) in self.pressed.iter().rev() {
-            remaining &= !flag;
-            unsafe {
-                let ev = CGEventCreateKeyboardEvent(self.src, mod_kc, false);
-                if !ev.is_null() {
-                    CGEventSetType(ev, kCGEventFlagsChanged);
-                    CGEventSetFlags(ev, remaining | NX_NONCOALESCEDMASK);
-                    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
-                    CGEventPost(kCGHIDEventTap, ev);
-                    CFRelease(ev as CFTypeRef);
-                }
-            }
-            thread::sleep(Duration::from_millis(8));
-        }
-        if !self.src.is_null() {
-            unsafe { CFRelease(self.src as CFTypeRef) };
-        }
-    }
 }
 
 pub fn parse_modifier_flags(modifiers: &[String]) -> Result<CGEventFlags> {
@@ -2669,7 +2768,7 @@ pub enum StreamOpenError {
 pub struct StreamTyper {
     ctl: InputController,
     cancel_flag: Arc<AtomicBool>,
-    before_ax: Option<crate::FocusedText>,
+    before_ax: Option<(crate::FocusedText, Option<crate::ax::EditorIdentity>)>,
     before_pid: Option<i32>,
     own_pid: i32,
     frontmost_pid: Box<dyn Fn() -> Option<i32> + Send>,
@@ -2810,6 +2909,11 @@ impl StreamTyper {
             )));
         }
 
+        let before_ax = before_ax.map(|field| {
+            let ident = crate::ax::EditorIdentity::capture(&field);
+            (field, ident)
+        });
+
         Ok(Self {
             ctl,
             cancel_flag,
@@ -2832,7 +2936,10 @@ impl StreamTyper {
         Ok(())
     }
 
-    fn check_focus(&self) -> Result<()> {
+    fn check_focus_with(
+        &mut self,
+        mut read_focus: impl FnMut(bool) -> Option<crate::FocusedText>,
+    ) -> Result<()> {
         self.check_cancelled()?;
         self.ctl.check_aborted()?;
         let cur_front = (self.frontmost_pid)();
@@ -2846,20 +2953,29 @@ impl StreamTyper {
                 "输入时应用焦点已切换（pid {expected} → {cur}），已停止后续输入"
             );
         }
-        if let Some(before) = &self.before_ax {
+        if let Some((before, ident)) = &mut self.before_ax {
             let retry_start = Instant::now();
             loop {
-                self.check_cancelled()?;
+                if self.cancel_flag.load(Ordering::Acquire) {
+                    anyhow::bail!("流式输入已取消");
+                }
                 self.ctl.check_aborted()?;
                 let deep = retry_start.elapsed() >= Duration::from_millis(12);
-                if let Some(cur) = crate::ax::read_focused_text(deep) {
+                if let Some(cur) = read_focus(deep) {
                     anyhow::ensure!(!cur.secure, "已阻止向密码框输入");
                     anyhow::ensure!(cur.pid != self.own_pid, "焦点仍在 Doudive，已取消输入");
-                    anyhow::ensure!(
-                        cur.pid == before.pid && cur.editable,
-                        "输入时焦点已改变，已停止后续输入"
-                    );
-                    return Ok(());
+                    if before.same_editor(&cur) {
+                        return Ok(());
+                    }
+                    if ident
+                        .as_ref()
+                        .is_some_and(|id| id.matches_rebuilt(before, &cur))
+                    {
+                        *ident = crate::ax::EditorIdentity::capture(&cur);
+                        *before = cur;
+                        return Ok(());
+                    }
+                    anyhow::bail!("输入时焦点已改变，已停止后续输入");
                 }
                 if retry_start.elapsed() >= Duration::from_millis(45) {
                     anyhow::bail!("输入时未能核实焦点，已停止，不会重发文字");
@@ -2867,7 +2983,7 @@ impl StreamTyper {
                 thread::sleep(Duration::from_millis(6));
             }
         } else {
-            if let Some(cur) = crate::ax::read_focused_text(false) {
+            if let Some(cur) = read_focus(false) {
                 anyhow::ensure!(!cur.secure, "已阻止向密码框输入");
                 anyhow::ensure!(cur.pid != self.own_pid, "焦点仍在 Doudive，已取消输入");
             }
@@ -2879,6 +2995,10 @@ impl StreamTyper {
             }
             Ok(())
         }
+    }
+
+    fn check_focus(&mut self) -> Result<()> {
+        self.check_focus_with(crate::ax::read_focused_text)
     }
 
     /// Posts incremental text in `<= MAX_UNICODE_CHUNK_UTF16` chunks, verifying
@@ -3192,7 +3312,7 @@ mod tests {
     }
 
     #[test]
-    fn post_delivery_blocks_secure_fields_and_tolerates_transient_focus_readback() {
+    fn post_delivery_rejects_unverified_focus_jump_and_blocks_secure_fields() {
         assert!(
             check_post_delivery_focus(true, Some(false), false, "AXTextField", "AXGroup").is_ok()
         );
@@ -3203,7 +3323,7 @@ mod tests {
         assert!(check_post_delivery_focus(false, None, false, "AXTextField", "").is_ok());
         assert!(
             check_post_delivery_focus(false, Some(false), false, "AXTextArea", "AXTextField")
-                .is_ok()
+                .is_err()
         );
         // Password / secure field hard block MUST remain strictly enforced.
         assert!(
@@ -3499,5 +3619,244 @@ mod interrupted_gesture {
         assert_eq!(flags & kCGEventFlagMaskControl, 0);
         assert_eq!(parse_modifier_flags(&[]).unwrap(), 0);
         assert!(parse_modifier_flags(&["bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn same_app_focus_jump_stops_remaining_chunks_and_blocks_return() {
+        let ctl = InputController::new(Arc::new(AtomicBool::new(false)), None);
+        let field_a = crate::FocusedText::synthetic(
+            42,
+            "AXTextField",
+            Some((100., 100., 220., 30.)),
+            true,
+            false,
+            Some(""),
+            Some((0, 0)),
+        );
+        let field_b = crate::FocusedText::synthetic(
+            42,
+            "AXTextField",
+            Some((100., 500., 220., 30.)),
+            true,
+            false,
+            Some(""),
+            Some((0, 0)),
+        );
+        let mut tracked = TrackedEditor::new(&field_a);
+        let mut posted: Vec<String> = Vec::new();
+        let mut sent = false;
+        let err = ctl
+            .type_chunks_checked(
+                "abcdefghijklmnopqrstuvwxyz",
+                true,
+                &mut sent,
+                |chunk| {
+                    posted.push(String::from_utf16_lossy(chunk));
+                    Ok(())
+                },
+                |_prefix, _retry| {
+                    // Simulate focus jumping to another editable field in the SAME pid.
+                    match tracked.check(&field_b) {
+                        EditorCheck::Secure => Ok(ChunkFocus::Secure),
+                        EditorCheck::Moved => Ok(ChunkFocus::Moved),
+                        EditorCheck::Same => Ok(ChunkFocus::Same { progressed: true }),
+                    }
+                },
+            )
+            .unwrap_err();
+        assert!(sent);
+        assert_eq!(
+            posted,
+            vec!["abcdefghijklmnopqrst"],
+            "remaining text must not be posted into sibling field B"
+        );
+        assert!(err.to_string().contains("焦点已改变"));
+        // Pre-submit verification on field B must also reject Return.
+        assert_eq!(tracked.check(&field_b), EditorCheck::Moved);
+        // Original field A remains accepted.
+        assert_eq!(tracked.check(&field_a), EditorCheck::Same);
+    }
+
+    #[test]
+    fn stream_typer_stops_on_same_app_focus_jump_between_chunks_and_before_return() {
+        let field_a = crate::FocusedText::synthetic(
+            77,
+            "AXTextField",
+            Some((80., 100., 240., 28.)),
+            true,
+            false,
+            Some(""),
+            Some((0, 0)),
+        );
+        let field_a_copy = crate::FocusedText::synthetic(
+            77,
+            "AXTextField",
+            Some((80., 100., 240., 28.)),
+            true,
+            false,
+            Some("hello"),
+            Some((5, 0)),
+        );
+        let field_b = crate::FocusedText::synthetic(
+            77,
+            "AXTextField",
+            Some((80., 500., 240., 28.)),
+            true,
+            false,
+            Some(""),
+            Some((0, 0)),
+        );
+        let mut typer = StreamTyper {
+            ctl: InputController::new(Arc::new(AtomicBool::new(false)), None),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            before_ax: Some((field_a, None)),
+            before_pid: Some(77),
+            own_pid: 1,
+            frontmost_pid: Box::new(|| Some(77)),
+        };
+        assert!(typer
+            .check_focus_with(|_| Some(crate::FocusedText::synthetic(
+                field_a_copy.pid,
+                &field_a_copy.role,
+                field_a_copy.frame,
+                field_a_copy.editable,
+                field_a_copy.secure,
+                field_a_copy.value.as_deref(),
+                field_a_copy.selection,
+            )))
+            .is_ok());
+        let err = typer
+            .check_focus_with(|_| {
+                Some(crate::FocusedText::synthetic(
+                    field_b.pid,
+                    &field_b.role,
+                    field_b.frame,
+                    field_b.editable,
+                    field_b.secure,
+                    field_b.value.as_deref(),
+                    field_b.selection,
+                ))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("焦点已改变"));
+    }
+
+    #[test]
+    fn chord_abort_during_single_or_multi_modifier_never_posts_primary_key() {
+        // 1. Shift+A aborted right as Shift is pressed -> only Shift down + Shift up, zero primary key.
+        let abort = Arc::new(AtomicBool::new(false));
+        let ctl = InputController::new(abort.clone(), None);
+        let mut events = Vec::new();
+        let err = ctl
+            .execute_chord_with(kCGEventFlagMaskShift, 200, 24, 0, |step| {
+                events.push(step);
+                if matches!(step, ChordStep::ModDown(_, _)) {
+                    abort.store(true, Ordering::Release);
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.is::<PermitRevoked>());
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], ChordStep::ModDown(56, _)));
+        assert!(matches!(events[1], ChordStep::ModUp(56, _)));
+
+        // 2. Cmd+Option+Shift+A aborted on 2nd modifier -> 3rd mod and primary never sent;
+        //    mods 2 and 1 released in reverse order.
+        let abort2 = Arc::new(AtomicBool::new(false));
+        let ctl2 = InputController::new(abort2.clone(), None);
+        let mut events2 = Vec::new();
+        let mut mod_downs = 0usize;
+        let err2 = ctl2
+            .execute_chord_with(
+                kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift,
+                200,
+                24,
+                0,
+                |step| {
+                    events2.push(step);
+                    if matches!(step, ChordStep::ModDown(_, _)) {
+                        mod_downs += 1;
+                        if mod_downs == 2 {
+                            abort2.store(true, Ordering::Release);
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(err2.is::<PermitRevoked>());
+        assert_eq!(events2.len(), 4);
+        assert!(matches!(events2[0], ChordStep::ModDown(55, _))); // Cmd
+        assert!(matches!(events2[1], ChordStep::ModDown(58, _))); // Option
+        assert!(matches!(events2[2], ChordStep::ModUp(58, _))); // Option released first
+        assert!(matches!(events2[3], ChordStep::ModUp(55, _))); // Cmd released second
+        assert!(!events2
+            .iter()
+            .any(|e| matches!(e, ChordStep::PrimaryDown(_) | ChordStep::PrimaryUp(_))));
+
+        // 3. Abort before any modifier -> zero events posted.
+        let ctl3 = InputController::new(Arc::new(AtomicBool::new(true)), None);
+        let mut events3 = Vec::new();
+        assert!(ctl3
+            .execute_chord_with(kCGEventFlagMaskCommand, 50, 24, 0, |step| {
+                events3.push(step);
+                Ok(())
+            })
+            .is_err());
+        assert!(events3.is_empty());
+    }
+
+    #[test]
+    fn chord_abort_during_primary_hold_releases_primary_then_modifier_and_returns_err() {
+        let abort = Arc::new(AtomicBool::new(false));
+        let ctl = InputController::new(abort.clone(), None);
+        let mut events = Vec::new();
+        let err = ctl
+            .execute_chord_with(kCGEventFlagMaskCommand, 500, 1, 0, |step| {
+                events.push(step);
+                if matches!(step, ChordStep::PrimaryDown(_)) {
+                    abort.store(true, Ordering::Release);
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.is::<PermitRevoked>());
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[0], ChordStep::ModDown(55, _)));
+        assert!(matches!(events[1], ChordStep::PrimaryDown(_)));
+        assert!(matches!(events[2], ChordStep::PrimaryUp(_)));
+        assert!(matches!(events[3], ChordStep::ModUp(55, _)));
+    }
+
+    #[test]
+    fn key_sequence_validates_all_keys_and_reserved_shortcuts_atomically() {
+        // Invalid second key must fail upfront before any key is dispatched.
+        let err =
+            validate_key_sequence(&["space".into(), "bogus_key".into()], None, 0).unwrap_err();
+        assert!(err.to_string().contains("第 2 个按键"));
+
+        // Modifier-only key or multi-primary chord rejected upfront.
+        assert!(validate_key_sequence(&["left".into(), "shift".into()], None, 0).is_err());
+        assert!(validate_key_sequence(&["left".into(), "cmd+a+b".into()], None, 0).is_err());
+
+        // Overlong (> 24) and empty sequences rejected upfront.
+        assert!(validate_key_sequence(&[], None, 0).is_err());
+        let too_many: Vec<String> = (0..25).map(|_| "space".into()).collect();
+        assert!(validate_key_sequence(&too_many, None, 0).is_err());
+
+        // Reserved Doudive shortcut (e.g. Cmd+D registered on low 32 bits) rejected upfront.
+        let reserved_cmd_d = kCGEventFlagMaskCommand;
+        let err = validate_key_sequence(&["space".into(), "cmd+d".into()], None, reserved_cmd_d)
+            .unwrap_err();
+        assert!(err.to_string().contains("Doudive 的快捷键"));
+
+        // Valid sequence parses cleanly.
+        let ok = validate_key_sequence(&["space".into(), "left".into(), "cmd+c".into()], None, 0)
+            .unwrap();
+        assert_eq!(ok.len(), 3);
+        assert_eq!(ok[0], (49, 0));
+        assert_eq!(ok[1], (123, 0));
+        assert_eq!(ok[2], (8, kCGEventFlagMaskCommand));
     }
 }

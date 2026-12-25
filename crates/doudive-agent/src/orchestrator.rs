@@ -10,7 +10,7 @@ mod activity;
 #[path = "brain.rs"]
 mod brain;
 #[path = "continuity.rs"]
-mod continuity;
+pub(crate) mod continuity;
 #[path = "decision.rs"]
 mod decision;
 #[path = "desktop.rs"]
@@ -342,6 +342,12 @@ pub(crate) struct Execution {
     voice_origin: Option<focus::Surface>,
     voice_plan: Mutex<Option<brain::VoicePlan>>,
     layer_history: Mutex<desktop::transition::History>,
+}
+
+impl Execution {
+    pub(crate) fn runtime_arc(&self) -> Arc<DoudiveRuntime> {
+        Arc::clone(&self.runtime)
+    }
 }
 
 impl std::ops::Deref for Execution {
@@ -702,6 +708,8 @@ impl DoudiveRuntime {
                 self.interrupt.editor_focus(editing);
                 if editing && self.active_task.lock().stamp().occupied {
                     bridge::append_log("指令栏正在编辑，后台工作继续");
+                } else if editing && !self.has_fixture() {
+                    crate::openai_live_runner::begin_flagship_input(self);
                 }
             }
             BridgeEvent::TextSubmit(text) => {
@@ -1452,6 +1460,99 @@ impl DoudiveRuntime {
         bridge::append_log("已停止任务与收音");
     }
 
+    /// Unified confirmation banner wait usable by both `Execution`-bound tasks
+    /// (Gemini Live, OpenAI Realtime goal, OpenAI Responses) and persistent
+    /// voice sessions (`DoudiveRuntime`). An RAII guard ensures the banner and
+    /// `pending_confirm` slot are always cleaned up on abort, cancel, or timeout.
+    pub(crate) async fn confirm_live_action(
+        &self,
+        abort: &AtomicBool,
+        task_token: Option<&Arc<AtomicBool>>,
+        question: &str,
+        detail: &str,
+        risk_pct: f64,
+        seconds: u64,
+    ) -> Result<()> {
+        struct ConfirmGuard<'a> {
+            pending: &'a Mutex<Option<oneshot::Sender<bool>>>,
+            interrupt: &'a HumanInterruptMonitor,
+            armed: bool,
+        }
+        impl Drop for ConfirmGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.pending.lock().take();
+                    bridge::hide_confirm_banner();
+                    self.interrupt.set_agent_executing(true);
+                }
+            }
+        }
+
+        let (tx, mut rx) = oneshot::channel();
+        let mut guard = {
+            let _owner = task_token.map(|_| self.active_task.lock());
+            if abort.load(Ordering::Acquire) {
+                anyhow::bail!("INTERRUPTED_BY_USER");
+            }
+            if let Some(tok) = task_token {
+                if tok.load(Ordering::Acquire) {
+                    anyhow::bail!("INTERRUPTED_BY_USER");
+                }
+                ensure!(Arc::ptr_eq(tok, &self.interrupt.abort_flag()), "任务已切换");
+            }
+            let mut slot = self.pending_confirm.lock();
+            ensure!(slot.is_none(), "已有待确认操作");
+            *slot = Some(tx);
+            let guard = ConfirmGuard {
+                pending: &self.pending_confirm,
+                interrupt: &self.interrupt,
+                armed: true,
+            };
+            self.interrupt.set_agent_executing(false);
+            bridge::set_status(PillStatusCode::Confirming, "等待确认");
+            bridge::show_confirm_banner(question, detail, risk_pct, seconds as i32);
+            guard
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds.saturating_add(1));
+        let approved = loop {
+            if abort.load(Ordering::Acquire)
+                || task_token.is_some_and(|tok| tok.load(Ordering::Acquire))
+            {
+                anyhow::bail!("INTERRUPTED_BY_USER");
+            }
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                break false;
+            }
+            match tokio::time::timeout(remain.min(Duration::from_millis(25)), &mut rx).await {
+                Ok(Ok(decision)) => break decision,
+                Ok(Err(_)) => break false,
+                Err(_) => continue,
+            }
+        };
+
+        let _owner = task_token.map(|_| self.active_task.lock());
+        self.pending_confirm.lock().take();
+        bridge::hide_confirm_banner();
+        self.interrupt.set_agent_executing(true);
+        guard.armed = false;
+
+        if abort.load(Ordering::Acquire) {
+            anyhow::bail!("INTERRUPTED_BY_USER");
+        }
+        if let Some(tok) = task_token {
+            if tok.load(Ordering::Acquire) {
+                anyhow::bail!("INTERRUPTED_BY_USER");
+            }
+            ensure!(Arc::ptr_eq(tok, &self.interrupt.abort_flag()), "任务已切换");
+        }
+        if !approved {
+            return Err(continuity::Attention("未获确认，这一步没有执行".to_owned()).into());
+        }
+        Ok(())
+    }
+
     fn abort_locked(&self, slot: &mut focus::Work) {
         slot.invalidate();
         bridge::set_held(false);
@@ -1934,7 +2035,10 @@ impl DoudiveRuntime {
                             base_url: s.openai_base_url.clone(),
                             model: s.openai_model.clone(),
                             instructions: "Connection check.".into(),
-                            tools: doudive_ark::skydive_tools_schema(s.operating_mode),
+                            tools: crate::openai_live_runner::realtime_tools_schema(
+                                s.operating_mode,
+                                s.enable_ax_tree,
+                            ),
                             enable_audio_input: true,
                             auto_create_response: false,
                             require_tool_call: s.operating_mode == OperatingMode::Live,

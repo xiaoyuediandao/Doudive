@@ -29,6 +29,7 @@ zip = { version = "8.6", default-features = false, features = ["deflate-flate2-z
 
 [dev-dependencies]
 base64.workspace = true
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [features]
 desktop-check = ["doudive-bridge/desktop-check", "doudive-macos-sys/desktop-check"]

@@ -4,18 +4,259 @@
 //! where ScreenCaptureKit desktop frames stream continuously in the background while
 //! non-blocking tool invocations dispatch immediately onto the macOS input controller.
 
-use crate::orchestrator::Execution;
+use crate::orchestrator::{DoudiveRuntime, Execution};
 use anyhow::{Context, Result};
 use doudive_ark::{
     build_system_prompt, gemini_live, skydive_tools_schema, AgentAction, LiveEvent,
-    LiveSessionConfig, LiveToolResponse, ToolScheduling,
+    LiveSessionConfig, LiveToolCall, LiveToolResponse, ToolScheduling,
 };
 use doudive_bridge::{self as bridge, PillStatusCode};
 use doudive_config::{resolve_gemini_api_key, OperatingMode, Settings};
 use doudive_macos_sys::InputController;
 use doudive_vision::{is_significant_change, luma_change_metrics};
-use std::sync::atomic::Ordering;
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+pub(crate) type ConfirmActionFn = Arc<
+    dyn Fn(String, String, Arc<AtomicBool>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Local step-by-step confirmation policy enforced at the shared Live/Realtime
+/// execution boundary (`dispatch_live_action_raw`).
+#[derive(Clone, Default)]
+pub(crate) struct LiveConfirmGate {
+    pub(crate) ask_each: bool,
+    pub(crate) expected_luma_sig: Option<Vec<u8>>,
+    pub(crate) confirm: Option<ConfirmActionFn>,
+}
+
+impl LiveConfirmGate {
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn for_execution(exec: &Execution, ask_each: bool, countdown_secs: u64) -> Self {
+        if !ask_each {
+            return Self::none();
+        }
+        let rt = exec.runtime_arc();
+        let task_token = exec.token.clone();
+        Self {
+            ask_each: true,
+            expected_luma_sig: None,
+            confirm: Some(Arc::new(move |question, detail, abort| {
+                let rt = Arc::clone(&rt);
+                let tok = Arc::clone(&task_token);
+                Box::pin(async move {
+                    rt.confirm_live_action(
+                        &abort,
+                        Some(&tok),
+                        &question,
+                        &detail,
+                        0.0,
+                        countdown_secs,
+                    )
+                    .await
+                })
+            })),
+        }
+    }
+
+    pub(crate) fn for_runtime_voice(
+        rt: Arc<DoudiveRuntime>,
+        ask_each: bool,
+        countdown_secs: u64,
+    ) -> Self {
+        if !ask_each {
+            return Self::none();
+        }
+        Self {
+            ask_each: true,
+            expected_luma_sig: None,
+            confirm: Some(Arc::new(move |question, detail, abort| {
+                let rt = Arc::clone(&rt);
+                Box::pin(async move {
+                    rt.confirm_live_action(&abort, None, &question, &detail, 0.0, countdown_secs)
+                        .await
+                })
+            })),
+        }
+    }
+
+    pub(crate) fn with_luma_sig(mut self, sig: Option<Vec<u8>>) -> Self {
+        self.expected_luma_sig = sig;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mock(ask_each: bool, confirm: ConfirmActionFn) -> Self {
+        Self {
+            ask_each,
+            expected_luma_sig: None,
+            confirm: Some(confirm),
+        }
+    }
+}
+
+/// Strictly preserves the user-configured `max_steps_per_turn` (clamping only
+/// zero up to 1) across every Live / Realtime / Responses runner.
+pub(crate) fn effective_step_budget(configured: usize) -> usize {
+    configured.max(1)
+}
+
+/// Gemini Live streams continuous video without an `AX_TREE` snapshot, so hide
+/// `gui_form` (which relies on `AX_TREE` element IDs).
+pub(crate) fn gemini_live_tools(mode: OperatingMode) -> Vec<serde_json::Value> {
+    let mut tools = skydive_tools_schema(mode);
+    tools.retain(|t| t["name"].as_str() != Some("gui_form"));
+    tools
+}
+
+fn build_gemini_live_prompt(mode: OperatingMode, custom_instructions: &str) -> String {
+    let base = build_system_prompt(mode, custom_instructions);
+    format!(
+        "{base}\n\n[Gemini Live 视频流规则]\n\
+         - 当前实时视频流仅包含连续桌面画面，不含 AX_TREE 控件编号；填写表单请直接按画面坐标调用 gui_fill / gui_click，不要依赖控件编号。"
+    )
+}
+
+#[derive(Debug)]
+struct RunningGeminiCall {
+    id: String,
+    abort: Arc<AtomicBool>,
+    cancelled: bool,
+}
+
+enum GeminiNextCall {
+    Done(LiveToolCall),
+    Run {
+        call: LiveToolCall,
+        abort: Arc<AtomicBool>,
+    },
+    BudgetExceeded,
+}
+
+/// Decouples Gemini Live WebSocket event reception from serial tool execution so
+/// `ToolCallCancelled` immediately removes queued calls and signals any active
+/// hold/typing/confirmation worker to stop without sending stale `toolResponse`s.
+struct GeminiCallScheduler {
+    pending: VecDeque<LiveToolCall>,
+    cancelled_ids: HashSet<String>,
+    running: Option<RunningGeminiCall>,
+    steps: usize,
+    max_actions: usize,
+}
+
+impl GeminiCallScheduler {
+    fn new(max_actions: usize) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            cancelled_ids: HashSet::new(),
+            running: None,
+            steps: 0,
+            max_actions: effective_step_budget(max_actions),
+        }
+    }
+
+    fn has_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    fn enqueue(&mut self, calls: Vec<LiveToolCall>) {
+        for call in calls {
+            if self.cancelled_ids.remove(&call.id) {
+                continue;
+            }
+            self.pending.push_back(call);
+        }
+    }
+
+    /// Cancels any pending or currently running calls matching `ids`.
+    /// Returns `(removed_pending, cancelled_running)`.
+    fn cancel_ids(&mut self, ids: &[String]) -> (usize, bool) {
+        let mut removed_pending = 0usize;
+        let mut cancelled_running = false;
+        for id in ids {
+            let before = self.pending.len();
+            self.pending.retain(|c| c.id != *id);
+            let removed = before.saturating_sub(self.pending.len());
+            removed_pending += removed;
+            let hit_running = if let Some(running) = self.running.as_mut() {
+                if running.id == *id {
+                    running.abort.store(true, Ordering::Release);
+                    running.cancelled = true;
+                    cancelled_running = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if removed == 0 && !hit_running {
+                if self.cancelled_ids.len() >= 256 {
+                    self.cancelled_ids.clear();
+                }
+                self.cancelled_ids.insert(id.clone());
+            }
+        }
+        (removed_pending, cancelled_running)
+    }
+
+    fn next_to_start(&mut self) -> Option<GeminiNextCall> {
+        if self.running.is_some() {
+            return None;
+        }
+        let call = self.pending.pop_front()?;
+        if matches!(call.action, AgentAction::Done { .. }) {
+            return Some(GeminiNextCall::Done(call));
+        }
+        if self.steps >= self.max_actions {
+            self.pending.clear();
+            return Some(GeminiNextCall::BudgetExceeded);
+        }
+        self.steps += 1;
+        let abort = Arc::new(AtomicBool::new(false));
+        self.running = Some(RunningGeminiCall {
+            id: call.id.clone(),
+            abort: abort.clone(),
+            cancelled: false,
+        });
+        Some(GeminiNextCall::Run { call, abort })
+    }
+
+    /// Marks the active call complete. Returns `true` iff the call was NOT
+    /// cancelled and should emit a `toolResponse`.
+    fn on_finished(&mut self, id: &str) -> bool {
+        if self.running.as_ref().is_some_and(|r| r.id == id) {
+            let finished = self.running.take().unwrap();
+            !finished.cancelled
+        } else {
+            false
+        }
+    }
+
+    fn abort_all(&mut self) {
+        self.pending.clear();
+        if let Some(running) = self.running.as_mut() {
+            running.abort.store(true, Ordering::Release);
+            running.cancelled = true;
+        }
+    }
+}
+
+struct GeminiCallResult {
+    id: String,
+    name: String,
+    result: Result<String>,
+}
 
 /// Runs a desktop goal over the native full-duplex Gemini Live WebSocket backend.
 pub(crate) async fn run_gemini_live_goal(
@@ -39,8 +280,11 @@ pub(crate) async fn run_gemini_live_goal(
     let config = LiveSessionConfig {
         model: settings.gemini_live_model.clone(),
         mode: settings.operating_mode,
-        system_prompt: build_system_prompt(settings.operating_mode, &settings.custom_instructions),
-        tools: skydive_tools_schema(settings.operating_mode),
+        system_prompt: build_gemini_live_prompt(
+            settings.operating_mode,
+            &settings.custom_instructions,
+        ),
+        tools: gemini_live_tools(settings.operating_mode),
         enable_proactive_video: true,
         resume_handle: None,
     };
@@ -133,90 +377,117 @@ pub(crate) async fn run_gemini_live_goal(
     transport.send_text(goal)?;
     bridge::set_status(PillStatusCode::Thinking, "实时观看并执行");
 
-    let mut steps = 0usize;
+    let ask_each =
+        crate::safety::ask_each(&settings.custom_instructions) || crate::safety::ask_each(goal);
+    let confirm_gate =
+        LiveConfirmGate::for_execution(exec, ask_each, settings.confirm_countdown_secs);
+    let mut scheduler = GeminiCallScheduler::new(settings.max_steps_per_turn);
+    let (call_done_tx, mut call_done_rx) = mpsc::unbounded_channel::<GeminiCallResult>();
     let mut final_summary = String::new();
     let mut completed = false;
-    let max_actions = settings.max_steps_per_turn.max(40);
+    let mut idle_since = Instant::now();
 
-    let run_result: Result<()> = loop {
-        if exec.token.load(Ordering::Acquire) {
-            break Err(anyhow::anyhow!("INTERRUPTED_BY_USER"));
-        }
-        let next = tokio::time::timeout(Duration::from_secs(45), conn.events.recv()).await;
-        let event = match next {
-            Ok(Some(ev)) => ev,
-            Ok(None) => break Ok(()),
-            Err(_) => {
-                bridge::append_log("实时视频流空闲超时，结束本次任务");
-                break Ok(());
-            }
-        };
-
-        match event {
-            LiveEvent::SetupComplete => {}
-            LiveEvent::SessionResumption(_) => {}
-            LiveEvent::GoAway { time_left } => {
-                bridge::append_log(&format!(
-                    "实时会话即将刷新 ({})",
-                    time_left.as_deref().unwrap_or("soon")
-                ));
-            }
-            LiveEvent::OutputTranscript { text, .. } | LiveEvent::TextDelta(text) => {
-                if !text.trim().is_empty() {
-                    final_summary.push_str(&text);
+    let spawn_next_call =
+        |scheduler: &mut GeminiCallScheduler, completed: &mut bool, final_summary: &str| {
+            match scheduler.next_to_start() {
+                None => {}
+                Some(GeminiNextCall::BudgetExceeded) => {
+                    bridge::append_log(&format!(
+                        "已达单次任务最大动作上限（{}），自动结束",
+                        scheduler.max_actions
+                    ));
+                    *completed = true;
                 }
-            }
-            LiveEvent::InputTranscript { .. } => {}
-            LiveEvent::ToolCallCancelled(ids) => {
-                bridge::append_log(&format!("实时会话取消了 {} 个未执行动作", ids.len()));
-            }
-            LiveEvent::TurnComplete { idle, .. } => {
-                if completed && idle {
-                    break Ok(());
+                Some(GeminiNextCall::Done(call)) => {
+                    let summary = match &call.action {
+                        AgentAction::Done { summary } => summary.trim(),
+                        _ => "",
+                    };
+                    let reply = if summary.is_empty() {
+                        final_summary.trim().to_owned()
+                    } else {
+                        summary.to_owned()
+                    };
+                    if !reply.is_empty() {
+                        bridge::show_answer(&reply);
+                    }
+                    let _ = transport.send_tool_responses(vec![LiveToolResponse {
+                        id: call.id,
+                        name: call.name,
+                        output: "Task completed".into(),
+                        scheduling: ToolScheduling::Silent,
+                    }]);
+                    *completed = true;
                 }
-            }
-            LiveEvent::Closed(reason) => {
-                if completed {
-                    break Ok(());
-                }
-                break Err(anyhow::anyhow!("Gemini Live 会话断开: {reason}"));
-            }
-            LiveEvent::ToolCalls(calls) => {
-                let mut responses = Vec::with_capacity(calls.len());
-                for call in calls {
-                    if exec.token.load(Ordering::Acquire) {
-                        break;
-                    }
-                    steps += 1;
-                    if steps > max_actions {
-                        bridge::append_log("已达单次任务最大动作上限，自动结束");
-                        completed = true;
-                        break;
-                    }
-                    if let AgentAction::Done { summary } = &call.action {
-                        let reply = if summary.trim().is_empty() {
-                            final_summary.trim().to_owned()
-                        } else {
-                            summary.trim().to_owned()
-                        };
-                        if !reply.is_empty() {
-                            bridge::show_answer(&reply);
-                        }
-                        responses.push(LiveToolResponse {
-                            id: call.id,
-                            name: call.name,
-                            output: "Task completed".into(),
-                            scheduling: ToolScheduling::Silent,
-                        });
-                        completed = true;
-                        break;
-                    }
-
+                Some(GeminiNextCall::Run { call, abort }) => {
                     let desc = call.action.short_description();
                     bridge::set_status(PillStatusCode::Executing, &desc);
                     bridge::append_log(&format!("[ACT] Live · {desc}"));
-                    let exec_res = dispatch_live_action(exec, &call.action, settings).await;
+                    let frames = exec.frames.clone();
+                    let speed = settings.action_speed;
+                    let mode = settings.operating_mode;
+                    let gate = confirm_gate
+                        .clone()
+                        .with_luma_sig(frames.latest().map(|f| f.luma_sig.clone()));
+                    let done_tx = call_done_tx.clone();
+                    tokio::spawn(async move {
+                        let result = dispatch_live_action_raw(
+                            &frames,
+                            abort,
+                            &call.action,
+                            speed,
+                            mode,
+                            None,
+                            gate,
+                        )
+                        .await;
+                        let _ = done_tx.send(GeminiCallResult {
+                            id: call.id,
+                            name: call.name,
+                            result,
+                        });
+                    });
+                }
+            }
+        };
 
+    let run_result: Result<()> = loop {
+        if exec.token.load(Ordering::Acquire) {
+            scheduler.abort_all();
+            break Err(anyhow::anyhow!("INTERRUPTED_BY_USER"));
+        }
+        if completed && !scheduler.has_running() {
+            break Ok(());
+        }
+
+        let tick_ms = if scheduler.has_running() { 15 } else { 250 };
+        tokio::select! {
+            biased;
+            Some(done) = call_done_rx.recv() => {
+                idle_since = Instant::now();
+                let should_reply = scheduler.on_finished(&done.id);
+                if exec.token.load(Ordering::Acquire) {
+                    scheduler.abort_all();
+                    break Err(anyhow::anyhow!("INTERRUPTED_BY_USER"));
+                }
+                if let Err(err) = &done.result {
+                    if err
+                        .chain()
+                        .any(|c| c.is::<crate::orchestrator::continuity::Attention>())
+                    {
+                        scheduler.abort_all();
+                        if should_reply {
+                            let _ = transport.send_tool_responses(vec![LiveToolResponse {
+                                id: done.id,
+                                name: done.name,
+                                output: format!("ERROR: {err}"),
+                                scheduling: ToolScheduling::Interrupt,
+                            }]);
+                        }
+                        break Err(done.result.unwrap_err());
+                    }
+                }
+                if should_reply {
                     // Push the fresh post-action desktop frame immediately so the model sees
                     // the live visual result before or alongside the tool response.
                     if let Some(post_frame) = exec.frames.latest() {
@@ -227,48 +498,88 @@ pub(crate) async fn run_gemini_live_goal(
                             let _ = transport.send_video_frame(jpeg);
                         }
                     }
-
-                    let (output, scheduling) = match exec_res {
+                    let (output, scheduling) = match done.result {
                         Ok(msg) => (msg, ToolScheduling::Silent),
                         Err(err) => {
                             bridge::append_log(&format!("[WARN] Live 动作失败: {err}"));
                             (format!("ERROR: {err}"), ToolScheduling::Interrupt)
                         }
                     };
-                    responses.push(LiveToolResponse {
-                        id: call.id,
-                        name: call.name,
+                    let _ = transport.send_tool_responses(vec![LiveToolResponse {
+                        id: done.id,
+                        name: done.name,
                         output,
                         scheduling,
-                    });
+                    }]);
                 }
-                let _ = transport.send_tool_responses(responses);
-                if completed {
+                spawn_next_call(&mut scheduler, &mut completed, &final_summary);
+                if completed && !scheduler.has_running() {
+                    break Ok(());
+                }
+            }
+            ev = conn.events.recv() => {
+                let Some(event) = ev else {
+                    scheduler.abort_all();
+                    break Ok(());
+                };
+                idle_since = Instant::now();
+                match event {
+                    LiveEvent::SetupComplete => {}
+                    LiveEvent::SessionResumption(_) => {}
+                    LiveEvent::GoAway { time_left } => {
+                        bridge::append_log(&format!(
+                            "实时会话即将刷新 ({})",
+                            time_left.as_deref().unwrap_or("soon")
+                        ));
+                    }
+                    LiveEvent::OutputTranscript { text, .. } | LiveEvent::TextDelta(text) => {
+                        if !text.trim().is_empty() {
+                            final_summary.push_str(&text);
+                        }
+                    }
+                    LiveEvent::InputTranscript { .. } => {}
+                    LiveEvent::ToolCallCancelled(ids) => {
+                        let (removed, hit_running) = scheduler.cancel_ids(&ids);
+                        bridge::append_log(&format!(
+                            "实时会话取消了 {} 个动作（撤销排队 {removed} 个，中止执行中 {} 个）",
+                            ids.len(),
+                            usize::from(hit_running)
+                        ));
+                    }
+                    LiveEvent::TurnComplete { idle, .. } => {
+                        if completed && idle && !scheduler.has_running() {
+                            break Ok(());
+                        }
+                    }
+                    LiveEvent::Closed(reason) => {
+                        scheduler.abort_all();
+                        if completed {
+                            break Ok(());
+                        }
+                        break Err(anyhow::anyhow!("Gemini Live 会话断开: {reason}"));
+                    }
+                    LiveEvent::ToolCalls(calls) => {
+                        scheduler.enqueue(calls);
+                        spawn_next_call(&mut scheduler, &mut completed, &final_summary);
+                        if completed && !scheduler.has_running() {
+                            break Ok(());
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(tick_ms)) => {
+                if !scheduler.has_running() && idle_since.elapsed() >= Duration::from_secs(45) {
+                    bridge::append_log("实时视频流空闲超时，结束本次任务");
                     break Ok(());
                 }
             }
         }
     };
 
+    scheduler.abort_all();
     video_pump.abort();
     transport.close();
     run_result
-}
-
-async fn dispatch_live_action(
-    exec: &Execution,
-    action: &AgentAction,
-    settings: &Settings,
-) -> Result<String> {
-    dispatch_live_action_raw(
-        &exec.frames,
-        exec.token.clone(),
-        action,
-        settings.action_speed,
-        settings.operating_mode,
-        None,
-    )
-    .await
 }
 
 /// Actions whose effect depends on screen coordinates from the frame the model saw.
@@ -290,6 +601,26 @@ pub(crate) fn is_pointer_action(action: &AgentAction) -> bool {
             | AgentAction::AxPress { .. }
             | AgentAction::AxSetValue { .. }
     )
+}
+
+pub(crate) fn live_wait_ms(ms: u64) -> u64 {
+    ms.clamp(20, 3000)
+}
+
+/// Async sleep bounded in <= 25ms slices so user emergency stop (`abort`) interrupts
+/// any `gui_wait` promptly instead of blocking up to 3 seconds.
+pub(crate) async fn sleep_abortable_ms(ms: u64, abort: &AtomicBool) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+    loop {
+        if abort.load(Ordering::Acquire) {
+            anyhow::bail!("INTERRUPTED_BY_USER");
+        }
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return Ok(());
+        }
+        tokio::time::sleep(remain.min(Duration::from_millis(25))).await;
+    }
 }
 
 fn element_by_id<'a>(
@@ -489,6 +820,73 @@ pub(crate) fn check_live_action_safety(action: &AgentAction) -> Result<()> {
     Ok(())
 }
 
+/// Enforces hard-block safety rules, optional step-by-step confirmation
+/// (`ask_each`), and post-confirmation focus & screen stability verification
+/// before any mutating OS action is dispatched.
+pub(crate) async fn enforce_live_action_guard_with<FPid, FSig>(
+    action: &AgentAction,
+    mode: OperatingMode,
+    token: &Arc<AtomicBool>,
+    confirm: &LiveConfirmGate,
+    mut read_frontmost_pid: FPid,
+    mut read_luma_sig: FSig,
+) -> Result<()>
+where
+    FPid: FnMut() -> Option<i32>,
+    FSig: FnMut() -> Option<Vec<u8>>,
+{
+    if !matches!(mode, OperatingMode::Live | OperatingMode::Background)
+        || !action.is_mutating_os_action()
+    {
+        return Ok(());
+    }
+    check_live_action_safety(action)?;
+    if !confirm.ask_each {
+        return Ok(());
+    }
+    if token.load(Ordering::Acquire) {
+        anyhow::bail!("INTERRUPTED_BY_USER");
+    }
+    let Some(confirm_fn) = &confirm.confirm else {
+        anyhow::bail!("未配置确认通道，已阻止执行操作");
+    };
+    let before_pid = read_frontmost_pid();
+    let before_sig = confirm
+        .expected_luma_sig
+        .clone()
+        .or_else(&mut read_luma_sig);
+    let desc = action.short_description();
+    confirm_fn(
+        "允许这次操作吗？".to_owned(),
+        format!("{desc} · 按你的要求逐步确认"),
+        Arc::clone(token),
+    )
+    .await?;
+    if token.load(Ordering::Acquire) {
+        anyhow::bail!("INTERRUPTED_BY_USER");
+    }
+    if !matches!(
+        action,
+        AgentAction::OpenApp { .. } | AgentAction::OpenUrl { .. }
+    ) {
+        let after_pid = read_frontmost_pid();
+        if before_pid.is_some() && after_pid != before_pid {
+            anyhow::bail!("确认期间当前应用焦点已变化，已取消执行，请核对最新画面");
+        }
+    }
+    if is_pointer_action(action) {
+        if let (Some(prev), Some(now)) = (before_sig.as_deref(), read_luma_sig().as_deref()) {
+            if !prev.is_empty() && !now.is_empty() {
+                let (g, t) = luma_change_metrics(prev, now);
+                if is_significant_change(g, t) {
+                    anyhow::bail!("确认期间桌面画面已变化，已取消旧坐标操作，请核对最新画面");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn dispatch_live_action_raw(
     frames: &doudive_vision::FrameHub,
     token: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -496,12 +894,17 @@ pub(crate) async fn dispatch_live_action_raw(
     speed: doudive_config::ActionSpeed,
     mode: OperatingMode,
     ax_snap: Option<std::sync::Arc<doudive_macos_sys::AxSnapshot>>,
+    confirm: LiveConfirmGate,
 ) -> Result<String> {
-    if matches!(mode, OperatingMode::Live | OperatingMode::Background)
-        && action.is_mutating_os_action()
-    {
-        check_live_action_safety(action)?;
-    }
+    enforce_live_action_guard_with(
+        action,
+        mode,
+        &token,
+        &confirm,
+        || bridge::frontmost_app_info().map(|(pid, _)| pid),
+        || frames.latest().map(|f| f.luma_sig.clone()),
+    )
+    .await?;
     let geom = frames
         .latest()
         .map(|f| f.geometry)
@@ -519,7 +922,8 @@ pub(crate) async fn dispatch_live_action_raw(
     };
 
     if let AgentAction::Wait { ms } = action {
-        tokio::time::sleep(Duration::from_millis(ms.clamp(20, 3000))).await;
+        let ms = live_wait_ms(ms);
+        sleep_abortable_ms(ms, &token).await?;
         return Ok(format!("Waited {ms}ms"));
     }
     if let Some(out) = draw_overlay_action(&action, geom, ax_snap.as_deref()) {
@@ -926,9 +1330,18 @@ pub(crate) async fn dispatch_live_action_raw(
                 Ok(format!("Set {element_id} to {} chars", value.chars().count()))
             }
             AgentAction::Form { fields } => {
+                let Some(snap) = snap_ref else {
+                    anyhow::bail!(
+                        "当前会话未提供 AX_TREE 控件快照，无法执行 gui_form，请改用 gui_fill / gui_click 坐标操作"
+                    );
+                };
                 let mut report = Vec::with_capacity(fields.len());
+                let mut applied = 0usize;
                 for field in fields {
-                    let Some(el) = element_by_id(snap_ref, &field.id) else {
+                    if abort_flag.load(Ordering::Acquire) {
+                        anyhow::bail!("操作已中止");
+                    }
+                    let Some(el) = element_by_id(Some(snap), &field.id) else {
                         report.push(format!("{}: not found in the current AX_TREE", field.id));
                         continue;
                     };
@@ -944,10 +1357,12 @@ pub(crate) async fn dispatch_live_action_raw(
                             if want != now {
                                 ctl.click(lx, ly, speed)?;
                             }
+                            applied += 1;
                             report.push(format!("{}: {}", field.id, if want { "on" } else { "off" }));
                         }
                         "AXPopUpButton" | "AXMenuButton" => {
                             ctl.click(lx, ly, speed)?;
+                            applied += 1;
                             report.push(format!(
                                 "{}: menu opened; pick \"{}\" from the visible menu next (remaining fields not processed)",
                                 field.id, field.value
@@ -958,9 +1373,16 @@ pub(crate) async fn dispatch_live_action_raw(
                             ctl.click(lx, ly, speed)?;
                             let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
                             ctl.fill_text_live(&field.value, true, false, front_pid)?;
+                            applied += 1;
                             report.push(format!("{}: filled", field.id));
                         }
                     }
+                }
+                if applied == 0 {
+                    anyhow::bail!(
+                        "gui_form 未匹配到任何可用控件（{}），请改用 gui_fill / gui_click 坐标操作",
+                        report.join("; ")
+                    );
                 }
                 Ok(format!("Form: {}", report.join("; ")))
             }
@@ -1117,9 +1539,18 @@ fn preview_action(action: &AgentAction, geom: doudive_vision::DisplayGeometry) {
 
 #[cfg(test)]
 mod tests {
-    use super::check_live_action_safety;
+    use super::{
+        check_live_action_safety, dispatch_live_action_raw, effective_step_budget,
+        enforce_live_action_guard_with, gemini_live_tools, GeminiCallScheduler, GeminiNextCall,
+        LiveConfirmGate,
+    };
     use doudive_ark::types::FieldEdit;
-    use doudive_ark::AgentAction;
+    use doudive_ark::{AgentAction, LiveToolCall};
+    use doudive_config::{ActionSpeed, OperatingMode};
+    use doudive_macos_sys::AxSnapshot;
+    use doudive_vision::{DisplayGeometry, FrameHub};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn live_safety_gate_blocks_destructive_commands_and_vault_placeholders() {
@@ -1194,5 +1625,322 @@ mod tests {
                 "must allow {allowed:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn live_confirm_gate_enforces_ask_each_and_post_confirm_checks() {
+        let click = AgentAction::Click {
+            x: 320.0,
+            y: 420.0,
+            target: "提交".into(),
+        };
+        let token = Arc::new(AtomicBool::new(false));
+
+        // 1. Fail-closed when ask_each is true without a confirm channel.
+        let missing_gate = LiveConfirmGate {
+            ask_each: true,
+            expected_luma_sig: None,
+            confirm: None,
+        };
+        assert!(enforce_live_action_guard_with(
+            &click,
+            OperatingMode::Live,
+            &token,
+            &missing_gate,
+            || Some(42),
+            || None,
+        )
+        .await
+        .is_err());
+
+        // 2. Rejection & timeout block execution (Attention error propagated).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let deny_gate = LiveConfirmGate::with_mock(
+            true,
+            Arc::new(move |_q, _d, _abort| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(crate::orchestrator::continuity::Attention(
+                        "未获确认，这一步没有执行".into(),
+                    )
+                    .into())
+                })
+            }),
+        );
+        let err = enforce_live_action_guard_with(
+            &click,
+            OperatingMode::Live,
+            &token,
+            &deny_gate,
+            || Some(42),
+            || None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(err
+            .chain()
+            .any(|c| c.is::<crate::orchestrator::continuity::Attention>()));
+
+        // Background mode also honors ask_each.
+        assert!(enforce_live_action_guard_with(
+            &click,
+            OperatingMode::Background,
+            &token,
+            &deny_gate,
+            || Some(42),
+            || None,
+        )
+        .await
+        .is_err());
+
+        // 3. Approved, but foreground app changed during confirmation -> blocked.
+        let approve_gate =
+            LiveConfirmGate::with_mock(true, Arc::new(|_q, _d, _abort| Box::pin(async { Ok(()) })));
+        let pid_reads = Arc::new(AtomicUsize::new(0));
+        let pid_ref = Arc::clone(&pid_reads);
+        let err = enforce_live_action_guard_with(
+            &click,
+            OperatingMode::Live,
+            &token,
+            &approve_gate,
+            move || {
+                if pid_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Some(42)
+                } else {
+                    Some(99)
+                }
+            },
+            || None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("应用焦点已变化"));
+
+        // 4. Approved, but desktop pixels changed significantly -> pointer action blocked.
+        let sig_before = vec![10u8; 16_000];
+        let sig_after = vec![240u8; 16_000];
+        let sig_reads = Arc::new(AtomicUsize::new(0));
+        let sig_ref = Arc::clone(&sig_reads);
+        let err = enforce_live_action_guard_with(
+            &click,
+            OperatingMode::Live,
+            &token,
+            &approve_gate,
+            || Some(42),
+            move || {
+                if sig_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Some(sig_before.clone())
+                } else {
+                    Some(sig_after.clone())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("桌面画面已变化"));
+
+        // 5. Approved with stable focus & pixels -> allowed.
+        let stable_sig = vec![120u8; 16_000];
+        let stable_clone = stable_sig.clone();
+        assert!(enforce_live_action_guard_with(
+            &click,
+            OperatingMode::Live,
+            &token,
+            &approve_gate,
+            || Some(42),
+            move || Some(stable_clone.clone()),
+        )
+        .await
+        .is_ok());
+    }
+
+    #[test]
+    fn gemini_scheduler_cancels_queued_and_running_calls_and_enforces_step_budget() {
+        let make_call = |id: &str, action: AgentAction| LiveToolCall {
+            id: id.to_owned(),
+            name: "gui_click".to_owned(),
+            arguments_raw: "{}".to_owned(),
+            action,
+        };
+        let click = || AgentAction::Click {
+            x: 100.,
+            y: 100.,
+            target: "按钮".into(),
+        };
+        let hold = || AgentAction::LongPress {
+            x: 100.,
+            y: 100.,
+            duration_ms: 2000,
+            right_button: false,
+            target: "图标".into(),
+        };
+
+        let mut sched = GeminiCallScheduler::new(10);
+        sched.enqueue(vec![make_call("c1", hold()), make_call("c2", click())]);
+
+        // Start c1 while c2 stays queued.
+        let Some(GeminiNextCall::Run { call, abort: a1 }) = sched.next_to_start() else {
+            panic!("expected c1 to start");
+        };
+        assert_eq!(call.id, "c1");
+        assert!(!a1.load(Ordering::Acquire));
+
+        // Server cancels queued c2 while c1 is still holding.
+        let (removed, hit_running) = sched.cancel_ids(&["c2".to_owned()]);
+        assert_eq!(removed, 1);
+        assert!(!hit_running);
+        assert!(!a1.load(Ordering::Acquire));
+
+        // Finishing c1 emits its response, and c2 never starts.
+        assert!(sched.on_finished("c1"));
+        assert!(sched.next_to_start().is_none());
+
+        // Cancelling a running call sets its abort flag immediately and suppresses its response.
+        sched.enqueue(vec![make_call("c3", hold()), make_call("c4", click())]);
+        let Some(GeminiNextCall::Run { call, abort: a3 }) = sched.next_to_start() else {
+            panic!("expected c3 to start");
+        };
+        assert_eq!(call.id, "c3");
+        let (removed, hit_running) = sched.cancel_ids(&["c3".to_owned()]);
+        assert_eq!(removed, 0);
+        assert!(hit_running);
+        assert!(a3.load(Ordering::Acquire));
+        assert!(
+            !sched.on_finished("c3"),
+            "cancelled call must not emit a stale toolResponse"
+        );
+        // Remaining non-cancelled c4 can still run.
+        let Some(GeminiNextCall::Run { call, .. }) = sched.next_to_start() else {
+            panic!("expected c4 to start");
+        };
+        assert_eq!(call.id, "c4");
+        assert!(sched.on_finished("c4"));
+
+        // Budget honors user-configured max_steps_per_turn (not boosted to 40) and Done is free.
+        assert_eq!(effective_step_budget(10), 10);
+        assert_eq!(effective_step_budget(0), 1);
+        let mut small = GeminiCallScheduler::new(2);
+        small.enqueue(vec![
+            make_call("s1", click()),
+            make_call("s2", click()),
+            make_call("s3", click()),
+        ]);
+        assert!(matches!(
+            small.next_to_start(),
+            Some(GeminiNextCall::Run { .. })
+        ));
+        assert!(small.on_finished("s1"));
+        assert!(matches!(
+            small.next_to_start(),
+            Some(GeminiNextCall::Run { .. })
+        ));
+        assert!(small.on_finished("s2"));
+        assert!(matches!(
+            small.next_to_start(),
+            Some(GeminiNextCall::BudgetExceeded)
+        ));
+        // Done still allowed after budget reached.
+        small.enqueue(vec![make_call(
+            "done",
+            AgentAction::Done {
+                summary: "ok".into(),
+            },
+        )]);
+        assert!(matches!(
+            small.next_to_start(),
+            Some(GeminiNextCall::Done(_))
+        ));
+    }
+
+    #[test]
+    fn gemini_live_tools_omits_gui_form() {
+        let tools = gemini_live_tools(OperatingMode::Live);
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(!names.contains(&"gui_form"));
+        assert!(names.contains(&"gui_fill"));
+        assert!(names.contains(&"gui_click"));
+        assert!(names.contains(&"gui_long_press"));
+        assert!(names.contains(&"done"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_live_form_fails_when_ax_snapshot_missing_or_unmatched() {
+        let frames = FrameHub::new();
+        frames.push_bgra(16, 16, 64, DisplayGeometry::default(), vec![0u8; 16 * 64]);
+        let form = AgentAction::Form {
+            fields: vec![FieldEdit {
+                id: "e1".into(),
+                value: "hello".into(),
+            }],
+        };
+
+        // 1. Missing AX snapshot -> explicit Err (not Ok).
+        let err = dispatch_live_action_raw(
+            &frames,
+            Arc::new(AtomicBool::new(false)),
+            &form,
+            ActionSpeed::Fast,
+            OperatingMode::Live,
+            None,
+            LiveConfirmGate::none(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("AX_TREE"));
+
+        // 2. Empty AX snapshot (0 matched fields) -> explicit Err (not Ok).
+        let empty_snap = Arc::new(AxSnapshot {
+            incomplete: false,
+            app_name: "Demo".into(),
+            app_pid: 42,
+            elements: Vec::new(),
+            web: None,
+            document: None,
+            elapsed_ms: 1.0,
+        });
+        let err = dispatch_live_action_raw(
+            &frames,
+            Arc::new(AtomicBool::new(false)),
+            &form,
+            ActionSpeed::Fast,
+            OperatingMode::Live,
+            Some(empty_snap),
+            LiveConfirmGate::none(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("未匹配到任何可用控件"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_live_wait_exits_promptly_on_abort() {
+        let frames = FrameHub::new();
+        frames.push_bgra(16, 16, 64, DisplayGeometry::default(), vec![0u8; 16 * 64]);
+        let token = Arc::new(AtomicBool::new(false));
+        let trip = Arc::clone(&token);
+        let t0 = std::time::Instant::now();
+        let (res, ()) = tokio::join!(
+            dispatch_live_action_raw(
+                &frames,
+                token,
+                &AgentAction::Wait { ms: 2000 },
+                ActionSpeed::Fast,
+                OperatingMode::Live,
+                None,
+                LiveConfirmGate::none(),
+            ),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                trip.store(true, Ordering::Release);
+            }
+        );
+        assert!(res.is_err());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(250),
+            "wait took {:?} after abort",
+            t0.elapsed()
+        );
     }
 }
