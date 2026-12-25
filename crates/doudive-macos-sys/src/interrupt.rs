@@ -87,6 +87,9 @@ struct PhysicalInput {
     listening: bool,
     suspended: bool,
     takeover_epoch: u64,
+    // AX observation invalidation excludes the routine cancellation of a
+    // previous worker at the beginning of each command. Never a write permit.
+    observation_epoch: u64,
 }
 impl PhysicalInput {
     fn lose_listener(&mut self) {
@@ -100,6 +103,7 @@ impl PhysicalInput {
         self.other.store(true, Ordering::Release);
     }
     fn yield_input(&mut self, reason: InterruptReason, now: Instant) -> bool {
+        self.observation_epoch = self.observation_epoch.wrapping_add(1);
         self.takeover_epoch = self.takeover_epoch.wrapping_add(1);
         let first = !self.pointer.swap(true, Ordering::AcqRel);
         if reason == InterruptReason::HumanMouseMove {
@@ -116,6 +120,7 @@ impl PhysicalInput {
         first
     }
     fn invalidate(&mut self, now: Instant, delay: u64, confirmed: bool) {
+        self.observation_epoch = self.observation_epoch.wrapping_add(1);
         self.takeover_epoch = self.takeover_epoch.wrapping_add(1);
         self.revoke();
         self.release.changed(now);
@@ -426,6 +431,12 @@ impl HumanInterruptMonitor {
             return None;
         }
         self.physical.lock().acquire(pointer, Instant::now())
+    }
+
+    /// For read-only prefetches only. A dispatcher still obtains a fresh
+    /// takeover epoch and one-shot input permit for every actual write.
+    pub fn observation_epoch(&self) -> u64 {
+        self.physical.lock().observation_epoch
     }
 
     /// Monotonic human-takeover generation. Increments on every mouse move, click, gesture,

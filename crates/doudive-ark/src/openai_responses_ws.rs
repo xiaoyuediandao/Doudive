@@ -240,6 +240,14 @@ impl Drop for OpenAiResponsesWs {
 }
 
 impl OpenAiResponsesWs {
+    /// A warm socket whose reader has already exited must not be used
+    /// for another response.create (which would require a full retry).
+    pub fn closed(&self) -> bool {
+        self.outbound_tx.is_closed()
+            || self.io_task.is_finished()
+            || self.deferred_close_err.is_some()
+    }
+
     /// Opens an authenticated `TCP_NODELAY` WebSocket to `wss://.../responses` and starts its
     /// single dedicated continuous reader/writer loop (sending 0 bytes until first request).
     pub async fn connect(api_key: &SecretKey, base_url: &str) -> Result<Self> {

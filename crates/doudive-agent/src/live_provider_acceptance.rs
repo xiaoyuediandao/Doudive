@@ -36,6 +36,229 @@ fn spoken_fixture(dir: &Path, phrase: &str) -> Vec<f32> {
         .collect()
 }
 
+fn speech_end_ms(pcm: &[f32]) -> u128 {
+    pcm.chunks(160)
+        .enumerate()
+        .filter(|(_, chunk)| {
+            chunk.iter().map(|x| x * x).sum::<f32>() > 0.011_f32.powi(2) * chunk.len() as f32
+        })
+        .map(|(n, _)| (n as u128 + 1) * 10)
+        .next_back()
+        .unwrap()
+}
+
+/// Optional installed-asset check. No network connection, microphone or
+/// desktop writes. A delayed transcript must acknowledge, never replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires installed Mandarin SpeechTranscriber and DOUDIVE_TEST_LOCAL_VOICE=1"]
+async fn device_before_handshake_then_live_ack() {
+    use crate::openai_live_runner::{run_live_video_session_for_test, LiveUserCmd};
+    use doudive_ark::openai_live_session::{LiveSessionEvent, OpenAiLiveSession};
+    assert_eq!(
+        std::env::var("DOUDIVE_TEST_LOCAL_VOICE").as_deref(),
+        Ok("1")
+    );
+    let dir = temp_test_dir("device-echo");
+    let phrase = "打开计算器";
+    let pcm = spoken_fixture(&dir, "打开计算器。");
+    let end = speech_end_ms(&pcm);
+    let rt = DoudiveRuntime::for_isolated_test(
+        tokio::runtime::Handle::current(),
+        "http://127.0.0.1:1/v1",
+        dir.join("empty.json"),
+    );
+    let start = Instant::now();
+    let calls = Arc::new(Mutex::new(vec![]));
+    let out = calls.clone();
+    *rt.test_scene_override.lock() = Some(TestSceneOverride {
+        front_pid: Some(26),
+        front_bundle: Some("desktop.Fixture".into()),
+        ..Default::default()
+    });
+    let weak = Arc::downgrade(&rt);
+    *rt.test_action_intercept.lock() = Some(Arc::new(move |action| {
+        anyhow::ensure!(
+            matches!(action,AgentAction::OpenApp{app_name} if app_name=="计算器"),
+            "unexpected action"
+        );
+        out.lock().push(start.elapsed().as_millis());
+        *weak.upgrade().unwrap().test_scene_override.lock() = Some(TestSceneOverride {
+            front_pid: Some(101),
+            front_bundle: Some("com.apple.calculator".into()),
+            ..Default::default()
+        });
+        Ok("activated calculator".to_owned())
+    }));
+    let (session, peer) = OpenAiLiveSession::new_synthetic(false);
+    let slot = Mutex::new(Some(session));
+    *rt.test_live_session_factory.lock() = Some(Arc::new(move || Ok(slot.lock().take().unwrap())));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let me = rt.clone();
+    let settings = rt.settings.read().clone();
+    let job = tokio::spawn(async move {
+        run_live_video_session_for_test(
+            &me,
+            &settings,
+            &mut rx,
+            &Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .await
+    });
+    let mut pulse = tokio::time::interval(Duration::from_millis(10));
+    for index in 0..(pcm.len() / 160 + 90) {
+        pulse.tick().await;
+        let mut frame = vec![0.; 160];
+        if let Some(full) = pcm.get(index * 160..index * 160 + 160) {
+            frame.copy_from_slice(full);
+        }
+        tx.send(LiveUserCmd::Audio(frame)).unwrap();
+    }
+    let first = rt.task_ledger.current_ids().0;
+    println!(
+        "LOCAL_EAR end_ms={end} actions={:?} phase={:?}",
+        calls.lock(),
+        rt.task_ledger.current_phase()
+    );
+    assert_eq!(
+        calls.lock().len(),
+        1,
+        "the local launch must beat the handshake"
+    );
+    assert!(rt.task_ledger.is_verified_done_or_answered().is_some());
+    peer.event_tx
+        .send(LiveSessionEvent::SessionStarted {
+            session_id: None,
+            at: Instant::now(),
+        })
+        .unwrap();
+    for (idx, word) in ["打开", "计算器", "。"].into_iter().enumerate() {
+        peer.event_tx
+            .send(LiveSessionEvent::InputTranscriptDelta {
+                event_id: format!("e{idx}"),
+                delta: word.into(),
+                start_ms: idx as u64 * 200,
+                end_ms: idx as u64 * 200 + 200,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(
+        rt.task_ledger.current_ids().0,
+        first,
+        "same command replayed by Live"
+    );
+    assert_eq!(calls.lock().len(), 1);
+    assert!(rt.task_ledger.current_goal().contains(phrase));
+    assert!(!rt.task_ledger.is_speech_frozen());
+    tx.send(LiveUserCmd::Shutdown).unwrap();
+    assert!(job.await.unwrap());
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A multiple-clause utterance. The first receipt must precede the last
+/// audible input packet, and neither step may be replayed by a late peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires installed Mandarin SpeechTranscriber and DOUDIVE_TEST_LOCAL_VOICE=1"]
+async fn device_sequential_before_speech_end() {
+    use crate::openai_live_runner::{run_live_video_session_for_test, LiveUserCmd};
+    use doudive_ark::openai_live_session::{LiveSessionEvent, OpenAiLiveSession};
+    assert_eq!(
+        std::env::var("DOUDIVE_TEST_LOCAL_VOICE").as_deref(),
+        Ok("1")
+    );
+    doudive_bridge::set_mirror_logs_to_stdout(true);
+    let dir = temp_test_dir("device-first-clause");
+    let phrase = "先打开计算器然后帮我打开系统设置";
+    let pcm = spoken_fixture(&dir, phrase);
+    let end = speech_end_ms(&pcm);
+    let rt = DoudiveRuntime::for_isolated_test(
+        tokio::runtime::Handle::current(),
+        "http://127.0.0.1:1/v1",
+        dir.join("empty.json"),
+    );
+    let start = Instant::now();
+    let calls = Arc::new(Mutex::new(vec![]));
+    let out = calls.clone();
+    *rt.test_scene_override.lock() = Some(TestSceneOverride {
+        front_pid: Some(26),
+        front_bundle: Some("desktop.Fixture".into()),
+        ..Default::default()
+    });
+    let weak = Arc::downgrade(&rt);
+    *rt.test_action_intercept.lock() = Some(Arc::new(move |action| {
+        let AgentAction::OpenApp { app_name } = action else {
+            anyhow::bail!("not a launch");
+        };
+        let id = doudive_macos_sys::input::known_bundle_id(app_name).unwrap();
+        out.lock()
+            .push((start.elapsed().as_millis(), app_name.clone()));
+        *weak.upgrade().unwrap().test_scene_override.lock() = Some(TestSceneOverride {
+            front_pid: Some(101),
+            front_bundle: Some(id.into()),
+            ..Default::default()
+        });
+        Ok("activated synthetic app".to_owned())
+    }));
+    let (session, peer) = OpenAiLiveSession::new_synthetic(false);
+    let slot = Mutex::new(Some(session));
+    *rt.test_live_session_factory.lock() = Some(Arc::new(move || Ok(slot.lock().take().unwrap())));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let me = rt.clone();
+    let settings = rt.settings.read().clone();
+    let job = tokio::spawn(async move {
+        run_live_video_session_for_test(
+            &me,
+            &settings,
+            &mut rx,
+            &Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .await
+    });
+    let mut pulse = tokio::time::interval(Duration::from_millis(10));
+    for idx in 0..pcm.len() / 160 + 100 {
+        pulse.tick().await;
+        let mut frame = vec![0.; 160];
+        if let Some(block) = pcm.get(160 * idx..160 * idx + 160) {
+            frame.copy_from_slice(block);
+        }
+        tx.send(LiveUserCmd::Audio(frame)).unwrap();
+    }
+    let before = rt.task_ledger.current_ids().0;
+    println!(
+        "LOCAL_SEQUENCE end_ms={end} dispatch={:?} phase={:?} goal={}",
+        calls.lock(),
+        rt.task_ledger.current_phase(),
+        rt.task_ledger.current_goal()
+    );
+    assert_eq!(calls.lock().len(), 2);
+    for (n, word) in ["先打开", "计算器，", "然后", "帮我", "打开系统设置。"]
+        .into_iter()
+        .enumerate()
+    {
+        peer.event_tx
+            .send(LiveSessionEvent::InputTranscriptDelta {
+                event_id: format!("p{n}"),
+                delta: word.to_owned(),
+                start_ms: n as u64 * 400,
+                end_ms: n as u64 * 400 + 400,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let entries = calls.lock().clone();
+    assert!(
+        matches!(entries.as_slice(),[(at,first),(second,next)] if *at<end &&
+        first=="计算器" && *second>end && next=="系统设置")
+    );
+    assert_eq!(rt.task_ledger.current_ids().0, before);
+    assert!(rt.task_ledger.is_verified_done_or_answered().is_some());
+    tx.send(LiveUserCmd::Shutdown).unwrap();
+    assert!(job.await.unwrap());
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn test_pixels() -> Vec<u8> {
     let mut pixels = vec![255; 960 * 540 * 4];
     for row in &mut pixels.as_chunks_mut::<{ 960 * 4 }>().0[200..340] {
@@ -118,11 +341,14 @@ async fn live_voice_to_terra_marker() {
     let speech_end = pcm.len();
     pcm.resize(pcm.len() + 32000, 0.0);
     let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let mut first_task = None;
     for frame in pcm.chunks(320) {
         tick.tick().await;
         rt.handle_bridge_event(BridgeEvent::AudioPcm(frame.to_vec()));
+        if first_task.is_none() && rt.task_ledger.current_ids().0 > 0 {
+            first_task = Some(start.elapsed());
+        }
     }
-    let mut first_task = None;
     let mut first_rev = 0;
     let mut last_goal = String::new();
     while start.elapsed() < Duration::from_secs(40) {
@@ -235,6 +461,19 @@ async fn live_voice_to_terra_marker() {
         routes.iter().map(|(t,r)|(t.duration_since(start).as_millis(),r)).collect::<Vec<_>>(),
         media.audio_packets_sent.load(Ordering::Acquire),frames,sent_after_mute,speech_end/16,first_task.map(|d|d.as_millis()),cold_total);
     let actions = received.lock();
+    for (name, onset, tail) in [
+        ("cold", start, speech_end_ms(&speech) + 200),
+        ("warm", warm_start, speech_end_ms(&warm_speech)),
+    ] {
+        let first = actions.iter().find(|(at, _)| start + *at >= onset);
+        if let Some((at, _)) = first {
+            let dispatch = (start + *at).duration_since(onset).as_millis();
+            println!(
+                "CLOUD reaction {name} tail_ms={tail} dispatch_ms={dispatch} post_speech_ms={}",
+                dispatch as i64 - tail as i64
+            );
+        }
+    }
     for (delay, action) in actions.iter() {
         println!("CLOUD tool {}ms {action:?}", delay.as_millis());
     }
@@ -258,4 +497,132 @@ async fn live_voice_to_terra_marker() {
         if (130.0..=285.0).contains(x) && (355.0..=645.0).contains(y))));
     assert!(freeze.is_some_and(|us| us < 100_000) && paused);
     rt.stop_active_task();
+}
+
+/// A fictional article with a conflicting sidebar number. No identifiers,
+/// local files, current app list, account or screen read is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "billed synthetic article check, requires DOUDIVE_PROVIDER_CHECK=1"]
+async fn terra_article_no_handoff() {
+    exercise_article(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "billed synthetic Live + article check; requires DOUDIVE_PROVIDER_CHECK=1"]
+async fn live_spoken_article_with_source() {
+    exercise_article(true).await;
+}
+
+async fn exercise_article(speak: bool) {
+    assert_eq!(std::env::var("DOUDIVE_PROVIDER_CHECK").as_deref(), Ok("1"));
+    doudive_bridge::set_mirror_logs_to_stdout(true);
+    let dir = temp_test_dir("provider-article");
+    let (key, source) = resolve_openai_api_key(None);
+    assert!(!key.is_empty());
+    let rt = DoudiveRuntime::for_isolated_test(
+        tokio::runtime::Handle::current(),
+        DEFAULT_OPENAI_BASE_URL,
+        dir.join("empty.json"),
+    );
+    *rt.openai_key.write() = (key.clone(), source);
+    *rt.ark.write() =
+        doudive_ark::ResponsesClient::new(DEFAULT_OPENAI_BASE_URL, key.clone()).unwrap();
+    {
+        let mut s = rt.settings.write();
+        s.enable_openai_live = speak;
+        s.enable_openai_live_video = speak;
+        s.enable_session_cache = true;
+        s.enable_document_edits = false;
+        s.enable_auto_memory = false;
+        s.enable_ax_tree = true;
+        s.enable_voice_reply = false;
+        s.model_speed = ModelSpeed::Fastest;
+        s.custom_instructions.clear();
+        s.max_steps_per_turn = 3;
+    }
+    *rt.test_scene_override.lock() = Some(TestSceneOverride {
+        front_pid: Some(884),
+        front_bundle: Some("com.google.Chrome".into()),
+        window_sig: 50,
+        window_id: Some(11),
+        ..Default::default()
+    });
+    let mut snap = super::interaction_regressions::chrome();
+    let page = snap.web.as_mut().unwrap();
+    page.origin = "https://help.fixture.invalid".into();
+    page.title="Gift credits in the sample service.\nTrial cards last 5 days.\nRenewal and expiration. Credits included with a subscription expire 37 days after the grant and are lost immediately on unlinking the organization.".into();
+    *rt.test_ax_override.lock() = Some(Arc::new(snap));
+    *rt.test_action_intercept.lock() = Some(Arc::new(|_| anyhow::bail!("No writes in this test")));
+    let hub = rt.frames.clone();
+    let pump = tokio::spawn(async move {
+        let pixels = test_pixels();
+        loop {
+            hub.push_bgra(
+                960,
+                540,
+                960 * 4,
+                DisplayGeometry::default(),
+                pixels.clone(),
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let question = "订阅赠送的积分能一直保留吗？";
+    let audio = speak.then(|| spoken_fixture(&dir, question));
+    let start = Instant::now();
+    if let Some(pcm) = audio {
+        let settings = rt.settings.read().clone();
+        rt.attach_synthetic_ears(OpenAiEarsHandle::start(rt.clone(), key, settings));
+        let end = speech_end_ms(&pcm);
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        let (mut onset, mut first_source) = (None, None);
+        for offset in (0..16_000 * 24).step_by(160) {
+            tick.tick().await;
+            let packet = if offset < pcm.len() {
+                pcm[offset..(offset + 160).min(pcm.len())].to_vec()
+            } else {
+                vec![0.; 160]
+            };
+            rt.handle_bridge_event(BridgeEvent::AudioPcm(packet));
+            let now = start.elapsed().as_millis();
+            if rt.task_ledger.current_ids().0 != 0 {
+                onset.get_or_insert(now);
+            }
+            if rt
+                .brief_push_log
+                .lock()
+                .iter()
+                .any(|p| p.ephemeral && p.sections.iter().any(|s| s.body.contains("37 days")))
+            {
+                first_source.get_or_insert(now);
+            }
+            if onset.is_some() && !rt.is_task_running() {
+                break;
+            }
+        }
+        println!("CLOUD voice article end_ms={end} task_ms={onset:?} source_ms={first_source:?} post_speech_source_ms={:?} post_speech_answer_ms={}",first_source.map(|s|s.saturating_sub(end)),start.elapsed().as_millis().saturating_sub(end));
+        rt.handle_bridge_event(BridgeEvent::ToggleVoice(false));
+        assert!(first_source.is_some(), "no relevant verbatim first source");
+        assert_eq!(rt.task_ledger.current_ids().0, 1, "duplicate response");
+    } else {
+        rt.handle_bridge_event(BridgeEvent::TextSubmit(question.into()));
+        wait_for_outer_turn(&rt, Duration::from_secs(24)).await;
+    }
+    pump.abort();
+    let log = rt.brief_push_log.lock();
+    println!(
+        "CLOUD article elapsed_ms={} phase={:?} panels={}",
+        start.elapsed().as_millis(),
+        rt.task_ledger.current_phase(),
+        log.len()
+    );
+    let answer = log.last().expect("missing article panel");
+    let visible = format!("{} {:?}", answer.title, answer.sections);
+    println!("CLOUD answer {visible}");
+    assert!(
+        answer.pending_question.is_none()
+            && rt.task_ledger.is_verified_done_or_answered().is_some()
+    );
+    assert!(visible.contains("37") && !crate::page_read::handoff(&visible));
+    let _ = fs::remove_dir_all(dir);
 }

@@ -376,6 +376,9 @@ static void record(NSString *action) {
                    [[NSFileManager defaultManager] fileExistsAtPath:[base stringByAppendingPathComponent:@"local-document"]]){
             NSURL *url=[NSURL fileURLWithPath:[base stringByAppendingPathComponent:@"web.html"]];
             [self.web loadFileURL:url allowingReadAccessToURL:url];
+        } else if ([NSFileManager.defaultManager fileExistsAtPath:[base stringByAppendingPathComponent:@"reading"]]) {
+            // A synthetic origin for the document identity check. No request is made.
+            [self.web loadHTMLString:html baseURL:[NSURL URLWithString:@"https://help.fixture.invalid/en/articles/42-sample"]];
         } else [self.web loadHTMLString:html baseURL:nil];
     } else if ([NSFileManager.defaultManager fileExistsAtPath:[base stringByAppendingPathComponent:@"guide-native"]]) {
         NSString *value=[NSString stringWithContentsOfFile:[base stringByAppendingPathComponent:@"guide-native"] encoding:NSUTF8StringEncoding error:NULL];

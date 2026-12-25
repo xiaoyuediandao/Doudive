@@ -634,23 +634,30 @@ pub(crate) async fn connect_ws_fast(
     anyhow::ensure!(!addrs.is_empty(), "未解析到 WebSocket 目标地址");
     addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
 
-    let mut last_err = None;
-    let mut tcp = None;
-    for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                tcp = Some(s);
-                break;
+    // One dropped SYN must not consume the entire handshake budget.
+    // Race only TCP dials to distinct DNS results. TLS, Authorization
+    // and the API request go to exactly one winning connection.
+    addrs.dedup();
+    let mut addresses = addrs.into_iter();
+    let mut pending = futures_util::stream::FuturesUnordered::new();
+    pending.push(TcpStream::connect(addresses.next().unwrap()));
+    let mut delay = tokio::time::Instant::now() + Duration::from_millis(160);
+    let tcp = loop {
+        tokio::select! {
+            biased;
+            Some(result)=pending.next()=>match result {
+                Ok(s)=>break s,
+                Err(err) if pending.is_empty() && addresses.len()==0=>return Err(err).context("WebSocket TCP 连接失败"),
+                Err(_)=>{delay=tokio::time::Instant::now();}
+            },
+            _=tokio::time::sleep_until(delay), if addresses.len()>0 && pending.len()<3=>{
+                pending.push(TcpStream::connect(addresses.next().unwrap()));
+                delay=tokio::time::Instant::now()+Duration::from_millis(160);
             }
-            Err(e) => last_err = Some(e),
         }
-    }
-    let tcp = tcp.ok_or_else(|| {
-        last_err
-            .map(anyhow::Error::from)
-            .unwrap_or_else(|| anyhow::anyhow!("WebSocket TCP 连接失败"))
-    })?;
+    };
+    drop(pending);
+    let _ = tcp.set_nodelay(true);
     let (ws, _) = client_async_tls_with_config(request, tcp, None, None)
         .await
         .context("WebSocket TLS 握手失败")?;

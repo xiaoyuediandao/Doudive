@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>Demo help article</title>
+<body style="font:20px system-ui;margin:6%">
+<h1>Test subscriptions</h1><p>Premium users receive test units.</p>
+<div style="height:115vh">Demo credits vary by plan.</div>
+<h2>Renewal and expiration</h2>
+<p>Test subscription credits expire in 37 days.</p>
+<input value="PRIVATE-FIELD"> <div style="height:100vh">End of test.</div>
+<script>
+const report=t=>window.webkit.messageHandlers.report.postMessage(t);
+let sent=false;
+onscroll=()=>{if(scrollY>40&&!sent){sent=true;report("read-forward")}};
+onclick=()=>report("wrong-click");
+</script>

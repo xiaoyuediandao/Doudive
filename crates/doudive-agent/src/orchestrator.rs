@@ -73,6 +73,7 @@ mod journal;
 mod kernel;
 #[path = "live.rs"]
 mod live;
+pub(crate) use live::{direct_key, direct_scroll, simple_click_label};
 #[path = "research.rs"]
 mod research;
 #[path = "sequence.rs"]
@@ -401,11 +402,69 @@ pub(crate) struct Execution {
     decision_frame: Mutex<Option<Arc<RawFrame>>>,
     verified_choices: Mutex<forms::VerifiedChoices>,
     voice_origin: Option<focus::Surface>,
+    /// A local navigation interpretation can only operate on this retained
+    /// scene. It cannot ask a model to find a replacement target.
+    pub(crate) voice_scene: Option<Arc<crate::native_action::Scene>>,
+    /// The last above-threshold frame of the initiating utterance, in
+    /// the same monotonic clock used by every native receipt.
+    spoken_end: Option<Instant>,
     voice_plan: Mutex<Option<brain::VoicePlan>>,
     layer_history: Mutex<desktop::transition::History>,
 }
 
 impl Execution {
+    pub(crate) fn voice_receipt(&self, kind: &'static str) {
+        let Some(at) = self.spoken_end else {
+            return;
+        };
+        let (task, rev, _) = self.task_ledger.current_ids();
+        if rev != 1 || self.token.load(Ordering::Acquire) {
+            return;
+        }
+        bridge::append_log(&format!(
+            "[PERF] task={task} receipt={kind} post_speech_ms={}",
+            at.elapsed().as_millis()
+        ));
+    }
+
+    /// An interim source counts only when the native view actually mounted.
+    /// Never hold up the answer waiting for a diagnostic.
+    pub(crate) fn watch_source_mount(&self) {
+        let Some(at) = self.spoken_end else {
+            return;
+        };
+        let Some((task, session, rev)) = self
+            .brief_push_log
+            .lock()
+            .last()
+            .filter(|s| s.ephemeral)
+            .map(|s| (s.task_id, s.session_gen, s.display_rev))
+        else {
+            return;
+        };
+        let weak = Arc::downgrade(&self.runtime);
+        self.rt_handle.spawn(async move {
+            for _ in 0..60 {
+                let Some(rt) = weak.upgrade() else {
+                    return;
+                };
+                let ids = rt.task_ledger.current_ids();
+                if ids.0 != task || ids.1 != 1 || rt.task_ledger.session_gen() != session {
+                    return;
+                }
+                if bridge::brief_mounted(session, rev) {
+                    bridge::append_log(&format!(
+                        "[PERF] task={task} receipt=source_mounted post_speech_ms={}",
+                        at.elapsed().as_millis()
+                    ));
+                    return;
+                }
+                drop(rt);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
     pub(crate) fn runtime_arc(&self) -> Arc<DoudiveRuntime> {
         Arc::clone(&self.runtime)
     }
@@ -436,6 +495,8 @@ impl Execution {
             decision_frame: Mutex::new(None),
             verified_choices: Mutex::default(),
             voice_origin: None,
+            voice_scene: None,
+            spoken_end: None,
             voice_plan: Mutex::default(),
             layer_history: Mutex::default(),
         }
@@ -497,6 +558,8 @@ pub struct DoudiveRuntime {
     live: Mutex<Option<live::LiveInput>>,
     openai_live: Mutex<Option<crate::openai_live_runner::OpenAiVoiceSession>>,
     pub(crate) utterance_point: Mutex<Option<Arc<crate::pointing::Point>>>,
+    pub(crate) speech_article: Mutex<Option<crate::page_read::Preview>>,
+    pub(crate) speech_scene: Mutex<Option<crate::native_action::Scene>>,
     pub(crate) live_ax: Arc<AxEngine>,
     pub(crate) warm_openai_rt:
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmOpenAiRealtime>>,
@@ -518,7 +581,7 @@ pub struct DoudiveRuntime {
     pub(crate) test_word_open_hook: Mutex<Option<TestWordOpenHookFn>>,
     #[cfg(test)]
     pub(crate) test_voice_routes: Mutex<Vec<(Instant, bridge::VoiceRoute)>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "desktop-check"))]
     pub(crate) test_live_counters:
         Mutex<Option<Arc<doudive_ark::openai_live_session::LiveMediaCounters>>>,
     pub(crate) test_live_session_factory: Mutex<Option<TestLiveSessionFactoryFn>>,
@@ -647,6 +710,8 @@ impl DoudiveRuntime {
             live: Mutex::new(None),
             openai_live: Mutex::new(None),
             utterance_point: Mutex::new(None),
+            speech_article: Mutex::new(None),
+            speech_scene: Mutex::new(None),
             live_ax: Arc::new(AxEngine::new()),
             warm_openai_rt: tokio::sync::Mutex::new(None),
             warm_responses_ws: tokio::sync::Mutex::new(None),
@@ -660,7 +725,7 @@ impl DoudiveRuntime {
             test_word_open_hook: Mutex::new(None),
             #[cfg(test)]
             test_voice_routes: Mutex::new(Vec::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desktop-check"))]
             test_live_counters: Mutex::new(None),
             test_live_session_factory: Mutex::new(None),
             test_action_intercept: Mutex::new(None),
@@ -782,6 +847,8 @@ impl DoudiveRuntime {
             live: Mutex::new(None),
             openai_live: Mutex::new(None),
             utterance_point: Mutex::new(None),
+            speech_article: Mutex::new(None),
+            speech_scene: Mutex::new(None),
             live_ax: Arc::new(AxEngine::new().with_native_container(bridge::native_container)),
             warm_openai_rt: tokio::sync::Mutex::new(None),
             warm_responses_ws: tokio::sync::Mutex::new(None),
@@ -795,7 +862,7 @@ impl DoudiveRuntime {
             test_word_open_hook: Mutex::new(None),
             #[cfg(test)]
             test_voice_routes: Mutex::new(Vec::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "desktop-check"))]
             test_live_counters: Mutex::new(None),
             test_live_session_factory: Mutex::new(None),
             test_action_intercept: Mutex::new(None),
@@ -1473,6 +1540,7 @@ impl DoudiveRuntime {
         &self,
         handle: crate::openai_live_runner::OpenAiEarsHandle,
     ) {
+        *self.voice_mode.lock() = Some(Arc::new(()));
         *self.openai_live.lock() =
             Some(crate::openai_live_runner::OpenAiVoiceSession::StreamingEars(handle));
     }
@@ -1562,7 +1630,44 @@ impl DoudiveRuntime {
         text: &str,
         freeze_seq: Option<u64>,
     ) {
-        self.deliver_streaming_clause_at(source, lost, text, freeze_seq, None);
+        self.deliver_streaming_clause_at(source, lost, text, freeze_seq, None, None);
+    }
+
+    pub(crate) fn deliver_bound_navigation(
+        self: &Arc<Self>,
+        source: &AtomicBool,
+        lost: &watch::Sender<bool>,
+        goal: String,
+        scene: Arc<crate::native_action::Scene>,
+        spoken_end: Option<Instant>,
+    ) {
+        let _change = self.voice_change.lock();
+        if !source.load(Ordering::Acquire)
+            || self.is_task_running()
+            || self.task_ledger.is_paused()
+            || self.task_ledger.is_awaiting_answer()
+            || self.agent_inbox.lock().is_some()
+        {
+            return;
+        }
+        let link = lost.subscribe();
+        self.start_work(
+            Origin::Typed,
+            Some(goal.clone()),
+            move |mut job| async move {
+                job.voice_scene = Some(scene);
+                job.spoken_end = spoken_end;
+                let work = Box::pin(job.run_caption_task(
+                    UserInputTurn::Text(goal),
+                    None,
+                    None,
+                    false,
+                    None,
+                ));
+                guard_speech_task(Some(link), &job.token, work).await
+            },
+            false,
+        );
     }
 
     pub(crate) fn deliver_streaming_clause_at(
@@ -1572,6 +1677,7 @@ impl DoudiveRuntime {
         text: &str,
         freeze_seq: Option<u64>,
         point: Option<Arc<crate::pointing::Point>>,
+        spoken_end: Option<Instant>,
     ) {
         // The mic can be stopped and restarted while the old socket is unwinding.
         // Serialize checking the session and publishing its last clause with mute.
@@ -1587,10 +1693,11 @@ impl DoudiveRuntime {
             if crate::pointing::refers(text) {
                 self.bind_utterance_point(point);
             }
-            self.deliver_user_utterance_with_seq(
+            self.deliver_timed_utterance(
                 text.to_owned(),
                 Some(lost.subscribe()),
                 freeze_seq,
+                spoken_end,
             );
         }
     }
@@ -1726,7 +1833,7 @@ impl DoudiveRuntime {
             .map(|o| format!("{} ({})", o.label, o.value.as_deref().unwrap_or(&o.label)))
             .unwrap_or_else(|| resolved.raw_reply.clone());
         let run_prompt = format!(
-            "{}\n[系统接续提示：用户已回答刚才的提问({}) -> {}；保留同一任务与只读/禁发约束，不得借答复获得发送权]\n{}",
+            "{}\n[系统接续提示：用户已回答刚才的提问({}) -> {}；保留原任务和权限边界。能自己查阅的正文请继续核实，不得借答复获得发送权]\n{}",
             resolved.goal, resolved.kind, choice_desc, resolved.summary_checkpoint
         );
         let work_goal = resolved.goal;
@@ -1879,6 +1986,16 @@ impl DoudiveRuntime {
         link: Option<watch::Receiver<bool>>,
         freeze_seq: Option<u64>,
     ) {
+        self.deliver_timed_utterance(text, link, freeze_seq, None);
+    }
+
+    fn deliver_timed_utterance(
+        self: &Arc<Self>,
+        text: String,
+        link: Option<watch::Receiver<bool>>,
+        freeze_seq: Option<u64>,
+        spoken_end: Option<Instant>,
+    ) {
         self.stop_voice_reply();
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -1921,7 +2038,7 @@ impl DoudiveRuntime {
                 }
                 let tagged = format!("{AMENDED_INBOX_PREFIX}{trimmed}");
                 if tx.send(tagged).is_ok() {
-                    bridge::append_log(&format!("[VOICE] [追加] {trimmed}"));
+                    bridge::append_log(&format!("[VOICE] [追加] {} 字", trimmed.chars().count()));
                     return;
                 }
             }
@@ -1994,7 +2111,8 @@ impl DoudiveRuntime {
         self.start_work(
             Origin::Typed,
             Some(work_goal),
-            move |job| async move {
+            move |mut job| async move {
+                job.spoken_end = spoken_end;
                 let work = Box::pin(job.run_task(run_turn));
                 guard_speech_task(link, &job.token, work).await
             },
@@ -2005,6 +2123,109 @@ impl DoudiveRuntime {
     #[cfg(feature = "desktop-check")]
     pub fn bind_fixture(&self, pid: i32) {
         *self.fixture_pid.lock() = Some(pid);
+    }
+
+    #[cfg(feature = "desktop-check")]
+    pub(crate) fn fixture_target_matches(&self, pid: i32) -> bool {
+        self.fixture_pid
+            .lock()
+            .is_none_or(|expected| pid == expected)
+    }
+
+    /// An opt-in real Live channel. Only the isolated frame pump (owned
+    /// window bitmap) and the test PCM feeder can supply media. Keep the
+    /// desktop planner pointed at the loopback sentinel.
+    #[cfg(feature = "desktop-check")]
+    pub fn fixture_provider_ears(self: &Arc<Self>) -> Result<()> {
+        ensure!(
+            self.isolated_transport
+                && self.has_fixture()
+                && std::env::var("DOUDIVE_PROVIDER_CHECK").as_deref() == Ok("1"),
+            "requires an isolated, opted-in desktop fixture"
+        );
+        let (key, _) = doudive_config::resolve_openai_api_key(None);
+        ensure!(!key.is_empty(), "Live credential unavailable");
+        let mut s = self.settings.read().clone();
+        s.enable_openai_live = true;
+        s.enable_openai_live_video = true;
+        s.enable_session_cache = false;
+        s.enable_voice_reply = false;
+        s.openai_base_url = doudive_config::DEFAULT_OPENAI_BASE_URL.to_owned();
+        s.locked_display_id = Some(424242);
+        ensure!(
+            self.frames
+                .latest()
+                .is_some_and(|f| f.geometry.display_id == 424242),
+            "expected fixture frames"
+        );
+        // The production session owns the frame pump for the whole mic
+        // lifetime. A fast on-device turn may finish before session.started.
+        *self.voice_mode.lock() = Some(Arc::new(()));
+        *self.capturing.lock() = true;
+        let handle = crate::openai_live_runner::OpenAiEarsHandle::start(self.clone(), key, s);
+        *self.openai_live.lock() =
+            Some(crate::openai_live_runner::OpenAiVoiceSession::StreamingEars(handle));
+        Ok(())
+    }
+    #[cfg(feature = "desktop-check")]
+    pub fn fixture_provider_counts(&self) -> Option<(u64, u64)> {
+        self.test_live_counters.lock().as_ref().map(|s| {
+            (
+                s.audio_packets_sent.load(Ordering::Acquire),
+                s.video_frames_sent.load(Ordering::Acquire),
+            )
+        })
+    }
+
+    #[cfg(feature = "desktop-check")]
+    pub fn fixture_citation_visible(&self, expected: &str) -> bool {
+        self.isolated_transport
+            && self.has_fixture()
+            && self.brief_push_log.lock().iter().any(|snap| {
+                snap.ephemeral
+                    && snap.sections.iter().any(|s| s.body.contains(expected))
+                    && bridge::brief_mounted(snap.session_gen, snap.display_rev)
+            })
+    }
+
+    /// Signed AppKit exercise with synthesized PCM and an in-process Live
+    /// peer. The runtime must already be isolated and bound to the fixture.
+    #[cfg(feature = "desktop-check")]
+    pub fn fixture_local_ears(
+        self: &Arc<Self>,
+    ) -> Result<doudive_ark::openai_live_session::SyntheticLivePeer> {
+        use doudive_ark::openai_live_session::{LiveSessionEvent, OpenAiLiveSession};
+        ensure!(
+            self.isolated_transport && self.has_fixture(),
+            "requires isolated desktop fixture"
+        );
+        let (session, peer) = OpenAiLiveSession::new_synthetic(false);
+        let slot = Mutex::new(Some(session));
+        *self.test_live_session_factory.lock() = Some(Arc::new(move || {
+            slot.lock().take().context("fixture session already used")
+        }));
+        let settings = {
+            let mut s = self.settings.write();
+            s.enable_openai_live = true;
+            s.enable_openai_live_video = false;
+            s.enable_session_cache = false;
+            s.clone()
+        };
+        *self.voice_mode.lock() = Some(Arc::new(()));
+        let handle = crate::openai_live_runner::OpenAiEarsHandle::start(
+            self.clone(),
+            SecretKey::new("fixture"),
+            settings,
+        );
+        *self.openai_live.lock() =
+            Some(crate::openai_live_runner::OpenAiVoiceSession::StreamingEars(handle));
+        peer.event_tx
+            .send(LiveSessionEvent::SessionStarted {
+                session_id: None,
+                at: Instant::now(),
+            })
+            .map_err(|_| anyhow::anyhow!("fixture peer ended early"))?;
+        Ok(peer)
     }
 
     /// Read-only counterfactuals against the real test application's AX
@@ -2750,7 +2971,7 @@ impl DoudiveRuntime {
                 && slot
                     .goal
                     .as_deref()
-                    .is_some_and(|s| crate::native_launch::request(s).is_some())
+                    .is_some_and(crate::native_launch::eligible)
         };
         if !defer_capture {
             self.prepare_execution_capture();
@@ -2785,6 +3006,8 @@ impl DoudiveRuntime {
             decision_frame: Mutex::new(None),
             verified_choices: Mutex::default(),
             voice_origin: None,
+            voice_scene: None,
+            spoken_end: None,
             voice_plan: Mutex::default(),
             layer_history: Mutex::default(),
         };
@@ -3375,6 +3598,14 @@ impl Execution {
         };
         let task_started = Instant::now();
         let settings = self.settings.read().clone();
+        if self.voice_scene.is_some() {
+            ensure!(
+                settings.live_backend == LiveBackendKind::OpenAi
+                    && self.uses_provider_executor()
+                    && !doudive_config::is_openai_realtime_model(&settings.openai_model),
+                "语音模式已切换，已取消旧操作"
+            );
+        }
         if settings.live_backend == LiveBackendKind::GeminiLive && !self.has_fixture() {
             match &initial {
                 UserInputTurn::Text(goal) | UserInputTurn::Continuation { prompt: goal, .. } => {

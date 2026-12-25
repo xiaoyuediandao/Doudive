@@ -1084,6 +1084,8 @@ impl DoudiveRuntime {
             decision_frame: Mutex::new(None),
             verified_choices: Mutex::default(),
             voice_origin: None,
+            voice_scene: None,
+            spoken_end: None,
             voice_plan: Mutex::default(),
             layer_history: Mutex::default(),
         };

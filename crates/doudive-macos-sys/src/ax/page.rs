@@ -132,8 +132,9 @@ impl Document {
             let timeout = if retry { 0.140 } else { 0.035 };
             AXUIElementSetMessagingTimeout(app.0, timeout);
             let window = RetainedAx(copy_ax_attr(app.0, "AXFocusedWindow")?);
+            let must_hit = strict && self.is_help_article();
             if !CFEqual(window.0 as _, self.window.0 as _)
-                && !FocusWindow::attached_dialog_of(self.pid, window.0, self.window.0)
+                && (must_hit || !FocusWindow::attached_dialog_of(self.pid, window.0, self.window.0))
             {
                 return Some(false);
             }
@@ -157,6 +158,10 @@ impl Document {
                 if !CFEqual(current.0 as _, self.area.0 as _) {
                     return Some(!strict && element_url(current.0)? == self.location);
                 }
+            } else if must_hit {
+                // A retained background tab can continue to return its old
+                // URL. Retry once, then refuse to disclose or move its text.
+                return None;
             }
             Some(true)
         }
@@ -179,6 +184,96 @@ impl Document {
                 && (link.path().trim_end_matches('/') == dest.path().trim_end_matches('/')
                     || same_heading(label, &title))
         })
+    }
+
+    /// An implicit reading request can extend into the *current article*
+    /// only. Never pass an address, URL fragment, form, link target, iframe
+    /// or content from another tab on to the language model.
+    pub fn is_help_article(&self) -> bool {
+        help_article(&self.location)
+    }
+
+    pub fn help_article_text(&self) -> String {
+        if !self.is_help_article() || !self.original_tab() {
+            return String::new();
+        }
+        // This path alone can inspect clipped static paragraphs in a
+        // verified public article. Search, posts, and ordinary screen
+        // snapshots retain their normal viewport and character limits.
+        let text = self.read_region(false, false, false, true).0;
+        if self.original_tab() {
+            text
+        } else {
+            String::new()
+        }
+    }
+
+    /// Stronger than a process/window check. In particular, do not scroll a
+    /// prompt, the browser toolbar or another tab at the same URL.
+    pub fn article_hit(&self, x: f64, y: f64) -> bool {
+        let (l, t, r, b) = self.viewport;
+        if !self.is_help_article()
+            || !(l..r).contains(&x)
+            || !(t..b).contains(&y)
+            || !self.original_tab()
+            || crate::hit_test(x, y).is_none_or(|hit| hit.pid != self.pid)
+        {
+            return false;
+        }
+        unsafe {
+            let app = RetainedAx(AXUIElementCreateApplication(self.pid));
+            if app.0.is_null() {
+                return false;
+            }
+            AXUIElementSetMessagingTimeout(app.0, 0.04);
+            let mut raw = std::ptr::null_mut();
+            if AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut raw)
+                != kAXErrorSuccess
+                || raw.is_null()
+            {
+                return false;
+            }
+            let mut node = RetainedAx(raw);
+            let deadline = Instant::now() + Duration::from_millis(75);
+            for _ in 0..32 {
+                if Instant::now() > deadline {
+                    break;
+                }
+                if CFEqual(node.0 as _, self.area.0 as _) {
+                    return true;
+                }
+                AXUIElementSetMessagingTimeout(node.0, 0.025);
+                let Some(role) = copy_string_attr(node.0, "AXRole") else {
+                    break;
+                };
+                if editable_role(&role)
+                    || matches!(
+                        role.as_str(),
+                        "AXWebArea"
+                            | "AXDialog"
+                            | "AXWindow"
+                            | "AXSlider"
+                            | "AXComboBox"
+                            | "AXListBox"
+                            | "AXMenu"
+                            | "AXScrollBar"
+                            | "AXPopUpButton"
+                            | "AXIncrementor"
+                    )
+                    || matches!(
+                        copy_string_attr(node.0, "AXSubrole").as_deref(),
+                        Some("AXApplicationDialog" | "AXSecureTextField")
+                    )
+                {
+                    return false;
+                }
+                let Some(parent) = copy_ax_attr(node.0, "AXParent") else {
+                    break;
+                };
+                node = RetainedAx(parent);
+            }
+        }
+        false
     }
 
     /// Read only a public page actually opened in the browser.
@@ -236,7 +331,7 @@ impl Document {
         if !self.matches_search(expected) || !self.is_current() {
             return Default::default();
         }
-        self.read_region(false, true, neighbours)
+        self.read_region(false, true, neighbours, false)
     }
     // Find a wheel target in the observed web area, outside the toolbar and
     // sidebars. A cached point alone never authorizes input.
@@ -265,7 +360,7 @@ impl Document {
     }
 
     fn read_static(&self, visible_only: bool, links: bool) -> (String, Vec<(usize, url::Url)>) {
-        self.read_region(visible_only, links, false)
+        self.read_region(visible_only, links, false, false)
     }
 
     fn read_region(
@@ -273,6 +368,7 @@ impl Document {
         visible_only: bool,
         links: bool,
         neighbours: bool,
+        help: bool,
     ) -> (String, Vec<(usize, url::Url)>) {
         let (l, t, r, b) = self.viewport;
         let w = r - l;
@@ -280,6 +376,7 @@ impl Document {
         #[cfg(feature = "desktop-check")]
         let began = Instant::now();
         let mut reader = Reader {
+            help_edge: help.then_some(b - 4.),
             left: l + w * 0.15,
             right: r - w * 0.12,
             top: if visible_only {
@@ -298,7 +395,7 @@ impl Document {
                 // can expose stale, recycled cards outside the viewport.
                 t + 1.55 * h
             } else {
-                t + 6.0 * h
+                t + if help { 12. } else { 6. } * h
             },
             text: String::new(),
             detail: links
@@ -327,7 +424,30 @@ impl Document {
     }
 }
 
+// Chromium clamps an offscreen paragraph's AXSize.height to zero
+// at the lower edge of the web area. AX may still expose the full
+// static text. Accept only that edge, with real horizontal extent.
+// Never infer a hit point or a visibility claim from such a paragraph.
+fn clipped_paragraph(edge: Option<f64>, y: f64, w: f64, h: f64) -> bool {
+    w >= 2. && h == 0. && edge.is_some_and(|b| (b - y).abs() <= 1.)
+}
+
+#[test]
+fn clipped_text_is_scoped_to_the_article_lower_edge() {
+    assert!(clipped_paragraph(Some(820.), 820., 220., 0.));
+    for (edge, y, w, h) in [
+        (None, 820., 220., 0.),
+        (Some(820.), 23., 220., 0.),
+        (Some(820.), 820., 0., 0.),
+        (Some(820.), 820., 220., 1.),
+        (Some(820.), 745., 50., 0.),
+    ] {
+        assert!(!clipped_paragraph(edge, y, w, h));
+    }
+}
+
 struct Reader {
+    help_edge: Option<f64>,
     left: f64,
     right: f64,
     top: f64,
@@ -341,7 +461,12 @@ struct Reader {
 }
 impl Reader {
     fn done(&self) -> bool {
-        self.chars >= 4100 || self.nodes >= 1450 || Instant::now() >= self.deadline
+        let limit = if self.help_edge.is_some() {
+            14_000
+        } else {
+            4100
+        };
+        self.chars >= limit || self.nodes >= 1450 || Instant::now() >= self.deadline
     }
     unsafe fn visit(&mut self, el: AXUIElementRef, depth: usize) {
         if self.done() || depth > 36 || el.is_null() {
@@ -352,7 +477,12 @@ impl Reader {
         let Some(role) = copy_string_attr(el, "AXRole") else {
             return;
         };
+        let subrole = copy_string_attr(el, "AXSubrole");
         if (depth > 0 && role == "AXWebArea")
+            || (self.help_edge.is_some()
+                && (matches!(role.as_str(), "AXForm" | "AXSheet")
+                    || subrole.as_deref() == Some("AXLandmarkForm")
+                    || hidden_or_unreadable(el)))
             || editable_role(&role)
             || matches!(
                 role.as_str(),
@@ -369,7 +499,7 @@ impl Reader {
                     | "AXToolbar"
             )
             || matches!(
-                copy_string_attr(el, "AXSubrole").as_deref(),
+                subrole.as_deref(),
                 Some(
                     "AXLandmarkNavigation"
                         | "AXLandmarkBanner"
@@ -424,12 +554,26 @@ impl Reader {
                 }
             }
             if role == "AXStaticText" {
-                if w < 2. || h < 4. || protected_content(el) {
+                if w < 2.
+                    || (h < 4. && !clipped_paragraph(self.help_edge, y, w, h))
+                    || x + w <= self.left
+                    || x >= self.right
+                    || protected_content(el)
+                {
                     return;
                 }
                 if let Some(s) = copy_string_attr(el, "AXValue") {
                     let line = s.replace(['\u{200b}', '\u{feff}'], "");
-                    let line = truncate(line.trim(), if self.links.is_some() { 1300 } else { 190 });
+                    let line = truncate(
+                        line.trim(),
+                        if self.links.is_some() {
+                            1300
+                        } else if self.help_edge.is_some() {
+                            720
+                        } else {
+                            190
+                        },
+                    );
                     if !line.is_empty() {
                         self.text.push_str(&line);
                         self.text.push('\n');
@@ -452,6 +596,140 @@ impl Reader {
             }
             CFRelease(children)
         }
+    }
+}
+
+// This test classifies ordinary help articles, not arbitrary URLs containing
+// "help". It intentionally excludes shared workspaces, custom ports, encoded
+// path components, bearer links, signed queries and account/admin routes.
+fn help_article(url: &url::Url) -> bool {
+    let Some(host) = url.domain() else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || !public_route(url)
+        || !host.contains('.')
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || url.path().len() > 720
+    {
+        return false;
+    }
+    let mut clean = url.clone();
+    clean.set_fragment(None);
+    let mut pieces = host.split('.');
+    let prefix = pieces.next().unwrap_or("");
+    let site = if matches!(
+        prefix,
+        "help" | "support" | "docs" | "developer" | "developers" | "www"
+    ) {
+        &host[prefix.len() + 1..]
+    } else {
+        host
+    };
+    if !site.contains('.') || site.split('.').count() > 3 {
+        return false;
+    }
+    if !url.path().contains('%') && public_document_address(&clean, site).is_some() {
+        return true;
+    }
+    let path = clean
+        .path()
+        .trim_matches('/')
+        .split('/')
+        .collect::<Vec<_>>();
+    let locale = |s: &str| {
+        let mut parts = s.split('-');
+        (2..=12).contains(&s.len())
+            && parts.next().is_some_and(|p| {
+                (2..=3).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_alphabetic())
+            })
+            && parts
+                .all(|p| (2..=4).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_alphabetic()))
+    };
+    let slug = match path.as_slice() {
+        ["articles" | "article", slug] => *slug,
+        [lang, "articles" | "article", slug] if locale(lang) => *slug,
+        ["hc", lang, "articles", slug] if locale(lang) => *slug,
+        _ => return false,
+    };
+    // Locale-specific article slugs can contain escaped Chinese text.
+    // Never unescape ASCII path separators, credentials or hidden tokens.
+    let mut bytes = Vec::with_capacity(slug.len());
+    let mut encoded = slug.bytes();
+    while let Some(b) = encoded.next() {
+        if b != b'%' {
+            bytes.push(b);
+            continue;
+        }
+        let Some(high) = encoded.next().and_then(|v| (v as char).to_digit(16)) else {
+            return false;
+        };
+        let Some(low) = encoded.next().and_then(|v| (v as char).to_digit(16)) else {
+            return false;
+        };
+        if high < 8 {
+            return false;
+        }
+        bytes.push((high * 16 + low) as u8);
+    }
+    let Ok(slug) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    matches!(
+        prefix,
+        "help" | "support" | "docs" | "developer" | "developers"
+    ) && (2..=220).contains(&slug.len())
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '一'..='鿿'))
+        && slug.split(['-', '_']).all(|w| {
+            w.chars().count() <= 26
+                && !matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "private"
+                        | "token"
+                        | "signed"
+                        | "redirect"
+                        | "export"
+                        | "login"
+                        | "auth"
+                        | "session"
+                        | "secret"
+                )
+        })
+}
+
+#[test]
+fn same_tab_reading_restricts_implicit_access_to_public_articles() {
+    for url in [
+        "https://help.example.org/en/articles/2391232-a-guide-to-updates#renewal",
+        "https://support.example.org/hc/zh-cn/articles/23652825",
+        "https://help.example.org/zh-hans-cn/articles/23652825-订阅赠送的积分",
+        "https://docs.example.org/docs/updates",
+    ] {
+        assert!(help_article(&url::Url::parse(url).unwrap()), "{url}");
+    }
+    for url in [
+        "https://help.example.org/en/articles/23?token=abbr",
+        "https://help.example.org/account/pay",
+        "https://example.org/account/articles/1234",
+        "https://help.example.org/en/articles/a%2fb",
+        "https://help.example.org/en/articles/%74oken",
+        "https://help.example.org/en/articles/%E2%80%AEhidden",
+        "https://wiki.team.example.com/docs/private",
+        "https://example.org/console",
+        "https://help.example.org/en/articles/a-signed-secret",
+        "https://localhost/docs/test",
+        "https://foo@help.example.org/article/post",
+        "http://help.example.org/articles/old-page",
+        "file:///docs/help",
+    ] {
+        assert!(!help_article(&url::Url::parse(url).unwrap()), "{url}");
     }
 }
 

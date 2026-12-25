@@ -2417,10 +2417,12 @@ impl InputController {
         let mut cmd = Command::new("/usr/bin/open");
         if let Some(name) = browser.filter(|n| !n.trim().is_empty()) {
             let app = match name.trim().to_ascii_lowercase().as_str() {
-                "safari" | "safari浏览器" => "Safari",
+                "safari" | "safari浏览器" | "safari 浏览器" => "Safari",
                 "chrome" | "google chrome" | "谷歌浏览器" => "Google Chrome",
                 "edge" | "microsoft edge" => "Microsoft Edge",
-                "firefox" | "火狐浏览器" => "Firefox",
+                "firefox" | "firefox浏览器" | "firefox 浏览器" | "火狐浏览器" => {
+                    "Firefox"
+                }
                 "arc" => "Arc",
                 "brave" | "brave browser" => "Brave Browser",
                 _ => anyhow::bail!("不支持的浏览器 {name}"),
@@ -2473,8 +2475,16 @@ pub fn known_bundle_id(name: &str) -> Option<&'static str> {
         "邮件" | "mail" => "com.apple.mail",
         "文本编辑" | "textedit" => "com.apple.TextEdit",
         "地图" | "maps" => "com.apple.Maps",
-        "safari" | "safari浏览器" => "com.apple.Safari",
-        "chrome" | "谷歌浏览器" | "google chrome" => "com.google.Chrome",
+        "safari" | "safari浏览器" | "safari 浏览器" => "com.apple.Safari",
+        "chrome" | "chrome浏览器" | "chrome 浏览器" | "谷歌浏览器" | "google chrome" => {
+            "com.google.Chrome"
+        }
+        "firefox" | "firefox浏览器" | "firefox 浏览器" | "火狐浏览器" => {
+            "org.mozilla.firefox"
+        }
+        "microsoft edge" | "edge浏览器" | "edge 浏览器" | "edge" => "com.microsoft.edgemac",
+        "brave browser" | "brave浏览器" => "com.brave.Browser",
+        "arc" | "arc浏览器" => "company.thebrowser.Browser",
         "微信" | "wechat" => "com.tencent.xinWeChat",
         "飞书" | "feishu" | "lark" => "com.electron.lark",
         "word" | "microsoft word" => "com.microsoft.Word",

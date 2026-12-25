@@ -123,6 +123,11 @@ fn protected_result(value: Result<OwnedValue, AXError>) -> bool {
     }
 }
 
+pub(super) unsafe fn hidden_or_unreadable(el: AXUIElementRef) -> bool {
+    // AXHidden is optional. Treat malformed replies and IPC errors as hidden.
+    protected_result(read(el, "AXHidden"))
+}
+
 pub(super) unsafe fn protected_content(el: AXUIElementRef) -> bool {
     protected_result(read(el, "AXProtectedContent"))
 }

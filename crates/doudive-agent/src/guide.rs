@@ -7,6 +7,8 @@ use doudive_macos_sys::{AxSnapshot, ReadableElement};
 use serde::Deserialize;
 #[path = "guide/follow.rs"]
 pub(super) mod follow;
+#[path = "guide/visual.rs"]
+mod visual;
 
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -759,7 +761,23 @@ impl DoudiveRuntime {
         if self.guide_epoch.load(Ordering::Acquire) != epoch {
             return Ok(());
         }
-        let local = named(&question, &view);
+        let mut local = named(&question, &view);
+        if native_task.is_some()
+            && local.is_none()
+            && !crate::task_ledger::is_privacy_blocked_bundle(
+                bridge::frontmost_bundle_id().as_deref(),
+            )
+        {
+            let (raw, query, observed) = (frame.clone(), question.clone(), view.clone());
+            local = tokio::time::timeout(
+                Duration::from_millis(170),
+                tokio::task::spawn_blocking(move || visual::mark(&query, &raw, &observed)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        }
         #[cfg(feature = "desktop-check")]
         eprintln!(
             "MARK local={} incomplete={} controls={}",
@@ -771,7 +789,7 @@ impl DoudiveRuntime {
             let Some(t) = &local else {
                 return Ok(());
             };
-            if view.incomplete {
+            if view.incomplete && t.id.is_some() {
                 // Some apps time out reading an unrelated attribute. Never
                 // downgrade a named, visible native control to a model guess.
                 // A second hit has to identify the exact same retained object.

@@ -1,4 +1,70 @@
+// Swift SpeechAnalyzer is optional and available only with the 26 SDK and
+// Apple silicon. Old SDKs and Intel keep using the same Live client.
+fn voice_preview() {
+    use std::{env, path::PathBuf, process::Command};
+    println!("cargo:rustc-check-cfg=cfg(local_preview)");
+    println!("cargo:rerun-if-changed=swift/VoicePreview.swift");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    if env::var("TARGET").as_deref() != Ok("aarch64-apple-darwin") {
+        return;
+    }
+    let xcrun = |args: &[&str]| -> Option<String> {
+        let out = Command::new("xcrun").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let version = xcrun(&["--sdk", "macosx", "--show-sdk-version"]);
+    if version
+        .as_deref()
+        .and_then(|s| s.split('.').next()?.parse::<u32>().ok())
+        .unwrap_or(0)
+        < 26
+    {
+        return;
+    }
+    let swift = PathBuf::from(xcrun(&["--find", "swiftc"]).expect("swiftc"));
+    let toolchain = swift
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("lib/swift/macosx");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let archive = out.join("libdoudive_voice_preview.a");
+    let sdk = xcrun(&["--sdk", "macosx", "--show-sdk-path"]).expect("macOS SDK");
+    let cwd = env::current_dir().unwrap();
+    let status = Command::new(swift)
+        .args([
+            "-parse-as-library",
+            "-emit-library",
+            "-static",
+            "-O",
+            "-module-name",
+            "DoudiveVoicePreview",
+            "-target",
+            "arm64-apple-macosx14.0",
+            "-sdk",
+            &sdk,
+            "-file-prefix-map",
+        ])
+        .arg(format!("{}=/src/Doudive/bridge", cwd.display()))
+        .arg("swift/VoicePreview.swift")
+        .arg("-o")
+        .arg(archive)
+        .status()
+        .expect("compile on-device speech preview");
+    assert!(status.success(), "Swift speech preview failed to compile");
+    println!("cargo:rustc-cfg=local_preview");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-search=native={}", toolchain.display());
+    println!("cargo:rustc-link-search=native=/usr/lib/swift");
+    println!("cargo:rustc-link-lib=static=doudive_voice_preview");
+    println!("cargo:rustc-link-lib=framework=Speech");
+}
+
 fn main() {
+    voice_preview();
     println!("cargo:rerun-if-changed=objc/doudive_bridge.h");
     println!("cargo:rerun-if-changed=objc/doudive_text.h");
     println!("cargo:rerun-if-changed=objc/doudive_text.m");

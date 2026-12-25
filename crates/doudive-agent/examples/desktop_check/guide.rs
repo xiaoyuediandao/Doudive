@@ -772,3 +772,163 @@ pub(super) async fn drift(check: &Check) -> Result<()> {
     }
     Ok(())
 }
+
+/// Measures actual AppKit marker mounts and button-down events, starting
+/// at the last audible packet of a synthesized utterance. No microphone.
+/// The optional provider test exercises a real Live socket on synthetic inputs.
+pub(super) async fn local_voice(check: &Check) -> Result<()> {
+    use doudive_ark::openai_live_session::LiveSessionEvent;
+    let rt = &check.runtime;
+    let cloud = std::env::var("DOUDIVE_PROVIDER_CHECK").as_deref() == Ok("1");
+    let peer = if cloud {
+        rt.fixture_provider_ears()?;
+        None
+    } else {
+        Some(rt.fixture_local_ears()?)
+    };
+    let fast = check.dir.join("rapid").exists();
+    if check.dir.join("ambient").exists() || check.dir.join("quiet-input").exists() {
+        check.silence(700).await;
+    }
+    let mut cases = vec![
+        ("locate", "请用箭头指出设置按钮的位置", "设置"),
+        ("nav", "点一下帮助", "帮助"),
+        ("choose", "点击设置", "设置"),
+    ];
+    if check.dir.join("red.wav").exists() {
+        cases.push(("red", "请用箭头指出红色方块的位置", "红色方块"));
+        cases.push(("blue", "请用箭头指出蓝色方块的位置", "蓝色方块"));
+    }
+    if check.dir.join("conversational").exists() {
+        cases = vec![
+            ("locate", "设置在哪儿", "设置"),
+            ("nav", "你帮我点开帮助", "帮助"),
+            ("choose", "把设置点一下", "设置"),
+            ("red", "帮我把红色方块圈出来", "红色方块"),
+            ("blue", "蓝色方块在哪里", "蓝色方块"),
+        ];
+    }
+    let n = fs::read_to_string(check.dir.join("repeats"))
+        .ok()
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 30);
+    let mut serial = 0.;
+    for round in 0..n {
+        if round > 0 {
+            fs::write(check.dir.join("rebuild"), [])?;
+            let deadline = now() + 1600;
+            while !check.dir.join(format!("native-{round}.json")).exists() {
+                ensure!(now() < deadline, "controls failed to rebuild");
+                check.silence(30).await;
+            }
+            check.silence(160).await;
+        }
+        for (j, (file, text, target)) in cases.iter().enumerate() {
+            check.require_target()?;
+            let offset = check.events().len();
+            check.clock.lock().await.reset_immediately();
+            let end = check.input(file).await?;
+            let point = matches!(*file, "locate" | "red" | "blue");
+            let first = if point {
+                loop {
+                    if let Some(v) = bridge::guide_fixture(None).filter(|v| v[8] > serial) {
+                        serial = v[8];
+                        let controls: Vec<(String, [f64; 4])> = serde_json::from_slice(&fs::read(
+                            check.dir.join(format!("native-{round}.json")),
+                        )?)?;
+                        let rect = controls.iter().find(|(name, _)| name == target).unwrap().1;
+                        ensure!(
+                            v[..4].iter().zip(rect).all(|(a, b)| (a - b).abs() <= 5.),
+                            "marker mismatch {v:?} {rect:?}"
+                        );
+                        break now();
+                    }
+                    ensure!(
+                        now() < end + 2100,
+                        "marker absent phase={:?} err={:?}",
+                        rt.task_ledger.current_phase(),
+                        rt.last_error()
+                    );
+                    check.silence(10).await;
+                }
+            } else {
+                let first = check
+                    .wait_event(offset, "native_down", end + 2100)
+                    .await
+                    .context("no native click")?;
+                check
+                    .wait_event(offset, target, end + 2500)
+                    .await
+                    .context("wrong button")?;
+                first
+            };
+            println!(
+                "REACTION trial={round} case={file} post_speech_ms={}",
+                first as i64 - end as i64
+            );
+            let id = rt.task_ledger.current_ids().0;
+            let seq = (round * cases.len() + j) as u64;
+            if let Some(peer) = &peer {
+                let gap = text
+                    .strip_suffix("的位置")
+                    .filter(|_| !fast && round % 2 == 0);
+                let first = gap.unwrap_or(text);
+                peer.event_tx
+                    .send(LiveSessionEvent::InputTranscriptDelta {
+                        event_id: format!("ack-{seq}"),
+                        delta: first.to_string(),
+                        start_ms: seq * 4000 + 100,
+                        end_ms: seq * 4000 + 2500,
+                    })
+                    .map_err(|_| anyhow::anyhow!("peer disconnected"))?;
+                if gap.is_some() {
+                    // A real delayed Live suffix exceeded the 580 ms fallback
+                    // debounce. It must never start a task called “的位置”.
+                    check.silence(730).await;
+                    peer.event_tx
+                        .send(LiveSessionEvent::InputTranscriptDelta {
+                            event_id: format!("ack-{seq}-b"),
+                            delta: "的位置。".into(),
+                            start_ms: seq * 4000 + 2550,
+                            end_ms: seq * 4000 + 2900,
+                        })
+                        .map_err(|_| anyhow::anyhow!("peer disconnected"))?;
+                }
+                check.silence(if fast { 100 } else { 650 }).await;
+            } else {
+                let last = j + 1 == cases.len() && round + 1 == n;
+                check.silence(if fast && !last { 140 } else { 1650 }).await;
+            }
+            ensure!(
+                rt.task_ledger.current_ids().0 == id
+                    && rt.task_ledger.is_verified_done_or_answered().is_some(),
+                "unverified or repeated task {:?}",
+                rt.task_ledger.current_phase()
+            );
+            ensure!(
+                check.events()[offset..].matches("native_down").count() == usize::from(!point),
+                "extra click"
+            );
+        }
+    }
+    ensure!(
+        rt.task_ledger.current_ids().0 == n as u64 * cases.len() as u64,
+        "one task per utterance"
+    );
+    rt.handle_bridge_event(BridgeEvent::ToggleVoice(false));
+    if cloud {
+        check.silence(160).await;
+        let (audio, video) = rt
+            .fixture_provider_counts()
+            .context("Live failed to connect")?;
+        println!("CHECK live audio={audio} video={video}");
+        ensure!(audio > 0 && video > 0, "Live media not sent");
+        check.silence(200).await;
+        ensure!(
+            rt.fixture_provider_counts() == Some((audio, video)),
+            "media after mute"
+        );
+    }
+    Ok(())
+}

@@ -5,7 +5,7 @@ use crate::task_ledger::{CheckStage, FocusedInputKind, TaskLedger, TurnCapabilit
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-fn chrome() -> doudive_macos_sys::AxSnapshot {
+pub(super) fn chrome() -> doudive_macos_sys::AxSnapshot {
     doudive_macos_sys::AxSnapshot {
         incomplete: false,
         app_name: "Google Chrome".into(),
@@ -1194,11 +1194,14 @@ fn identical_titles_do_not_verify_a_different_site() {
 #[tokio::test]
 async fn exact_app_requests_are_local_and_verified_even_when_model_is_offline() {
     use doudive_bridge::BridgeEvent;
-    for (typed, initial, verify) in [
-        (true, false, true),
-        (false, false, true),
-        (true, true, true),
-        (true, false, false),
+    for (typed, initial, verify, phrase) in [
+        (true, false, true, "打开计算器"),
+        (false, false, true, "打开计算器"),
+        (true, true, true, "打开计算器"),
+        (true, false, false, "打开计算器"),
+        (false, false, true, "请打开一下计算器"),
+        (false, false, true, "帮我把计算器打开"),
+        (false, false, true, "先帮我打开计算器"),
     ] {
         let (rt, listener, dir, log) = fixture("local_launch").await;
         let target = || TestSceneOverride {
@@ -1226,7 +1229,7 @@ async fn exact_app_requests_are_local_and_verified_even_when_model_is_offline() 
             rt.handle_bridge_event(BridgeEvent::EditorFocus(false));
         } else {
             let (lost, _) = tokio::sync::watch::channel(false);
-            rt.deliver_streaming_clause_with_seq(&AtomicBool::new(true), &lost, "打开计算器", None);
+            rt.deliver_streaming_clause_with_seq(&AtomicBool::new(true), &lost, phrase, None);
             wait_for_outer_turn(&rt, Duration::from_secs(1)).await;
         }
         wait_for_outer_turn(&rt, Duration::from_secs(1)).await;
@@ -1774,5 +1777,361 @@ async fn silent_execution_stream_is_paused_once_without_dispatch_or_replay() {
     assert!(tokio::time::timeout(Duration::from_millis(70), li.accept())
         .await
         .is_err());
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn article_fixture(rt: &DoudiveRuntime) {
+    let mut ax = chrome();
+    let page = ax.web.as_mut().unwrap();
+    page.origin = "https://help.fixture.invalid".into();
+    page.title = "Renewal and expiration. Test credits expire in 31 days.".into();
+    *rt.test_ax_override.lock() = Some(Arc::new(ax));
+}
+
+fn article_answer() -> Value {
+    fn_call_item(
+        "brief_1",
+        "present_brief",
+        json!({"title":"测试积分有效期",
+        "sections":[{"heading":"有效期","body":"测试文章说明，积分在 31 天后过期。"}]}),
+    )
+}
+
+#[tokio::test]
+async fn article_question_uses_offscreen_evidence_without_a_second_generation() {
+    let (rt, li, dir, log) = fixture("article-quick").await;
+    article_fixture(&rt);
+    rt.submit_turn(UserInputTurn::Text("这个积分能一直保留吗？".into()));
+    // Deliberately withhold the WebSocket handshake. A verbatim source
+    // should already be on screen; no answer can yet have been verified.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while rt.brief_push_log.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the article must not wait for a connection");
+    assert!(rt.brief_push_log.lock()[0].ephemeral);
+    assert!(rt.task_ledger.is_verified_done_or_answered().is_none());
+    let mut ws = accept(&li).await;
+    let req = request(&mut ws).await;
+    assert!(req.to_string().contains("31 days"));
+    assert!(has_tool(&req, "gui_scroll"));
+    for name in [
+        "gui_type",
+        "gui_hotkey",
+        "gui_click",
+        "gui_open_app",
+        "gui_word_doc",
+        "gui_memory",
+    ] {
+        assert!(!has_tool(&req, name), "{name}");
+    }
+    send_ws_turn(&mut ws, "read_1", vec![article_answer()], None).await;
+    wait_for_outer_turn(&rt, Duration::from_secs(3)).await;
+    assert!(
+        rt.task_ledger.is_verified_done_or_answered().is_some(),
+        "{:?}",
+        rt.task_ledger.current_phase()
+    );
+    assert!(log.lock().is_empty());
+    let panels = rt.brief_push_log.lock();
+    assert!(matches!(panels.as_slice(),[pre,answer] if pre.ephemeral &&
+        pre.sections[0].body.contains("31 days") && !answer.ephemeral &&
+        answer.pending_question.is_none() && answer.display_rev>pre.display_rev));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn article_question_recovers_a_manual_handoff_and_rejects_general_writes() {
+    let (rt, li, dir, _) = fixture("article-blocked").await;
+    article_fixture(&rt);
+    let actions = Arc::new(Mutex::new(vec![]));
+    let seen = actions.clone();
+    *rt.test_action_intercept.lock() = Some(Arc::new(move |action| {
+        seen.lock().push(action.clone());
+        Ok("scrolled in original article".to_owned())
+    }));
+    rt.submit_turn(UserInputTurn::Text("订阅赠送的积分会过期吗？".into()));
+    let mut ws = accept(&li).await;
+    let req = request(&mut ws).await;
+    assert!(has_tool(&req, "gui_scroll"));
+    let bad = fn_call_item(
+        "misguided",
+        "gui_click",
+        json!({"x":80,"y":20,"target":"不允许的操作"}),
+    );
+    let manual = fn_call_item(
+        "manual",
+        "ask_user",
+        json!({"kind":"blocked","question":"我目前无法操作或滚动这个网页。请点右侧「Renewal and expiration」。"}),
+    );
+    send_ws_turn(&mut ws, "read_1", vec![bad, manual], None).await;
+    let req2 = request(&mut ws).await;
+    assert!(has_tool(&req2, "gui_scroll"));
+    assert!(!rt.task_ledger.is_awaiting_answer());
+    assert!(
+        matches!(rt.brief_push_log.lock().as_slice(),[preview] if preview.ephemeral &&
+        preview.pending_question.is_none() && preview.sections[0].body.contains("31 days"))
+    );
+    assert!(rt.task_ledger.is_verified_done_or_answered().is_none());
+    send_ws_turn(&mut ws, "read_2", vec![article_answer()], None).await;
+    wait_for_outer_turn(&rt, Duration::from_secs(3)).await;
+    assert!(
+        rt.task_ledger.is_verified_done_or_answered().is_some(),
+        "{:?}",
+        rt.task_ledger.current_phase()
+    );
+    let calls = actions.lock();
+    assert!(
+        matches!(calls.as_slice(), [AgentAction::Scroll{x,y,direction,amount}] if direction=="down" && (280.0..420.).contains(x) && (250.0..410.).contains(y) && (1..=960).contains(amount)),
+        "{calls:?}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn article_question_cannot_override_view_lock_or_scroll_another_tab() {
+    for (n, goal) in ["只看当前页面，积分会过期吗？", "积分会过期吗？"]
+        .into_iter()
+        .enumerate()
+    {
+        let (rt, li, dir, log) = fixture(&format!("article-lock-{n}")).await;
+        article_fixture(&rt);
+        rt.submit_turn(UserInputTurn::Text(goal.into()));
+        let mut ws = accept(&li).await;
+        let req = request(&mut ws).await;
+        assert_eq!(has_tool(&req, "gui_scroll"), n == 1);
+        if n == 0 {
+            assert!(!req.to_string().contains("31 days"));
+        } else {
+            *rt.test_ax_override.lock() = Some(Arc::new(chrome()));
+        }
+        let scroll = fn_call_item(
+            "scroll",
+            "gui_scroll",
+            json!({"x":0,"y":0,"direction":"down","amount":100000}),
+        );
+        send_ws_turn(
+            &mut ws,
+            "first",
+            vec![scroll, done("d1", "已查看可见部分")],
+            None,
+        )
+        .await;
+        wait_for_outer_turn(&rt, Duration::from_secs(3)).await;
+        assert!(log.lock().is_empty(), "{n}");
+        if n == 1 {
+            assert!(rt.task_ledger.is_paused());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+fn navigation_control(id: &str, title: &str, x: i32) -> doudive_macos_sys::ReadableElement {
+    doudive_macos_sys::ReadableElement {
+        id: id.to_string(),
+        role: "AXButton".into(),
+        title: title.into(),
+        value: String::new(),
+        focused: false,
+        enabled: true,
+        occluded: false,
+        checked: None,
+        cx: x,
+        cy: 350,
+        x1: x - 35,
+        y1: 340,
+        x2: x + 35,
+        y2: 360,
+    }
+}
+
+#[tokio::test]
+async fn known_controls_and_wheel_skip_the_network_and_use_the_original_write_gate() {
+    for (n, goal) in ["点一下设置", "往下翻一页", "返回上一页"]
+        .into_iter()
+        .enumerate()
+    {
+        let (rt, listener, dir, _) = fixture(&format!("local-nav-{n}")).await;
+        let mut ax = chrome();
+        ax.elements.push(navigation_control("e1", "设置", 451));
+        *rt.test_ax_override.lock() = Some(Arc::new(ax));
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let out = actions.clone();
+        *rt.test_action_intercept.lock() = Some(Arc::new(move |action| {
+            out.lock().push(action.clone());
+            Ok("acknowledged by target".into())
+        }));
+        rt.submit_turn(UserInputTurn::Text(goal.into()));
+        wait_for_outer_turn(&rt, Duration::from_secs(2)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(45), listener.accept())
+                .await
+                .is_err(),
+            "{goal}"
+        );
+        let actions = actions.lock();
+        assert!(
+            rt.task_ledger.is_verified_done_or_answered().is_some(),
+            "{goal} {:?}",
+            rt.task_ledger.current_phase()
+        );
+        assert_eq!(actions.len(), 1);
+        match (&actions[0], n) {
+            (AgentAction::Click { x, y, target }, 0) => {
+                assert_eq!((*x, *y, target.as_str()), (451., 350., "设置"))
+            }
+            (
+                AgentAction::Scroll {
+                    x, y, direction, ..
+                },
+                1,
+            ) => assert!(*x > 0. && *y > 0. && direction == "down"),
+            (AgentAction::Hotkey { keys, .. }, 2) => assert_eq!(keys, "cmd ["),
+            _ => panic!("incorrect action {actions:?}"),
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_or_hidden_target_must_not_take_a_local_click() {
+    for n in 0..3 {
+        let (rt, li, dir, log) = fixture(&format!("local-nav-ambiguous-{n}")).await;
+        let mut ax = chrome();
+        let mut el = navigation_control("e1", "设置", 327);
+        if n == 0 {
+            ax.elements.push(navigation_control("e2", "设置", 588));
+        }
+        if n == 1 {
+            el.occluded = true;
+        }
+        if n == 2 {
+            el.title = "设置并支付".into();
+        }
+        ax.elements.push(el);
+        *rt.test_ax_override.lock() = Some(Arc::new(ax));
+        rt.submit_turn(UserInputTurn::Text("点击设置".into()));
+        let mut ws = accept(&li).await;
+        let _ = request(&mut ws).await;
+        assert!(log.lock().is_empty());
+        rt.stop_active_task();
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn routine_browser_navigation_retries_without_bypassing_a_real_blocker() {
+    for (n, message) in ["请点右侧的帮助目录", "请点击登录并输入验证码"]
+        .into_iter()
+        .enumerate()
+    {
+        let (rt, li, dir, log) = fixture(&format!("manual-{n}")).await;
+        rt.submit_turn(UserInputTurn::Text("帮我打开这个网页的帮助目录".to_owned()));
+        let mut ws = accept(&li).await;
+        let req = request(&mut ws).await;
+        assert!(has_tool(&req, "gui_click"));
+        let handoff = fn_call_item(
+            "a",
+            "ask_user",
+            json!({"kind":"blocked","question":message}),
+        );
+        send_ws_turn(&mut ws, "rs1", vec![handoff], None).await;
+        if n == 0 {
+            let retry = request(&mut ws).await;
+            assert!(retry.to_string().contains("已授权的控件"));
+            assert!(!rt.task_ledger.is_awaiting_answer());
+            send_ws_turn(
+                &mut ws,
+                "rs2",
+                vec![
+                    fn_call_item(
+                        "b",
+                        "gui_click",
+                        json!({"x":120,"y":235,"target":"帮助目录"}),
+                    ),
+                    done("d", "已打开帮助目录"),
+                ],
+                None,
+            )
+            .await;
+        }
+        wait_for_outer_turn(&rt, Duration::from_secs(3)).await;
+        assert_eq!(log.lock().len(), usize::from(n == 0));
+        assert_eq!(rt.task_ledger.is_awaiting_answer(), n == 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn voice_navigation_is_bound_to_the_heard_window_and_the_original_hit() {
+    for mode in 0..4 {
+        let (rt, li, dir, log) = fixture(&format!("spoken-identity-{mode}")).await;
+        let mut ax = chrome();
+        ax.elements.push(navigation_control("e1", "设置", 451));
+        *rt.test_ax_override.lock() = Some(Arc::new(ax));
+        *rt.speech_scene.lock() = Some(crate::native_action::Scene::capture(&rt).unwrap());
+        let goal = "帮我点一下设置";
+        let scene = crate::native_action::bind_navigation(&rt, goal).unwrap();
+        if mode == 1 {
+            rt.test_scene_override.lock().as_mut().unwrap().window_id = Some(505);
+        } else if mode == 2 {
+            let mut next = chrome();
+            next.elements.push(navigation_control("e1", "设置", 654));
+            *rt.test_ax_override.lock() = Some(Arc::new(next));
+        } else if mode == 3 {
+            rt.settings.write().enable_ax_tree = false;
+        }
+        let (lost, _) = tokio::sync::watch::channel(false);
+        rt.deliver_bound_navigation(&AtomicBool::new(true), &lost, goal.into(), scene, None);
+        wait_for_outer_turn(&rt, Duration::from_secs(2)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), li.accept())
+                .await
+                .is_err(),
+            "mode {mode}"
+        );
+        assert_eq!(log.lock().len(), usize::from(mode == 0), "mode {mode}");
+        assert_eq!(
+            rt.task_ledger.is_verified_done_or_answered().is_some(),
+            mode == 0,
+            "mode {mode}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn alternative_spelling_needs_a_unique_visible_navigation_target_and_same_verb() {
+    let (rt, _li, dir, _log) = fixture("voice-nbest").await;
+    for mode in 0..4 {
+        let mut ax = chrome();
+        ax.elements.push(navigation_control("e1", "帮助", 451));
+        if mode == 1 {
+            ax.elements.push(navigation_control("e2", "帮主", 320));
+        }
+        if mode == 2 {
+            ax.elements.push(navigation_control("e3", "帮助", 681));
+        }
+        ax.incomplete = mode == 3;
+        *rt.test_ax_override.lock() = Some(Arc::new(ax));
+        *rt.speech_scene.lock() = Some(crate::native_action::Scene::capture(&rt).unwrap());
+        let decide = |p: &str, c: &str| crate::native_action::disambiguate(&rt, p, &[c.to_owned()]);
+        assert_eq!(
+            decide("你帮我点开帮主", "你帮我点开帮助").is_some(),
+            mode == 0
+        );
+        for (heard, alt) in [
+            ("别点帮助", "点帮助"),
+            ("点击帮助", "点击设置"),
+            ("点帮主", "点击帮助"),
+            ("点帮主", "点帮助然后继续"),
+            ("点发松", "点发送"),
+            ("点击设", "点击设置"),
+        ] {
+            assert!(decide(heard, alt).is_none(), "{heard}");
+        }
+    }
     let _ = fs::remove_dir_all(dir);
 }

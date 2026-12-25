@@ -1,3 +1,5 @@
+mod preview;
+pub use preview::{LocalPreview, PreviewResult};
 mod text;
 use doudive_config::SecretKey;
 use doudive_vision::DisplayGeometry;

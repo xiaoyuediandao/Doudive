@@ -1,6 +1,8 @@
 //! Signed integration test. Run with scripts/check_desktop.sh. The only
 //! capture sources are a disposable fixture or a loopback-only Safari test
 //! using only AX. Real public Safari checks use local AX, no uploads.
+#[path = "desktop_check/article.rs"]
+mod article;
 #[path = "desktop_check/editing.rs"]
 mod editing;
 #[path = "desktop_check/guide.rs"]
@@ -28,6 +30,99 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::sleep;
+
+// This launch test runs its own synthesized audio and synthetic frame
+// source. Keep desktop capture, microphone, the model and TTS disabled.
+async fn check_spoken_launch(app: &Arc<DoudiveRuntime>, dir: &std::path::Path) -> Result<()> {
+    use doudive_ark::openai_live_session::LiveSessionEvent;
+    app.bind_fixture(std::process::id() as i32);
+    {
+        let mut s = app.settings.write();
+        s.enable_ax_tree = false;
+        s.enable_voice_reply = false;
+        s.enable_openai_live_video = false;
+        s.enable_auto_memory = false;
+    }
+    let peer = app.fixture_local_ears()?;
+    let pcm = samples(dir.join("sequence.wav"))?;
+    let mut tick = tokio::time::interval(Duration::from_millis(BLOCK_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut first = None;
+    let mut second = None;
+    let before = now();
+    let mut end = before;
+    let mut prior = bridge::frontmost_bundle_id();
+    ensure!(
+        prior.as_deref() != Some("com.apple.calculator"),
+        "calculator must not already be in front"
+    );
+    for index in 0..pcm.len() / BLOCK + 300 {
+        tick.tick().await;
+        let mut packet = vec![0.; BLOCK];
+        if let Some(samples) = pcm.get(index * BLOCK..(index + 1) * BLOCK) {
+            packet.copy_from_slice(samples);
+        }
+        if packet.iter().map(|v| v * v).sum::<f32>() > 0.0001 * BLOCK as f32 {
+            end = now() + BLOCK_MS;
+        }
+        if index % 8 == 0 {
+            app.frames.push_bgra(
+                80,
+                60,
+                320,
+                DisplayGeometry::default(),
+                vec![255; 80 * 60 * 4],
+            );
+        }
+        app.handle_bridge_event(BridgeEvent::AudioPcm(packet));
+        let foreground = bridge::frontmost_bundle_id();
+        if foreground != prior {
+            match foreground.as_deref() {
+                Some("com.apple.calculator") if first.is_none() => first = Some(now()),
+                Some("com.apple.systempreferences") if first.is_some() && second.is_none() => {
+                    second = Some(now())
+                }
+                None => {}
+                _ => anyhow::bail!("unexpected change of focus"),
+            }
+            prior = foreground;
+        }
+        if second.is_some()
+            && app.task_ledger.is_verified_done_or_answered().is_some()
+            && !app.is_task_running()
+        {
+            break;
+        }
+    }
+    println!(
+        "CHECK spoken launch duration={} first={:?} second={:?} phase={:?}",
+        end - before,
+        first.map(|t| t as i64 - end as i64),
+        second.map(|t| t as i64 - end as i64),
+        app.task_ledger.current_phase()
+    );
+    ensure!(
+        first.is_some_and(|t| t < end) && second.is_some_and(|t| t > end),
+        "launch timing failed"
+    );
+    let issued = app.task_ledger.current_ids();
+    peer.event_tx
+        .send(LiveSessionEvent::InputTranscriptDelta {
+            event_id: "p1".into(),
+            delta: "先打开计算器，然后帮我打开系统设置。".into(),
+            start_ms: 0,
+            end_ms: end - before,
+        })
+        .map_err(|_| anyhow::anyhow!("fixture disconnected"))?;
+    sleep(Duration::from_millis(750)).await;
+    ensure!(
+        issued == app.task_ledger.current_ids()
+            && app.task_ledger.is_verified_done_or_answered().is_some(),
+        "replayed or unverified"
+    );
+    app.handle_bridge_event(BridgeEvent::ToggleVoice(false));
+    Ok(())
+}
 
 // QA only. Check the actual local month of a live page, including
 // dated release IDs. Never provide this evidence to the planner.
@@ -357,6 +452,8 @@ impl Check {
             | "markclear" => guide::follow(self, mode).await?,
             "mark" | "markbench" | "markvoice" => guide::exercise(self, mode).await?,
             "marknative" => guide::native(self).await?,
+            "local-article" => article::exercise(self).await?,
+            "local-voice" => guide::local_voice(self).await?,
             "local-marker" => {
                 guide::native(self).await?;
                 guide::reference_replacement(self).await?;
@@ -2039,11 +2136,14 @@ async fn perform(runtime: Arc<DoudiveRuntime>, dir: PathBuf, mode: String) -> Re
         runtime: runtime.clone(),
         dir: dir.clone(),
         pid,
-        noise: mode == "noise",
+        noise: mode == "noise" || (mode == "local-voice" && dir.join("ambient").exists()),
         clock: tokio::sync::Mutex::new(timer),
     };
     runtime.bind_fixture(pid);
-    if mode != "local-marker" {
+    if !matches!(
+        mode.as_str(),
+        "local-marker" | "local-voice" | "local-article"
+    ) {
         *runtime.settings.write() = Settings::default();
     }
     if let Ok(m) = fs::read_to_string(dir.join("model")) {
@@ -2068,12 +2168,12 @@ async fn perform(runtime: Arc<DoudiveRuntime>, dir: PathBuf, mode: String) -> Re
     let (width, height) = (xy[4] as u32, xy[5] as u32);
     let frame_size = (width * height * 4) as usize;
     let geometry = DisplayGeometry {
+        display_id: if mode == "local-voice" { 424242 } else { 0 },
         origin_x: xy[0],
         origin_y: xy[1],
         logical_width: xy[2],
         logical_height: xy[3],
         scale_factor: 1.,
-        ..DisplayGeometry::default()
     };
     let feed = runtime.clone();
     let path = dir.join("frame");
@@ -2087,7 +2187,7 @@ async fn perform(runtime: Arc<DoudiveRuntime>, dir: PathBuf, mode: String) -> Re
         bytes_per_row: width * 4,
         geometry,
     });
-    let continuous = mode == "desktop";
+    let continuous = matches!(mode.as_str(), "desktop" | "local-voice");
     tokio::spawn(async move {
         // Reproduce ScreenCaptureKit's 15 fps feed on a changing screen. Use
         // only synthetic frames and animate a tiny corner like a status icon.
@@ -2145,7 +2245,7 @@ async fn perform(runtime: Arc<DoudiveRuntime>, dir: PathBuf, mode: String) -> Re
 
 /// NSWorkspace updates its foreground snapshot on the AppKit run loop.
 /// A libtest worker alone can keep reading the previous app forever.
-fn check_local_launch(rt: &tokio::runtime::Runtime, dir: PathBuf) -> Result<()> {
+fn check_local_launch(rt: &tokio::runtime::Runtime, dir: PathBuf, spoken: bool) -> Result<()> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let app = DoudiveRuntime::for_isolated_test(
@@ -2166,6 +2266,13 @@ fn check_local_launch(rt: &tokio::runtime::Runtime, dir: PathBuf) -> Result<()> 
     let job = rt.spawn(async move {
         let result = async {
             tokio::time::timeout(Duration::from_secs(10), ready.notified()).await?;
+            if spoken {
+                bridge::set_mirror_logs_to_stdout(true);
+                check_spoken_launch(&app,&dir).await?;
+                ensure!(matches!(listener.accept(),Err(ref e) if e.kind()==std::io::ErrorKind::WouldBlock),"network used");
+                println!("CHECK PASS verified=two_real_apps requests=0");
+                return Ok(());
+            }
             let before = std::time::Instant::now();
             app.handle_bridge_event(BridgeEvent::EditorFocus(true));
             app.handle_bridge_event(BridgeEvent::TextSubmit("打开计算器".into()));
@@ -2206,14 +2313,17 @@ fn main() -> Result<()> {
     let dir = PathBuf::from(args.next().context("fixture directory")?);
     let mode = args.next().context("suite")?;
     let rt = tokio::runtime::Runtime::new()?;
-    if mode == "local-launch" {
-        return check_local_launch(&rt, dir);
+    if matches!(mode.as_str(), "local-launch" | "spoken-launch") {
+        return check_local_launch(&rt, dir, mode == "spoken-launch");
     }
     // Keep the actual provider router and AppKit controls. Only synthetic
     // window pixels and a dummy, loopback-only API key are available.
-    let isolated = mode == "local-marker";
+    let isolated = matches!(
+        mode.as_str(),
+        "local-marker" | "local-voice" | "local-article"
+    );
     bridge::set_mirror_logs_to_stdout(isolated);
-    let listener = if isolated {
+    let mut listener = if isolated {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         Some(listener)
@@ -2242,7 +2352,17 @@ fn main() -> Result<()> {
         _ => {}
     });
     rt.spawn(async move {
-        let result = perform(runtime.clone(), dir.clone(), mode).await.and_then(|()| {
+        let server = if mode=="local-article" {
+            listener.take().map(|socket|tokio::spawn(article::loopback(socket)))
+        } else { None };
+        let result = perform(runtime.clone(), dir.clone(), mode).await;
+        let result = if let Some(server)=server {
+            match tokio::time::timeout(Duration::from_secs(1),server).await {
+                Ok(Ok(res))=>res.and(result),
+                _=>result.and(Err(anyhow::anyhow!("article peer stalled"))),
+            }
+        } else { result };
+        let result = result.and_then(|()| {
             if let Some(listener) = &listener {
                 ensure!(matches!(listener.accept(),Err(ref e) if e.kind()==std::io::ErrorKind::WouldBlock), "unexpected provider request");
                 ensure!(runtime.task_ledger.current_ids().0 > 0, "flagship executor bypassed");

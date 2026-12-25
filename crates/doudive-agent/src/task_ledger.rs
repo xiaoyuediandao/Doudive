@@ -1449,6 +1449,55 @@ impl TaskLedger {
         }
     }
 
+    /// A local citation is a preview of source material, never an answer,
+    /// receipt or checklist. It has its own display revision and no authority.
+    pub(crate) fn article_preview(
+        &self,
+        ids: (u64, u64, u64),
+        epoch: u64,
+        body: String,
+    ) -> Option<BriefSnapshot> {
+        let mut g = self.inner.lock();
+        if (g.task_id, g.intent_rev, g.scene_rev) != ids
+            || !g.share_scope.active
+            || g.share_scope.share_epoch != epoch
+            || !matches!(g.phase, Some(TaskPhase::Working(_)))
+            || !g.speech_freeze_leases.is_empty()
+            || g.pending_question.is_some()
+            || g.brief
+                .as_ref()
+                .is_some_and(|b| !b.checklist.is_empty() || b.collapsed || b.task_id == ids.0)
+        {
+            return None;
+        }
+        g.display_rev = g.display_rev.saturating_add(1);
+        Some(BriefSnapshot {
+            task_id: g.task_id,
+            session_gen: g.session_gen,
+            display_rev: g.display_rev,
+            brief_id: format!("source_{}_{}", g.task_id, g.display_rev),
+            list_rev: 0,
+            title: "正在核对原文".into(),
+            style: g
+                .brief
+                .as_ref()
+                .map(|p| p.style.clone())
+                .unwrap_or_default(),
+            sections: vec![BriefSection {
+                heading: "文章摘录".into(),
+                body,
+            }],
+            checklist: Vec::new(),
+            sources: Vec::new(),
+            status_note: None,
+            pending_question: None,
+            ephemeral: true,
+            collapsed: false,
+            reopen: true,
+            bound_bundle_id: g.front_bundle.clone(),
+        })
+    }
+
     pub(crate) fn acknowledge_brief(&self, ids: (u64, u64, u64), display_rev: u64) -> bool {
         let mut g = self.inner.lock();
         if (g.task_id, g.intent_rev, g.scene_rev) != ids
@@ -1461,6 +1510,9 @@ impl TaskLedger {
         let Some(brief) = &g.brief else {
             return false;
         };
+        if brief.display_rev != display_rev || brief.ephemeral {
+            return false;
+        }
         let has_items = !brief.checklist.is_empty();
         let has_content = has_items || brief.sections.iter().any(|s| !s.body.trim().is_empty());
         if has_items {
@@ -1595,6 +1647,28 @@ impl TaskLedger {
         tok
     }
 
+    // A long, continuously transcribed correction is not an abandoned
+    // lease. Keep the original acoustic anchor for latency measurements.
+    pub(crate) fn speech_progress(&self, token: u64) {
+        if let Some(lease) = self.inner.lock().speech_freeze_leases.get_mut(&token) {
+            lease.acquired_at = Instant::now();
+        }
+    }
+
+    pub(crate) fn release_input_impulse(&self, token: u64) -> bool {
+        let mut g = self.inner.lock();
+        // Never clear even a short transient around a send or an
+        // unreconciled edit. Sustained or undecoded speech stays frozen.
+        if g.send_grant.is_some()
+            || g.frozen_typing_target.is_some()
+            || g.speech_freeze_leases.remove(&token).is_none()
+        {
+            return false;
+        }
+        self.execution_changed.send_replace(());
+        true
+    }
+
     pub fn release_speech_freeze(&self, token: u64) {
         let mut g = self.inner.lock();
         if g.speech_freeze_leases.remove(&token).is_some() {
@@ -1623,7 +1697,11 @@ impl TaskLedger {
                 {
                     return false;
                 }
-                let Some(first) = g.speech_freeze_leases.values().next() else {
+                let Some(first) = g
+                    .speech_freeze_leases
+                    .values()
+                    .min_by_key(|l| l.acquired_at)
+                else {
                     return true;
                 };
                 first.acquired_at + DEFAULT_FREEZE_MAX_AGE
@@ -2685,6 +2763,26 @@ impl TaskLedger {
                 &format!("用户答复：{trimmed}"),
             );
         }
+        // Keep a free-form clarification tied to a blocked lookup. A reply
+        // can narrow the scope (including no scrolling); it cannot grant a
+        // click, open a new page or revive a previous send permission.
+        if pq.kind == "blocked"
+            && matched.is_none()
+            && matches!(
+                g.capability,
+                TurnCapability::ReadOnlyPage | TurnCapability::InspectOnly
+            )
+        {
+            if crate::page_read::fixed_view(trimmed) {
+                g.capability = TurnCapability::ReadOnlyPage;
+            }
+            g.goal = format!(
+                "{}；{}",
+                g.goal,
+                trimmed.chars().take(280).collect::<String>()
+            );
+            g.send_grant = None;
+        }
         // Answering a question NEVER grants outbound send permission!
         if contains_send_hold(trimmed) {
             g.send_grant = None;
@@ -3192,6 +3290,22 @@ impl TaskLedger {
             front_bundle,
             FocusedInputKind::Unknown,
         )
+    }
+
+    /// A narrow, single-purpose capability. A general Scroll (even at the
+    /// same coordinates) still requires InspectOnly. Only the page reader can
+    /// construct a Wheel and it rechecks the actual hit at final commit.
+    pub(crate) fn article_ticket(
+        &self,
+        wheel: &crate::page_read::Wheel,
+        pid: Option<i32>,
+        bundle: Option<&str>,
+    ) -> WriteTicket {
+        let mut ticket = self.prepare_write_ticket(wheel.action(), pid, bundle);
+        if self.current_capability() == TurnCapability::ReadOnlyPage {
+            ticket.required_capability = Some(TurnCapability::ReadOnlyPage);
+        }
+        ticket
     }
 
     pub fn prepare_write_ticket_with_context(
@@ -4501,7 +4615,7 @@ fn clause_is_question(clause: &str) -> bool {
         || clause.ends_with('呢')
 }
 
-fn is_interrogative_utterance(text: &str) -> bool {
+pub(crate) fn is_interrogative_utterance(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.ends_with('？') || trimmed.ends_with('?') {
         return true;
@@ -4771,6 +4885,22 @@ pub fn derive_turn_capability(mode: OperatingMode, goal: &str) -> TurnCapability
         "别点",
         "只看这页",
         "只看当前",
+        "不要滚",
+        "禁止滚",
+        "不用滚",
+        "别滚",
+        "不要滑动",
+        "别翻页",
+        "不要翻页",
+        "仅根据当前",
+        "只根据当前",
+        "只根据截图",
+        "只要截图",
+        "不要动页面",
+        "do not scroll",
+        "don't scroll",
+        "no scroll",
+        "screenshot only",
         "只读",
         "不要操作",
         "别操作",
@@ -4783,7 +4913,10 @@ pub fn derive_turn_capability(mode: OperatingMode, goal: &str) -> TurnCapability
     {
         return TurnCapability::ReadOnlyPage;
     }
-    if crate::orchestrator::wants_marker(trimmed) || crate::pointing::question(trimmed) {
+    if crate::orchestrator::wants_marker(trimmed)
+        || crate::pointing::question(trimmed)
+        || crate::page_read::complete_query(trimmed)
+    {
         return TurnCapability::ReadOnlyPage;
     }
     let asks_teach = ["教我", "带我做", "一步步教", "指给我看", "指出在哪"]
@@ -5327,6 +5460,9 @@ fn site_matches_origin(site: &str, origin: &str, title: &str) -> bool {
 }
 
 fn extract_expected_open_app(goal: &str) -> Option<String> {
+    if let Some(name) = crate::native_launch::target(goal) {
+        return Some(name.to_owned());
+    }
     for clause in split_clauses(goal) {
         if !clause_has_affirmative_open(clause) {
             continue;

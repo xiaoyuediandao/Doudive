@@ -289,7 +289,7 @@ fn strip_wheel_echo(s: &str) -> &str {
     trimmed
 }
 
-fn scroll(text: &str) -> Option<(&'static str, i64)> {
+pub(crate) fn scroll(text: &str) -> Option<(&'static str, i64)> {
     let s = lower(text);
     let mut s = request(&s);
     for lead in ["你", "再", "继续", "稍微"] {
@@ -333,7 +333,7 @@ fn scroll(text: &str) -> Option<(&'static str, i64)> {
     }
 }
 
-fn hotkey(text: &str) -> Option<&'static str> {
+pub(crate) fn hotkey(text: &str) -> Option<&'static str> {
     let s = lower(text);
     let mut s = request(&s);
     if let Some(rest) = s.strip_prefix('你') {
@@ -496,7 +496,7 @@ fn hotkey_allowed_for_bundle(keys: &str, bundle_id: Option<&str>) -> bool {
 /// utterance (e.g., "点一下设置" -> Some("设置"), "点击站内搜索" -> Some("站内搜索"),
 /// "点开商业航天" -> Some("商业航天")). Rejects multi-step, compound, risky,
 /// negated, referential/pronoun-only, or question utterances.
-pub(in crate::orchestrator) fn simple_click_label(text: &str) -> Option<String> {
+pub(crate) fn simple_click_label(text: &str) -> Option<String> {
     let raw = text.trim();
     if raw.is_empty()
         || !brain::positive(raw)

@@ -965,7 +965,7 @@ pub struct ReadTimings {
 pub struct AxEngine {
     native_container: Option<fn(i32, &str) -> bool>,
     handles: Arc<Mutex<Arc<References>>>,
-    woken_pids: Arc<Mutex<std::collections::HashSet<i32>>>,
+    woken_pids: Arc<Mutex<HashMap<i32, Option<Instant>>>>,
     next_id: Arc<std::sync::atomic::AtomicUsize>,
     input: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1036,6 +1036,55 @@ impl AxEngine {
     pub fn with_native_container(mut self, check: fn(i32, &str) -> bool) -> Self {
         self.native_container = Some(check);
         self
+    }
+
+    // Sharing this set across isolated reads is important on Chromium.
+    // A second enable request can restart the renderer's two-second wait.
+    unsafe fn request_accessibility(&self, pid: i32, app: AXUIElementRef) -> bool {
+        if pid <= 0 || app.is_null() {
+            return false;
+        }
+        {
+            let mut requested = self.woken_pids.lock();
+            let std::collections::hash_map::Entry::Vacant(slot) = requested.entry(pid) else {
+                return false;
+            };
+            slot.insert(Some(Instant::now()));
+        }
+        // Querying the application role lets Chromium expose basic web
+        // content immediately on supported Macs. The enhanced tree can
+        // still arrive later. No user interface element is queried here.
+        let _ = copy_string_attr(app, "AXRole");
+        for attr_name in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
+            let attr = cfstring_new(attr_name);
+            let _ = AXUIElementSetAttributeValue(app, attr, kCFBooleanTrue as CFTypeRef);
+            CFRelease(attr as CFTypeRef);
+        }
+        true
+    }
+
+    /// Estimate when Chromium will publish its full tree. This schedules
+    /// speculative work only. A command never waits for this deadline.
+    pub fn renderer_ready_at(&self, pid: i32) -> Option<Instant> {
+        let since = (*self.woken_pids.lock().get(&pid)?)?;
+        let ready = since + Duration::from_millis(2060);
+        (ready > Instant::now()).then_some(ready)
+    }
+
+    /// Let the foreground renderer prepare its accessibility tree in parallel
+    /// with speech. Do not walk the window or publish any control handles.
+    pub fn prepare_renderer(&self, pid: i32) {
+        if pid <= 0 || pid == std::process::id() as i32 || self.woken_pids.lock().contains_key(&pid)
+        {
+            return;
+        }
+        unsafe {
+            let app = RetainedAx(AXUIElementCreateApplication(pid));
+            if !app.0.is_null() {
+                AXUIElementSetMessagingTimeout(app.0, 0.045);
+                self.request_accessibility(pid, app.0);
+            }
+        }
     }
 
     pub fn prioritize_input(&self) -> InputPriority {
@@ -1217,15 +1266,8 @@ impl AxEngine {
                 }
             }
 
-            // Wake full lazy Accessibility trees in Chrome / Chromium / Electron / VS Code!
-            let is_first_wake =
-                can_activate && app_pid > 0 && self.woken_pids.lock().insert(app_pid);
+            let is_first_wake = can_activate && self.request_accessibility(app_pid, app_el);
             if is_first_wake {
-                for attr_name in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
-                    let attr = cfstring_new(attr_name);
-                    let _ = AXUIElementSetAttributeValue(app_el, attr, kCFBooleanTrue as CFTypeRef);
-                    CFRelease(attr as CFTypeRef);
-                }
                 std::thread::sleep(Duration::from_millis(55));
             }
 
@@ -1664,7 +1706,7 @@ impl AxEngine {
         {
             // Web content was already exposed. Re-enabling the same mode
             // at the first click costs a round trip and can change layout.
-            self.woken_pids.lock().insert(app_pid);
+            self.woken_pids.lock().insert(app_pid, None);
         }
         *self.handles.lock() = Arc::new(References {
             controls: new_handles,
@@ -4753,7 +4795,7 @@ mod tests {
             assert_eq!(s.app_pid, pid);
             assert!(s.incomplete && s.elements.is_empty() && s.document.is_none());
             assert!(engine.handles.lock().controls.is_empty());
-            assert!(!engine.woken_pids.lock().contains(&pid));
+            assert!(!engine.woken_pids.lock().contains_key(&pid));
         }
         unsafe {
             let app = RetainedAx(AXUIElementCreateApplication(pid));

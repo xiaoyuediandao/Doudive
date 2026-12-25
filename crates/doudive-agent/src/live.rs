@@ -24,6 +24,7 @@ pub(super) use streaming::outcome as spoken_outcome;
 pub(super) use streaming::quick as quick_call;
 pub(super) use streaming::quick_for_desktop as quick_desktop_call;
 pub(super) use streaming::quick_nav as quick_command;
+pub(crate) use streaming::{hotkey as direct_key, scroll as direct_scroll, simple_click_label};
 #[path = "voice_tail.rs"]
 mod tail;
 #[path = "voice_watch.rs"]

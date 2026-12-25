@@ -12,7 +12,7 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Only consume a complete, affirmative, single-target command.
-pub(crate) fn request(text: &str) -> Option<(&str, &'static str)> {
+fn literal(text: &str) -> Option<&str> {
     let mut input = text
         .trim()
         .trim_end_matches(['。', '！', '!', '？', '?', '.'])
@@ -21,6 +21,9 @@ pub(crate) fn request(text: &str) -> Option<(&str, &'static str)> {
         "能不能",
         "能否",
         "可以",
+        "现在",
+        "先",
+        "你",
         "麻烦你",
         "麻烦",
         "请你",
@@ -28,6 +31,7 @@ pub(crate) fn request(text: &str) -> Option<(&str, &'static str)> {
         "帮我",
         "给我",
         "现在",
+        "先",
     ] {
         if let Some(rest) = input.strip_prefix(prefix) {
             input = rest.trim_start();
@@ -35,6 +39,7 @@ pub(crate) fn request(text: &str) -> Option<(&str, &'static str)> {
     }
     let mut target = [
         "打开一下",
+        "打开下",
         "打开",
         "启动",
         "切换到",
@@ -44,7 +49,13 @@ pub(crate) fn request(text: &str) -> Option<(&str, &'static str)> {
         "launch ",
     ]
     .iter()
-    .find_map(|verb| input.strip_prefix(verb))?
+    .find_map(|verb| input.strip_prefix(verb))
+    .or_else(|| {
+        let obj = input.strip_prefix('把')?.trim();
+        ["打开一下", "打开", "调出来", "切到前台"]
+            .iter()
+            .find_map(|verb| obj.strip_suffix(verb))
+    })?
     .trim();
     for tail in ["好吗", "可以吗", "吧", "一下"] {
         if let Some(rest) = target.strip_suffix(tail) {
@@ -55,7 +66,43 @@ pub(crate) fn request(text: &str) -> Option<(&str, &'static str)> {
         .strip_prefix('「')
         .and_then(|t| t.strip_suffix('」'))
         .unwrap_or(target);
+    Some(name)
+}
+
+pub(crate) fn request(text: &str) -> Option<(&str, &'static str)> {
+    let name = literal(text)?;
     known_bundle_id(name).map(|id| (name, id))
+}
+
+/// Share the literal app name with foreground verification. The
+/// default browser is resolved asynchronously by Launch Services.
+pub(crate) fn target(text: &str) -> Option<&str> {
+    let name = literal(text)?;
+    (known_bundle_id(name).is_some() || matches!(name, "浏览器" | "默认浏览器")).then_some(name)
+}
+pub(crate) fn eligible(text: &str) -> bool {
+    target(text).is_some()
+}
+
+pub(crate) fn same_target(a: &str, b: &str) -> bool {
+    let (Some(l), Some(r)) = (target(a), target(b)) else {
+        return false;
+    };
+    known_bundle_id(l) == known_bundle_id(r)
+}
+
+async fn resolve(text: &str) -> Option<(String, &'static str)> {
+    if let Some((app, id)) = request(text) {
+        return Some((app.to_owned(), id));
+    }
+    if !matches!(literal(text), Some("浏览器" | "默认浏览器")) || cfg!(test) {
+        return None;
+    }
+    let app = tokio::task::spawn_blocking(|| bridge::system_app_name("浏览器"))
+        .await
+        .ok()??;
+    let id = known_bundle_id(&app)?;
+    crate::page_read::browser(id).then_some((app, id))
 }
 
 fn foreground(exec: &Execution) -> (Option<i32>, Option<String>) {
@@ -78,7 +125,7 @@ pub(crate) async fn try_launch(
     loop_id: u64,
     inbox: &UnboundedReceiver<String>,
 ) -> bool {
-    let Some((name, bundle)) = request(goal) else {
+    let Some((name, bundle)) = resolve(goal).await else {
         return false;
     };
     let ledger = &exec.task_ledger;
@@ -93,9 +140,7 @@ pub(crate) async fn try_launch(
     }
     let started = Instant::now();
     let (pid, front) = foreground(exec);
-    let action = AgentAction::OpenApp {
-        app_name: name.into(),
-    };
+    let action = AgentAction::OpenApp { app_name: name };
     let ticket = ledger.prepare_write_ticket(&action, pid, front.as_deref());
     if ledger.current_goal() != goal || !inbox.is_empty() {
         return false;
@@ -192,6 +237,9 @@ pub(crate) async fn try_launch(
     if let Ok(label) = result {
         *owner = None;
         drop(owner);
+        if !already {
+            exec.voice_receipt("foreground_verified");
+        }
         bridge::set_status(PillStatusCode::Executing, label);
         bridge::append_log(&format!(
             "[DONE] 本机打开应用 · 前台已核验 · {}ms · 无模型请求",
@@ -207,13 +255,20 @@ mod tests {
     use super::*;
     #[test]
     fn direct_launch_requires_one_exact_name() {
+        assert!(eligible("帮我打开默认浏览器"));
+        assert!(!eligible("别打开浏览器"));
+        assert!(!eligible("打开浏览器下载"));
         for goal in [
             "能不能帮我打开计算器？",
             "打开计算器。",
             "请打开一下计算器",
+            "先帮我打开计算器",
+            "帮我把计算器打开",
+            "帮我打开计算器一下",
             "open Calculator",
         ] {
             assert_eq!(request(goal).unwrap().1, "com.apple.calculator");
+            assert!(same_target(goal, "打开计算器"));
         }
         for goal in [
             "别打开计算器",
