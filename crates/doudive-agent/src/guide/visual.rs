@@ -2,9 +2,16 @@
 //! A visual result is never a control handle or a click target.
 use super::*;
 
-fn bounds(frame: &RawFrame, view: &AxSnapshot) -> Option<[i32; 4]> {
+fn bounds(frame: &RawFrame, view: &AxSnapshot, focused: Option<[i32; 4]>) -> Option<[i32; 4]> {
     if let Some(web) = &view.web {
         return (!web.in_dialog).then_some(web.bounds);
+    }
+    // A floating window is not necessarily on CGWindow layer zero. Use
+    // the bounds from the very same AX window that is rechecked before
+    // rendering. Never substitute a normal window behind it.
+    if let Some([l, t, r, b]) = focused {
+        let (l, t, r, b) = (l.max(0), t.max(0), r.min(1000), b.min(1000));
+        return (l < r && t < b).then_some([l, t, r, b]);
     }
     let (x, y, w, h) = bridge::frontmost_window_rect()?;
     let (l, t) = frame.geometry.logical_to_norm(x, y);
@@ -253,7 +260,12 @@ fn locate_color(
     found
 }
 
-pub(super) fn mark(question: &str, frame: &RawFrame, view: &AxSnapshot) -> Option<Target> {
+pub(super) fn mark(
+    question: &str,
+    frame: &RawFrame,
+    view: &AxSnapshot,
+    focused: Option<[i32; 4]>,
+) -> Option<Target> {
     if view.web.as_ref().is_some_and(|p| p.in_dialog)
         || view.elements.iter().any(|e| e.value == "[secure]")
         || has(
@@ -265,7 +277,7 @@ pub(super) fn mark(question: &str, frame: &RawFrame, view: &AxSnapshot) -> Optio
     {
         return None;
     }
-    let clip = bounds(frame, view)?;
+    let clip = bounds(frame, view, focused)?;
     let target = if let Some((hue, shape, name)) = object(&instruction(question)) {
         Target {
             id: None,

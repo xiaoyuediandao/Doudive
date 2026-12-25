@@ -635,8 +635,8 @@ impl DoudiveRuntime {
         bridge::overlay_clear();
     }
 
-    /// Shortcut for a single, unambiguous native control. Visual-only
-    /// targets and mixed instructions stay in the shared Responses loop.
+    /// Resolve a single control or an unambiguous visual cue locally.
+    /// Mixed instructions stay in the shared Responses loop.
     pub(crate) async fn try_native_marker(
         self: &Arc<Self>,
         question: &str,
@@ -761,17 +761,21 @@ impl DoudiveRuntime {
         if self.guide_epoch.load(Ordering::Acquire) != epoch {
             return Ok(());
         }
+        let window = window.await?;
         let mut local = named(&question, &view);
         if native_task.is_some()
             && local.is_none()
+            && view.app_pid == pid
+            && window.as_ref().is_some_and(|w| w.pid_value() == pid)
             && !crate::task_ledger::is_privacy_blocked_bundle(
                 bridge::frontmost_bundle_id().as_deref(),
             )
         {
+            let clip = window.as_ref().and_then(|w| w.bounds(geom));
             let (raw, query, observed) = (frame.clone(), question.clone(), view.clone());
             local = tokio::time::timeout(
                 Duration::from_millis(170),
-                tokio::task::spawn_blocking(move || visual::mark(&query, &raw, &observed)),
+                tokio::task::spawn_blocking(move || visual::mark(&query, &raw, &observed, clip)),
             )
             .await
             .ok()
@@ -814,7 +818,6 @@ impl DoudiveRuntime {
                 }
             }
         }
-        let window = window.await?;
         let local_only = local.is_some();
         #[cfg(feature = "desktop-check")]
         let read_ms = start.elapsed().as_millis();

@@ -19,4 +19,4 @@
 
 以合成音频最后一个有声的 10 毫秒采样块为起点。用前台应用切换、目标控件收到鼠标按下、标记实际显示或原文挂载作为各自的终点。还要检查目标正确、动作没有重复。状态文字和光标开始移动不计入。已在说话时发生的操作保留负值。模型工具返回、系统操作回执和完整答案分别统计。
 
-在具备相应权限的测试机上，`bash scripts/check_desktop.sh local-voice` 在测试窗口里回放五条合成语音，默认使用本机模拟服务。`DOUDIVE_CHECK_VOICE` 支持 `standard`、`conversational`、`rapid`、`ambient`、`quiet`，用 `DOUDIVE_CHECK_ROUNDS` 指定 1 到 30 轮。`bash scripts/check_desktop.sh local-article` 用专用网页复现要求用户代为滚动的错误。正式应用的 `[PERF]` 行分别记录语音结束等待、读取、连接、首个工具、语音冻结和操作回执的时间，无需记录原话。
+在具备相应权限的测试机上，`bash scripts/check_desktop.sh local-voice` 在测试窗口里回放五条合成语音，默认使用本机模拟服务。奇数轮会在标注图形前把窗口置顶，验证箭头与圆圈都能在原目标位置出现。`DOUDIVE_CHECK_VOICE` 支持 `standard`、`conversational`、`rapid`、`ambient`、`quiet`，用 `DOUDIVE_CHECK_ROUNDS` 指定 1 到 30 轮。`bash scripts/check_desktop.sh local-article` 用专用网页复现要求用户代为滚动的错误。正式应用的 `[PERF]` 行分别记录语音结束等待、读取、连接、首个工具、语音冻结和操作回执的时间，无需记录原话。

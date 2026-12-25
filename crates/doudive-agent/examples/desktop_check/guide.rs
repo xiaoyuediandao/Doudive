@@ -826,6 +826,25 @@ pub(super) async fn local_voice(check: &Check) -> Result<()> {
         }
         for (j, (file, text, target)) in cases.iter().enumerate() {
             check.require_target()?;
+            if *file == "red" && round % 2 == 0 {
+                // Only read-only shape cues follow this switch. A new round
+                // restores the regular window before any navigation input.
+                let ack = check.dir.join("native-ack");
+                fs::write(check.dir.join("native-change"), "float")?;
+                let until = now() + 1200;
+                while !ack.exists() && now() < until {
+                    check.silence(10).await;
+                }
+                ensure!(fs::read_to_string(&ack)? == "float", "no floating window");
+                fs::remove_file(ack)?;
+                check.silence(50).await;
+                check.require_target()?;
+                ensure!(
+                    bridge::frontmost_window_rect().is_none(),
+                    "ordinary window still present"
+                );
+                println!("CHECK elevated round={round}");
+            }
             let offset = check.events().len();
             check.clock.lock().await.reset_immediately();
             let end = check.input(file).await?;
@@ -839,7 +858,9 @@ pub(super) async fn local_voice(check: &Check) -> Result<()> {
                         )?)?;
                         let rect = controls.iter().find(|(name, _)| name == target).unwrap().1;
                         ensure!(
-                            v[..4].iter().zip(rect).all(|(a, b)| (a - b).abs() <= 5.),
+                            v[..4].iter().zip(rect).all(|(a, b)| (a - b).abs() <= 5.)
+                                && (*file != "red"
+                                    || v[4] == if text.contains("圈") { 2. } else { 1. }),
                             "marker mismatch {v:?} {rect:?}"
                         );
                         break now();

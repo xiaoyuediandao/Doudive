@@ -390,7 +390,9 @@ static void record(NSString *action) {
             NSString *op=[NSString stringWithContentsOfFile:change encoding:NSUTF8StringEncoding error:NULL];
             if(op.length){
                 [NSFileManager.defaultManager removeItemAtPath:change error:NULL];
-                if([op isEqual:@"move"]){
+                if([op isEqual:@"float"]){
+                    self.window.level=NSFloatingWindowLevel+1;
+                }else if([op isEqual:@"move"]){
                     NSArray<NSView *> *views=self.window.contentView.subviews;
                     NSRect initial=views[0].frame;
                     views[0].frame=views[3].frame;
@@ -406,6 +408,7 @@ static void record(NSString *action) {
             NSString *request=[base stringByAppendingPathComponent:@"rebuild"];
             if(![NSFileManager.defaultManager fileExistsAtPath:request]) return;
             [NSFileManager.defaultManager removeItemAtPath:request error:NULL];
+            if (!self.backdrops) self.window.level=NSNormalWindowLevel;
             guideNativeLayout(self.window, self, seed, ++round);
             [self snapshot];
         }];
