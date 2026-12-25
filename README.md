@@ -6,9 +6,9 @@
 
 [下载最新版 DMG](https://github.com/xiaoyuediandao/Doudive/releases/latest) · [运行截图](#运行截图与界面展示) · [安装与快速上手](#安装与快速上手) · [技术栈与架构](#技术栈与系统架构) · [多引擎支持](#多引擎与模型支持) · [CLI 与 MCP](#cli-与-mcp-服务) · [构建与验证](#构建与验证)
 
-原生 macOS 14+ 实时桌面操控助手。基于 **Rust + Objective-C / AppKit / ScreenCaptureKit / Accessibility** 构建，支持 **火山方舟（Seed-Realtime）**、**OpenAI（Realtime 全双工 / GPT-6 系列双脑）** 与 **Gemini Live** 三大实时引擎。用语音或文字直接下达指令，边说边做、全桌面应用感知、iPhone 镜像操控、屏幕透明标注与 Word 标书安全修订一体化完成。
+原生 macOS 14+ 实时桌面操控助手。基于 **Rust + Objective-C / AppKit / ScreenCaptureKit / Accessibility** 构建，支持 **火山方舟（Seed-Realtime）**、**OpenAI（GPT-Live 1.2、Terra、Realtime）** 与 **Gemini Live** 三大实时引擎。用语音或文字直接下达指令，边说边做、全桌面应用感知、iPhone 镜像操控、屏幕透明标注与 Word 标书安全修订一体化完成。
 
-默认静默执行——正常完成不弹多余回复、不播报合成语音；仅在明确提问、任务受阻或触发高风险安全确认时显示原生 Markdown 卡片或简短提示。
+在悬浮条里输入「打开计算器」可直接运行并核对前台应用。说「用箭头指出设置在哪」会在屏幕上显示标注。需要你选择文件或修改项时，可以点选，也可以说出序号。默认关闭语音播报。
 
 ---
 
@@ -21,7 +21,13 @@
 
 ![四种主题色的明暗对照](docs/appearance/overview.png)
 
-### 原生 Markdown 回答卡与高风险安全确认
+### 在屏幕上选文件、勾选修改项
+
+| 同名文件可以点选，也可以说「第二份」 | 勾选后只修改所选项，另存修订稿 |
+| --- | --- |
+| ![原生选项](docs/screenshots/runtime-question.webp) | ![原生清单](docs/screenshots/runtime-checklist.webp) |
+
+### 普通回答卡与高风险操作确认
 <table>
   <tr>
     <td width="55%" align="center">
@@ -40,7 +46,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/runtime-models-openai.webp" alt="OpenAI 双脑模型配置">
-      <br><sub>模型与连接 · OpenAI 双脑（GPT-6.1 Terra + Responses WS 零等待预热）</sub>
+      <br><sub>模型与连接 · GPT-Live 1.2 语音与连续屏幕、Terra 执行</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/appearance/bay-dark/models.webp" alt="火山方舟默认配置">
@@ -91,12 +97,14 @@
 - **火山方舟（默认）**：`doubao-seed-2-1-lite-ultra-vision-260920` 响应式视频帧流 + KV 前缀缓存默认开启 + `Seed-Realtime` 全双工直连 WebSocket，可选双路流式识别 2.0 与 `Seed Evolving` 遇阻复核。
 - **OpenAI 全双工一体 & 双脑旗舰**：
   - **全双工一体（`gpt-realtime-2.1` / `gpt-realtime-2.1-mini`）**：原生 Realtime GA WebSocket、`TCP_NODELAY`、单帧最新桌面 + AX 控件原子替换、RTT 自适应画质压缩、随时开口打断。
-  - **双脑旗舰（`gpt-6.1-terra` / `gpt-6.2-sol` / `gpt-6.3-astra` / `gpt-5.4` 等）**：`gpt-live-transcribe` 流式听觉 + **OpenAI Responses WebSocket 持久连接池**（`generate: false` 零 Token 预热，热切零等待），GPT-6 快速模式默认 `reasoning.effort = "none"`，强制工具调用（`tool_choice: "required"`）与跨任务滚动记忆。支持自定义 `Base URL` 与自定义模型 ID。
+  - 选择 `gpt-6.1-terra` 等执行模型后，可以独立选择流式转写、GPT-Live 1.2 语音或 GPT-Live 1.2 语音和连续屏幕。Live 接收语音和已授权的视频，Terra 根据任务获取转写、关键帧和控件信息。具体动作经过本机核验。
+  - 连续屏幕需显式开启。开麦时建立 Live 连接，关麦时结束连接。已接收任务仍可使用必要的关键帧继续执行，彻底停止请点停止按钮或双击 `Esc`。如果视频无法建立，悬浮条会显示当前可用的语音或画面模式。
 - **Gemini Live（`gemini-4-live`）**：原生 `v1beta` `BidiGenerateContent` 双向视频流 WebSocket，支持 `proactiveVideo`、上下文滑动压缩、断线恢复与 `NON_BLOCKING` 异步工具调用。
 
 ### 2. 「边说边做」全双工语音与近场降噪
 - **硬件回声消除（VPIO）+ 双重近场门限**：服务端 `near_field` 降噪结合本地自适应 `NearFieldGate`（320ms 预录 + 950ms 拖尾保护），过滤环境杂音、电视视频声与旁人闲聊；智能断句避免“嗯，”“帮我，”等短碎片误触发。
-- **模型优先意图接管**：执行过程中继续说话不会盲目中断当前任务，每个语义分句会实时注入执行循环，由模型直接决定补充要求、纠正目标、切换任务或立即停止。
+- **执行中改口**。检测到插话后，本机先冻结旧任务的新操作。在「语音与画面」中开启「执行中接收更正」后，Terra 能在当前响应中接收修改。若不支持，程序会取消过期响应并按新要求继续。
+- **暂停和停止**。说「暂停任务」保留进度，说「继续」先核对现场。说「停止任务」结束任务并关麦，重新开麦不会恢复已停止的任务。
 - **预连接音频缓冲**：按下开麦后立刻开口说话也不会丢字（最长缓存 4 秒预连接音频）。
 - **紧急制动**：一秒内连按两次 **Esc**（未开启输入监听时自动切换为 **⌃⌥⌘.**）瞬间中止操作并关闭麦克风。
 
@@ -105,11 +113,12 @@
 - **快照绑定防漂移**：工具调用绑定模型推理时看到的画面与 AX 快照，支持控件中心吸附与标题二次核验；画面变化后自动丢弃过时的鼠标点击并重新规划；看不清细节时自动调用 `gui_zoom` 局部高清放大。
 - **iPhone 镜像（ScreenContinuity）深度适配**：无 AX 控件的镜像画面支持直接视觉点按、拖拽滑动；输入文本时通过通用剪贴板暂存（1.5 秒同步后自动还原原剪贴板）并优先经原生菜单栏 `AXPress` 触发「全选 / 粘贴」，回退采用硬件级修饰键和弦（`kCGEventFlagsChanged` + 左修饰位掩码），彻底避免镜像窗口漏打裸字母。
 
-### 4. 全新原生界面、Markdown 回答卡与自动淡出标注
+### 4. 原生交互、简报与屏幕标注
 - **曜石深色主题与四套配色**：默认**海湾蓝**（深色采用高对比度曜石底色，浅色保持纯净 macOS 质感），另有**极光青**、**星云紫**、**日落橙**，支持跟随系统、固定浅色或固定深色。
 - **极简单胶囊悬浮条**：顶部液态玻璃悬浮条搭配下方独立发光六瓣标志，集成 16 柱实时声波与 Dock 往返飞行动效（遵循系统「减少动态效果」）；执行输入时自动进入鼠标穿透（`PillPassThrough`）。
 - **原生 AppKit Markdown 回答卡**：零 HTML 解析，原生渲染标题、有序/无序悬挂缩进列表、行内代码胶囊、代码块、粗体与高亮链接，支持一键复制、鼠标悬停暂停倒计时自动隐藏与「查看上次回答」。
-- **自动淡出透明屏幕标注**：Live 与 Guide 模式均支持画圈、方框、箭头、聚光灯与气泡批注，全程键鼠穿透，并在 10 秒后平滑淡出清理，绝不残留遮挡。
+- **屏幕标注和跟做**。可唯一确定的本机控件可直接标记。需要视觉定位时，单点请求只开放标注、放大和提问工具。教学按步骤展示，误点和滚动不会作为完成依据。
+- **原位简报**。长回答可以收起、重开。核实过的依据可以点开确认。修改清单保留项目身份与完成状态，选项不会授予发送权限。
 - **专业单色时间戳运行记录**：设置内按 `TIME / SCOPE / EVENT` 分栏展示，支持「全部 / 指令 / 执行 / 异常」筛选、最近一次请求耗时遥测与一键复制日志。
 
 ---
@@ -147,7 +156,7 @@
 
 ### 关键工程与隐私保护设计
 
-1. **低延迟全双工传输**：所有 WebSocket 启用 `TCP_NODELAY` 与周期性 Ping 保活；音频队列采用有界 Drop-Oldest 环形缓冲，弱网不积压陈旧语音；OpenAI Realtime 采用单帧最新桌面 + AX 原子替换，Responses 模式通过预热连接池（`generate: false`）消除冷启动 TLS 与系统提示词预填开销。
+1. **低延迟全双工传输**：所有 WebSocket 启用 `TCP_NODELAY` 与周期性 Ping 保活；音频队列采用有界 Drop-Oldest 环形缓冲，弱网不积压陈旧语音；OpenAI Realtime 采用单帧最新桌面 + AX 原子替换，Responses 模式复用已建立的 WebSocket 连接以减少等待。
 2. **输入安全与跨端兼容管线**：文本输入按「`AXValue` / `AXSelectedTextRange` → 受控分段键入（中途焦点漂移即停）」分层执行；面对 **iPhone 镜像（`com.apple.ScreenContinuity`）** 自动切换为「通用剪贴板暂存（1.5s 后无冲突自动还原）+ 原生菜单栏 `AXPress` 触发全选/粘贴 + 硬件级 `kCGEventFlagsChanged` 修饰键和弦回退」。
 3. **纵深隐私与密钥防护**：
    - **密钥绝不落明文日志、绝不进安装包**：`SecretKey` 使用 `zeroize` 在释放时覆写内存，`Debug` 输出恒为 `[REDACTED]`，界面仅显示掩码状态（`已配置 · macOS 钥匙串`）。
@@ -164,7 +173,7 @@
    - **Intel 芯片**：`Doudive-<版本>-x86_64.dmg`
    - 均支持 **macOS 14 及以上版本**。
 2. 退出旧版后打开 DMG，将 **Doudive** 拖入右侧 **应用程序** 并从「应用程序」启动。
-3. **首次打开**：如发布页注明为临时签名预览包，先核对来源与 `SHA256SUMS`，再按 [Apple 官方指引](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+3. **首次打开**。核对发布页签名说明和 `SHA256SUMS`。正式发行使用 Developer ID Application 签名及 Apple 公证，详见[发行说明](docs/release.md)。
 4. **自动更新**：内置 Sparkle 2.11，默认每 6 小时检查更新，校验 Ed25519 签名清单与安装包并按芯片匹配下载，退出时自动安装。可通过菜单栏手动「检查更新…」或关闭自动更新。详见[安装、发布与签名说明](docs/release.md)。
 
 ### 权限与密钥配置
@@ -175,7 +184,7 @@
    - **输入监听**（可选）：键鼠接管让出与全局双击 `Esc` 急停
 2. 打开「设置 → 模型与连接」，选择 **火山方舟**、**OpenAI** 或 **Gemini Live**，填入对应 API Key 并保存（加密存入本机 macOS 钥匙串），点击右上角 **测试连接** 验证连通性。
    - 使用火山方舟实时语音时，另需在「设置 → 语音与画面 → 豆包语音 API Key」保存 `Seed-Realtime` 密钥并开启「优先使用 Seed-Realtime」。
-   - 使用 OpenAI 时，单个 `OPENAI_API_KEY` 即可同时驱动 Realtime 语音与 GPT-6 系列视觉执行，无需额外语音密钥。
+   - 使用 OpenAI 时可选 `GPT-6.1 Terra` 执行，在「语音模型」中选择 `GPT-Live 1.2 · 语音和连续屏幕`。两者共用具备相应访问权限的 OpenAI API Key。Live 按连接时长计费，默认起收 15 秒，执行模型另计。连接前请确认共享范围。
 
 ### 基本操作与快捷键
 
@@ -218,7 +227,7 @@
 | 服务提供商 | 默认模型 | 可选内置模型 | 实时语音通道 |
 | --- | --- | --- | --- |
 | **火山方舟（Volcengine Ark）** | `doubao-seed-2-1-lite-ultra-vision-260920` | Seed 2.2 Turbo、DeepSeek V4.1 Flash、Seed 2.0 Mini、Seed Evolving、Seed 2.1 Lite、Seed 2.1 Pro、Coze 2.2 Turbo、自定义接入点 (`ep-...`) | `Seed-Realtime` WebSocket（可选双路流式识别 2.0；断线自动回退方舟音频/视频） |
-| **OpenAI** | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6.2-sol`、`gpt-6.3-astra`、`gpt-5.4`、自定义模型 ID & Base URL | Realtime 全双工一体 / `gpt-live-transcribe` 流式听觉 + Responses WS 持久连接池 |
+| **OpenAI** | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6.2-sol`、`gpt-6.3-astra`、`gpt-5.4`、自定义模型 ID & Base URL | Realtime 全双工，或 GPT-Live 1.2 / `gpt-live-transcribe` 与 Responses 执行模型配合 |
 | **Gemini Live** | `gemini-4-live` | 自定义 Gemini Live 模型 ID | Gemini Live `v1beta` 原生双向视频 + 音频 WebSocket |
 
 ### 凭证与配置存储
@@ -228,7 +237,7 @@
 | --- | --- |
 | `ARK_API_KEY` | 火山方舟 Responses 与 System One |
 | `DOUDIVE_REALTIME_API_KEY` | 豆包语音 Seed-Realtime / 流式识别 2.0 |
-| `OPENAI_API_KEY` | OpenAI Realtime 全双工、流式转写与 GPT-6 系列 Responses API |
+| `OPENAI_API_KEY` | OpenAI GPT-Live 1.2、Realtime、流式转写与 Responses API |
 | `GEMINI_API_KEY` | Gemini Live 全双工视频流 API |
 
 - 解析优先级：`macOS Keychain → 环境变量 → 工作区/应用旁 .env → ~/Library/Application Support/Doudive/.env`。
@@ -267,7 +276,9 @@ doudive set-openai-key
 doudive set-gemini-key
 
 # 诊断系统权限、密钥来源与云端连通性 / 2 秒本机音视频设备自检
-doudive doctor
+doudive doctor --offline  # 本机权限和配置，不开麦或连接模型
+doudive doctor            # 检查模型连通性
+doudive doctor --live     # 另测 Live 连接，会计费
 doudive check-devices
 
 # 导出当前前台应用的可读无障碍控件树（0–1000 坐标）

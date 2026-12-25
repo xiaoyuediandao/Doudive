@@ -40,8 +40,6 @@
     NSTabView *tabs=[[NSTabView alloc]initWithFrame:NSMakeRect(188,0,636,568)];
     tabs.tabViewType=NSNoTabsNoBorder;tabs.drawsBackground=NO;
     [root addSubview:tabs];self.tabs=tabs;
-    self.enableOpenAiSteer = NO;
-    self.enableOpenAiLiveVideo = NO;
     [self buildGeneralPage];[self buildModelPage];[self buildVoicePage];[self buildPermissionPage];[self buildLogPage];[self buildAppearancePage];[self buildMemoryPage];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(themeChanged:) name:DDThemeDidChange object:nil];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(motionChanged:)
@@ -209,7 +207,7 @@
     NSAlert *sheet=[NSAlert new];
     sheet.messageText = backend == 1 ? @"自定义 OpenAI 模型" : (backend == 2 ? @"自定义 Gemini Live 模型" : @"自定义接入点");
     sheet.informativeText = backend == 1
-        ? @"请输入 OpenAI 模型 ID（实时全双工推荐 gpt-realtime-2.1、gpt-realtime-2.1-mini；Responses 模式支持 gpt-6.1-terra、gpt-6.2-sol）。"
+        ? @"输入执行模型 ID，例如 gpt-6.1-terra。GPT-Live 1.2 在「语音模型」中单独选择。"
         : (backend == 2
             ? @"请输入 Gemini Live API 模型 ID（例如 gemini-4-live）。"
             : @"请输入方舟的模型 ID 或推理接入点 ID。使用自定义模型时，自动推理调整与复核会暂停。");
@@ -253,15 +251,20 @@
     DDText(model,@"更深入的推理需要更长时间",NSMakeRect(20,137,274,18),11.5,NSFontWeightRegular,DDMuted());
     self.modelSpeedSeg=[self segments:@[@"快速",@"标准",@"深入"] label:@"推理深度" in:model frame:NSMakeRect(304,120,248,30)];
     DDDivider(model,162);
-    self.recoveryCheck=[self toggle:@"按需增加推理与复核" detail:@"" in:model y:162 rowHeight:54];
-    self.recoveryDetail=DDText(model,@"",NSMakeRect(20,191,476,18),11.5,NSFontWeightRegular,DDMuted());
-    // Re-position recovery title slightly up to balance its live description line cleanly inside 54pt row.
-    for (NSView *sub in model.subviews) {
-        if ([sub isKindOfClass:NSTextField.class] && [((NSTextField *)sub).stringValue isEqualToString:@"按需增加推理与复核"]) {
-            sub.frame=DDCenteredLine((NSTextField *)sub, NSMakeRect(20,170,476,21));
-            break;
-        }
-    }
+    self.recoveryRow = DDPanel(model, NSMakeRect(0,163,572,53), nil, 0);
+    DDText(self.recoveryRow,@"按需增加推理与复核",NSMakeRect(20,7,476,21),13,NSFontWeightMedium,nil);
+    self.recoveryDetail=DDText(self.recoveryRow,@"",NSMakeRect(20,28,476,18),11.5,NSFontWeightRegular,DDMuted());
+    self.recoveryCheck=[[DDToggle alloc] initWithFrame:NSMakeRect(512,14,40,26)];
+    self.recoveryCheck.target=self;
+    self.recoveryCheck.action=@selector(onSettingsChanged:);
+    [self.recoveryCheck setAccessibilityLabel:@"按需增加推理与复核"];
+    [self.recoveryRow addSubview:self.recoveryCheck];
+    self.openAiVoiceRow = DDPanel(model, NSMakeRect(0,163,572,53), nil, 0);
+    DDText(self.openAiVoiceRow,@"语音模型",NSMakeRect(20,7,270,21),13,NSFontWeightMedium,nil);
+    self.openAiVoiceHelp=DDText(self.openAiVoiceRow,@"",NSMakeRect(20,28,275,18),11.5,NSFontWeightRegular,DDMuted());
+    self.openAiVoicePicker=[self picker:@[@"实时转写 · 按需截图", @"GPT-Live 1.2 · 语音", @"GPT-Live 1.2 · 语音和连续屏幕"]
+        label:@"OpenAI 语音模型与共享范围" in:self.openAiVoiceRow y:12];
+    self.openAiVoicePicker.toolTip=@"开麦后才连接 Live，按时长计费，默认起收 15 秒。连续屏幕会持续上传所选显示器，关麦即停止。执行模型另计。";
     DDPane *key=DDCard(page,330,116);
     self.providerKeyTitle=DDText(key,@"方舟连接",NSMakeRect(20,11,240,22),13,NSFontWeightMedium,nil);
     self.arkKeyLabel=DDText(key,@"未配置",NSMakeRect(260,11,292,22),12,NSFontWeightMedium,DDMuted());
@@ -293,6 +296,17 @@
     DDPane *fallback=DDCard(page,280,62);
     DDRow(fallback,0,@"方舟备用输入",@"实时连接不可用时使用");
     self.captureModeSeg=[self segments:@[@"视频与原声",@"截图与原声",@"关闭语音"] label:@"备用输入" in:fallback frame:NSMakeRect(304,16,248,30)];
+    self.seedInput=input;
+    self.seedFallback=fallback;
+    DDPane *openAi=DDCard(page,104,168);
+    self.openAiInput=openAi;
+    self.openAiLiveCheck=[self toggle:@"用 GPT-Live 1.2 接收语音" detail:@"开麦时连接，默认起收 15 秒。执行模型另计，关闭后使用实时转写。" in:openAi y:0 rowHeight:56];
+    DDDivider(openAi,56);
+    self.openAiVideoCheck=[self toggle:@"连续共享当前屏幕给 Live" detail:@"开麦期间持续发送当前显示器画面。关闭后只在执行时按需截图。" in:openAi y:56 rowHeight:56];
+    DDDivider(openAi,112);
+    self.openAiSteerCheck=[self toggle:@"执行中接收更正" detail:@"开口即暂停旧操作。支持时在当前请求中更正，否则立即重新请求。" in:openAi y:112 rowHeight:56];
+    self.openAiFallback=DDCard(page,280,62);
+    self.openAiMicCheck=[self toggle:@"允许使用语音输入" detail:@"通过悬浮条上的麦克风开关收音。切换语音模式后需重新开麦。" in:self.openAiFallback y:0 rowHeight:62];
     self.speechStatus=DDWrap(page,@"",NSMakeRect(32,348,572,20),11.5);
     DDPane *quiet=DDCard(page,374,174);
     self.voiceReplyCheck=[self toggle:@"语音播报回答" detail:@"问答与指引时用自然语音朗读摘要，开口说话即自动打断" in:quiet y:0 rowHeight:58];
@@ -651,11 +665,20 @@
     BOOL custom=self.currentModelId.length && !self.modelPopup.selectedItem.representedObject;
     NSString *name=custom?@"自定义模型":self.modelPopup.titleOfSelectedItem;
     self.modelMenu.title=[NSString stringWithFormat:@"模型  ·  %@…",name];
-    self.bar.menu=[self.statusItem.menu copy];
     NSString *idText=self.currentModelId ?: self.modelPopup.selectedItem.representedObject;
     BOOL primary=backend==0 && [idText isEqual:self.defaultModelId];
     BOOL oaiRealtime = backend == 1 && [idText.lowercaseString containsString:@"realtime"];
-    self.modelHelp.stringValue=custom?idText:(oaiRealtime?@"OpenAI 全双工实时音视频 · 单帧+AX精准操控":(backend==1?@"双脑架构：Realtime 实时语音 + 旗舰视觉模型":(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步"))));
+    BOOL live = backend == 1 && !oaiRealtime && self.enableOpenAiLive;
+    BOOL video = live && self.enableOpenAiLiveVideo;
+    self.modelHelp.stringValue=custom?idText:(oaiRealtime?@"一体式语音与执行，切至 Terra 可用 Live":(backend==1?@"负责工具调用、屏幕定位和结果核验":(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步"))));
+    self.recoveryRow.hidden = backend == 1;
+    self.openAiVoiceRow.hidden = backend != 1;
+    self.openAiVoicePicker.enabled = !oaiRealtime;
+    [self.openAiVoicePicker.itemArray.firstObject setTitle:oaiRealtime ? @"随执行模型使用 Realtime" : @"实时转写 · 按需截图"];
+    [self.openAiVoicePicker selectItemAtIndex:video ? 2 : (live ? 1 : 0)];
+    self.openAiVoiceHelp.stringValue = oaiRealtime ? @"选择 Terra 或 Sol 后可用 GPT-Live 1.2" : @"Live 开麦计费，默认起收 15 秒";
+    if (live) self.modelMenu.title=[NSString stringWithFormat:@"GPT-Live 1.2  ＋  %@…",name];
+    self.bar.menu=[self.statusItem.menu copy];
     self.modelHelp.toolTip=idText;self.modelPopup.toolTip=idText;
     BOOL enabled=primary && self.supportsRecovery && i==0 && self.modelSpeedSeg.selectedSegment==0;
     self.recoveryCheck.enabled=enabled;
@@ -666,9 +689,11 @@
         if ([idText isEqual:p[@"id"]]) { audio=[p[@"supports_audio"] boolValue]; break; }
     }
     self.modelStatus.stringValue = oaiRealtime
-        ? @"全双工一体：单帧最新桌面 + AX 控件坐标 + TCP_NODELAY 弱网自适应，随时打断。"
+        ? @"由 Realtime 同时处理语音与操作。使用 Live 时，请先切换执行模型。"
         : (backend == 1
-            ? @"双脑架构：Realtime 流式语音（随时打断）+ 旗舰模型（GPT-6.1 Terra / GPT-6.2 Sol）执行。"
+            ? (video ? @"开麦时将持续向 Live 发送语音和当前屏幕。关麦即停止共享，执行任务可继续。"
+               : live ? @"开麦时向 Live 发送语音。执行模型按需获取截图，未开启连续屏幕共享。"
+               : @"当前仅实时转写。在下方「语音模型」中选择 GPT-Live 1.2 可开启实时感知。")
             : (backend == 2
                 ? @"使用 Gemini 4 Live 全双工 WebSocket 持续推送桌面视频流并异步调用键鼠。"
                 : (audio?@"处理画面和文字，也能直接接收分段语音。":@"处理画面和文字。分段语音由备用模型接收。")));
@@ -695,7 +720,17 @@
         self.openaiBaseUrlLabel.stringValue = @"Base URL";
         self.openaiBaseUrlField.placeholderString = @"https://api.openai.com/v1";
     }
-    self.speechStatus.stringValue=muted?@"语音已关闭。可以在悬浮条中输入文字指令。":(oaiRealtime?@"OpenAI 全双工一体：麦克风直连 Realtime WebSocket，说话即打断，不依赖火山语音。":(backend==1?@"OpenAI 双脑实时语音：Realtime 流式识别 + 开口即打断，直接驱动旗舰视觉模型执行。":(real?@"当前使用实时音视频。连接中断后会先重连，必要时再切换到方舟。":@"当前使用方舟分段语音。说完一条指令后，原声和画面会一起发出。")));
+    self.seedInput.hidden = self.seedFallback.hidden = isOpenAi;
+    self.openAiInput.hidden = self.openAiFallback.hidden = !isOpenAi;
+    self.openAiLiveCheck.state = live;
+    self.openAiVideoCheck.state = video;
+    self.openAiSteerCheck.state = !oaiRealtime && self.enableOpenAiSteer;
+    self.openAiLiveCheck.enabled = !oaiRealtime && !muted;
+    self.openAiVideoCheck.enabled = live && !muted;
+    self.openAiSteerCheck.enabled = !oaiRealtime;
+    self.openAiMicCheck.state = !muted;
+    if (isOpenAi && muted) self.modelStatus.stringValue=@"语音已关闭。在「语音与画面」中打开语音输入后，可使用麦克风。";
+    self.speechStatus.stringValue=muted?@"语音已关闭。可以在悬浮条中输入文字指令。":(isOpenAi ? self.modelStatus.stringValue :(real?@"当前使用实时音视频。连接中断后会先重连，必要时再切换到方舟。":@"当前使用方舟分段语音。说完一条指令后，原声和画面会一起发出。"));
     if (backend == 0 && !muted && self.wakeCheck.state==NSControlStateValueOn) {
         self.speechStatus.stringValue=real?@"以「豆豆」开头，例如「豆豆，圈出搜索框」。实时连接断开时会关闭麦克风。":@"需要开启 Seed-Realtime 并配置密钥，或先关闭唤醒词。";
     }
@@ -703,7 +738,7 @@
     self.sharedMicCheck.enabled=!muted && [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){14,2,0}];
     self.realtimeCheck.enabled=!muted;
     self.parallelSpeechCheck.enabled=real && !muted;
-    if (real && !muted && self.parallelSpeechCheck.state==NSControlStateValueOn && self.wakeCheck.state!=NSControlStateValueOn) {
+    if (backend == 0 && real && !muted && self.parallelSpeechCheck.state==NSControlStateValueOn && self.wakeCheck.state!=NSControlStateValueOn) {
         self.speechStatus.stringValue=@"双路已开启。流式识别不可用时继续使用 Seed-Realtime。";
     }
     NSArray *states=@[@(self.canSee),@(self.canAct),@(self.canHear),@(self.canMonitor)];

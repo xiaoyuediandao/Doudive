@@ -35,8 +35,15 @@ struct Cli {
 enum Commands {
     /// Launch the macOS desktop assistant (default)
     Gui,
-    /// Diagnose macOS permissions, Ark API key resolution, and live model connectivity
-    Doctor,
+    /// Show model routing, macOS permissions and provider connectivity
+    Doctor {
+        /// Inspect settings and permissions without credentials, capture or network access
+        #[arg(long, conflicts_with = "live")]
+        offline: bool,
+        /// Include a billable GPT-Live handshake. Sends no audio or screen pixels
+        #[arg(long)]
+        live: bool,
+    },
     /// Local, two-second screen and mic capture timing check. No saving or uploading.
     CheckDevices,
     /// Run live Rust-native latency, grounding, multimodal & System One benchmark
@@ -108,9 +115,9 @@ fn main() -> Result<()> {
     match cli.cmd.unwrap_or(Commands::Gui) {
         Commands::Gui => run_gui(),
         Commands::CheckDevices => check_devices(),
-        Commands::Doctor => {
+        Commands::Doctor { offline, live } => {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(run_doctor())
+            rt.block_on(run_doctor(offline, live))
         }
         Commands::Bench { model } => {
             let rt = tokio::runtime::Runtime::new()?;
@@ -163,17 +170,20 @@ fn run_backend_cmd(
         if let Some(u) = base_url.filter(|s| !s.trim().is_empty()) {
             settings.openai_base_url = u.trim().trim_end_matches('/').to_owned();
         }
+        settings.normalize_live_model();
         settings.save()?;
         println!(
             "已切换后端 -> {} (effective_model={})",
             settings.live_backend.label(),
             settings.effective_action_model()
         );
+        print_voice_route(&settings);
     } else {
         let (_, asrc) = resolve_api_key(None);
         let (_, osrc) = resolve_openai_api_key(None);
         let (_, gsrc) = resolve_gemini_api_key(None);
         println!("Live Backend   : {}", settings.live_backend.label());
+        print_voice_route(&settings);
         println!(
             "Volcengine     : {} (credential: {})",
             settings.active_model,
@@ -233,39 +243,7 @@ fn run_gui() -> Result<()> {
         .build()?;
 
     let runtime = DoudiveRuntime::new(rt.handle().clone())?;
-    let handle = rt.handle().clone();
-    bridge::init_bridge(move |ev| match ev {
-        bridge::BridgeEvent::UiReady => {
-            // Do not access the keychain or recovery file on AppKit's
-            // main thread. CLI and fixture sessions do not load user work.
-            let runtime = Arc::clone(&runtime);
-            handle.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    runtime.sync_initial_ui();
-                    runtime.load_unfinished();
-                })
-                .await;
-            });
-        }
-        ev @ (bridge::BridgeEvent::FrameBgra { .. }
-        | bridge::BridgeEvent::AudioPcm(_)
-        | bridge::BridgeEvent::ClipReady(_)
-        | bridge::BridgeEvent::ConfirmDecision(_)
-        | bridge::BridgeEvent::EditorFocus(_)) => {
-            runtime.handle_bridge_event(ev);
-        }
-        ev => {
-            // Dispatch UI actions, settings/keychain I/O, voice toggles, and text
-            // submissions off the AppKit main thread and Tokio async worker pool.
-            let runtime = Arc::clone(&runtime);
-            handle.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    runtime.handle_bridge_event(ev);
-                })
-                .await;
-            });
-        }
-    });
+    bridge::init_bridge(runtime.ui_handler()?);
 
     // Blocks main thread on NSApplication event loop (required by macOS AppKit)
     bridge::run_cocoa_app();
@@ -361,9 +339,30 @@ fn check_devices() -> Result<()> {
     Ok(())
 }
 
-async fn run_doctor() -> Result<()> {
+fn print_voice_route(settings: &Settings) {
+    if settings.live_backend == LiveBackendKind::OpenAi {
+        let voice = if settings.use_openai_live() {
+            doudive_ark::openai_live_session::DEFAULT_OPENAI_LIVE_MODEL
+        } else if doudive_config::is_openai_realtime_model(&settings.openai_model) {
+            &settings.openai_model
+        } else {
+            doudive_ark::DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL
+        };
+        println!("Voice model    : {voice} (on microphone activation)");
+        println!(
+            "Live screen    : {}",
+            settings.use_openai_live() && settings.enable_openai_live_video
+        );
+        println!(
+            "Mid-turn steer : {}",
+            settings.enable_openai_steer
+                && !doudive_config::is_openai_realtime_model(&settings.openai_model)
+        );
+    }
+}
+
+async fn run_doctor(offline: bool, live: bool) -> Result<()> {
     let settings = Settings::load();
-    let (key, src) = resolve_api_key(None);
     let perms = check_permissions();
     let mic_ok = bridge::mic_permission_granted();
     let displays = list_displays();
@@ -377,22 +376,11 @@ async fn run_doctor() -> Result<()> {
     );
     println!(
         "Active Model   : {} (speed={:?}, mode={:?})",
-        settings.active_model, settings.model_speed, settings.operating_mode
+        settings.effective_action_model(),
+        settings.model_speed,
+        settings.operating_mode
     );
-    println!("Ark credential : {}", src.label());
-    let (openai_key, openai_src) = resolve_openai_api_key(None);
-    println!(
-        "OpenAI cred    : {} ({} @ {})",
-        openai_src.label(),
-        settings.openai_model,
-        settings.openai_base_url
-    );
-    let (gemini_key, gemini_src) = resolve_gemini_api_key(None);
-    println!(
-        "Gemini cred    : {} ({})",
-        gemini_src.label(),
-        settings.gemini_live_model
-    );
+    print_voice_route(&settings);
     println!("Displays ({})   : {:?}", displays.len(), displays);
     println!("\n--- macOS Permissions ---");
     println!(
@@ -416,9 +404,35 @@ async fn run_doctor() -> Result<()> {
         "4. CGEvent posting  : {}",
         if perms.post_events { "OK" } else { "MISSING" }
     );
+    println!(
+        "5. Input Monitoring : {}",
+        if unsafe { doudive_macos_sys::ffi::CGPreflightListenEventAccess() } {
+            "OK"
+        } else {
+            "OPTIONAL / OFF"
+        }
+    );
+    if offline {
+        return Ok(());
+    }
+    let (key, src) = resolve_api_key(None);
+    println!("Ark credential : {}", src.label());
+    let (openai_key, openai_src) = resolve_openai_api_key(None);
+    println!(
+        "OpenAI cred    : {} ({} @ {})",
+        openai_src.label(),
+        settings.openai_model,
+        settings.openai_base_url
+    );
+    let (gemini_key, gemini_src) = resolve_gemini_api_key(None);
+    println!(
+        "Gemini cred    : {} ({})",
+        gemini_src.label(),
+        settings.gemini_live_model
+    );
     let (voice, source) = doudive_config::resolve_realtime_key();
     println!("Realtime credential: {}", source.label());
-    if !voice.is_empty() {
+    if settings.live_backend == LiveBackendKind::Volcengine && !voice.is_empty() {
         let start = Instant::now();
         match doudive_ark::realtime::RealtimeSocket::connect(
             &voice,
@@ -492,7 +506,7 @@ async fn run_doctor() -> Result<()> {
                 Err(e) => println!("❌ OpenAI Realtime ({}) : {e}", settings.openai_model),
             }
         } else {
-            println!("\n--- Live OpenAI Responses WebSocket & Live Transcribe (0 tokens) ---");
+            println!("\n--- OpenAI Responses WebSocket ---");
             let ws_t0 = std::time::Instant::now();
             match doudive_ark::OpenAiResponsesWs::connect(&openai_key, &settings.openai_base_url)
                 .await
@@ -528,6 +542,19 @@ async fn run_doctor() -> Result<()> {
                     ws.close().await;
                 }
                 Err(e) => println!("❌ OpenAI Responses WS ({}) : {e}", settings.openai_model),
+            }
+            if settings.use_openai_live() {
+                if live {
+                    let status = doudive_agent::openai_live_runner::check_live_connection(
+                        &openai_key,
+                        &settings,
+                    )
+                    .await;
+                    println!("Live handshake : {status}");
+                } else {
+                    println!("GPT-Live 1.2 未连接。可用 doctor --live 检测，按时长计费。");
+                }
+                return Ok(());
             }
             let tr_t0 = std::time::Instant::now();
             match doudive_ark::openai_realtime::connect_live_transcription(
@@ -800,7 +827,12 @@ fn run_headless_prompt(
     {
         let mut s = runtime.settings.write();
         if let Some(m) = model {
-            s.active_model = m;
+            match s.live_backend {
+                LiveBackendKind::OpenAi => s.openai_model = m,
+                LiveBackendKind::GeminiLive => s.gemini_live_model = m,
+                LiveBackendKind::Volcengine => s.active_model = m,
+            }
+            s.normalize_live_model();
         }
         s.operating_mode = match mode.to_lowercase().as_str() {
             "guide" => OperatingMode::Guide,
@@ -817,49 +849,43 @@ fn run_headless_prompt(
         };
         s.max_steps_per_turn = max_steps;
     }
-    let ev_runtime = Arc::clone(&runtime);
-    let ev_handle = rt.handle().clone();
-    bridge::init_bridge(move |ev| match ev {
-        ev @ (bridge::BridgeEvent::FrameBgra { .. }
-        | bridge::BridgeEvent::AudioPcm(_)
-        | bridge::BridgeEvent::ClipReady(_)
-        | bridge::BridgeEvent::ConfirmDecision(_)
-        | bridge::BridgeEvent::EditorFocus(_)) => {
-            ev_runtime.handle_bridge_event(ev);
-        }
-        ev => {
-            let runtime = Arc::clone(&ev_runtime);
-            ev_handle.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    runtime.handle_bridge_event(ev);
-                })
-                .await;
-            });
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let started = ready.clone();
+    let handler = runtime.ui_handler()?;
+    bridge::init_bridge(move |ev| {
+        if matches!(ev, bridge::BridgeEvent::UiReady) {
+            started.notify_one();
+        } else {
+            handler(ev);
         }
     });
     let runner = Arc::clone(&runtime);
     let (out, received) = std::sync::mpsc::channel();
     rt.spawn(async move {
         let t0 = Instant::now();
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        println!(
-            "RUN start model={} mode={:?} speed={:?} max_steps={}",
-            runner.settings.read().active_model,
-            runner.settings.read().operating_mode,
-            runner.settings.read().model_speed,
-            runner.settings.read().max_steps_per_turn
-        );
+        ready.notified().await;
+        {
+            let settings = runner.settings.read();
+            println!(
+                "RUN start model={} mode={:?} speed={:?} max_steps={}",
+                settings.effective_action_model(),
+                settings.operating_mode,
+                settings.model_speed,
+                settings.max_steps_per_turn
+            );
+        }
         let _ = io::stdout().flush();
         runner.submit_turn(UserInputTurn::Text(prompt));
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         let deadline = Instant::now() + std::time::Duration::from_secs(timeout_secs);
         while runner.is_task_running() && Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
         if runner.is_task_running() {
             println!("RUN timeout after {}s", timeout_secs);
             runner.stop_active_task();
             let _ = out.send(Err(anyhow::anyhow!("执行超时")));
+        } else if runner.task_ledger.is_paused() || runner.task_ledger.is_awaiting_answer() {
+            let _ = out.send(Err(anyhow::anyhow!("任务已暂停或需要确认")));
         } else if let Some(err) = runner.last_error() {
             let _ = out.send(Err(anyhow::anyhow!("{err}")));
         } else {

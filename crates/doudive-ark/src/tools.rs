@@ -485,6 +485,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
                         }
                     },
                     "sources": {
+                        "description": "Use only observed evidence. Give a unique id and number. For a screen source include the exact AX title in label and its normalized rect [left, top, right, bottom] (0 to 1000). For a document use a verified paragraph index.",
                         "type": "array",
                         "items": {
                             "type": "object",

@@ -275,7 +275,7 @@ impl LiveBackendKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Volcengine => "Volcengine Ark (视频帧流响应式)",
-            Self::OpenAi => "OpenAI (Realtime 全双工 / GPT-6.1)",
+            Self::OpenAi => "OpenAI",
             Self::GeminiLive => "Gemini Live (全双工实时视频流)",
         }
     }
@@ -502,6 +502,9 @@ pub struct Settings {
     pub enable_voice_reply: bool,
     pub enable_auto_memory: bool,
     pub enable_openai_steer: bool,
+    /// Opt in to GPT-Live audio independently of continuous display sharing.
+    /// Earlier profiles only stored `enable_openai_live_video`.
+    pub enable_openai_live: bool,
     pub enable_openai_live_video: bool,
     pub enable_openai_priority_tier: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -546,6 +549,7 @@ impl Default for Settings {
             enable_voice_reply: false,
             enable_auto_memory: true,
             enable_openai_steer: false,
+            enable_openai_live: false,
             enable_openai_live_video: false,
             enable_openai_priority_tier: false,
             legacy_openai_steer_pref: None,
@@ -634,10 +638,33 @@ impl Settings {
         true
     }
 
+    /// A Live session and a Responses executor have different endpoints and
+    /// tool contracts. Accept the Live ID in migrated profiles, but never
+    /// submit it to Responses or infer permission to share a display.
+    pub fn normalize_live_model(&mut self) -> bool {
+        if self
+            .openai_model
+            .trim()
+            .eq_ignore_ascii_case("gpt-live-1.2")
+        {
+            self.openai_model = "gpt-6.1-terra".into();
+            self.enable_openai_live = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn use_openai_live(&self) -> bool {
+        self.live_backend == LiveBackendKind::OpenAi
+            && !is_openai_realtime_model(&self.openai_model)
+            && (self.enable_openai_live || self.enable_openai_live_video)
+    }
+
     fn load_from_path(path: &Path) -> Self {
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(mut parsed) = toml::from_str::<Settings>(&raw) {
-                if parsed.migrate_if_needed() {
+                let migrated = parsed.migrate_if_needed();
+                if parsed.normalize_live_model() || migrated {
                     let _ = parsed.save_to_path(path);
                 }
                 return parsed;

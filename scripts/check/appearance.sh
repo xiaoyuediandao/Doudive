@@ -39,6 +39,11 @@ fi
 if [[ "${1:-}" == --export ]]; then
     cp "$out/overview.png" "$out/white-panel.png" docs/appearance/
     command -v cwebp >/dev/null
+    for view in question checklist live-model; do
+        name=$view
+        if [[ "$view" == live-model ]]; then name=models-openai; fi
+        cwebp -quiet -lossless -metadata icc "$out/$view.png" -o "docs/screenshots/runtime-$name.webp"
+    done
     mkdir -p docs/appearance/{bay,jade,dusk,sunset}-{light,dark}
     printf '%s\0' "$out"/{bay,jade,dusk,sunset}-{light,dark}/*.png | xargs -0 -n1 -P6 bash -c '
         f="${1#target/appearance/}"

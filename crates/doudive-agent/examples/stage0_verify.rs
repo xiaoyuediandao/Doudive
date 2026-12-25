@@ -624,6 +624,7 @@ fn dirs_home() -> PathBuf {
 #[tokio::main]
 async fn main() -> Result<()> {
     let only_0b = std::env::args().any(|a| a == "--only-0b");
+    let only_0c = std::env::args().any(|a| a == "--only-0c");
     let settings = Settings::load();
     let (api_key, key_source) = resolve_openai_api_key(None);
 
@@ -637,7 +638,13 @@ async fn main() -> Result<()> {
         let base_url = settings.openai_base_url.clone();
         (
             run_stage0b_live_probe(&api_key, &base_url).await,
-            json!({ "status": "skipped_already_verified" }),
+            json!({ "status": "not_requested" }),
+        )
+    } else if only_0c {
+        (
+            json!({ "status": "not_requested" }),
+            run_stage0c_terra_steer_probe(&api_key, &settings.openai_base_url, "gpt-6.1-terra")
+                .await,
         )
     } else {
         let base_url = settings.openai_base_url.clone();
@@ -654,7 +661,7 @@ async fn main() -> Result<()> {
     };
 
     let report = json!({
-        "timestamp": "2026-12-25",
+        "timestamp_unix": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         "key_source": key_source.label(),
         "openai_base_url": settings.openai_base_url,
         "stage_0a_baseline": stage0a,

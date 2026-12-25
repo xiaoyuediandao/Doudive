@@ -22,7 +22,7 @@ use doudive_ark::{
     OpenAiRealtimeSession, OpenAiRealtimeTransport, OpenAiResponsesWs, ResponsesTurnRequest,
     StreamEvent, DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL, DOUDIVE_IDENTITY_RULE,
 };
-use doudive_bridge::{self as bridge, PillStatusCode};
+use doudive_bridge::{self as bridge, PillStatusCode, VoiceRoute};
 use doudive_config::{
     resolve_openai_api_key, ActionSpeed, ModelSpeed, OperatingMode, SecretKey, Settings,
     DEFAULT_OPENAI_TRANSCRIBE_MODEL,
@@ -62,6 +62,16 @@ const LIVE_SESSION_START_TIMEOUT: Duration = Duration::from_secs(6);
 /// Transient stream failures (timeouts, 5xx) are retried on a fresh chain before giving up.
 const FLAGSHIP_STREAM_RETRIES: usize = 2;
 
+// Timeout for a silent model stream. Measured only inside a wait for model
+// output. A slow local operation, confirmation or voice freeze uses no budget.
+fn model_idle_limit(speed: ModelSpeed) -> Duration {
+    Duration::from_secs(match speed {
+        ModelSpeed::Fastest => 9,
+        ModelSpeed::Default => 16,
+        ModelSpeed::Deep => 60,
+    })
+}
+
 /// Maximum wait duration for the user to complete one interactive step-by-step walkthrough step.
 const WALKTHROUGH_STEP_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -71,12 +81,17 @@ const MEMORY_CHARS: usize = 6000;
 
 /// Speech captured while the WebSocket was still connecting is kept (not dropped), bounded.
 const PRECONNECT_AUDIO_SAMPLES: usize = 16_000 * 4;
+// Bound actual speech, independent of a cold ICE/SDP handshake. 15 chunks
+// reserve room for ongoing mic input in the 25-slot network queue.
+const OPENING_VOICE_SAMPLES: usize = 16_000 * 12;
+const OPENING_CHUNK: usize = 12_800;
 
 /// A spoken clause without closing punctuation is delivered after this much transcript silence.
 /// Use a calmer window when idle so natural mid-sentence pauses don't launch premature half-tasks,
-/// while keeping fast 380ms interruption when a task is already running (or on stop phrases).
+/// while keeping fast 190ms interruption when a task is already running (or on stop phrases).
 const CLAUSE_IDLE_FLUSH_IDLE: Duration = Duration::from_millis(650);
-const CLAUSE_IDLE_FLUSH_ACTIVE: Duration = Duration::from_millis(380);
+const CLAUSE_IDLE_FLUSH_ACTIVE: Duration = Duration::from_millis(190);
+const CLAUSE_IDLE_COMPLETE: Duration = Duration::from_millis(320);
 
 /// Local near-field RMS gate for `gpt-live-transcribe` (`turn_detection: null`).
 /// Zeroes out room noise and distant voices so they are never transcribed into stray turns,
@@ -164,6 +179,7 @@ fn build_flagship_inference_options(
         strip_final_flag: true,
         adaptive_loading_wait: settings.operating_mode == OperatingMode::Live,
         inspect_only: capability == crate::task_ledger::TurnCapability::InspectOnly,
+        single_marker: false,
     }
 }
 
@@ -357,7 +373,7 @@ fn extract_focused_editable_value(
     }
 }
 
-fn build_egress_surface(
+pub(crate) fn build_egress_surface(
     rt: &DoudiveRuntime,
     front_pid: Option<i32>,
     front_bundle: Option<String>,
@@ -529,6 +545,16 @@ pub(crate) fn apply_present_brief_json(
     payload_json: &str,
     front_bundle: Option<String>,
 ) -> Result<String> {
+    apply_observed_brief(rt, payload_json, front_bundle, None, None)
+}
+
+fn apply_observed_brief(
+    rt: &DoudiveRuntime,
+    payload_json: &str,
+    front_bundle: Option<String>,
+    ax: Option<&AxSnapshot>,
+    surface: Option<&crate::task_ledger::EgressSurface>,
+) -> Result<String> {
     use crate::task_ledger::{BriefProposal, BriefSection, BriefSource, ChecklistProposalItem};
     let v: serde_json::Value = serde_json::from_str(payload_json)?;
     let title = v
@@ -628,6 +654,7 @@ pub(crate) fn apply_present_brief_json(
                         }
                     });
                     Some(BriefSource {
+                        anchor: None,
                         id,
                         number,
                         label: label.to_owned(),
@@ -647,6 +674,7 @@ pub(crate) fn apply_present_brief_json(
         })
         .unwrap_or_default();
 
+    let sources = crate::brief_sources::verified(rt, sources, ax, surface);
     let prop = BriefProposal {
         title,
         sections,
@@ -677,6 +705,44 @@ pub(crate) fn apply_present_brief_json(
         snap.list_rev,
         snap.checklist.len()
     ))
+}
+
+/// Wait for the exact brief revision mounted by the main queue. Unit tests drive
+/// the same state transitions with an in-process native view substitute.
+async fn acknowledge_panel(exec: &Execution, ids: (u64, u64, u64)) -> bool {
+    let Some(panel) = exec.task_ledger.current_brief() else {
+        return false;
+    };
+    let until = Instant::now() + Duration::from_millis(450);
+    while !cfg!(test) && !bridge::brief_mounted(panel.session_gen, panel.display_rev) {
+        if exec.token.load(Ordering::Acquire)
+            || Instant::now() >= until
+            || exec.task_ledger.current_ids() != ids
+        {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    exec.task_ledger.acknowledge_brief(ids, panel.display_rev)
+}
+
+async fn present_answer_panel(
+    exec: &Execution,
+    ids: (u64, u64, u64),
+    text: &str,
+    bundle: Option<String>,
+) -> bool {
+    if exec.task_ledger.current_ids() != ids
+        || exec.task_ledger.is_speech_frozen()
+        || exec.token.load(Ordering::Acquire)
+        || exec.task_ledger.is_paused()
+    {
+        return false;
+    }
+    let snapshot = exec
+        .task_ledger
+        .apply_brief_proposal(crate::presentation::answer_panel(text, bundle));
+    exec.push_brief_snapshot(&snapshot) && acknowledge_panel(exec, ids).await
 }
 
 /// Applies an `ask_user` tool invocation, recording the pending question in `TaskLedger`,
@@ -778,11 +844,74 @@ fn merge_goal_tail(current: &str, update: &str, max_chars: usize) -> String {
 }
 
 fn clause_idle_flush_delay(task_active: bool, pending_clause: &str) -> Duration {
-    if task_active || is_streaming_stop(pending_clause) {
+    let pending = pending_clause.trim_end_matches(['，', ',', ' ']);
+    if is_streaming_stop(pending) {
+        CLAUSE_IDLE_FLUSH_ACTIVE
+    } else if [
+        "帮我", "帮忙", "打开", "点击", "改成", "然后", "接着", "以及", "再", "不要", "不是",
+    ]
+    .iter()
+    .any(|tail| pending.ends_with(tail))
+    {
+        CLAUSE_IDLE_FLUSH_IDLE
+    } else if task_active {
         CLAUSE_IDLE_FLUSH_ACTIVE
     } else {
-        CLAUSE_IDLE_FLUSH_IDLE
+        CLAUSE_IDLE_COMPLETE
     }
+}
+
+/// Live emits partial words in bursts. A pause between packets is not a
+/// pause in user speech. Stop and veto remain local and take priority.
+fn live_clause_delay(text: &str, awaiting_answer: bool) -> Duration {
+    let text = text.trim();
+    if is_streaming_stop(text)
+        || text.ends_with(['。', '！', '？', '!', '?'])
+        || matches!(text, "关麦" | "关闭麦克风" | "暂停任务" | "暂停操作")
+    {
+        return Duration::ZERO;
+    }
+    if matches!(
+        text,
+        "不发" | "取消" | "别发" | "不要发" | "别点" | "暂停" | "不对"
+    ) || (awaiting_answer && text.chars().count() <= 3)
+    {
+        return CLAUSE_IDLE_FLUSH_ACTIVE;
+    }
+    if text.ends_with(['，', ',', '、'])
+        || [
+            "请用",
+            "箭头",
+            "帮我",
+            "点开",
+            "打开",
+            "启动",
+            "请把",
+            "找到",
+            "点击",
+            "换成",
+            "改成",
+            "指出",
+            "打开一下",
+            "切换到",
+            "不要",
+            "给我",
+            "然后",
+            "发送给",
+            "发给",
+        ]
+        .iter()
+        .any(|s| text.ends_with(s))
+    {
+        return Duration::from_millis(900);
+    }
+    Duration::from_millis(580)
+}
+
+fn normalize_live_clause(text: &str) -> &str {
+    text.trim()
+        .trim_end_matches(['。', '！', '!', '，', ',', '；', ';'])
+        .trim()
 }
 
 fn should_flush_idle_clause(trimmed: &str, task_active: bool) -> bool {
@@ -989,6 +1118,10 @@ struct NearFieldGate {
     preroll: VecDeque<f32>,
     /// Samples of clean silence emitted since the hangover ended (gate fully closed).
     closed_samples: usize,
+    last_voice: Option<Instant>,
+    // Count foreground samples only, not silence, pre-roll or hangover.
+    unacknowledged_samples: usize,
+    point: Option<Arc<crate::pointing::Point>>,
     /// Latched on local acoustic transition from closed -> active speech (0ms freeze trigger, R6).
     speech_onset: bool,
 }
@@ -1000,8 +1133,25 @@ impl NearFieldGate {
             hangover: 0,
             preroll: VecDeque::with_capacity(GATE_PREROLL_SAMPLES + 512),
             closed_samples: 0,
+            last_voice: None,
+            unacknowledged_samples: 0,
+            point: None,
             speech_onset: false,
         }
+    }
+
+    // A WebRTC channel may remain open even when it no longer returns any words.
+    // Short clicks and silence don't trigger a reconnect. Opening speech gets a
+    // full grace period *after* the handshake, irrespective of handshake time.
+    fn no_words_deadline(&self, ready: Instant) -> Option<Instant> {
+        if self.unacknowledged_samples < 16_000 * 350 / 1000 {
+            return None;
+        }
+        Some(self.last_voice?.max(ready) + Duration::from_secs(6))
+    }
+
+    fn acknowledge(&mut self) {
+        self.unacknowledged_samples = 0;
     }
 
     fn take_speech_onset(&mut self) -> bool {
@@ -1024,6 +1174,8 @@ impl NearFieldGate {
         let threshold = (self.noise_floor * 2.6).clamp(GATE_MIN_RMS, GATE_MAX_RMS);
 
         if rms >= threshold {
+            self.last_voice = Some(Instant::now());
+            self.unacknowledged_samples = self.unacknowledged_samples.saturating_add(samples.len());
             let was_closed = self.hangover == 0;
             if was_closed {
                 self.speech_onset = true;
@@ -1061,24 +1213,6 @@ impl NearFieldGate {
     /// until speech resumes (the pre-roll is then released with the first speech chunk).
     fn should_transmit(&self) -> bool {
         self.closed_samples <= GATE_TAIL_SILENCE_SAMPLES
-    }
-
-    /// Processes buffered pre-connect audio in 20ms (320-sample) frames so leading silence during
-    /// a cold WebSocket handshake never dilutes whole-buffer RMS and drops the user's first words.
-    fn filter_preconnect(&mut self, samples: &[f32]) -> Vec<f32> {
-        const FRAME_SAMPLES: usize = 320;
-        let mut out = Vec::with_capacity(samples.len());
-        let mut any_speech = false;
-        for chunk in samples.chunks(FRAME_SAMPLES) {
-            let gated = self.process(chunk);
-            if self.hangover > 0 {
-                any_speech = true;
-            }
-            if any_speech {
-                out.extend_from_slice(&gated);
-            }
-        }
-        out
     }
 }
 
@@ -1420,7 +1554,11 @@ fn format_mouse_context(
     let (mx, my) = geom.logical_to_norm(lx, ly);
     let hovered = ax_snap.and_then(|snap| {
         let mut best: Option<(&doudive_macos_sys::ReadableElement, f64)> = None;
-        for el in snap.elements.iter().filter(|e| !e.occluded) {
+        for el in snap
+            .elements
+            .iter()
+            .filter(|e| !e.occluded && e.value != "[secure]" && e.role != "AXSecureTextField")
+        {
             if mx >= el.x1 as f64 && mx <= el.x2 as f64 && my >= el.y1 as f64 && my <= el.y2 as f64
             {
                 let area = ((el.x2 - el.x1).max(1) as f64) * ((el.y2 - el.y1).max(1) as f64);
@@ -1761,6 +1899,9 @@ async fn ensure_warm_responses_ws(
     api_key: &SecretKey,
     settings: &Settings,
 ) {
+    if !settings.enable_session_cache {
+        return;
+    }
     let warm_url = settings.openai_base_url.clone();
     let needs_connect = {
         let guard = rt.warm_responses_ws.lock().await;
@@ -1805,6 +1946,9 @@ async fn ensure_warm_responses_ws(
 
 /// Connects a fresh virgin standby `gpt-live-transcribe` session in background (0 tokens, no audio).
 async fn ensure_warm_ears_ws(rt: &Arc<DoudiveRuntime>, api_key: &SecretKey, settings: &Settings) {
+    if !settings.enable_session_cache {
+        return;
+    }
     let warm_url = settings.openai_base_url.clone();
     let needs_connect = {
         let guard = rt.warm_ears_ws.lock().await;
@@ -1819,6 +1963,15 @@ async fn ensure_warm_ears_ws(rt: &Arc<DoudiveRuntime>, api_key: &SecretKey, sett
     }
     if let Ok((session, live)) = connect_ears(api_key, settings).await {
         let mut guard = rt.warm_ears_ws.lock().await;
+        let latest = rt.settings.read();
+        if latest.openai_base_url != warm_url
+            || !latest.enable_session_cache
+            || latest.use_openai_live()
+            || rt.openai_key.read().0.expose() != api_key.expose()
+        {
+            session.transport.close();
+            return;
+        }
         if let Some(old) = guard.replace(WarmEarsWs {
             base_url: warm_url,
             live,
@@ -1845,10 +1998,16 @@ pub(crate) async fn prewarm_openai_standby(
         return;
     }
     let _ = tokio::task::spawn_blocking(openai_webrtc::prewarm_dtls_cert).await;
-    tokio::join!(
-        ensure_warm_responses_ws(&rt, &api_key, &settings),
-        ensure_warm_ears_ws(&rt, &api_key, &settings),
-    );
+    if settings.use_openai_live() {
+        // Do not create a separate transcription session on startup or mute.
+        // Live itself is connected only when the user turns on the mic.
+        ensure_warm_responses_ws(&rt, &api_key, &settings).await;
+    } else {
+        tokio::join!(
+            ensure_warm_responses_ws(&rt, &api_key, &settings),
+            ensure_warm_ears_ws(&rt, &api_key, &settings),
+        );
+    }
 }
 
 struct PrewarmGuard<'a>(&'a AtomicBool);
@@ -2769,7 +2928,7 @@ async fn run_persistent_voice_session(
                     if alive.load(Ordering::Acquire) {
                         let msg = format!("OpenAI 实时连接失败: {err}");
                         bridge::append_log(&format!("[ERR] {msg}"));
-                        rt.on_openai_live_closed(Some(&msg));
+                        rt.on_openai_live_closed(&alive,Some(&msg));
                     }
                     return;
                 }
@@ -3087,9 +3246,9 @@ async fn run_persistent_voice_session(
     if alive.load(Ordering::Acquire) {
         if let Some(reason) = disconnect_reason {
             bridge::append_log(&format!("[WARN] {reason}"));
-            rt.on_openai_live_closed(Some(&reason));
+            rt.on_openai_live_closed(&alive, Some(&reason));
         } else {
-            rt.on_openai_live_closed(None);
+            rt.on_openai_live_closed(&alive, None);
         }
     }
 }
@@ -3223,27 +3382,85 @@ fn online_reconnect_delay(attempt: u32) -> Duration {
     }
 }
 
-/// Hold only a complete opening. After a long outage the last four seconds
-/// alone can reverse the meaning of an instruction whose prefix was lost.
-#[derive(Default)]
+/// Gate while connecting, not after the handshake. Silence does not exhaust
+/// the speech budget, and a correction freezes writes even during SDP/ICE.
 struct OpeningAudio {
+    runtime: std::sync::Weak<DoudiveRuntime>,
+    gate: NearFieldGate,
     samples: Vec<f32>,
     overflow: bool,
+    freeze: Option<u64>,
+}
+
+impl Default for OpeningAudio {
+    fn default() -> Self {
+        Self {
+            runtime: std::sync::Weak::new(),
+            gate: NearFieldGate::new(),
+            samples: Vec::new(),
+            overflow: false,
+            freeze: None,
+        }
+    }
 }
 
 impl OpeningAudio {
+    fn for_session(rt: &Arc<DoudiveRuntime>) -> Self {
+        let mut pending = Self::default();
+        pending.runtime = Arc::downgrade(rt);
+        pending
+    }
+
     fn push(&mut self, samples: &[f32]) {
-        if samples.len() > PRECONNECT_AUDIO_SAMPLES - self.samples.len() {
-            self.overflow = true;
-            self.samples.clear();
-        } else if !self.overflow {
-            self.samples.extend_from_slice(samples);
+        for frame in samples.chunks(320) {
+            let gated = self.gate.process(frame);
+            let onset = self.gate.take_speech_onset();
+            if onset {
+                if let Some(rt) = self.runtime.upgrade() {
+                    rt.stop_voice_reply();
+                    if rt.is_task_running() {
+                        self.freeze
+                            .get_or_insert_with(|| rt.task_ledger.freeze_for_speech());
+                    }
+                    if self.gate.point.is_none() {
+                        self.gate.point = crate::pointing::Point::capture(&rt);
+                    }
+                }
+            }
+            if self.overflow || (!onset && self.samples.is_empty()) || !self.gate.should_transmit()
+            {
+                continue;
+            }
+            if gated.len() > OPENING_VOICE_SAMPLES - self.samples.len() {
+                self.overflow = true;
+                self.samples.clear();
+            } else {
+                self.samples.extend_from_slice(&gated);
+            }
         }
     }
 
-    fn take(&mut self) -> Option<Vec<f32>> {
-        let buffer = std::mem::take(self);
-        (!buffer.overflow).then_some(buffer.samples)
+    fn drain(&mut self) -> (Option<Vec<f32>>, NearFieldGate, Option<u64>) {
+        let audio = std::mem::take(&mut self.samples);
+        let gate = std::mem::replace(&mut self.gate, NearFieldGate::new());
+        if std::mem::take(&mut self.overflow) {
+            self.pause_pending();
+            (None, gate, None)
+        } else {
+            (Some(audio), gate, self.freeze.take())
+        }
+    }
+
+    fn pause_pending(&mut self) {
+        if let (Some(tok), Some(rt)) = (self.freeze.take(), self.runtime.upgrade()) {
+            rt.task_ledger.interrupt_unfinished_speech(tok);
+        }
+    }
+}
+
+impl Drop for OpeningAudio {
+    fn drop(&mut self) {
+        self.pause_pending();
     }
 }
 
@@ -3301,7 +3518,180 @@ struct LiveVideoEncodeJob {
     height: u32,
     bytes_per_row: u32,
     force_keyframe: bool,
-    share_epoch: u64,
+    luma: Vec<u8>,
+}
+
+enum LiveEncoded {
+    Ready(u128),
+    Frame(Vec<u8>, bool, Vec<u8>),
+    Unavailable,
+}
+
+/// Even VTCompressionSessionCreate may take seconds on the first launch.
+/// Start it alongside signaling. The mic never waits on the codec and the
+/// latest eligible frame is selected only after the encoder is ready.
+fn start_live_encoder(
+    input: std::sync::mpsc::Receiver<LiveVideoEncodeJob>,
+    output: mpsc::UnboundedSender<LiveEncoded>,
+    active: Arc<AtomicBool>,
+) -> bool {
+    std::thread::Builder::new()
+        .name("doudive-live-h264".into())
+        .spawn(move || {
+            let start = Instant::now();
+            let Some(mut codec) = bridge::H264StreamEncoder::new(960, 540, 750_000) else {
+                let _ = output.send(LiveEncoded::Unavailable);
+                return;
+            };
+            if output
+                .send(LiveEncoded::Ready(start.elapsed().as_millis()))
+                .is_err()
+            {
+                return;
+            }
+            let mut failures = 0;
+            while let Ok(job) = input.recv() {
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some((data, keyframe)) = codec.encode_bgra(
+                    &job.bgra,
+                    job.width,
+                    job.height,
+                    job.bytes_per_row,
+                    job.force_keyframe,
+                ) {
+                    failures = 0;
+                    if output
+                        .send(LiveEncoded::Frame(data, keyframe, job.luma))
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    failures += 1;
+                    if failures >= 4 {
+                        let _ = output.send(LiveEncoded::Unavailable);
+                        break;
+                    }
+                }
+            }
+        })
+        .is_ok()
+}
+
+/// Bind continuous sharing to the display selected when the mic opened.
+/// This permission is deliberately separate from individual task keyframes.
+struct LiveDisplayGrant {
+    id: u32,
+    epoch: u64,
+    since: Instant,
+}
+
+impl LiveDisplayGrant {
+    fn new(rt: &DoudiveRuntime, settings: &Settings) -> Option<Self> {
+        if !settings.enable_openai_live_video
+            || !rt.task_ledger.is_screen_share_active()
+            || !(cfg!(test) || doudive_macos_sys::check_screen_recording())
+        {
+            return None;
+        }
+        let id = settings
+            .locked_display_id
+            .filter(|id| *id != 0)
+            .unwrap_or_else(|| {
+                if cfg!(test) {
+                    rt.frames.latest().map_or(0, |f| f.geometry.display_id)
+                } else {
+                    rt.display_geom().display_id
+                }
+            });
+        if id == 0 && !cfg!(test) {
+            return None;
+        }
+        Some(Self {
+            id,
+            epoch: rt.task_ledger.share_epoch(),
+            since: Instant::now(),
+        })
+    }
+
+    fn allows(&self, rt: &DoudiveRuntime) -> bool {
+        if !(cfg!(test) || (*rt.capturing.lock() && doudive_macos_sys::check_screen_recording())) {
+            return false;
+        }
+        let (pid, bundle, window_id) = if cfg!(test) {
+            (None, None, None)
+        } else {
+            (
+                bridge::frontmost_app_info().map(|(p, _)| p),
+                bridge::frontmost_bundle_id(),
+                bridge::frontmost_window_id(),
+            )
+        };
+        let surface = build_egress_surface(rt, pid, bundle, window_id, Some(self.id));
+        rt.task_ledger
+            .verify_egress(
+                crate::task_ledger::EgressKind::LiveVideoFrame,
+                &surface,
+                Some(self.epoch),
+            )
+            .is_ok()
+    }
+
+    fn contains(&self, frame: &doudive_vision::RawFrame) -> bool {
+        frame.geometry.display_id == self.id && frame.received >= self.since
+    }
+}
+
+/// Explicit settings probe: negotiate the selected tracks, never capture
+/// microphone audio or the desktop, and wait for server acknowledgement.
+pub async fn check_live_connection(key: &SecretKey, settings: &Settings) -> String {
+    use doudive_ark::openai_live_session::{connect_openai_live_webrtc, OpenAiLiveSessionConfig};
+    if key.is_empty() {
+        return "Live 密钥未配置".into();
+    }
+    let started = Instant::now();
+    let cfg = OpenAiLiveSessionConfig {
+        enable_video: settings.enable_openai_live_video,
+        ..Default::default()
+    };
+    let signal = connect_openai_live_webrtc(key, &settings.openai_base_url, &cfg, |_| None);
+    let mut session = match tokio::time::timeout(Duration::from_secs(9), signal).await {
+        Ok(Ok(session)) => session,
+        Ok(Err(err)) => return live_connection_failure(&err).into(),
+        Err(_) => return "Live 握手超时".into(),
+    };
+    let result = session
+        .wait_for_session_started(LIVE_SESSION_START_TIMEOUT)
+        .await;
+    session.close();
+    if result.is_err() {
+        return "Live 未收到启动确认".into();
+    }
+    let track = if !cfg.enable_video {
+        "语音"
+    } else if session.diagnostics.video_negotiated {
+        "音视频"
+    } else {
+        "仅语音，视频不可用"
+    };
+    format!("GPT-Live 1.2 {track} {}ms", started.elapsed().as_millis())
+}
+
+fn live_connection_failure(err: &anyhow::Error) -> &'static str {
+    let error = err.to_string();
+    if error.contains("HTTP 401") || error.contains("HTTP 403") {
+        "Live 密钥或访问权限不足"
+    } else if error.contains("HTTP 404") {
+        "端点未提供 Live 接口"
+    } else if error.contains("HTTP 429") {
+        "Live 额度或速率受限"
+    } else if error.contains("超时") || error.contains("timed out") {
+        "Live 连接超时"
+    } else {
+        "Live 信令或媒体协商失败"
+    }
 }
 
 /// Stage 2B: Runs an opt-in continuous audio + H.264 video session over OpenAI GPT-Live-1.2
@@ -3314,17 +3704,20 @@ async fn try_run_live_video_delegation_session(
     settings: &Settings,
     cmd_rx: &mut mpsc::UnboundedReceiver<LiveUserCmd>,
     alive: &Arc<AtomicBool>,
+    prestart_audio: &mut OpeningAudio,
 ) -> bool {
     use doudive_ark::openai_live_session::{
         connect_openai_live_webrtc, LiveDelegationMode, LiveSessionEvent, LiveTimelineTracker,
         OpenAiLiveSessionConfig, DEFAULT_OPENAI_LIVE_MODEL, LIVE_SUPERVISOR_INSTRUCTIONS,
     };
 
-    let Some(mut h264) = doudive_bridge::H264StreamEncoder::new(960, 540, 750_000) else {
-        return false;
-    };
+    let connecting_at = Instant::now();
+    rt.voice_route(alive, VoiceRoute::ConnectingLive);
+    let grant = LiveDisplayGrant::new(rt, settings);
+    let (enc_tx, enc_rx) = std::sync::mpsc::sync_channel(1);
+    let (enc_out_tx, mut enc_out_rx) = mpsc::unbounded_channel();
+    let encoder = grant.is_some() && start_live_encoder(enc_rx, enc_out_tx, Arc::clone(alive));
     let test_factory = rt.test_live_session_factory.lock().clone();
-    let mut prestart_audio = OpeningAudio::default();
 
     let mut session = if let Some(factory) = test_factory {
         match factory() {
@@ -3338,17 +3731,14 @@ async fn try_run_live_video_delegation_session(
         let Some(mut opus) = doudive_bridge::OpusStreamEncoder::new(24_000) else {
             return false;
         };
-        let can_share_screen =
-            doudive_macos_sys::check_screen_recording() && rt.task_ledger.is_screen_share_active();
         let cfg = OpenAiLiveSessionConfig {
             model: DEFAULT_OPENAI_LIVE_MODEL.to_owned(),
             instructions: LIVE_SUPERVISOR_INSTRUCTIONS.to_owned(),
             delegation: LiveDelegationMode::Client,
-            enable_video: can_share_screen,
+            enable_video: encoder,
             speech_eagerness: Some("medium".to_owned()),
         };
 
-        bridge::set_status(PillStatusCode::Thinking, "连接 Live 音视频");
         let warm_rt = rt.clone();
         let warm_key = api_key.clone();
         let warm_settings = settings.clone();
@@ -3356,10 +3746,12 @@ async fn try_run_live_video_delegation_session(
             ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
         });
 
-        let connect_fut =
+        let connect_fut = tokio::time::timeout(
+            Duration::from_secs(9),
             connect_openai_live_webrtc(api_key, &settings.openai_base_url, &cfg, move |pcm320| {
                 opus.encode_16k_frame_20ms(pcm320)
-            });
+            }),
+        );
         tokio::pin!(connect_fut);
         let sess = loop {
             tokio::select! {
@@ -3370,32 +3762,29 @@ async fn try_run_live_video_delegation_session(
                     Some(LiveUserCmd::Shutdown) | None => return true,
                 },
                 res = &mut connect_fut => match res {
-                    Ok(s) => break s,
-                    Err(err) => {
-                        bridge::append_log(&format!(
-                            "[WARN] OpenAI Live 视频会话不可用（{err}），已切换为「语音转写＋关键帧」模式"
-                        ));
+                    Ok(Ok(s)) => break s,
+                    Ok(Err(err)) => {
+                        bridge::append_log(&format!("[WARN] {}，转用语音转写和按需截图", live_connection_failure(&err)));
+                        return false;
+                    }
+                    Err(_) => {
+                        bridge::append_log("[WARN] Live 信令连接超时，转用语音转写和按需截图");
                         return false;
                     }
                 },
             }
         };
-        if cfg.enable_video && !sess.diagnostics.video_negotiated {
-            bridge::append_log("[WARN] OpenAI Live 未接受视频轨，当前按纯语音委派＋关键帧运行");
-        } else {
-            bridge::append_log(&format!(
-                "[AUDIO] GPT-Live-1.2 连续音视频就绪（HTTP {} · 视频={} · SDP {}ms / ICE {}ms）",
-                sess.diagnostics.http_status,
-                sess.diagnostics.video_negotiated,
-                sess.diagnostics.sdp_ms,
-                sess.diagnostics.ice_ms
-            ));
-        }
         sess
     };
 
+    let ledger = Arc::clone(&rt.task_ledger);
+    let epoch = grant.as_ref().map(|g| g.epoch);
+    session.bind_capture(Arc::clone(alive), move || {
+        epoch.is_some_and(|epoch| ledger.live_epoch_is_open(epoch))
+    });
+    session.set_video_sharing(false);
     // R10: Wait explicitly for `session.started` while buffering pre-start audio in OpeningAudio
-    // (aborting promptly on Shutdown, discarding clipped >4s openings, falling back on timeout!).
+    // (abort on Shutdown and preserve the buffered utterance if negotiation fails).
     let start_deadline = tokio::time::Instant::now() + LIVE_SESSION_START_TIMEOUT;
     let started_at = loop {
         tokio::select! {
@@ -3410,6 +3799,11 @@ async fn try_run_live_video_delegation_session(
             },
             ev = session.events.recv() => match ev {
                 Some(LiveSessionEvent::SessionStarted { at, .. }) => break at,
+                Some(LiveSessionEvent::Error { .. }) => {
+                    bridge::append_log("[WARN] Live 未启动，切换语音转写");
+                    session.close();
+                    return false;
+                }
                 Some(LiveSessionEvent::Closed { reason }) => {
                     bridge::append_log(&format!(
                         "[WARN] GPT-Live-1.2 等待 session.started 期间断开（{reason}），切换语音转写＋关键帧"
@@ -3433,69 +3827,91 @@ async fn try_run_live_video_delegation_session(
         }
     };
 
-    bridge::set_status(PillStatusCode::Listening, "Listening · 聆听中");
+    if !alive.load(Ordering::Acquire) {
+        session.close();
+        return true;
+    }
+    #[cfg(test)]
+    {
+        *rt.test_live_counters.lock() = Some(Arc::clone(&session.counters));
+    }
+    let video = session.diagnostics.video_negotiated && encoder;
+    let initial_route = if video {
+        VoiceRoute::ScreenPaused
+    } else if settings.enable_openai_live_video {
+        VoiceRoute::LiveNoVideo
+    } else {
+        VoiceRoute::LiveAudio
+    };
+    rt.voice_route(alive, initial_route);
+    bridge::append_log(&format!(
+        "[AUDIO] {} 已启动 · {}ms · 视频={} · 执行={} · HTTP {} · SDP {}ms / ICE {}ms",
+        DEFAULT_OPENAI_LIVE_MODEL,
+        connecting_at.elapsed().as_millis(),
+        video,
+        settings.openai_model,
+        session.diagnostics.http_status,
+        session.diagnostics.sdp_ms,
+        session.diagnostics.ice_ms
+    ));
 
     let (lost, _) = tokio::sync::watch::channel(false);
     let mut timeline = LiveTimelineTracker::new(started_at);
-    let mut near_gate = NearFieldGate::new();
+    let mut fragments: Vec<(u64, String)> = Vec::new();
+    let (opening, mut near_gate, mut current_freeze_token) = prestart_audio.drain();
+    let ready = Instant::now();
     let mut clause = String::new();
     let mut last_delta = Instant::now();
     let mut last_activity_at = Instant::now();
     let mut last_frame_seq: u64 = 0;
     let mut sent_frames_mod: u64 = 0;
+    let mut last_visual_probe_frame = 0;
+    let mut sharing = false;
+    let mut last_luma = Vec::new();
+    let mut last_change_frame = 0;
     let mut active_delegation_id: Option<String> = None;
-    let mut current_freeze_token: Option<u64> = None;
     let mut video_tick = tokio::time::interval(Duration::from_millis(250));
     video_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut user_stopped = false;
 
-    // Flush unclipped pre-start opening audio; discard clipped (>4s) openings cleanly (R10)!
-    if let Some(opening) = prestart_audio.take() {
-        if !opening.is_empty() {
-            let filtered = near_gate.filter_preconnect(&opening);
-            for chunk in filtered.chunks(6400) {
+    if let Some(opening) = opening {
+        for chunk in opening.chunks(OPENING_CHUNK) {
+            if alive.load(Ordering::Acquire) {
                 session.push_audio_16k(chunk);
             }
         }
     } else {
-        bridge::append_log("[NET] Live 启动前缓存超过 4 秒上限，已丢弃不完整开头音频");
+        bridge::append_log("[NET] Live 连接期间语音过长，已丢弃不完整指令");
+        rt.voice_route(alive, bridge::VoiceRoute::Repeat);
     }
 
-    // Spawn dedicated off-loop H.264 encoder worker (latest-frame sync_channel(1), R10).
-    let (enc_tx, enc_rx) = std::sync::mpsc::sync_channel::<LiveVideoEncodeJob>(1);
-    let (enc_out_tx, mut enc_out_rx) = mpsc::unbounded_channel::<(Vec<u8>, bool, u64)>();
-    let enc_alive = Arc::clone(alive);
-    let enc_worker = std::thread::Builder::new()
-        .name("doudive-live-h264".into())
-        .spawn(move || {
-            while enc_alive.load(Ordering::Acquire) {
-                let Ok(job) = enc_rx.recv() else {
-                    break;
-                };
-                if let Some((annex_b, is_kf)) = h264.encode_bgra(
-                    &job.bgra,
-                    job.width,
-                    job.height,
-                    job.bytes_per_row,
-                    job.force_keyframe,
-                ) {
-                    if enc_out_tx.send((annex_b, is_kf, job.share_epoch)).is_err() {
-                        break;
-                    }
-                }
-            }
-        })
-        .ok();
-
+    let mut grant = grant.filter(|_| video);
+    let mut encoder_ready = false;
     let session_epoch = rt.task_ledger.session_gen();
 
     while alive.load(Ordering::Acquire) {
         let _ = rt
             .task_ledger
             .expire_stale_speech_freezes(crate::task_ledger::DEFAULT_FREEZE_MAX_AGE);
-        let task_active = rt.agent_inbox.lock().is_some();
-        let flush_delay = clause_idle_flush_delay(task_active, clause.trim());
-        let flush_at = tokio::time::Instant::from_std(last_delta + flush_delay);
+        let delay = live_clause_delay(&clause, rt.task_ledger.is_awaiting_answer());
+        let mut deadline = last_delta + delay;
+        if !is_streaming_stop(&clause)
+            && !matches!(
+                normalize_live_clause(&clause),
+                "关麦" | "关闭麦克风" | "暂停任务" | "暂停操作"
+            )
+        {
+            if let Some(voice) = near_gate.last_voice {
+                deadline = deadline.max(voice + Duration::from_millis(180));
+            }
+        }
+        let flush_at = tokio::time::Instant::from_std(deadline);
+        let missed_at = if clause.trim().is_empty() {
+            near_gate.no_words_deadline(ready)
+        } else {
+            // Continuous noise must not pin an unfinished command forever.
+            Some(last_delta + Duration::from_secs(6))
+        };
 
         tokio::select! {
             biased;
@@ -3513,8 +3929,11 @@ async fn try_run_live_video_delegation_session(
                                     audio_ms: started_at.elapsed().as_millis() as u64,
                                     onset_at: Instant::now(),
                                 };
-                                current_freeze_token =
-                                    Some(rt.task_ledger.acquire_speech_freeze(Some(anchor)));
+                                current_freeze_token.get_or_insert_with(||
+                                    rt.task_ledger.acquire_speech_freeze(Some(anchor)));
+                            }
+                            if near_gate.point.is_none() || clause.is_empty() {
+                                near_gate.point=crate::pointing::Point::capture(rt);
                             }
                         }
                         if near_gate.should_transmit() {
@@ -3528,110 +3947,88 @@ async fn try_run_live_video_delegation_session(
                     }
                 }
             }
-            Some((annex_b, is_kf, frame_epoch)) = enc_out_rx.recv() => {
-                // R7: Final pre-egress verification BEFORE pushing encoded H.264 onto the wire!
-                let front_pid = if cfg!(test) {
-                    rt.test_scene_override.lock().as_ref().and_then(|o| o.front_pid)
-                } else {
-                    bridge::frontmost_app_info().map(|(p, _)| p)
+            Some(event) = enc_out_rx.recv(), if grant.is_some() => {
+                let (annex_b, is_kf, luma) = match event {
+                    LiveEncoded::Ready(ms) => {
+                        bridge::append_log(&format!("[VIDEO] H.264 初始化 {ms}ms"));
+                        encoder_ready = true;
+                        video_tick.reset_immediately();
+                        continue;
+                    }
+                    LiveEncoded::Unavailable => {
+                        grant = None;
+                        sharing = false;
+                        session.set_video_sharing(false);
+                        rt.voice_route(alive, VoiceRoute::LiveNoVideo);
+                        continue;
+                    }
+                    LiveEncoded::Frame(data, keyframe, luma) => (data, keyframe, luma),
                 };
-                let front_bundle = if cfg!(test) {
-                    rt.test_scene_override.lock().as_ref().and_then(|o| o.front_bundle.clone())
-                } else {
-                    bridge::frontmost_bundle_id()
-                };
-                let front_wid = if cfg!(test) {
-                    rt.test_scene_override.lock().as_ref().and_then(|o| o.window_id)
-                } else {
-                    bridge::frontmost_window_id()
-                };
-                let surface = build_egress_surface(rt, front_pid, front_bundle, front_wid, None);
-                if rt
-                    .task_ledger
-                    .verify_egress(
-                        crate::task_ledger::EgressKind::LiveVideoFrame,
-                        &surface,
-                        Some(frame_epoch),
-                    )
-                    .is_ok()
+                // Recheck scope after asynchronous encoding. A re-grant does
+                // not revive frames from an old display or revoked session.
+                if sharing && alive.load(Ordering::Acquire) && grant.as_ref().is_some_and(|g| g.allows(rt))
+                    && rt.frames.latest().is_some_and(|frame| grant.as_ref().is_some_and(|g| g.contains(&frame)))
                 {
                     session.push_video_annex_b(annex_b, is_kf);
                     sent_frames_mod = sent_frames_mod.wrapping_add(1);
-                } else {
+                    if !last_luma.is_empty() && last_luma.len() == luma.len() {
+                        let (global, tile) = luma_change_metrics(&last_luma, &luma);
+                        if is_significant_change(global, tile) { last_change_frame = sent_frames_mod; }
+                    }
+                    last_luma = luma;
+                } else if sharing {
                     session.set_video_sharing(false);
+                    sharing = false;
+                    rt.voice_route(alive, VoiceRoute::ScreenPaused);
                 }
             }
-            _ = tokio::time::sleep_until(flush_at), if !clause.trim().is_empty() => {
+            _ = tokio::time::sleep_until(missed_at.unwrap_or(ready).into()), if missed_at.is_some() => {
+                bridge::voice_stage(bridge::VoiceStage::Missed);
+                bridge::append_log("[WARN] Live 未返回完整指令，已丢弃片段，切换语音转写");
+                break;
+            }
+            _ = tokio::time::sleep_until(flush_at), if !clause.is_empty() => {
                 let text = std::mem::take(&mut clause);
-                let trimmed = text.trim();
-                let active_now = rt.agent_inbox.lock().is_some();
+                let trimmed = normalize_live_clause(&text);
+                near_gate.acknowledge();
+                let active_now = rt.agent_inbox.lock().is_some() || rt.task_ledger.is_awaiting_answer();
+                let start = fragments.first().map_or(timeline.consumed_until_ms(), |(ms,_)|*ms);
+                fragments.clear();
                 if should_flush_idle_clause(trimmed, active_now) {
                     let end_ms = timeline.last_observed_end_ms();
-                    timeline.mark_consumed(timeline.consumed_until_ms(), end_ms, trimmed);
+                    timeline.mark_consumed(start, end_ms, trimmed);
                     let tok = current_freeze_token.take();
-                    rt.deliver_streaming_clause_with_seq(alive, &lost, trimmed, tok);
+                    rt.deliver_streaming_clause_at(alive, &lost, trimmed, tok,near_gate.point.take());
                 } else if let Some(tok) = current_freeze_token.take() {
                     rt.task_ledger.release_speech_freeze(tok);
                 }
             }
-            _ = video_tick.tick(), if session.diagnostics.video_negotiated => {
-                let is_idle_paused =
-                    !rt.is_task_running() && last_activity_at.elapsed() >= LIVE_VIDEO_IDLE_PAUSE;
-                let capture_ok = cfg!(test)
-                    || (*rt.capturing.lock() && doudive_macos_sys::check_screen_recording());
-                let front_pid = if cfg!(test) {
-                    rt.test_scene_override.lock().as_ref().and_then(|o| o.front_pid)
-                } else {
-                    bridge::frontmost_app_info().map(|(p, _)| p)
-                };
-                let front_bundle = if cfg!(test) {
-                    rt.test_scene_override.lock().as_ref().and_then(|o| o.front_bundle.clone())
-                } else {
-                    bridge::frontmost_bundle_id()
-                };
-                let front_wid = if cfg!(test) {
-                    rt.test_scene_override.lock().as_ref().and_then(|o| o.window_id)
-                } else {
-                    bridge::frontmost_window_id()
-                };
-                let share_epoch_now = rt.task_ledger.share_epoch();
-                let surface = build_egress_surface(
-                    rt,
-                    front_pid,
-                    front_bundle,
-                    front_wid,
-                    rt.frames.latest().map(|f| f.geometry.display_id),
-                );
-                let sharing_ok = capture_ok
-                    && !is_idle_paused
-                    && rt.task_ledger.is_screen_share_active()
-                    && rt
-                        .task_ledger
-                        .verify_egress(
-                            crate::task_ledger::EgressKind::LiveVideoFrame,
-                            &surface,
-                            Some(share_epoch_now),
-                        )
-                        .is_ok();
-                session.set_video_sharing(sharing_ok);
-                if !sharing_ok {
-                    continue;
+            _ = video_tick.tick(), if encoder_ready && grant.is_some() => {
+                let Some(scope) = &grant else { continue };
+                let latest = rt.frames.latest();
+                let sharing_ok = alive.load(Ordering::Acquire)
+                    && (rt.is_task_running() || last_activity_at.elapsed() < LIVE_VIDEO_IDLE_PAUSE)
+                    && latest.as_ref().is_some_and(|f| scope.contains(f))
+                    && scope.allows(rt);
+                if sharing != sharing_ok {
+                    sharing = sharing_ok;
+                    session.set_video_sharing(sharing);
+                    rt.voice_route(alive, if sharing { VoiceRoute::LiveScreen } else { VoiceRoute::ScreenPaused });
+                    last_luma.clear();
+                    last_visual_probe_frame = sent_frames_mod;
                 }
-                if let Some(frame) = rt.frames.latest() {
-                    if frame.seq != last_frame_seq {
+                if let Some(frame) = latest.filter(|f| sharing && f.seq != last_frame_seq) {
+                    let force_keyframe = sent_frames_mod == 0 || session.needs_video_keyframe()
+                        || sent_frames_mod.is_multiple_of(20);
+                    if enc_tx.try_send(LiveVideoEncodeJob {
+                        bgra: Arc::clone(&frame.bgra),
+                        width: frame.width,
+                        height: frame.height,
+                        bytes_per_row: frame.bytes_per_row,
+                        force_keyframe,
+                        luma: frame.luma_sig.clone(),
+                    }).is_ok() {
                         last_frame_seq = frame.seq;
-                        let force_kf = sent_frames_mod == 0
-                            || session.needs_video_keyframe()
-                            || sent_frames_mod.is_multiple_of(20);
-                        // Non-blocking try_send: drops stale frames if encoder is busy (R10)!
-                        let _ = enc_tx.try_send(LiveVideoEncodeJob {
-                            bgra: Arc::clone(&frame.bgra),
-                            width: frame.width,
-                            height: frame.height,
-                            bytes_per_row: frame.bytes_per_row,
-                            force_keyframe: force_kf,
-                            share_epoch: share_epoch_now,
-                        });
                     }
                 }
             }
@@ -3646,6 +4043,9 @@ async fn try_run_live_video_delegation_session(
                             continue;
                         }
                         last_activity_at = Instant::now();
+                        if delta.chars().any(char::is_alphanumeric) {
+                            near_gate.acknowledge();
+                        }
                         if rt.is_task_running() && delta.chars().any(|c| !c.is_whitespace()) {
                             if current_freeze_token.is_none() {
                                 current_freeze_token = Some(rt.task_ledger.acquire_speech_freeze(None));
@@ -3653,13 +4053,19 @@ async fn try_run_live_video_delegation_session(
                         } else if clause.trim().is_empty() && delta.chars().any(char::is_alphanumeric) {
                             begin_flagship_input(rt);
                         }
-                        clause.push_str(&delta);
-                        last_delta = Instant::now();
-                        while let Some(done) = take_clause(&mut clause) {
-                            timeline.mark_consumed(start_ms, end_ms, &done);
-                            let tok = current_freeze_token.take();
-                            rt.deliver_streaming_clause_with_seq(alive, &lost, &done, tok);
+                        #[cfg(test)]
+                        eprintln!("Live delta t={}ms start={start_ms} end={end_ms} chars={}",connecting_at.elapsed().as_millis(),delta.chars().count());
+                        // Reconstruct speech order before delivery. In particular,
+                        // a late leading negation must precede the action verb.
+                        let pos = fragments.partition_point(|(ms,_)| *ms <= start_ms);
+                        if pos == fragments.len() {
+                            clause.push_str(&delta);
+                            fragments.push((start_ms,delta));
+                        } else {
+                            fragments.insert(pos,(start_ms,delta));
+                            clause = fragments.iter().map(|(_,s)|s.as_str()).collect();
                         }
+                        last_delta = Instant::now();
                     }
                     LiveSessionEvent::InputTranscriptDone { event_id, transcript, start_ms, end_ms, .. } => {
                         last_activity_at = Instant::now();
@@ -3667,8 +4073,13 @@ async fn try_run_live_video_delegation_session(
                         if let Some(reconciled) =
                             timeline.reconcile_final_transcript(&event_id, &transcript, start_ms, end_ms)
                         {
-                            let tok = current_freeze_token.take();
-                            rt.deliver_streaming_clause_with_seq(alive, &lost, &reconciled, tok);
+                            near_gate.acknowledge();
+                            if end_ms >= timeline.last_observed_end_ms() {
+                                clause.clear();
+                                fragments.clear();
+                            }
+                            let tok = if fragments.is_empty() { current_freeze_token.take() } else { None };
+                            rt.deliver_streaming_clause_at(alive, &lost, &reconciled, tok,near_gate.point.take());
                         }
                     }
                     LiveSessionEvent::DelegationCreated { delegation_id, offset_ms, .. } => {
@@ -3679,35 +4090,24 @@ async fn try_run_live_video_delegation_session(
                         active_delegation_id = Some(delegation_id.clone());
                         let _ = session.send_thinking_append(
                             Some(&delegation_id),
-                            "本地执行器已接收委派，正在结合最新现场核验与规划。",
+                            "已收到委派，正在核验当前画面。",
                         );
-                        // R6: Atomically consume only unflushed speech up to `offset_ms` so
-                        // already-flushed clauses are NEVER dispatched twice!
-                        if !clause.trim().is_empty() {
-                            let text = std::mem::take(&mut clause);
-                            let trimmed = text.trim();
-                            let eff_end = offset_ms.max(timeline.last_observed_end_ms());
-                            timeline.mark_consumed(timeline.consumed_until_ms(), eff_end, trimmed);
-                            if !trimmed.is_empty() {
-                                let tok = current_freeze_token.take();
-                                rt.deliver_streaming_clause_with_seq(alive, &lost, trimmed, tok);
-                            }
-                        } else if let Some(unflushed) =
-                            timeline.consume_unflushed_up_to(offset_ms.saturating_add(250))
+                        // Delegation acknowledges perception, never ends a partial
+                        // user utterance or supplies words on the user's behalf.
+                        if clause.trim().is_empty() && sharing
+                            && last_change_frame > last_visual_probe_frame
+                            && rt.task_ledger.is_screen_share_active()
+                            && offset_ms > timeline.consumed_until_ms()
                         {
-                            let tok = current_freeze_token.take();
-                            rt.deliver_streaming_clause_with_seq(alive, &lost, &unflushed, tok);
-                        } else if let Some((_, tx)) = rt.agent_inbox.lock().as_ref() {
-                            // Visual-only delegation while task is active: trigger re-observation
-                            // without amending goal or widening task permissions!
-                            let _ = tx.send(
-                                "[Live视觉变化提醒：检测到屏幕出现新弹窗或状态变化，请先核对最新画面与前置条件，不新增任何未授权目标]"
-                                    .to_owned(),
-                            );
+                            last_visual_probe_frame = sent_frames_mod;
+                            if let Some((_, tx)) = rt.agent_inbox.lock().as_ref() {
+                                let _ = tx.send("[Live视觉变化提醒：请复核最新画面，若现场没有变化就继续原任务，不增加任何权限]".to_owned());
+                            }
                         }
                     }
-                    LiveSessionEvent::Error { code, message } => {
-                        bridge::append_log(&format!("[WARN] GPT-Live-1.2 · {code}: {message}"));
+                    LiveSessionEvent::Error { .. } => {
+                        bridge::append_log("[WARN] Live 返回错误，切换语音转写");
+                        break;
                     }
                     LiveSessionEvent::Closed { reason } => {
                         if alive.load(Ordering::Acquire) {
@@ -3736,17 +4136,14 @@ async fn try_run_live_video_delegation_session(
         }
     }
 
+    session.close();
     drop(enc_tx);
-    if let Some(h) = enc_worker {
-        let _ = h.join();
-    }
     if let Some(tok) = current_freeze_token.take() {
-        rt.task_ledger.release_speech_freeze(tok);
+        rt.task_ledger.interrupt_unfinished_speech(tok);
     }
     if !user_stopped && alive.load(Ordering::Acquire) && lost.send(true).is_ok() {
         bridge::append_log("[NET] Live 音视频连接中断，已暂停本次语音启动的操作");
     }
-    session.close();
     user_stopped || !alive.load(Ordering::Acquire)
 }
 
@@ -3758,7 +4155,15 @@ pub(crate) async fn run_live_video_session_for_test(
     alive: &Arc<AtomicBool>,
 ) -> bool {
     let dummy_key = SecretKey::new("sk-live-test");
-    try_run_live_video_delegation_session(rt, &dummy_key, settings, cmd_rx, alive).await
+    try_run_live_video_delegation_session(
+        rt,
+        &dummy_key,
+        settings,
+        cmd_rx,
+        alive,
+        &mut OpeningAudio::for_session(rt),
+    )
+    .await
 }
 
 async fn run_streaming_ears_session(
@@ -3769,14 +4174,23 @@ async fn run_streaming_ears_session(
     alive: Arc<AtomicBool>,
 ) {
     let _interaction = bridge::InteractionRate::request();
-    if settings.enable_openai_live_video
-        && try_run_live_video_delegation_session(&rt, &api_key, &settings, &mut cmd_rx, &alive)
-            .await
+    // Only the transport that reaches session.started consumes the opening audio.
+    let mut pending_audio = OpeningAudio::for_session(&rt);
+    let requested_live = settings.use_openai_live();
+    if requested_live
+        && try_run_live_video_delegation_session(
+            &rt,
+            &api_key,
+            &settings,
+            &mut cmd_rx,
+            &alive,
+            &mut pending_audio,
+        )
+        .await
     {
         rt.prewarm_openai_connections();
         return;
     }
-    let mut pending_audio = OpeningAudio::default();
     let mut reconnect_attempt: u32 = 0;
 
     'online: while alive.load(Ordering::Acquire) {
@@ -3812,12 +4226,12 @@ async fn run_streaming_ears_session(
         } else {
             let delay = online_reconnect_delay(reconnect_attempt);
             if reconnect_attempt > 0 {
-                bridge::set_status(PillStatusCode::Thinking, "语音重连中 · 急停请点停止");
+                rt.voice_route(&alive, VoiceRoute::Reconnecting);
                 bridge::append_log(&format!(
                     "[NET] 线上语音第 {reconnect_attempt} 次自动重连（WebRTC 优先）…"
                 ));
             } else {
-                bridge::set_status(PillStatusCode::Thinking, "连接 OpenAI 线上语音");
+                rt.voice_route(&alive, VoiceRoute::ConnectingTranscript);
             }
             if !sleep_while_buffering(delay, &mut cmd_rx, &mut pending_audio).await {
                 break 'online;
@@ -3857,16 +4271,14 @@ async fn run_streaming_ears_session(
         } else {
             "WebSocket"
         };
-        if !rt.is_task_running() {
-            bridge::set_status(
-                PillStatusCode::Listening,
-                if transport.is_webrtc() {
-                    "WebRTC 边说边做 · 聆听中"
-                } else {
-                    "OpenAI 边说边做 · 聆听中"
-                },
-            );
-        }
+        rt.voice_route(
+            &alive,
+            if requested_live {
+                VoiceRoute::LiveFallback
+            } else {
+                VoiceRoute::Transcription
+            },
+        );
         bridge::append_log(&format!(
             "[AUDIO] OpenAI 线上语音就绪（{}{proto_tag} · {}）→ {} · RTT ~{}ms",
             if from_cache { "预热秒连 · " } else { "" },
@@ -3879,7 +4291,6 @@ async fn run_streaming_ears_session(
             transport.rtt_ms()
         ));
 
-        let mut near_gate = NearFieldGate::new();
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 LiveUserCmd::Audio(samples) => pending_audio.push(&samples),
@@ -3890,16 +4301,13 @@ async fn run_streaming_ears_session(
                 }
             }
         }
-        if let Some(to_send) = pending_audio.take() {
-            let filtered = if live {
-                near_gate.filter_preconnect(&to_send)
-            } else {
-                to_send
-            };
-            // Push pre-connect speech in 400ms chunks (<=10 entries for 4s) so the 25-entry
-            // drop-oldest queue never evicts the opening syllable on cold connect.
-            for chunk in filtered.chunks(6400) {
+        let (opening, mut near_gate, mut current_freeze_seq) = pending_audio.drain();
+        if let Some(to_send) = opening {
+            for chunk in to_send.chunks(OPENING_CHUNK) {
                 if !alive.load(Ordering::Acquire) {
+                    if let Some(seq) = current_freeze_seq.take() {
+                        rt.task_ledger.interrupt_unfinished_speech(seq);
+                    }
                     transport.close();
                     break 'online;
                 }
@@ -3907,7 +4315,7 @@ async fn run_streaming_ears_session(
             }
         } else {
             bridge::append_log("[NET] 连接期间语音超过缓存上限，已丢弃不完整片段");
-            bridge::set_status(PillStatusCode::Listening, "语音已连接 · 请重说刚才的指令");
+            rt.voice_route(&alive, bridge::VoiceRoute::Repeat);
         }
 
         // Live transcription streams words with punctuation while the user talks. Each finished
@@ -3917,15 +4325,16 @@ async fn run_streaming_ears_session(
         let mut last_delta = Instant::now();
         let mut connected_at = Instant::now();
         let mut user_stopped = false;
-        let mut current_freeze_seq: Option<u64> = None;
 
         while alive.load(Ordering::Acquire) {
             let _ = rt
                 .task_ledger
                 .expire_stale_speech_freezes(crate::task_ledger::DEFAULT_FREEZE_MAX_AGE);
-            let task_active = rt.agent_inbox.lock().is_some();
+            let task_active =
+                rt.agent_inbox.lock().is_some() || rt.task_ledger.is_awaiting_answer();
             let flush_delay = clause_idle_flush_delay(task_active, clause.trim());
             let flush_at = tokio::time::Instant::from_std(last_delta + flush_delay);
+            let missed_at = near_gate.no_words_deadline(connected_at);
             tokio::select! {
                 biased;
                 cmd = cmd_rx.recv() => {
@@ -3936,8 +4345,11 @@ async fn run_streaming_ears_session(
                                 rt.stop_voice_reply();
                                 // R6: 0ms local acoustic freeze BEFORE network transcript RTT!
                                 if rt.is_task_running() {
-                                    current_freeze_seq =
-                                        Some(rt.task_ledger.acquire_speech_freeze(None));
+                                    current_freeze_seq.get_or_insert_with(||
+                                        rt.task_ledger.acquire_speech_freeze(None));
+                                }
+                                if near_gate.point.is_none() || clause.is_empty() {
+                                    near_gate.point=crate::pointing::Point::capture(&rt);
                                 }
                             }
                             if live {
@@ -3955,13 +4367,18 @@ async fn run_streaming_ears_session(
                         }
                     }
                 }
+                _ = tokio::time::sleep_until(missed_at.unwrap_or(connected_at).into()), if missed_at.is_some() && clause.trim().is_empty() => {
+                    bridge::voice_stage(bridge::VoiceStage::Missed);
+                    bridge::append_log("[WARN] 语音连接未返回文字，已丢弃片段并重连");
+                    break;
+                }
                 _ = tokio::time::sleep_until(flush_at), if !clause.trim().is_empty() => {
                     let text = std::mem::take(&mut clause);
                     let trimmed = text.trim();
-                    let active_now = rt.agent_inbox.lock().is_some();
+                    let active_now = rt.agent_inbox.lock().is_some() || rt.task_ledger.is_awaiting_answer();
                     if should_flush_idle_clause(trimmed, active_now) {
                         let seq = current_freeze_seq.take();
-                        rt.deliver_streaming_clause_with_seq(&alive, &lost, trimmed, seq);
+                        rt.deliver_streaming_clause_at(&alive, &lost, trimmed, seq,near_gate.point.take());
                     } else if let Some(seq) = current_freeze_seq.take() {
                         // Stale utterance end can ONLY unlock its own freeze_seq, never a newer one!
                         rt.task_ledger.unfreeze_for_speech_seq(seq);
@@ -3981,16 +4398,19 @@ async fn run_streaming_ears_session(
                             if rt.is_task_running() {
                                 // Freeze pending write dispatches while user starts speaking,
                                 // without overwriting the active task stage or closing the brief!
-                                current_freeze_seq = Some(rt.task_ledger.freeze_for_speech());
+                                current_freeze_seq.get_or_insert_with(|| rt.task_ledger.freeze_for_speech());
                             } else {
                                 bridge::set_status(PillStatusCode::Listening, "Listening · 聆听中");
                             }
                         }
                         OpenAiRealtimeEvent::InputTranscript { text, is_final } => {
+                            if text.chars().any(char::is_alphanumeric) {
+                                near_gate.acknowledge();
+                            }
                             if live && !is_final {
                                 if rt.is_task_running() && text.chars().any(|c| !c.is_whitespace()) {
                                     if current_freeze_seq.is_none() {
-                                        current_freeze_seq = Some(rt.task_ledger.freeze_for_speech());
+                                        current_freeze_seq.get_or_insert_with(|| rt.task_ledger.freeze_for_speech());
                                     }
                                 } else if clause.trim().is_empty() && text.chars().any(char::is_alphanumeric) {
                                     begin_flagship_input(&rt);
@@ -3999,11 +4419,11 @@ async fn run_streaming_ears_session(
                                 last_delta = Instant::now();
                                 while let Some(done) = take_clause(&mut clause) {
                                     let seq = current_freeze_seq.take();
-                                    rt.deliver_streaming_clause_with_seq(&alive, &lost, &done, seq);
+                                    rt.deliver_streaming_clause_at(&alive, &lost, &done, seq,near_gate.point.take());
                                 }
                             } else if is_final && !live {
                                 let seq = current_freeze_seq.take();
-                                rt.deliver_streaming_clause_with_seq(&alive, &lost, text.trim(), seq);
+                                rt.deliver_streaming_clause_at(&alive, &lost, text.trim(), seq,near_gate.point.take());
                             }
                         }
                         OpenAiRealtimeEvent::Error(err) => {
@@ -4023,6 +4443,9 @@ async fn run_streaming_ears_session(
             }
         }
 
+        if let Some(seq) = current_freeze_seq.take() {
+            rt.task_ledger.interrupt_unfinished_speech(seq);
+        }
         // A dropped socket or a manual stop is not an utterance boundary.
         // Never turn an incomplete tail into a fresh task.
         if !user_stopped && alive.load(Ordering::Acquire) && lost.send(true).is_ok() {
@@ -4161,7 +4584,7 @@ async fn wait_for_walkthrough_step(
             // Marker never mounted on screen -> report MarkerUnavailable so we NEVER advance!
             return WalkthroughWaitOutcome::MarkerUnavailable;
         }
-        if !before_sig.is_empty() {
+        if marker_armed && !before_sig.is_empty() {
             if let Some(latest) = exec.frames.latest() {
                 let (g, t) = luma_change_metrics(before_sig, &latest.luma_sig);
                 if is_significant_change(g, t) {
@@ -4229,19 +4652,10 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
     if !trusted_resume || exec.task_ledger.current_ids().0 == 0 {
         exec.task_ledger
             .begin_task_with_mode(base_goal, settings.operating_mode);
-        // R3: Snapshot any Word files ALREADY open before a WeChat attachment workflow begins
-        // so we refuse to bind an unrelated pre-existing Word file while the attachment downloads.
-        if !cfg!(test) {
-            if let Some(word_pid) = bridge::running_native_pid("Microsoft Word") {
-                if let Ok(existing) = doudive_macos_sys::ax::open_documents(word_pid) {
-                    exec.task_ledger.record_preexisting_word_files(
-                        existing.into_iter().map(|d| d.path).collect(),
-                    );
-                }
-            }
-        }
     }
     let mut presented_brief_in_turn = false;
+    let mut presentation_retries = 0;
+    let mut presentation_rev = 0;
     let mut paused_for_ask_user = false;
 
     let loop_id = AGENT_LOOP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -4253,14 +4667,68 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
     };
 
     bridge::overlay_clear();
+    remember(exec, format!("用户：{base_goal}"));
+
+    if crate::native_launch::request(base_goal).is_some() {
+        if !trusted_resume
+            && crate::native_launch::try_launch(
+                exec,
+                base_goal,
+                settings,
+                &effective_pref,
+                loop_id,
+                &inbox,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        // Permission checks, follow-up and superseding instructions use
+        // the regular visual executor. Resume any deferred capture here.
+        exec.runtime_arc().prepare_execution_capture();
+    }
+    if !trusted_resume && exec.task_ledger.presentation().single_point(base_goal) {
+        let ids = exec.task_ledger.current_ids();
+        let started = Instant::now();
+        if exec.runtime_arc().try_native_marker(base_goal, ids).await {
+            let mut slot = exec.agent_inbox.lock();
+            if slot.as_ref().is_some_and(|(id, _)| *id == loop_id)
+                && inbox.is_empty()
+                && !exec.token.load(Ordering::Acquire)
+                && exec.task_ledger.finish_native_point(ids)
+            {
+                *slot = None;
+                bridge::append_log(&format!(
+                    "[DONE] 本机控件已标注 · {}ms · 无模型请求",
+                    started.elapsed().as_millis()
+                ));
+                return Ok(());
+            }
+            bridge::overlay_clear();
+        }
+    }
+
     exec.task_ledger
         .set_working_stage(crate::task_ledger::SanitizedStage::Planning);
-    bridge::set_status(PillStatusCode::Thinking, "Working · 规划中");
+    bridge::set_status(PillStatusCode::Thinking, "Working · 处理指令");
     bridge::append_log(&format!(
         "[NET] 启动流式执行 · {} · steer={} · live_video={}",
         settings.openai_model, settings.enable_openai_steer, settings.enable_openai_live_video
     ));
-    remember(exec, format!("用户：{base_goal}"));
+    // AX enumeration may stall for seconds in an unresponsive Word.
+    // Start it only for attachment workflows, after installing the inbox
+    // and in parallel with the very first screenshot + network handshake.
+    let mut preexisting_docs = (!cfg!(test)
+        && !trusted_resume
+        && crate::task_ledger::TaskLedger::expects_attachment(base_goal))
+    .then(|| {
+        tokio::task::spawn_blocking(|| {
+            bridge::running_native_pid("Microsoft Word")
+                .map(doudive_macos_sys::ax::open_documents)
+                .transpose()
+                .map(|docs| docs.unwrap_or_default())
+        })
+    });
 
     let mut current_goal = base_goal.to_owned();
     let mut resume_banner = trusted_resume.then(|| goal.to_owned());
@@ -4280,32 +4748,35 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         crate::safety::ask_each(&current_goal) || crate::safety::ask_each(&effective_pref);
     let mut inbox_open = true;
     let mut total_actions: usize = 0;
+    let mut clicked_reference = None;
     let mut budget_exhausted = false;
     let mut steer_unsupported = !settings.enable_openai_steer;
-    struct WalkthroughStepGate {
-        current_step: u8,
-        marker_mounted: bool,
-        before_ax_titles: std::collections::HashSet<String>,
-        before_ax_ids: std::collections::HashSet<String>,
-    }
+    use crate::walkthrough::Step as WalkthroughStepGate;
     let mut walkthrough_gate: Option<WalkthroughStepGate> = None;
 
     // Prefer persistent `wss://api.openai.com/v1/responses` (TCP_NODELAY, zero per-turn HTTP setup),
     // automatically degrading to HTTP `ResponsesClient` if a custom proxy does not support WS mode.
     let ws_api_key = exec.openai_key.read().0.clone();
     let mut ws_disabled = ws_api_key.is_empty();
-    let mut standby = exec
-        .warm_responses_ws
-        .lock()
-        .await
-        .take()
-        .filter(|w| !ws_disabled && w.fresh(&settings.openai_base_url));
+    let mut standby = exec.warm_responses_ws.lock().await.take().filter(|w| {
+        settings.enable_session_cache && !ws_disabled && w.fresh(&settings.openai_base_url)
+    });
     let mut ws_conn: Option<OpenAiResponsesWs> = None;
     let mut last_used_ws = false;
     let record_step = exec.openai_step_recorder();
     let mut previous_settle_ms = 0;
 
+    let task_id = exec.task_ledger.current_ids().0;
+    let mut changes = exec.task_ledger.watch_execution();
     for step in 1..=max_steps {
+        if !exec
+            .task_ledger
+            .wait_for_execution(task_id, &mut changes)
+            .await
+        {
+            remember_actions(exec, &action_history);
+            return Ok(());
+        }
         let step_start = Instant::now();
         let had_socket = standby.is_some() || ws_conn.is_some();
         if exec.token.load(Ordering::Acquire) || exec.task_ledger.is_hard_stopped() {
@@ -4409,6 +4880,26 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             (0, snap, t0.elapsed().as_millis() as i64)
         };
 
+        if !exec
+            .task_ledger
+            .wait_for_execution(task_id, &mut changes)
+            .await
+        {
+            remember_actions(exec, &action_history);
+            return Ok(());
+        }
+        if let Some(scan) = preexisting_docs.take() {
+            match tokio::time::timeout(Duration::from_secs(2), scan).await {
+                Ok(Ok(Ok(docs))) => exec
+                    .task_ledger
+                    .record_preexisting_word_files(docs.into_iter().map(|d| d.path).collect()),
+                _ => {
+                    exec.task_ledger
+                        .mark_paused("未能核对已有 Word 窗口。请打开指定附件后继续。");
+                    return Ok(());
+                }
+            }
+        }
         // Allow tests to inject real `AxSnapshot`s without bypassing `compute_scene_signature`,
         // `classify_focused_input`, `verify_done_observation`, or walkthrough AX verification.
         if let Some(test_ax) = exec.test_ax_override.lock().clone() {
@@ -4701,6 +5192,49 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 "[自检提醒] 最近几步出现重复或往返操作。请先仔细核对最新特写画面与外框全局坐标刻度，确认输入框内容和正确按钮坐标后再操作，切勿重复点偏或反复退出重进。\n",
             );
         }
+        // The user's hand can move before the final transcript or first model
+        // request. Never reinterpret “this” as the current mouse location.
+        let request = exec.task_ledger.point_request();
+        let direct_click_rev = request.and_then(|(rev, direct)| direct.map(|_| rev));
+        // A successful single click may dismiss its own control. Permit the
+        // following observation, never another write under that same intent.
+        let bound_point = if request.is_some_and(|(rev, _)| clicked_reference != Some(rev)) {
+            let point = exec.utterance_point.lock().clone();
+            let Some(point) = point else {
+                exec.task_ledger
+                    .mark_paused("没能确定刚才指的对象，请指着目标再说一次");
+                return Ok(());
+            };
+            let geom = exec.display_geom();
+            let Some(location) = point.clone().resolve(exec, geom).await else {
+                exec.task_ledger
+                    .mark_paused("刚才指的控件已变化，请重新指出目标");
+                return Ok(());
+            };
+            if let Some(s) = snap.as_mut() {
+                let mut lines = s
+                    .ax_text
+                    .as_deref()
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|s| !s.starts_with("[用户鼠标位置:"))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if let Some(pointer) =
+                    format_mouse_context(geom, Some(location), s.ax_snap.as_deref())
+                {
+                    lines.push(pointer);
+                    lines.push(
+                        "位置已按用户说话或提交时的控件核实，禁止改用当前位置或相邻控件。"
+                            .to_owned(),
+                    );
+                }
+                s.ax_text = Some(lines.join("\n"));
+            }
+            Some(point)
+        } else {
+            None
+        };
         if let Some(ax_text) = snap.as_ref().and_then(|s| s.ax_text.as_deref()) {
             if exec
                 .task_ledger
@@ -4714,9 +5248,29 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 prompt.push_str(ax_text);
             }
         }
+        let response_ids = exec.task_ledger.current_ids();
+        if presentation_rev != response_ids.1 {
+            presentation_rev = response_ids.1;
+            presentation_retries = 0;
+            presented_brief_in_turn = false;
+            walkthrough_gate = None;
+        }
+        let presentation = exec.task_ledger.presentation();
+        if let Some(gate) = &walkthrough_gate {
+            prompt.push_str(&format!("\n[跟做核验] 当前第 {} 步。只能重指当前控件或在核实后标出下一步。target 填精确控件名，wait_for_user=true。无法核验请用 ask_user 请用户确认。\n",gate.number));
+        } else if let Some(requirement) = presentation.request() {
+            prompt.push_str(&format!("\n[屏幕交互要求] {requirement}\n"));
+            if presentation_retries > 0 {
+                prompt.push_str(
+                    "上次没有收到屏幕显示回执。请现在实际调用对应工具，无法定位请提问。\n",
+                );
+            }
+        }
         parts.push(MultimodalPart::Text(prompt));
 
         let turn_capability = exec.task_ledger.current_capability();
+        exec.interrupt
+            .observe_execution(&exec.token, turn_capability.allows_os_mutation());
         let has_bound_docs = !exec.task_ledger.bound_word_documents().is_empty();
         let adaptive_effort = adaptive_flagship_reasoning_effort(
             settings,
@@ -4724,7 +5278,17 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             oscillating,
             has_bound_docs,
         );
-        let opts = build_flagship_inference_options(settings, turn_capability, adaptive_effort);
+        let mut opts = build_flagship_inference_options(settings, turn_capability, adaptive_effort);
+        opts.single_marker =
+            presentation.single_point(&current_goal) && !turn_capability.allows_os_mutation();
+        // Keep the configured fastest effort on the first read-only point.
+        // Zoom, retries and any write still use adaptive visual grounding.
+        let effective_speed = if opts.single_marker && step == 1 && adaptive_effort.is_none() {
+            settings.model_speed
+        } else {
+            effective_speed
+        };
+        opts.require_tool_call |= presentation.request().is_some();
         let mut context_tools = Vec::new();
         if settings.enable_document_edits
             && settings.operating_mode == OperatingMode::Live
@@ -4740,7 +5304,11 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             model: settings.openai_model.clone(),
             mode: settings.operating_mode,
             speed: effective_speed,
-            custom_instructions: custom_instructions.clone(),
+            custom_instructions: if opts.single_marker {
+                effective_pref.clone()
+            } else {
+                custom_instructions.clone()
+            },
             context_tools,
             read_only: matches!(
                 turn_capability,
@@ -4794,7 +5362,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         let mut finished_proof: Option<(String, crate::task_ledger::CompletionProof)> = None;
         let mut saw_done_in_batch = false;
         let mut superseded_by_steer = false;
-        let mut active_response_intent_rev = exec.task_ledger.current_ids().1;
+        let mut active_response_intent_rev = response_ids.1;
         let mut local_scroll_blocked =
             scroll_state == crate::orchestrator::desktop::scroll::State::Review;
         let mut before_sig = snap
@@ -4809,7 +5377,8 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         let mut loading_elapsed_ms = 0;
         let mut cleared_overlay_for_annotations = false;
         let ax_snap_for_step = snap.as_ref().and_then(|s| s.ax_snap.clone());
-        let stream_type_allowed = crate::stream_typing::global_stream_typing_enabled()
+        let stream_type_allowed = bound_point.is_none()
+            && crate::stream_typing::global_stream_typing_enabled()
             && settings.operating_mode == OperatingMode::Live
             && !require_confirmation
             && !crate::safety::ask_each(&current_goal)
@@ -4821,11 +5390,55 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             crate::stream_typing::LiveStreamTyper,
             crate::task_ledger::WriteTicket,
         )> = None;
+        // A completed response can return its socket. Give already-buffered output
+        // at most one frame to drain, never a network round trip. In-flight steer
+        // has its own bounded wait and falls back to a stateless corrected request.
+        let mut drain_until: Option<tokio::time::Instant> = None;
+        let mut abandon_stream = false;
         let mut interrupted_prefix = false;
+        let mut model_stalled = false;
+        let mut wait_announced = false;
+        let mut wait_started = None;
 
         loop {
+            let waiting = *wait_started.get_or_insert_with(tokio::time::Instant::now);
+            let next_notice = waiting
+                + if wait_announced {
+                    // Extra grounding effort on a sparse screen must not silently
+                    // extend the wait the user selected with Fastest.
+                    model_idle_limit(settings.model_speed)
+                } else {
+                    Duration::from_millis(2400)
+                };
             let ev = tokio::select! {
                 biased;
+                _ = changes.changed() => {
+                    if exec.task_ledger.is_speech_frozen() {
+                        bridge::set_status(PillStatusCode::Listening, "正在听你说");
+                        if let Some((typer, ticket)) = active_stream_typer.take() {
+                            if typer.abort_without_return().await {
+                                exec.task_ledger.mark_partial_typing_unknown("user_spoke");
+                                exec.task_ledger.record_write_outcome(&ticket, "gui_type(stream)", Err("USER_SPOKE_MID_STREAM"));
+                                interrupted_prefix = true;
+                                executed += 1;
+                                total_actions += 1;
+                            }
+                        }
+                    }
+                    if !exec.task_ledger.wait_for_execution(task_id, &mut changes).await {
+                        stream_task.abort();
+                        remember_actions(exec, &action_history);
+                        return Ok(());
+                    }
+                    wait_started = None;
+                    wait_announced = false;
+                    continue;
+                }
+                _ = async { if let Some(until) = drain_until { tokio::time::sleep_until(until).await } }, if drain_until.is_some() => {
+                    abandon_stream = true;
+                    stream_task.abort();
+                    break;
+                }
                 // Give queued corrections priority over a simultaneously ready tool.
                 m = inbox.recv(), if inbox_open => {
                     match m {
@@ -4864,7 +5477,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                                 current_goal = exec.task_ledger.current_goal();
                                 // R5: Multi-steer FIFO — drain EVERY unsent correction in order
                                 // (no `!sent_live_steer_this_turn` cap!) while no real OS action has executed.
-                                if executed == 0 {
+                                if executed == 0 && bound_point.is_none() && !crate::pointing::refers(&m) && turn_capability == exec.task_ledger.current_capability() {
                                     if let Some(stx) = steer_tx_opt.as_ref() {
                                         while let Some((corr_id, _rev, corr_txt)) =
                                             exec.task_ledger.next_unsent_correction()
@@ -4891,6 +5504,10 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                                     }
                                 }
                             }
+                            if !is_visual_probe {
+                                let steering = superseded_by_steer && turn_capability == exec.task_ledger.current_capability();
+                                drain_until = Some(tokio::time::Instant::now() + Duration::from_millis(if steering { 550 } else { 16 }));
+                            }
                             user_updates.push(format!("{}{}", crate::orchestrator::AMENDED_INBOX_PREFIX, m));
                         }
                         None => inbox_open = false,
@@ -4898,7 +5515,37 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     continue;
                 }
                 ev = ev_rx.recv() => ev,
+                _ = tokio::time::sleep_until(next_notice), if drain_until.is_none() => {
+                    if exec.task_ledger.is_speech_frozen() || exec.task_ledger.is_paused() {
+                        if !exec.task_ledger.wait_for_execution(task_id, &mut changes).await {
+                            stream_task.abort();
+                            remember_actions(exec, &action_history);
+                            return Ok(());
+                        }
+                        wait_started = None;
+                        wait_announced = false;
+                        continue;
+                    }
+                    if !wait_announced {
+                        wait_announced=true;
+                        bridge::set_status(PillStatusCode::Thinking, "Working · 等待模型响应");
+                        bridge::append_log(&format!(
+                            "[PERF] task={task_id} step={step} wait_ms={} ws={} snapshot_ms={snapshot_ms} connect_ms={connect_ms}",
+                            waiting.elapsed().as_millis(),last_used_ws as u8));
+                        continue;
+                    }
+                    model_stalled = true;
+                    stream_task.abort();
+                    break;
+                }
             };
+            wait_started = None;
+            if wait_announced {
+                wait_announced = false;
+                if !exec.task_ledger.is_paused() && !exec.task_ledger.is_speech_frozen() {
+                    bridge::set_status(PillStatusCode::Thinking, "Working · 处理指令");
+                }
+            }
             let Some(ev) = ev else {
                 break;
             };
@@ -4910,7 +5557,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 remember_actions(exec, &action_history);
                 anyhow::bail!("INTERRUPTED_BY_USER");
             }
-            let inv = match ev {
+            let mut inv = match ev {
                 StreamEvent::SteeredSuccessorCreated {
                     response_id,
                     corr_id,
@@ -4931,6 +5578,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                         && corr_id.is_some()
                     {
                         superseded_by_steer = false;
+                        drain_until = None;
                         step_outputs.clear();
                         finished_proof = None;
                         saw_done_in_batch = false;
@@ -4994,6 +5642,9 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                         .has_unapplied_newer_correction(active_response_intent_rev)
                     {
                         superseded_by_steer = false;
+                    }
+                    if superseded_by_steer {
+                        drain_until = Some(tokio::time::Instant::now() + Duration::from_millis(16));
                     }
                     if code == "steering_not_supported" {
                         steer_unsupported = true;
@@ -5140,6 +5791,11 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 }
                 _ => continue,
             };
+            let expected_ids = (task_id, active_response_intent_rev, response_ids.2);
+            if exec.task_ledger.current_ids().1 != active_response_intent_rev {
+                step_outputs.push((inv.call_id, stale_tool_message(interrupted_prefix).into()));
+                continue;
+            }
             if superseded_by_steer
                 || exec
                     .task_ledger
@@ -5353,14 +6009,30 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             }
 
             if let AgentAction::PresentBrief { payload_json } = &inv.action {
-                match apply_present_brief_json(
+                if front_pid_now != host_front_pid() || front_wid_now != host_front_window_id() {
+                    step_outputs.push((
+                        inv.call_id,
+                        "ERROR: 窗口已变化，请核实简报所指的页面。".into(),
+                    ));
+                    continue;
+                }
+                match apply_observed_brief(
                     exec,
                     payload_json,
-                    host_front_bundle().or_else(|| front_bundle_now.clone()),
+                    front_bundle_now.clone(),
+                    ax_snap_for_step.as_deref(),
+                    Some(&egress_surface),
                 ) {
                     Ok(out) => {
-                        presented_brief_in_turn = true;
-                        step_outputs.push((inv.call_id, out));
+                        if acknowledge_panel(exec, expected_ids).await {
+                            presented_brief_in_turn = true;
+                            step_outputs.push((inv.call_id, out));
+                        } else {
+                            step_outputs.push((
+                                inv.call_id,
+                                "ERROR: 简报未在当前屏幕显示，请检查内容后重试。".into(),
+                            ));
+                        }
                     }
                     Err(err) => {
                         step_outputs.push((inv.call_id, format!("ERROR: {err}")));
@@ -5376,7 +6048,24 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 ..
             } = &inv.action
             {
-                let out = apply_ask_user_json(exec, kind, question, options_json);
+                // Transfer input ownership to the question before the first pixel
+                // is visible. An immediate reply must never land in this old inbox.
+                let out = {
+                    let mut slot = exec.agent_inbox.lock();
+                    if slot.as_ref().is_none_or(|(id, _)| *id != loop_id)
+                        || !inbox.is_empty()
+                        || !matches!(exec.task_ledger.current_ids(), (id, rev, _) if id == task_id && rev == active_response_intent_rev)
+                        || exec.task_ledger.is_speech_frozen()
+                        || exec.task_ledger.is_paused()
+                    {
+                        step_outputs
+                            .push((inv.call_id, stale_tool_message(interrupted_prefix).into()));
+                        continue;
+                    }
+                    *slot = None;
+                    apply_ask_user_json(exec, kind, question, options_json)
+                };
+                drain_until = Some(tokio::time::Instant::now() + Duration::from_millis(16));
                 paused_for_ask_user = true;
                 truncate_batch_after_wait = true;
                 finished_proof = None;
@@ -5388,29 +6077,11 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             if let AgentAction::Done { summary } = &inv.action {
                 saw_done_in_batch = true;
                 if let Some(gate) = walkthrough_gate.as_ref() {
-                    let gate_blocked = if !gate.marker_mounted {
-                        Some(format!(
-                            "第 {} 步教学指引尚未成功挂载，不能直接宣布完成",
-                            gate.current_step
-                        ))
-                    } else if let Some(after_ax) = ax_snap_for_step.as_deref() {
-                        let has_new_ui = after_ax.elements.iter().any(|el| {
-                            !gate.before_ax_ids.contains(&el.id)
-                                || (!el.title.trim().is_empty()
-                                    && !gate.before_ax_titles.contains(&el.title))
-                        });
-                        if !has_new_ui {
-                            Some(format!(
-                                "第 {} 步操作后画面/AX 未出现预期菜单或界面变化，不能提前宣布完成",
-                                gate.current_step
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = gate_blocked {
+                    if !gate.finished(ax_snap_for_step.as_deref(), front_wid_now) {
+                        let reason = format!(
+                            "第 {} 步操作后没有核验到对应的结果，请重新指引或用 ask_user 确认",
+                            gate.number
+                        );
                         finished_proof = None;
                         bridge::append_log(&format!("[WARN] 拦截教学未核验完成: {reason}"));
                         step_outputs.push((
@@ -5419,6 +6090,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                         ));
                         continue;
                     }
+                    exec.task_ledger.acknowledge_walkthrough(expected_ids);
                 }
                 // R8: Cross-check `done(...)` observation against REAL local state and produce an
                 // epoch-bound `CompletionProof` (NEVER mutating TaskPhase until final commit!).
@@ -5641,6 +6313,11 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 continue;
             }
 
+            if inv.action.is_annotation_action() {
+                exec.task_ledger
+                    .presentation()
+                    .apply_display_choice(&mut inv.action, &current_goal);
+            }
             if let AgentAction::AnnotateCallout {
                 x,
                 y,
@@ -5652,42 +6329,20 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 ..
             } = &inv.action
             {
-                // Walkthrough postcondition verification gate:
-                // Never allow advancing to step N+1 if step N's marker never mounted OR if fresh
-                // AX shows zero newly appeared menu/UI controls after a misclick/scroll!
-                if let Some(gate) = walkthrough_gate.as_ref() {
-                    let req_step = step_number.unwrap_or(gate.current_step);
-                    if req_step > gate.current_step {
-                        if !gate.marker_mounted {
-                            step_outputs.push((
-                                inv.call_id,
-                                format!(
-                                    "ERROR: Walkthrough advancement rejected — 第 {} 步指引未成功挂载，禁止推进到第 {} 步，请留在第 {} 步重新指引。",
-                                    gate.current_step, req_step, gate.current_step
-                                ),
-                            ));
-                            continue;
-                        }
-                        if let Some(after_ax) = ax_snap_for_step.as_deref() {
-                            let has_new_ui = after_ax.elements.iter().any(|el| {
-                                !gate.before_ax_ids.contains(&el.id)
-                                    || (!el.title.trim().is_empty()
-                                        && !gate.before_ax_titles.contains(&el.title))
-                            });
-                            if !has_new_ui {
-                                step_outputs.push((
-                                    inv.call_id,
-                                    format!(
-                                        "ERROR: Walkthrough advancement rejected — 当前画面与 AX_TREE 中未出现第 {} 步操作后的预期菜单或新控件，禁止推进到第 {} 步，请留在第 {} 步重新指引。",
-                                        gate.current_step, req_step, gate.current_step
-                                    ),
-                                ));
-                                continue;
-                            }
-                        }
-                        // Postcondition verified (new UI/menu appeared) -> allow advancing!
-                        walkthrough_gate = None;
-                    }
+                let number = step_number
+                    .unwrap_or_else(|| walkthrough_gate.as_ref().map_or(1, |g| g.number));
+                let permitted = walkthrough_gate.as_ref().map_or(number == 1, |gate| {
+                    gate.permits(
+                        number,
+                        ax_snap_for_step.as_deref(),
+                        front_wid_now,
+                        target,
+                        tip,
+                    )
+                });
+                if !permitted {
+                    step_outputs.push((inv.call_id,format!("ERROR: Walkthrough advancement rejected — 无法核实第 {number} 步的目标控件。请重指当前控件，或用 ask_user 核实用户的操作。")));
+                    continue;
                 }
                 if total_actions >= max_steps {
                     budget_exhausted = true;
@@ -5729,14 +6384,15 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     exec.speak_reply_if_enabled(tip);
                     action_history.push(desc);
                     let sig_before = frame.luma_sig.clone();
-                    let before_ax_titles: std::collections::HashSet<String> = ax_snap_for_step
-                        .as_deref()
-                        .map(|ax| ax.elements.iter().map(|e| e.title.clone()).collect())
-                        .unwrap_or_default();
-                    let before_ax_ids: std::collections::HashSet<String> = ax_snap_for_step
-                        .as_deref()
-                        .map(|ax| ax.elements.iter().map(|e| e.id.clone()).collect())
-                        .unwrap_or_default();
+                    // Until proven otherwise this step has not even mounted.
+                    walkthrough_gate = Some(WalkthroughStepGate::new(
+                        number,
+                        false,
+                        front_wid_now,
+                        ax_snap_for_step.clone(),
+                        target,
+                        tip,
+                    ));
                     match wait_for_walkthrough_step(
                         exec,
                         epoch,
@@ -5747,12 +6403,14 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     .await
                     {
                         WalkthroughWaitOutcome::ObserveChange(kind) => {
-                            walkthrough_gate = Some(WalkthroughStepGate {
-                                current_step: step_number.unwrap_or(1),
-                                marker_mounted: true,
-                                before_ax_titles,
-                                before_ax_ids,
-                            });
+                            walkthrough_gate = Some(WalkthroughStepGate::new(
+                                number,
+                                true,
+                                front_wid_now,
+                                ax_snap_for_step.clone(),
+                                target,
+                                tip,
+                            ));
                             let step_label = step_number
                                 .map(|n| format!("第 {n} 步"))
                                 .unwrap_or_else(|| "当前步".into());
@@ -5764,12 +6422,6 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                             ));
                         }
                         WalkthroughWaitOutcome::MarkerUnavailable => {
-                            walkthrough_gate = Some(WalkthroughStepGate {
-                                current_step: step_number.unwrap_or(1),
-                                marker_mounted: false,
-                                before_ax_titles,
-                                before_ax_ids,
-                            });
                             let step_label = step_number
                                 .map(|n| format!("第 {n} 步"))
                                 .unwrap_or_else(|| "当前步".into());
@@ -5980,6 +6632,46 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 let frames_gate = exec.frames.clone();
                 let fallback_pid = turn_front_pid;
                 let t_for_ctx = ticket_clone.clone();
+                let commit_point = bound_point.clone();
+                let destination = if let Some(rev) = direct_click_rev {
+                    use crate::pointing::ClickKind;
+                    let (kind, x, y, target) = match &inv.action {
+                        AgentAction::Click { x, y, target } => (ClickKind::Single, x, y, target),
+                        AgentAction::DoubleClick { x, y, target } => {
+                            (ClickKind::Double, x, y, target)
+                        }
+                        AgentAction::RightClick { x, y, target } => {
+                            (ClickKind::Right, x, y, target)
+                        }
+                        _ => {
+                            step_outputs.push((
+                                inv.call_id,
+                                "BLOCKED: only the pointed click was requested".into(),
+                            ));
+                            continue;
+                        }
+                    };
+                    if request != Some((rev, Some(kind))) {
+                        step_outputs.push((inv.call_id, "BLOCKED: wrong click type".into()));
+                        continue;
+                    }
+                    if clicked_reference == Some(rev) || rev != active_response_intent_rev {
+                        step_outputs.push((
+                            inv.call_id,
+                            "BLOCKED: do not repeat the pointed click".into(),
+                        ));
+                        continue;
+                    }
+                    let (x, y) = crate::live_runner::snap_to_ax_center(
+                        *x,
+                        *y,
+                        target,
+                        ax_snap_for_step.as_deref(),
+                    );
+                    Some(exec.display_geom().norm_to_logical(x, y))
+                } else {
+                    None
+                };
                 confirm_gate = confirm_gate
                     .with_final_commit(Arc::new(move || {
                         let (cur_pid, cur_wid) = refresh_scene_before_commit(
@@ -5988,6 +6680,12 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                             &frames_gate,
                             fallback_pid,
                         );
+                        if let Some(point) = commit_point.as_ref() {
+                            anyhow::ensure!(
+                                point.verified_now(&rt_gate, destination),
+                                "POINT_CHANGED: 原控件与最终点击目标不一致"
+                            );
+                        }
                         rt_gate
                             .task_ledger
                             .authorize_write_full(
@@ -6020,6 +6718,20 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 before_sig = f.luma_sig.clone();
             }
 
+            if let Some(point) = bound_point.as_ref() {
+                if (inv.action.is_mutating_os_action() || inv.action.is_annotation_action())
+                    && point
+                        .clone()
+                        .resolve(exec, exec.display_geom())
+                        .await
+                        .is_none()
+                {
+                    exec.task_ledger
+                        .mark_paused("原控件已变化，未在旧位置操作。请重新指明目标");
+                    stream_task.abort();
+                    return Ok(());
+                }
+            }
             if inv.action.is_mutating_os_action() && first_dispatch_ms < 0 {
                 first_dispatch_ms = step_start.elapsed().as_millis() as i64;
             }
@@ -6057,6 +6769,12 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             };
             if let Err(err) = &res {
                 let err_str = err.to_string();
+                if err_str.starts_with("POINT_CHANGED:") {
+                    exec.task_ledger
+                        .mark_paused("指向的控件已变化，未执行点击。请重新指明目标");
+                    stream_task.abort();
+                    return Ok(());
+                }
                 let is_gate_block = err_str.contains("SEND_BLOCKED")
                     || err_str.contains("STALE_INTENT")
                     || err_str.contains("SPEECH_FREEZE_ACTIVE")
@@ -6099,6 +6817,9 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             total_actions += 1;
             if inv.action.is_mutating_os_action() {
                 if res.is_ok() {
+                    if direct_click_rev.is_some() {
+                        clicked_reference = direct_click_rev;
+                    }
                     click_history.record(visit);
                     scroll_watch.applied(ax_snap_for_step.as_deref(), &inv.action, &before_sig);
                     if crate::orchestrator::desktop::scroll::State::Review.rejects(&inv.action) {
@@ -6169,6 +6890,21 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     if let Some(t) = write_ticket.as_ref() {
                         exec.task_ledger.record_write_outcome(t, &desc, Ok(&msg));
                     }
+                    if is_overlay_annotation(&inv.action) {
+                        if host_front_pid() != front_pid_now
+                            || host_front_window_id() != front_wid_now
+                            || exec.task_ledger.share_epoch() != egress_epoch_now
+                            || exec.frames.latest().map(|f| f.geometry.display_id)
+                                != egress_surface.display_id
+                        {
+                            bridge::overlay_clear();
+                            step_outputs
+                                .push((inv.call_id, "目标窗口或显示器已改变，请重新定位".into()));
+                            continue;
+                        }
+                        exec.task_ledger
+                            .acknowledge_marker(expected_ids, &inv.action);
+                    }
                     if let AgentAction::AnnotateCallout {
                         x, y, target, tip, ..
                     } = &inv.action
@@ -6230,6 +6966,38 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             break;
         }
 
+        if model_stalled {
+            // A request may already have changed a document, posted input or
+            // received an amendment. Do not spend two more silent retries or
+            // redispatch a tool without freshly verifying the user's scene.
+            remember_actions(exec, &action_history);
+            exec.task_ledger.mark_all_sent_corrections_fallback();
+            if !exec.token.load(Ordering::Acquire)
+                && exec.task_ledger.current_ids().0 == task_id
+                && exec
+                    .task_ledger
+                    .mark_paused("模型响应超时，请说「继续」重新核对屏幕")
+            {
+                bridge::append_log(&format!(
+                    "[PERF] task={task_id} step={step} timeout=1 elapsed_ms={} dispatched={executed}",
+                    step_start.elapsed().as_millis()));
+            }
+            return Ok(());
+        }
+
+        if abandon_stream {
+            remember_actions(exec, &action_history);
+            if paused_for_ask_user {
+                return Ok(());
+            }
+            exec.task_ledger.mark_all_sent_corrections_fallback();
+            prev_response_id = None;
+            pending_outputs.clear();
+            pending_zoom_crop = None;
+            cumulative_chain_input_tokens = 0;
+            bridge::append_log("[NET] 已取消过期响应，按更正后的指令重新核对画面");
+            continue;
+        }
         let comp = match streams.join_next().await.expect("one active response") {
             Ok((Ok(comp), returned_ws)) => {
                 ws_conn = returned_ws;
@@ -6273,6 +7041,10 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         };
         // Times measured from step entry and transport times overlap. A
         // zoom / wait / done can have a tool timestamp but no OS dispatch.
+        bridge::append_log(&format!(
+            "[PERF] task={task_id} rev={} step={step} ws={} connect_ms={connect_ms} snapshot_ms={snapshot_ms} ttft_ms={:.0} first_tool_ms={first_tool_ms} first_dispatch_ms={first_dispatch_ms} stream_ms={:.0} executed={executed}",
+            active_response_intent_rev, last_used_ws as u8, comp.ttft_ms, comp.total_ms
+        ));
         record_step(&[
             ("step", step as i64),
             ("standby_or_reused", had_socket as i64),
@@ -6317,35 +7089,31 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             return Ok(());
         }
 
+        // An explicitly requested single point is complete as soon as its
+        // native receipt has been verified. Do not spend a second API turn
+        // requesting a redundant done() for a mounted arrow.
+        if finished_proof.is_none()
+            && presentation.single_point(&current_goal)
+            && !turn_capability.allows_os_mutation()
+            && !exec.task_ledger.presentation().point
+            && exec.task_ledger.current_ids() == response_ids
+            && user_updates.is_empty()
+            && inbox.is_empty()
+        {
+            finished_proof = exec
+                .task_ledger
+                .evaluate_completion()
+                .ok()
+                .map(|p| (String::new(), p));
+        }
         if let Some((summary, proof)) = finished_proof {
             let reply = if summary.is_empty() && !presented_brief_in_turn {
                 comp.full_text.trim().to_owned()
             } else {
                 summary
             };
-            // Check whether the user already spoke more instructions while this step was finishing.
-            let pending_user_clause = if user_updates.is_empty() {
-                let mut slot = exec.agent_inbox.lock();
-                match inbox.try_recv() {
-                    Ok(m) => Some(m),
-                    Err(_) => {
-                        if slot.as_ref().is_some_and(|(id, _)| *id == loop_id) {
-                            *slot = None;
-                        }
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            if let Some(m) = pending_user_clause {
-                let clean_m = m
-                    .strip_prefix(crate::orchestrator::AMENDED_INBOX_PREFIX)
-                    .unwrap_or(&m);
-                remember(exec, format!("用户：{clean_m}"));
-                user_updates.push(m);
-            }
             if user_updates.is_empty()
+                && inbox.is_empty()
                 && !exec.task_ledger.is_speech_frozen()
                 && !exec.task_ledger.has_any_unapplied_correction()
             {
@@ -6355,16 +7123,44 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                         | crate::task_ledger::TurnCapability::InspectOnly
                         | crate::task_ledger::TurnCapability::GuideOnly
                 ) || (total_actions == 0 && presented_brief_in_turn);
-                let commit_res = if is_answer_only {
-                    exec.task_ledger.commit_answered(false)
-                } else {
-                    exec.task_ledger.commit_verified_done_proof(&proof, false)
+                let show_reply = !reply.is_empty() && !presented_brief_in_turn;
+                if show_reply
+                    && is_answer_only
+                    && total_actions == 0
+                    && !present_answer_panel(
+                        exec,
+                        (proof.task_id, proof.intent_rev, proof.scene_rev),
+                        &reply,
+                        front_bundle_now.clone(),
+                    )
+                    .await
+                {
+                    if exec.task_ledger.current_ids().1 != proof.intent_rev {
+                        continue;
+                    }
+                    exec.task_ledger
+                        .mark_paused("回答还没有显示，请重新打开简报。");
+                    return Ok(());
+                }
+                let commit_res = {
+                    let mut slot = exec.agent_inbox.lock();
+                    let pending =
+                        !inbox.is_empty() || slot.as_ref().is_none_or(|(id, _)| *id != loop_id);
+                    let result =
+                        exec.task_ledger
+                            .commit_response_proof(&proof, pending, is_answer_only);
+                    if result.is_ok() {
+                        *slot = None;
+                    }
+                    result
                 };
                 match commit_res {
                     Ok(done_lbl) => {
                         bridge::set_status(PillStatusCode::Executing, done_lbl);
-                        if !reply.is_empty() && !presented_brief_in_turn {
-                            bridge::show_answer(&reply);
+                        if show_reply {
+                            if !is_answer_only {
+                                bridge::show_answer(&reply);
+                            }
                             exec.speak_reply_if_enabled(&reply);
                             let one_line = reply.replace('\n', " ");
                             bridge::append_log(&format!("[DONE] 回答 · {}", clip(&one_line, 120)));
@@ -6401,6 +7197,31 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             continue;
         }
 
+        if exec.task_ledger.presentation().request().is_some()
+            && user_updates.is_empty()
+            && inbox.is_empty()
+            && (saw_done_in_batch || step_outputs.is_empty())
+        {
+            presentation_retries += 1;
+            if presentation_retries > 1 {
+                // No invented location, no open-ended retries, no optimistic Done.
+                let mut slot = exec.agent_inbox.lock();
+                if !inbox.is_empty()
+                    || slot.as_ref().is_none_or(|(id, _)| *id != loop_id)
+                    || exec.task_ledger.current_ids().1 != active_response_intent_rev
+                {
+                    continue;
+                }
+                *slot = None;
+                apply_ask_user_json(
+                    exec,
+                    "locate",
+                    "还没能在画面上显示目标。请说出控件名称或想查看的区域。",
+                    "[]",
+                );
+                return Ok(());
+            }
+        }
         if step_outputs.is_empty() {
             let txt = comp.full_text.trim();
             // R8: Plain text without tool calls can only finish pure Q&A / read-only turns;
@@ -6415,16 +7236,49 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 || !crate::task_ledger::is_operational_task(&current_goal))
                 && exec.task_ledger.check_done_evidence().is_ok();
             if !txt.is_empty()
-                && empty_text_nudges >= 1
+                && inbox.is_empty()
                 && user_updates.is_empty()
                 && !exec.task_ledger.is_speech_frozen()
                 && !exec.task_ledger.has_any_unapplied_correction()
             {
                 if can_finish_on_text {
-                    if let Ok(lbl) = exec.task_ledger.commit_answered(false) {
+                    let Ok(proof) = exec.task_ledger.evaluate_completion() else {
+                        continue;
+                    };
+                    if proof.intent_rev != active_response_intent_rev || proof.task_id != task_id {
+                        continue;
+                    }
+                    if !presented_brief_in_turn
+                        && !present_answer_panel(
+                            exec,
+                            (task_id, proof.intent_rev, proof.scene_rev),
+                            txt,
+                            front_bundle_now.clone(),
+                        )
+                        .await
+                    {
+                        if exec.task_ledger.current_ids().1 != proof.intent_rev {
+                            continue;
+                        }
+                        exec.task_ledger
+                            .mark_paused("回答还没有显示，请重新打开简报。");
+                        return Ok(());
+                    }
+                    let commit = {
+                        let mut slot = exec.agent_inbox.lock();
+                        let pending =
+                            !inbox.is_empty() || slot.as_ref().is_none_or(|(id, _)| *id != loop_id);
+                        let result = exec
+                            .task_ledger
+                            .commit_response_proof(&proof, pending, true);
+                        if result.is_ok() {
+                            *slot = None;
+                        }
+                        result
+                    };
+                    if let Ok(lbl) = commit {
                         bridge::set_status(PillStatusCode::Executing, lbl);
                         if !presented_brief_in_turn {
-                            bridge::show_answer(txt);
                             exec.speak_reply_if_enabled(txt);
                         }
                         remember(exec, format!("Doudive：{txt}"));
@@ -6762,6 +7616,32 @@ pub(crate) async fn run_openai_realtime_goal(
     }
 
     run_result
+}
+
+// Run the production speech receiver with a local, pre-connected synthetic transcription peer.
+#[cfg(test)]
+pub(crate) async fn run_loopback_ears(
+    rt: Arc<DoudiveRuntime>,
+    ws_url: &str,
+    cmd_rx: mpsc::UnboundedReceiver<LiveUserCmd>,
+    alive: Arc<AtomicBool>,
+) {
+    let key = SecretKey::new("loopback-only");
+    let settings = rt.settings.read().clone();
+    let session = openai_realtime::connect_live_transcription(
+        &key,
+        ws_url,
+        DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+    )
+    .await
+    .unwrap();
+    *rt.warm_ears_ws.lock().await = Some(WarmEarsWs {
+        base_url: settings.openai_base_url.clone(),
+        session,
+        live: true,
+        last_used: Instant::now(),
+    });
+    run_streaming_ears_session(rt, key, settings, cmd_rx, alive).await;
 }
 
 #[cfg(test)]
@@ -7102,15 +7982,15 @@ mod tests {
     #[test]
     fn clipped_speech_never_becomes_an_instruction_after_a_long_outage() {
         let mut a = OpeningAudio::default();
-        a.push(&vec![0.4; PRECONNECT_AUDIO_SAMPLES]);
-        assert_eq!(a.take().unwrap().len(), PRECONNECT_AUDIO_SAMPLES);
+        a.push(&vec![0.4; OPENING_VOICE_SAMPLES]);
+        assert_eq!(a.drain().0.unwrap().len(), OPENING_VOICE_SAMPLES);
         a.push(&[0.4; 320]);
-        for _ in 0..500 {
+        for _ in 0..OPENING_VOICE_SAMPLES / 320 {
             a.push(&[0.2; 320]);
         }
-        assert!(a.take().is_none());
+        assert!(a.drain().0.is_none());
         a.push(&[0.5; 320]);
-        assert_eq!(a.take().unwrap(), [0.5; 320]);
+        assert_eq!(a.drain().0.unwrap(), [0.5; 320]);
     }
 
     #[tokio::test]
@@ -7147,6 +8027,25 @@ mod tests {
     }
 
     #[test]
+    fn voice_watchdog_ignores_silence_short_clicks_and_acknowledged_audio() {
+        let mut gate = NearFieldGate::new();
+        let waiting = Instant::now();
+        gate.process(&[0.0; 320]);
+        gate.process(&[0.13; 320]);
+        assert!(gate.no_words_deadline(waiting).is_none());
+        for _ in 0..25 {
+            gate.process(&[0.17; 320]);
+        }
+        let connected = Instant::now() + Duration::from_secs(8);
+        assert_eq!(
+            gate.no_words_deadline(connected),
+            Some(connected + Duration::from_secs(6))
+        );
+        gate.acknowledge();
+        assert!(gate.no_words_deadline(connected).is_none());
+    }
+
+    #[test]
     fn near_field_gate_zeroes_quiet_ambient_and_passes_speech_with_preroll() {
         let mut gate = NearFieldGate::new();
         let ambient = vec![0.002f32; 320];
@@ -7166,19 +8065,20 @@ mod tests {
 
     #[test]
     fn preconnect_filter_preserves_speech_after_long_leading_silence() {
-        let mut gate = NearFieldGate::new();
-        // 2 seconds of silence + 0.5 seconds of clear speech: whole-buffer RMS would be diluted,
-        // but 20ms frame gating must preserve the speech and its pre-roll without dropping it.
-        let mut buf = vec![0.001f32; 16_000 * 2];
-        buf.extend(std::iter::repeat_n(0.06f32, 8_000));
-        let out = gate.filter_preconnect(&buf);
-        assert!(!out.is_empty());
-        assert!(out.iter().any(|&s| (s - 0.06).abs() < 1e-5));
-
-        // Pure ambient silence produces nothing.
-        let mut quiet_gate = NearFieldGate::new();
-        let quiet = vec![0.001f32; 16_000];
-        assert!(quiet_gate.filter_preconnect(&quiet).is_empty());
+        let mut audio = OpeningAudio::default();
+        audio.push(&vec![0.001; 16_000 * 18]);
+        assert!(audio.samples.is_empty());
+        audio.push(&vec![0.06; 8_000]);
+        audio.push(&vec![0.001; 16_000 * 6]);
+        let (opening, mut gate, _) = audio.drain();
+        let opening = opening.unwrap();
+        assert_eq!(opening.iter().filter(|s| **s > 0.04).count(), 8_000);
+        assert!(opening.len() < 16_000 * 3);
+        assert!(
+            !gate.take_speech_onset(),
+            "an opening word must not re-freeze a later task"
+        );
+        assert!(opening.chunks(OPENING_CHUNK).count() < 25);
     }
 
     #[test]

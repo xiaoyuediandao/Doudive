@@ -846,6 +846,21 @@ impl ControlIdentity {
         }
     }
 
+    /// Pointing at a native control is read-only. Even if a different AX
+    /// attribute timed out, the exact retained object, role and visible label
+    /// can be confirmed with a bounded hit test. This does not authorize input.
+    pub fn visible_at(&self, point: (f64, f64), pid: i32, role: &str, name: &str) -> bool {
+        let Some(hit) = element_at(point.0, point.1) else {
+            return false;
+        };
+        unsafe {
+            CFEqual(self.element.0, hit.0)
+                && inspect_target_with_timeout(hit.0, 0.04).is_some_and(|target| {
+                    target.pid == pid && target.role == role && target.label.trim() == name.trim()
+                })
+        }
+    }
+
     /// Compare the live keyboard owner without copying any of its text.
     pub fn owns_focus(&self, focus: &FocusedText) -> bool {
         focus

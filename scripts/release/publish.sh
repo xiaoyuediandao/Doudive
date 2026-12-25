@@ -2,6 +2,10 @@
 # Publish only a complete draft, never replace a previously public package.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if [[ "${NOTARIZED:-false}" != true ]]; then
+    echo "Refusing to publish without Developer ID signing and successful Apple notarization." >&2
+    exit 1
+fi
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' assets/Info.plist)
 build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' assets/Info.plist)
 tag="v$version"
@@ -17,11 +21,7 @@ if [[ -n "$previous" ]]; then
         exit 1
     fi
 fi
-if [[ "$NOTARIZED" == true ]]; then
-    status="已使用 Apple Developer ID 签名并通过 Apple 公证。"
-else
-    status="本次为跨机测试包，使用临时签名，尚未通过 Apple 公证。请先核对来源和校验值。如系统提示无法验证开发者，请参阅 [Apple 官方说明](https://support.apple.com/zh-cn/102445)。"
-fi
+status="已使用 Apple Developer ID 签名并通过 Apple 公证。"
 arm="Doudive-$version-arm64.dmg"
 intel="Doudive-$version-x86_64.dmg"
 base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
@@ -42,7 +42,7 @@ $changes
 ### 安装
 
 1. 退出旧版，打开 DMG，把 Doudive 拖到右侧「应用程序」。
-2. 启动应用，配置自己的火山方舟与 Seed-Realtime 密钥，按需授予系统权限。
+2. 启动应用，在「模型与连接」中配置所选服务提供商的密钥，按需授予系统权限。
 3. 打开菜单栏图标即可检查更新。自动更新默认开启，下载完成后会在退出时安装。
 
 $status

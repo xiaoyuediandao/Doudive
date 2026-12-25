@@ -56,7 +56,7 @@ pub enum SanitizedStage {
 impl SanitizedStage {
     pub fn pill_label(self) -> &'static str {
         match self {
-            Self::Planning => "Working · 规划中",
+            Self::Planning => "Working · 处理指令",
             Self::OpeningApp => "Working · 打开应用",
             Self::LocatingAttachment => "Working · 查找附件",
             Self::InspectingDoc => "Working · 读取文档",
@@ -418,6 +418,9 @@ pub struct ChecklistItem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BriefSource {
+    // Never deserialize a model-supplied window identity.
+    #[serde(skip)]
+    pub(crate) anchor: Option<crate::brief_sources::Anchor>,
     pub id: String,
     pub number: u32,
     pub label: String,
@@ -461,6 +464,7 @@ pub struct ResolvedQuestion {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BriefSnapshot {
+    pub task_id: u64,
     pub session_gen: u64,
     pub display_rev: u64,
     pub brief_id: String,
@@ -553,6 +557,7 @@ pub enum LocalBriefCommand {
     StatusReport(BriefSnapshot),
     StyleUpdated(BriefSnapshot),
     ClearArrowsOnly,
+    SourceUnavailable,
     CollapseBrief(BriefSnapshot),
     ReopenBrief(BriefSnapshot),
     HighlightSource {
@@ -726,6 +731,8 @@ pub struct WriteTicket {
     pub intent_rev: u64,
     pub scene_rev: u64,
     pub takeover_epoch: u64,
+    // Bind permissions to the parsed action, never to a model-supplied tool name.
+    required_capability: Option<TurnCapability>,
     pub expected_pid: Option<i32>,
     pub expected_window_id: Option<u32>,
     pub allow_app_switch: bool,
@@ -779,6 +786,8 @@ pub struct TaskRequirements {
     pub verified_rewrite_paragraphs: HashSet<usize>,
     pub verified_bold_paragraphs: HashSet<usize>,
     pub word_revision_path: Option<PathBuf>,
+    pub expected_site: Option<String>,
+    pub site_verified: bool,
     pub expected_open_app: Option<String>,
     pub open_app_verified: bool,
     pub needs_send_delivery: bool,
@@ -816,10 +825,14 @@ struct LedgerInner {
     speech_freeze_seq: u64,
     speech_freeze_leases: BTreeMap<u64, FreezeLease>,
     hard_stopped: bool,
+    /// Only the next explicit mic session may share a fresh frame after Stop.
+    reopened_live_epoch: Option<u64>,
     original_goal: String,
     goal: String,
     prohibitions: Vec<String>,
     user_utterances: Vec<String>,
+    presentation: crate::presentation::Presentation,
+    mode: OperatingMode,
     capability: TurnCapability,
     phase: Option<TaskPhase>,
     verified_completed: bool,
@@ -878,10 +891,13 @@ impl Default for LedgerInner {
             speech_freeze_seq: 0,
             speech_freeze_leases: BTreeMap::new(),
             hard_stopped: false,
+            reopened_live_epoch: None,
             original_goal: String::new(),
             goal: String::new(),
             prohibitions: Vec::new(),
             user_utterances: Vec::new(),
+            presentation: Default::default(),
+            mode: OperatingMode::Live,
             capability: TurnCapability::ExecuteAuthorized,
             phase: None,
             verified_completed: false,
@@ -928,7 +944,31 @@ impl Default for LedgerInner {
     }
 }
 
+/// This callback contains only identifiers. No native title, model value,
+/// keyboard shortcut or free-form text can authorize an operation.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BriefAction {
+    session_gen: u64,
+    task_id: u64,
+    display_rev: u64,
+    list_rev: u64,
+    #[serde(default)]
+    question_id: Option<u64>,
+    #[serde(default)]
+    source_id: Option<String>,
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+pub(crate) enum BriefResponse {
+    Answer(ResolvedQuestion),
+    Source(Box<LocalBriefCommand>),
+    Select(Box<ChecklistSelectionResult>),
+}
+
 pub struct TaskLedger {
+    execution_changed: tokio::sync::watch::Sender<()>,
     next_task_id: AtomicU64,
     inner: Mutex<LedgerInner>,
 }
@@ -942,6 +982,7 @@ impl Default for TaskLedger {
 impl TaskLedger {
     pub fn new() -> Self {
         Self {
+            execution_changed: tokio::sync::watch::channel(()).0,
             next_task_id: AtomicU64::new(1),
             inner: Mutex::new(LedgerInner::default()),
         }
@@ -974,12 +1015,8 @@ impl TaskLedger {
         };
         let send_ok =
             capability == TurnCapability::ExecuteAuthorized && evaluate_send_authorization(goal);
-        let share_scope = AuthorizedShareScope {
-            active: true,
-            mode: ShareScopeMode::FullDisplay(0),
-            share_epoch: g.share_scope.share_epoch.max(1),
-            granted_at: Some(Instant::now()),
-        };
+        self.execution_changed.send_replace(());
+        let share_scope = g.share_scope.clone();
         let takeover_epoch = g.takeover_epoch;
         let trimmed_goal = goal.trim().to_owned();
         let prohibitions = extract_prohibitions(&trimmed_goal);
@@ -995,10 +1032,13 @@ impl TaskLedger {
             speech_freeze_seq: g.speech_freeze_seq.saturating_add(1),
             speech_freeze_leases: BTreeMap::new(),
             hard_stopped: false,
+            reopened_live_epoch: None,
             original_goal: trimmed_goal.clone(),
             goal: trimmed_goal.clone(),
             prohibitions,
+            presentation: crate::presentation::Presentation::for_goal(&trimmed_goal),
             user_utterances: vec![trimmed_goal],
+            mode,
             capability,
             phase: Some(TaskPhase::Working(SanitizedStage::Planning)),
             verified_completed: false,
@@ -1055,7 +1095,7 @@ impl TaskLedger {
     /// Atomically applies an in-flight user correction/amendment to the active task under ONE lock:
     /// bumps `intent_rev`, re-evaluates `send_grant` (latest utterance holds veto priority),
     /// updates requirements, checklist cancellations, AND embedded display commands, AND ONLY THEN
-    /// clears `speech_freeze_leases`.
+    /// leaves any independent speech leases intact.
     pub fn amend_intent(&self, merged_goal: &str, latest_utterance: &str) -> (u64, u64) {
         let mut g = self.inner.lock();
         if g.task_id == 0 {
@@ -1063,7 +1103,6 @@ impl TaskLedger {
             return self.begin_task(merged_goal);
         }
         Self::apply_amend_locked(&mut g, merged_goal, latest_utterance);
-        g.speech_freeze_leases.clear();
         (g.task_id, g.intent_rev)
     }
 
@@ -1095,13 +1134,9 @@ impl TaskLedger {
         }
         let merged = merge_goal_tail_internal(&g.goal, latest_utterance, max_goal_chars);
         let brief_changed = Self::apply_amend_locked(&mut g, &merged, latest_utterance);
-        match freeze_seq {
-            Some(tok) => {
-                g.speech_freeze_leases.remove(&tok);
-            }
-            None => {
-                g.speech_freeze_leases.clear();
-            }
+        if let Some(tok) = freeze_seq {
+            g.speech_freeze_leases.remove(&tok);
+            self.execution_changed.send_replace(());
         }
         let snap = brief_changed.then(|| g.brief.clone()).flatten();
         (g.task_id, g.intent_rev, snap)
@@ -1129,13 +1164,9 @@ impl TaskLedger {
             g.send_grant = None;
             Self::apply_embedded_display_effect_locked(&mut g, trimmed);
         }
-        match freeze_seq {
-            Some(tok) => {
-                g.speech_freeze_leases.remove(&tok);
-            }
-            None => {
-                g.speech_freeze_leases.clear();
-            }
+        if let Some(tok) = freeze_seq {
+            g.speech_freeze_leases.remove(&tok);
+            self.execution_changed.send_replace(());
         }
         g.brief.clone()
     }
@@ -1156,9 +1187,52 @@ impl TaskLedger {
         }
         g.verified_completed = false;
         g.requirements.done_observation_verified = false;
+        let latest = latest_utterance.trim();
+        let proposed = derive_turn_capability(g.mode, latest);
+        let explicit_launch = split_clauses(latest)
+            .iter()
+            .any(|c| clause_has_affirmative_open(c));
+        let explicit_execution = explicit_launch || mentions_affirmative_execution_subset(latest);
+        let replace_target = (explicit_launch
+            || ["改成", "改为", "改点", "换成", "换到", "改打开", "instead "]
+                .iter()
+                .any(|kw| latest.contains(kw)))
+            && !latest.contains("加粗")
+            && !latest.contains("改写");
+        let wanted = crate::presentation::Presentation::for_goal(latest);
+        if wanted.request().is_some()
+            || replace_target
+            || explicit_execution
+            || latest.contains("不用画")
+            || latest.contains("只用文字")
+        {
+            g.presentation = wanted;
+        }
+        let before = g.capability;
+        if !proposed.allows_os_mutation()
+            || proposed == TurnCapability::InspectOnly
+            || (explicit_execution && g.mode == OperatingMode::Live)
+        {
+            g.capability = proposed;
+        }
+        if g.capability != before || replace_target {
+            g.send_grant = None;
+            g.requirements = if g.capability == TurnCapability::ExecuteAuthorized {
+                derive_requirements(latest)
+            } else {
+                TaskRequirements::default()
+            };
+            g.failed_targets.clear();
+        } else if g.capability == TurnCapability::ExecuteAuthorized {
+            update_requirements_on_amend(&mut g.requirements, merged_goal, latest);
+            if explicit_execution {
+                g.requirements.verified_actions_at_rev = 0;
+            }
+        }
         // Re-evaluate send permission with latest utterance holding strict veto priority!
         let rev_now = g.intent_rev;
-        if contains_send_hold(latest_utterance) {
+        if g.capability != TurnCapability::ExecuteAuthorized || contains_send_hold(latest_utterance)
+        {
             g.send_grant = None;
             g.requirements.needs_send_delivery = false;
         } else if contains_explicit_send(latest_utterance) {
@@ -1176,13 +1250,6 @@ impl TaskLedger {
             g.send_grant = None;
             g.requirements.needs_send_delivery = false;
         }
-        // Upgrade capability ONLY on explicit affirmative execution directives (never on questions/negations!).
-        if g.capability == TurnCapability::InspectOnly
-            && mentions_affirmative_execution_subset(latest_utterance)
-        {
-            g.capability = TurnCapability::ExecuteAuthorized;
-        }
-        update_requirements_on_amend(&mut g.requirements, merged_goal, latest_utterance);
         let c_changed = Self::apply_checklist_amendment_locked(g, latest_utterance);
         let d_changed = Self::apply_embedded_display_effect_locked(g, latest_utterance);
         c_changed || d_changed
@@ -1317,6 +1384,94 @@ impl TaskLedger {
         self.inner.lock().capability
     }
 
+    pub(crate) fn presentation(&self) -> crate::presentation::Presentation {
+        self.inner.lock().presentation
+    }
+
+    pub(crate) fn acknowledge_marker(&self, ids: (u64, u64, u64), action: &AgentAction) {
+        let mut g = self.inner.lock();
+        if (g.task_id, g.intent_rev, g.scene_rev) == ids
+            && matches!(g.phase, Some(TaskPhase::Working(_)))
+            && g.speech_freeze_leases.is_empty()
+        {
+            g.presentation.mounted(action);
+        }
+    }
+
+    pub(crate) fn point_request(&self) -> Option<(u64, Option<crate::pointing::ClickKind>)> {
+        let g = self.inner.lock();
+        let latest = g.user_utterances.last()?;
+        crate::pointing::refers(latest)
+            .then(|| (g.intent_rev, crate::pointing::direct_click(latest)))
+    }
+
+    pub(crate) fn cancel_pending_point(&self, ids: (u64, u64, u64)) {
+        let mut g = self.inner.lock();
+        if (g.task_id, g.intent_rev, g.scene_rev) == ids
+            && matches!(g.phase, Some(TaskPhase::Working(_)))
+            && !g.capability.allows_os_mutation()
+            && g.presentation.single_point(&g.goal)
+        {
+            g.phase = Some(TaskPhase::Cancelled);
+            g.send_grant = None;
+            self.execution_changed.send_replace(());
+        }
+    }
+
+    pub(crate) fn finish_native_point(&self, ids: (u64, u64, u64)) -> bool {
+        let mut g = self.inner.lock();
+        if (g.task_id, g.intent_rev, g.scene_rev) != ids
+            || !g.presentation.single_point(&g.goal)
+            || g.capability.allows_os_mutation()
+            || !g.speech_freeze_leases.is_empty()
+            || !matches!(g.phase, Some(TaskPhase::Working(_)))
+        {
+            return false;
+        }
+        let original = std::mem::take(&mut g.presentation);
+        if Self::check_done_evidence_locked(&g).is_err() {
+            g.presentation = original;
+            return false;
+        }
+        g.phase = Some(TaskPhase::Answered {
+            label: "Done · 已标注",
+        });
+        true
+    }
+
+    pub(crate) fn acknowledge_walkthrough(&self, ids: (u64, u64, u64)) {
+        let mut g = self.inner.lock();
+        if (g.task_id, g.intent_rev, g.scene_rev) == ids
+            && matches!(g.phase, Some(TaskPhase::Working(_)))
+            && g.speech_freeze_leases.is_empty()
+        {
+            g.presentation.walkthrough = false;
+        }
+    }
+
+    pub(crate) fn acknowledge_brief(&self, ids: (u64, u64, u64), display_rev: u64) -> bool {
+        let mut g = self.inner.lock();
+        if (g.task_id, g.intent_rev, g.scene_rev) != ids
+            || g.display_rev != display_rev
+            || !matches!(g.phase, Some(TaskPhase::Working(_)))
+            || !g.speech_freeze_leases.is_empty()
+        {
+            return false;
+        }
+        let Some(brief) = &g.brief else {
+            return false;
+        };
+        let has_items = !brief.checklist.is_empty();
+        let has_content = has_items || brief.sections.iter().any(|s| !s.body.trim().is_empty());
+        if has_items {
+            g.presentation.checklist = false;
+        }
+        if has_content {
+            g.presentation.brief = false;
+        }
+        has_content
+    }
+
     pub fn set_capability(&self, cap: TurnCapability) {
         self.inner.lock().capability = cap;
     }
@@ -1347,6 +1502,7 @@ impl TaskLedger {
     /// no queued/post-confirm action can ever fire even after the 140ms cooldown expires!
     pub fn notify_human_takeover(&self, epoch: u64) -> u64 {
         let mut g = self.inner.lock();
+        self.execution_changed.send_replace(());
         let next = epoch.max(g.takeover_epoch.saturating_add(1));
         g.takeover_epoch = next;
         g.verified_completed = false;
@@ -1435,12 +1591,69 @@ impl TaskLedger {
                 acquired_at: Instant::now(),
             },
         );
+        self.execution_changed.send_replace(());
         tok
     }
 
     pub fn release_speech_freeze(&self, token: u64) {
         let mut g = self.inner.lock();
-        g.speech_freeze_leases.remove(&token);
+        if g.speech_freeze_leases.remove(&token).is_some() {
+            self.execution_changed.send_replace(());
+        }
+    }
+
+    pub(crate) fn watch_execution(&self) -> tokio::sync::watch::Receiver<()> {
+        self.execution_changed.subscribe()
+    }
+
+    /// Register for notifications before inspecting state. A fast transcript cannot
+    /// be missed, and the deadline works even if both network streams fall silent.
+    pub(crate) async fn wait_for_execution(
+        &self,
+        task_id: u64,
+        changes: &mut tokio::sync::watch::Receiver<()>,
+    ) -> bool {
+        loop {
+            changes.borrow_and_update();
+            let until = {
+                let g = self.inner.lock();
+                if g.task_id != task_id
+                    || g.hard_stopped
+                    || !matches!(g.phase, Some(TaskPhase::Working(_)))
+                {
+                    return false;
+                }
+                let Some(first) = g.speech_freeze_leases.values().next() else {
+                    return true;
+                };
+                first.acquired_at + DEFAULT_FREEZE_MAX_AGE
+            };
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep_until(until.into()) => {
+                    self.expire_stale_speech_freezes(DEFAULT_FREEZE_MAX_AGE);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn interrupt_unfinished_speech(&self, token: u64) {
+        let mut g = self.inner.lock();
+        if g.speech_freeze_leases.remove(&token).is_some() {
+            Self::pause_unclear_speech(&mut g);
+            self.execution_changed.send_replace(());
+        }
+    }
+
+    fn pause_unclear_speech(g: &mut LedgerInner) {
+        if !g.hard_stopped && matches!(g.phase, Some(TaskPhase::Working(_))) {
+            g.phase = Some(TaskPhase::Paused {
+                reason: "没听清，已暂停。请重说指令，或说「继续」。".into(),
+            });
+            // The interrupted clause could have been a veto.
+            g.send_grant = None;
+            g.verified_completed = false;
+        }
     }
 
     /// Expires speech-freeze leases older than `max_age` (R6). Instead of silently allowing stale
@@ -1457,12 +1670,8 @@ impl TaskLedger {
         }
         g.speech_freeze_leases
             .retain(|_, l| now.saturating_duration_since(l.acquired_at) < max_age);
-        if g.task_id != 0 && !g.hard_stopped && matches!(g.phase, Some(TaskPhase::Working(_))) {
-            g.phase = Some(TaskPhase::Paused {
-                reason: "语音输入冻结超时，已安全暂停，请确认或重说指令".into(),
-            });
-            g.verified_completed = false;
-        }
+        Self::pause_unclear_speech(&mut g);
+        self.execution_changed.send_replace(());
         true
     }
 
@@ -1476,13 +1685,8 @@ impl TaskLedger {
         self.release_speech_freeze(seq);
     }
 
-    /// Legacy convenience wrapper (prefer `acquire_speech_freeze` / `release_speech_freeze` / `apply_live_amendment_with_seq`).
-    pub fn set_speech_freeze(&self, freeze: bool) {
-        if freeze {
-            let _ = self.acquire_speech_freeze(None);
-        } else {
-            self.inner.lock().speech_freeze_leases.clear();
-        }
+    pub(crate) fn has_speech_lease(&self, token: u64) -> bool {
+        self.inner.lock().speech_freeze_leases.contains_key(&token)
     }
 
     pub fn is_speech_frozen(&self) -> bool {
@@ -1627,6 +1831,32 @@ impl TaskLedger {
         self.inner.lock().share_scope.active
     }
 
+    /// A new mic activation may start video while the cancelled task remains
+    /// permanently stopped. Never reinstate a revoked display or a write grant.
+    pub(crate) fn reopen_live_after_stop(&self) {
+        let mut g = self.inner.lock();
+        if g.hard_stopped
+            && g.share_scope.active
+            && matches!(g.share_scope.mode, ShareScopeMode::FullDisplay(_))
+        {
+            g.share_scope.share_epoch = g.share_scope.share_epoch.saturating_add(1);
+            g.reopened_live_epoch = Some(g.share_scope.share_epoch);
+        }
+    }
+
+    /// Recheck at the media writer, including packets queued before Stop.
+    pub(crate) fn live_epoch_is_open(&self, epoch: u64) -> bool {
+        let g = self.inner.lock();
+        g.share_scope.active
+            && g.share_scope.share_epoch == epoch
+            && matches!(g.share_scope.mode, ShareScopeMode::FullDisplay(_))
+            && (!g.hard_stopped || g.reopened_live_epoch == Some(epoch))
+    }
+
+    pub(crate) fn close_reopened_live(&self) {
+        self.inner.lock().reopened_live_epoch = None;
+    }
+
     /// Unified privacy & egress gate called BEFORE Live video frames, Terra keyframes, zoom crops,
     /// AX context, or cached document inspection text leave the machine (R7).
     pub fn verify_egress(
@@ -1636,7 +1866,10 @@ impl TaskLedger {
         expected_share_epoch: Option<u64>,
     ) -> Result<()> {
         let g = self.inner.lock();
-        if g.hard_stopped {
+        let fresh_video = kind == EgressKind::LiveVideoFrame
+            && g.reopened_live_epoch.is_some()
+            && expected_share_epoch == g.reopened_live_epoch;
+        if g.hard_stopped && !fresh_video {
             bail!("EGRESS_BLOCKED: 任务已停止，禁止外发画面与上下文");
         }
         if let Some(exp) = expected_share_epoch {
@@ -1672,16 +1905,16 @@ impl TaskLedger {
                 bail!("EGRESS_BLOCKED: 未授权屏幕共享范围");
             }
             ShareScopeMode::FullDisplay(allowed_did) => {
-                if allowed_did != 0 {
-                    if let Some(cur_did) = surface.display_id {
-                        ensure!(
-                            cur_did == allowed_did,
-                            "EGRESS_BLOCKED: 当前显示器({cur_did})不在已授权显示器({allowed_did})内"
-                        );
-                    }
-                }
+                ensure!(
+                    allowed_did == 0 || surface.display_id == Some(allowed_did),
+                    "EGRESS_BLOCKED: 无法核对当前显示器与已授权的显示器"
+                );
             }
             ShareScopeMode::BoundWindow { pid, window_id } => {
+                ensure!(
+                    kind != EgressKind::LiveVideoFrame,
+                    "EGRESS_BLOCKED: 窗口授权不能外发全屏视频"
+                );
                 ensure!(
                     surface.front_pid == Some(pid)
                         && (window_id == 0 || surface.window_id == Some(window_id)),
@@ -1695,6 +1928,24 @@ impl TaskLedger {
     // -----------------------------------------------------------------------
     // R3 / R9 / R12: Word Provenance, InspectCache & Long-Term Memory Gate
     // -----------------------------------------------------------------------
+
+    pub(crate) fn expects_attachment(goal: &str) -> bool {
+        ["微信", "聊天", "飞书", "邮件", "会话", "附件"]
+            .iter()
+            .any(|p| goal.contains(p))
+            && [
+                "附件",
+                "发来的",
+                "发给我",
+                "文档",
+                "Word",
+                "word",
+                "docx",
+                "文件",
+            ]
+            .iter()
+            .any(|p| goal.contains(p))
+    }
 
     pub fn record_preexisting_word_files(&self, paths: Vec<PathBuf>) {
         let mut g = self.inner.lock();
@@ -1717,9 +1968,8 @@ impl TaskLedger {
         if g.preexisting_word_files.is_empty() || !g.bound_docs.is_empty() {
             return Ok(());
         }
-        let expects_attachment = g.attachment_transfer_hint.is_some()
-            || ((goal.contains("微信") || goal.contains("聊天"))
-                && (goal.contains("附件") || goal.contains("发来的") || goal.contains("发给我")));
+        let expects_attachment =
+            g.attachment_transfer_hint.is_some() || Self::expects_attachment(goal);
         if !expects_attachment {
             return Ok(());
         }
@@ -1818,7 +2068,9 @@ impl TaskLedger {
     /// Immediately blocks pending/in-flight writes and prevents automatic or `"继续"` resurrection.
     pub fn trigger_hard_stop(&self) {
         let mut g = self.inner.lock();
+        self.execution_changed.send_replace(());
         g.hard_stopped = true;
+        g.reopened_live_epoch = None;
         g.speech_freeze_leases.clear();
         g.send_grant = None;
         g.verified_completed = false;
@@ -1947,7 +2199,7 @@ impl TaskLedger {
 
     pub fn set_working_stage(&self, stage: SanitizedStage) {
         let mut g = self.inner.lock();
-        if !g.hard_stopped && g.task_id != 0 {
+        if matches!(g.phase, Some(TaskPhase::Working(_))) && !g.hard_stopped {
             g.phase = Some(TaskPhase::Working(stage));
         }
     }
@@ -1956,10 +2208,15 @@ impl TaskLedger {
     /// Never transitions a `hard_stopped` task into `Paused`.
     pub fn mark_paused(&self, reason: impl Into<String>) -> bool {
         let mut g = self.inner.lock();
-        if g.hard_stopped || g.task_id == 0 || g.goal.is_empty() {
+        if g.hard_stopped
+            || g.task_id == 0
+            || g.goal.is_empty()
+            || !matches!(g.phase, Some(TaskPhase::Working(_)))
+        {
             return false;
         }
         g.verified_completed = false;
+        self.execution_changed.send_replace(());
         g.phase = Some(TaskPhase::Paused {
             reason: reason.into(),
         });
@@ -2006,6 +2263,8 @@ impl TaskLedger {
         if g.task_id == 0 || g.goal.is_empty() {
             return None;
         }
+        // Resuming does not revive a pre-pause confirmation or completion proof.
+        g.intent_rev = g.intent_rev.saturating_add(1);
         g.phase = Some(TaskPhase::Working(SanitizedStage::Planning));
         let summary_checkpoint = format_checkpoint_locked(&g);
         Some(ResumedTaskSnapshot {
@@ -2021,9 +2280,15 @@ impl TaskLedger {
     /// incrementing `session_gen` so late events from the old session are permanently discarded.
     pub fn clear_session_task(&self) -> u64 {
         let mut g = self.inner.lock();
+        self.execution_changed.send_replace(());
         let next_session = g.session_gen.saturating_add(1);
         *g = LedgerInner {
             session_gen: next_session,
+            speech_freeze_seq: g.speech_freeze_seq,
+            share_scope: AuthorizedShareScope {
+                share_epoch: g.share_scope.share_epoch.saturating_add(1),
+                ..g.share_scope.clone()
+            },
             ..LedgerInner::default()
         };
         next_session
@@ -2058,7 +2323,6 @@ impl TaskLedger {
                 if let Some(anc) = prop.anchor {
                     existing.style.anchor = normalize_anchor(&anc);
                 }
-                existing.display_rev = display_rev;
                 existing.display_rev = display_rev;
                 existing.reopen = !existing.collapsed;
                 return existing.clone();
@@ -2172,6 +2436,7 @@ impl TaskLedger {
         };
 
         let snap = BriefSnapshot {
+            task_id: g.task_id,
             session_gen,
             display_rev,
             brief_id,
@@ -2244,6 +2509,7 @@ impl TaskLedger {
             None => {
                 g.next_brief_seq = g.next_brief_seq.saturating_add(1);
                 let b = BriefSnapshot {
+                    task_id: g.task_id,
                     session_gen: g.session_gen,
                     display_rev: next_drev,
                     brief_id: format!("brief_{}_{}", g.session_gen, g.next_brief_seq),
@@ -2274,9 +2540,121 @@ impl TaskLedger {
     /// Resolves an active `ask_user` question with the user's direct reply (e.g. `"第二份"`),
     /// binding the choice into the SAME task WITHOUT granting `send_authorized`.
     pub fn resolve_pending_question(&self, user_reply: &str) -> Option<ResolvedQuestion> {
+        Self::answer_locked(&mut self.inner.lock(), user_reply, None)
+    }
+
+    pub(crate) fn apply_brief_action(&self, action: BriefAction) -> Option<BriefResponse> {
         let mut guard = self.inner.lock();
         let g = &mut *guard;
-        if g.hard_stopped {
+        let brief = g.brief.as_ref()?;
+        if g.hard_stopped
+            || !g.speech_freeze_leases.is_empty()
+            || brief.collapsed
+            || g.session_gen != action.session_gen
+            || g.task_id != action.task_id
+            || g.display_rev != action.display_rev
+            || brief.display_rev != action.display_rev
+            || brief.list_rev != action.list_rev
+        {
+            return None;
+        }
+        if let Some(id) = action.source_id {
+            if action.question_id.is_some()
+                || !action.ids.is_empty()
+                || brief.task_id != g.task_id
+                || g.pending_question.is_some()
+                || id.trim().is_empty()
+            {
+                return None;
+            }
+            let mut sources = brief.sources.iter().filter(|s| s.id == id);
+            let source = sources.next()?.clone();
+            if sources.next().is_some() {
+                return None;
+            }
+            return Some(BriefResponse::Source(Box::new(
+                LocalBriefCommand::HighlightSource {
+                    source,
+                    snapshot: brief.clone(),
+                },
+            )));
+        }
+        if action.ids.is_empty() {
+            return None;
+        }
+        if let Some(qid) = action.question_id {
+            let q = g.pending_question.as_ref()?;
+            if q.question_id != qid
+                || q.task_id != g.task_id
+                || q.list_rev != brief.list_rev
+                || q.intent_rev != g.intent_rev
+                || action.ids.len() != 1
+            {
+                return None;
+            }
+            let mut opts = q.options.iter().filter(|op| op.id == action.ids[0]);
+            let opt = opts.next()?.clone();
+            if opts.next().is_some() {
+                return None;
+            }
+            return Self::answer_locked(g, "已选择", Some(opt)).map(BriefResponse::Answer);
+        }
+        if brief.task_id != g.task_id
+            || g.pending_question.is_some()
+            || g.mode != OperatingMode::Live
+            || !matches!(
+                g.phase,
+                Some(TaskPhase::Answered { .. } | TaskPhase::Done { .. })
+            )
+        {
+            return None;
+        }
+        let mut numbers = Vec::new();
+        for id in action.ids {
+            let mut matches = brief.checklist.iter().filter(|item| item.id == id);
+            let item = matches.next()?;
+            if matches.next().is_some()
+                || numbers.contains(&item.number)
+                || brief
+                    .checklist
+                    .iter()
+                    .filter(|it| it.number == item.number)
+                    .count()
+                    != 1
+                || item.status != ChecklistStatus::Proposed
+                || !matches!(
+                    item.kind,
+                    ChecklistEditKind::Rewrite
+                        | ChecklistEditKind::FormatBold
+                        | ChecklistEditKind::FormatOther
+                )
+                || item.paragraph.is_none()
+                || !g
+                    .bound_docs
+                    .iter()
+                    .any(|d| Some(&d.doc_id) == item.doc_target.as_ref())
+            {
+                return None;
+            }
+            numbers.push(item.number);
+        }
+        let utterance = format!(
+            "只做第{}项，另存修订稿，先别发",
+            numbers
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("、第")
+        );
+        Self::select_locked(g, &utterance, numbers).map(|sel| BriefResponse::Select(Box::new(sel)))
+    }
+
+    fn answer_locked(
+        g: &mut LedgerInner,
+        user_reply: &str,
+        choice: Option<QuestionOption>,
+    ) -> Option<ResolvedQuestion> {
+        if g.hard_stopped || !matches!(g.phase, Some(TaskPhase::AwaitingAnswer { .. })) {
             return None;
         }
         let pq = g.pending_question.clone()?;
@@ -2284,8 +2662,8 @@ impl TaskLedger {
         if trimmed.is_empty() {
             return None;
         }
-        let matched = match_question_option(&pq.options, trimmed);
-        if !pq.options.is_empty() && matched.is_none() && !looks_like_direct_answer(trimmed) {
+        let matched = choice.or_else(|| match_question_option(&pq.options, trimmed));
+        if !pq.options.is_empty() && matched.is_none() {
             return None;
         }
         g.pending_question = None;
@@ -2344,10 +2722,7 @@ impl TaskLedger {
             return None;
         }
         // Clear arrows only (preserves brief!)
-        if matches!(
-            trimmed.trim_end_matches(['。', '！', '!', '.']),
-            "清掉箭头" | "清除箭头" | "去掉箭头" | "清箭头" | "清掉标注" | "清除标注"
-        ) {
+        if clear_point_command(trimmed) {
             return Some(LocalBriefCommand::ClearArrowsOnly);
         }
 
@@ -2372,6 +2747,7 @@ impl TaskLedger {
                 g.display_rev = g.display_rev.saturating_add(1);
                 g.next_brief_seq = g.next_brief_seq.saturating_add(1);
                 let snap = BriefSnapshot {
+                    task_id: g.task_id,
                     session_gen: g.session_gen,
                     display_rev: g.display_rev,
                     brief_id: format!("brief_{}_{}", g.session_gen, g.next_brief_seq),
@@ -2455,6 +2831,7 @@ impl TaskLedger {
                         snapshot: brief.clone(),
                     });
                 }
+                return Some(LocalBriefCommand::SourceUnavailable);
             }
             if let Some(item) = brief.checklist.iter().find(|i| i.number == ord).cloned() {
                 let linked_src = item
@@ -2492,7 +2869,19 @@ impl TaskLedger {
             return None;
         }
         let selected_nums = parse_selected_item_ordinals(utterance, total)?;
-        if selected_nums.is_empty() {
+        Self::select_locked(g, utterance, selected_nums)
+    }
+
+    fn select_locked(
+        g: &mut LedgerInner,
+        utterance: &str,
+        selected_nums: Vec<u32>,
+    ) -> Option<ChecklistSelectionResult> {
+        if selected_nums.is_empty()
+            || g.mode != OperatingMode::Live
+            || g.pending_question.is_some()
+            || g.brief.as_ref()?.task_id != g.task_id
+        {
             return None;
         }
         let mut selected_numbers = Vec::new();
@@ -2595,6 +2984,7 @@ impl TaskLedger {
             g.send_grant = None;
             g.requirements.needs_send_delivery = false;
         }
+        g.presentation = Default::default();
         g.goal = merge_goal_tail_internal(&g.goal, utterance, 320);
 
         let goal = g.goal.clone();
@@ -2874,6 +3264,17 @@ impl TaskLedger {
             intent_rev: g.intent_rev,
             scene_rev: g.scene_rev,
             takeover_epoch: g.takeover_epoch,
+            required_capability: action.is_mutating_os_action().then_some(match action {
+                AgentAction::OpenApp { .. }
+                | AgentAction::Click { .. }
+                | AgentAction::DoubleClick { .. }
+                | AgentAction::Scroll { .. }
+                    if !is_send_action =>
+                {
+                    TurnCapability::InspectOnly
+                }
+                _ => TurnCapability::ExecuteAuthorized,
+            }),
             expected_pid: front_pid.or(g.front_pid),
             expected_window_id: g.front_window_id,
             allow_app_switch,
@@ -2940,6 +3341,16 @@ impl TaskLedger {
             ticket.intent_rev,
             g.intent_rev
         );
+        ensure!(
+            matches!(g.phase, Some(TaskPhase::Working(_))),
+            "TASK_NOT_RUNNING: 当前任务已暂停、等待答复或已结束，旧操作已失效"
+        );
+        if let Some(required) = ticket.required_capability {
+            ensure!(
+                g.capability == TurnCapability::ExecuteAuthorized || g.capability == required,
+                "CAPABILITY_DENIED: 最新指令未授权执行本次操作"
+            );
+        }
         if g.correction_queue.iter().any(|c| {
             c.intent_rev > ticket.intent_rev && !matches!(c.state, CorrectionState::Applied { .. })
         }) {
@@ -3175,18 +3586,8 @@ impl TaskLedger {
                         sg.consumed = true;
                     }
                 }
-                if let Some(opened) = ticket.opened_app.as_deref() {
-                    if let Some(expected) = g.requirements.expected_open_app.as_deref() {
-                        if app_matches_observed(
-                            expected,
-                            g.front_bundle.as_deref(),
-                            None,
-                            Some(opened),
-                        ) {
-                            g.requirements.open_app_verified = true;
-                        }
-                    }
-                }
+                // The requested app name is not a foreground observation.
+                // verify_done_observation checks the bundle / bound AX tree.
                 if is_save_action {
                     let dirty_now = g.dirty_gen;
                     g.saved_at_dirty_gen = Some(dirty_now);
@@ -3517,11 +3918,21 @@ impl TaskLedger {
         let effective_bundle: Option<String> = front_bundle
             .map(str::to_owned)
             .or_else(|| g.front_bundle.clone());
-        let ax_app = ax_snap.map(|a| a.app_name.as_str());
+        let ax_app = ax_snap
+            .filter(|ax| g.front_pid.is_none_or(|pid| pid == ax.app_pid))
+            .map(|a| a.app_name.as_str());
 
+        if let Some(site) = &g.requirements.expected_site {
+            let matches = ax_snap
+                .filter(|ax| g.front_pid.is_none_or(|pid| pid == ax.app_pid))
+                .and_then(|ax| ax.web.as_ref())
+                .is_some_and(|web| site_matches_origin(site, &web.origin, &web.title));
+            g.requirements.site_verified = matches;
+            g.requirements.done_observation_verified = matches;
+        }
         if let Some(expected_app) = g.requirements.expected_open_app.as_deref() {
             if !g.requirements.open_app_verified
-                && app_matches_observed(expected_app, effective_bundle.as_deref(), ax_app, None)
+                && app_matches_observed(expected_app, effective_bundle.as_deref(), ax_app)
             {
                 g.requirements.open_app_verified = true;
                 g.requirements.done_observation_verified = true;
@@ -3618,6 +4029,12 @@ impl TaskLedger {
         if g.hard_stopped {
             return Err("任务已被用户停止，不能标记完成。".into());
         }
+        if !matches!(g.phase, Some(TaskPhase::Working(_))) || !g.speech_freeze_leases.is_empty() {
+            return Err("任务未在运行或仍在等待语音，不能提交完成。".into());
+        }
+        if let Some(missing) = g.presentation.request() {
+            return Err(missing.to_owned());
+        }
         if g.pending_question.is_some() {
             return Err("仍有待用户回答的问题，不能直接标记完成。".into());
         }
@@ -3676,9 +4093,11 @@ impl TaskLedger {
                 ));
             }
         }
+        if g.requirements.expected_site.is_some() && !g.requirements.site_verified {
+            return Err("尚未在当前浏览器页面核实目标网站，请检查页面来源或等待加载。".into());
+        }
         if let Some(expected_app) = g.requirements.expected_open_app.as_deref() {
-            let already_front =
-                app_matches_observed(expected_app, g.front_bundle.as_deref(), None, None);
+            let already_front = app_matches_observed(expected_app, g.front_bundle.as_deref(), None);
             if !g.requirements.open_app_verified && !already_front {
                 return Err(format!(
                     "尚未检测到目标应用「{expected_app}」已打开的本地现场证据，请先调用 gui_open_app 或提供可核验的现场观察后再结束。"
@@ -3735,17 +4154,33 @@ impl TaskLedger {
         proof: &CompletionProof,
         has_pending_inputs: bool,
     ) -> Result<&'static str, String> {
+        self.commit_response_proof(proof, has_pending_inputs, false)
+    }
+
+    pub(crate) fn commit_response_proof(
+        &self,
+        proof: &CompletionProof,
+        has_pending_inputs: bool,
+        answer_only: bool,
+    ) -> Result<&'static str, String> {
         let mut g = self.inner.lock();
         if has_pending_inputs || !g.speech_freeze_leases.is_empty() {
             return Err("仍有更新的用户输入或语音冻结尚未处理，暂不能结束任务。".into());
         }
         if g.task_id != proof.task_id
             || g.intent_rev != proof.intent_rev
+            || g.share_scope.share_epoch != proof.share_epoch
+            || g.scene_rev != proof.scene_rev
             || g.takeover_epoch != proof.takeover_epoch
         {
             return Err("完成证明已过期（任务版本或接管状态已变更），请按最新要求核验。".into());
         }
         let label = Self::check_done_evidence_locked(&g)?;
+        if answer_only {
+            let label = "Done · 已回答";
+            g.phase = Some(TaskPhase::Answered { label });
+            return Ok(label);
+        }
         g.verified_completed = true;
         g.phase = Some(TaskPhase::Done { label });
         Ok(label)
@@ -4092,8 +4527,45 @@ fn clause_negates_open(clause: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+fn polite_launch_request(clause: &str) -> bool {
+    let s = clause.trim().trim_end_matches(['吗', '呢', '?', '？']);
+    [
+        "能不能帮我",
+        "能帮我",
+        "可以帮我",
+        "可不可以帮我",
+        "麻烦帮我",
+        "请帮我",
+        "帮我",
+    ]
+    .iter()
+    .any(|p| {
+        s.strip_prefix(p).is_some_and(|rest| {
+            ["打开", "启动", "切换到"].iter().any(|verb| {
+                rest.strip_prefix(verb).is_some_and(|target| {
+                    !target.trim().is_empty()
+                        && ![
+                            "为什么",
+                            "怎么",
+                            "是否",
+                            "哪个",
+                            "哪里",
+                            "在哪",
+                            "会不会",
+                            "是什么",
+                            "可以吗",
+                        ]
+                        .iter()
+                        .any(|kw| target.contains(kw))
+                })
+            })
+        })
+    })
+}
+
 fn clause_has_affirmative_open(clause: &str) -> bool {
-    if clause_negates_open(clause) || clause_is_question(clause) {
+    if clause_negates_open(clause) || (clause_is_question(clause) && !polite_launch_request(clause))
+    {
         return false;
     }
     let lower = clause.to_ascii_lowercase();
@@ -4294,6 +4766,26 @@ pub fn derive_turn_capability(mode: OperatingMode, goal: &str) -> TurnCapability
     if trimmed.is_empty() {
         return TurnCapability::ExecuteAuthorized;
     }
+    if [
+        "不要点",
+        "别点",
+        "只看这页",
+        "只看当前",
+        "只读",
+        "不要操作",
+        "别操作",
+        "不要动鼠标",
+        "don't click",
+        "do not click",
+    ]
+    .iter()
+    .any(|kw| trimmed.to_ascii_lowercase().contains(kw))
+    {
+        return TurnCapability::ReadOnlyPage;
+    }
+    if crate::orchestrator::wants_marker(trimmed) || crate::pointing::question(trimmed) {
+        return TurnCapability::ReadOnlyPage;
+    }
     let asks_teach = ["教我", "带我做", "一步步教", "指给我看", "指出在哪"]
         .iter()
         .any(|kw| trimmed.contains(kw))
@@ -4322,7 +4814,8 @@ pub fn derive_turn_capability(mode: OperatingMode, goal: &str) -> TurnCapability
         .iter()
         .any(|c| clause_has_affirmative_execution_verb(c));
     let has_forbid_edit = clauses.iter().any(|c| clause_negates_execution(c));
-    let asks_suggestions_only = (trimmed.contains("修改意见")
+    let asks_suggestions_only = (crate::presentation::Presentation::for_goal(trimmed).checklist
+        || trimmed.contains("修改意见")
         || trimmed.contains("修改建议")
         || trimmed.contains("哪些地方值得修改")
         || trimmed.contains("先列")
@@ -4376,6 +4869,21 @@ fn mentions_affirmative_execution_subset(text: &str) -> bool {
     split_clauses(text)
         .iter()
         .any(|c| clause_has_affirmative_execution_verb(c))
+}
+
+pub(crate) fn clear_point_command(trimmed: &str) -> bool {
+    matches!(
+        trimmed.trim_end_matches(['。', '！', '!', '.']),
+        "清掉箭头"
+            | "清除箭头"
+            | "去掉箭头"
+            | "清箭头"
+            | "清掉标注"
+            | "清除标注"
+            | "清除刚才的标记"
+            | "清除刚才的标注"
+            | "清掉刚才的标注"
+    )
 }
 
 pub fn is_status_query(text: &str) -> bool {
@@ -4608,29 +5116,56 @@ fn parse_cancelled_item_ordinals(text: &str) -> Vec<u32> {
     out
 }
 
+/// Resolve a single positive answer. Negated choices, ambiguous fragments and
+/// out-of-range numbers are never treated as a free-form grant.
 fn match_question_option(options: &[QuestionOption], reply: &str) -> Option<QuestionOption> {
-    if options.is_empty() {
+    const NUMBERS: [&str; 10] = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
+    let normalized = reply.trim().to_ascii_lowercase().replace("而是", "，");
+    let mut matches = HashSet::new();
+    for clause in split_clauses(&normalized) {
+        if ["不", "别", "非", "排除", "跳过", "不是", "not ", "don't "]
+            .iter()
+            .any(|s| clause.contains(s))
+        {
+            continue;
+        }
+        let text = clause
+            .trim_start_matches("我要")
+            .trim_start_matches("那就")
+            .trim_start_matches("选")
+            .trim_start_matches("择")
+            .trim_start_matches("是")
+            .trim();
+        if text.is_empty() {
+            continue;
+        }
+        let number = text
+            .trim_start_matches('第')
+            .trim()
+            .trim_end_matches(['个', '份', '条', '项', '号', '吧'])
+            .trim();
+        if let Some(ord) = number
+            .parse::<usize>()
+            .ok()
+            .or_else(|| NUMBERS.iter().position(|n| *n == number).map(|p| p + 1))
+        {
+            matches.insert(ord.checked_sub(1)?);
+            continue;
+        }
+        for (idx, opt) in options.iter().enumerate() {
+            let label = opt.label.trim().to_ascii_lowercase();
+            if opt.id.eq_ignore_ascii_case(text)
+                || label == text
+                || (text.chars().count() >= 2 && label.contains(text))
+            {
+                matches.insert(idx);
+            }
+        }
+    }
+    if matches.len() != 1 {
         return None;
     }
-    if let Some(ord) = parse_single_ordinal(reply) {
-        if let Some(opt) = options.get((ord as usize).saturating_sub(1)) {
-            return Some(opt.clone());
-        }
-    }
-    let lower = reply.trim().to_ascii_lowercase();
-    for opt in options {
-        if opt.id.eq_ignore_ascii_case(&lower)
-            || opt.label.to_ascii_lowercase().contains(&lower)
-            || lower.contains(&opt.label.to_ascii_lowercase())
-        {
-            return Some(opt.clone());
-        }
-    }
-    None
-}
-
-fn looks_like_direct_answer(text: &str) -> bool {
-    text.chars().count() <= 40 && !is_continue_command(text) && !is_status_query(text)
+    options.get(*matches.iter().next()?).cloned()
 }
 
 /// True when the user utterance is a bare continuation command (`"继续"`, `"接着做"`, `"continue"`).
@@ -4712,6 +5247,85 @@ pub fn evaluate_send_authorization(goal: &str) -> bool {
     authorized
 }
 
+fn expected_site(goal: &str) -> Option<String> {
+    for clause in split_clauses(goal) {
+        if !clause_has_affirmative_open(clause) {
+            continue;
+        }
+        let lower = clause.to_ascii_lowercase();
+        let Some(target) = ["打开", "open ", "切换到"]
+            .iter()
+            .find_map(|verb| lower.split_once(verb).map(|(_, s)| s.trim()))
+        else {
+            continue;
+        };
+        if let Some(url) = target
+            .split_whitespace()
+            .next()
+            .filter(|t| t.contains('.') && !t.ends_with(".docx") && !t.ends_with(".pdf"))
+        {
+            let absolute = if url.contains("://") {
+                url.to_owned()
+            } else {
+                format!("https://{url}")
+            };
+            if let Ok(url) = url::Url::parse(&absolute) {
+                if let Some(host) = url.domain().filter(|h| h.contains('.')) {
+                    return Some(host.trim_start_matches("www.").to_owned());
+                }
+            }
+        }
+        if let Some(brand) = ["官方网站", "官网", "网站", " official site", " website"]
+            .iter()
+            .find_map(|suffix| {
+                target
+                    .split_once(suffix)
+                    .map(|(s, _)| s.trim_end_matches([' ', '的']))
+            })
+        {
+            if !brand.is_empty()
+                && !["浏览器", "再", "然后", "看看"]
+                    .iter()
+                    .any(|s| brand.contains(s))
+            {
+                return Some(brand.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn site_matches_origin(site: &str, origin: &str, title: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Some(host) = url.domain() else {
+        return false;
+    };
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let domain = match site {
+        "openai" => "openai.com",
+        "apple" | "苹果" => "apple.com",
+        "百度" => "baidu.com",
+        "微软" | "microsoft" => "microsoft.com",
+        "google" | "谷歌" => "google.com",
+        "github" => "github.com",
+        "飞书" => "feishu.cn",
+        s if s.contains('.') => s,
+        _ => {
+            // An unfamiliar brand name in a title alone is not proof of origin.
+            let slug = site.replace(' ', "");
+            return host.split_once('.').is_some_and(|(label, tld)| {
+                label == slug && (!tld.contains('.') || matches!(tld, "com.cn" | "co.uk" | "co.jp"))
+            }) && title.to_ascii_lowercase().contains(site);
+        }
+    };
+    host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+}
+
 fn extract_expected_open_app(goal: &str) -> Option<String> {
     for clause in split_clauses(goal) {
         if !clause_has_affirmative_open(clause) {
@@ -4735,7 +5349,7 @@ fn extract_expected_open_app(goal: &str) -> Option<String> {
             continue;
         }
         // Trim trailing action/clause continuations (e.g. "Safari看看官网" -> "Safari", "微信里那个" -> "微信")
-        let mut target = after;
+        let mut target = after.trim_end_matches(['吗', '呢', '吧']);
         for sep in [
             "看看",
             "看一下",
@@ -4757,6 +5371,18 @@ fn extract_expected_open_app(goal: &str) -> Option<String> {
                 }
             }
         }
+        // Compound requests may join the next verb directly to an app
+        // name. Split only when the entire prefix is a known app.
+        for verb in [
+            "输入", "键入", "搜索", "新建", "点击", "粘贴", "写入", "保存",
+        ] {
+            if let Some((name, _)) = target.split_once(verb) {
+                if doudive_macos_sys::input::known_bundle_id(name).is_some() {
+                    target = name.trim();
+                    break;
+                }
+            }
+        }
         let target = target.trim_matches(|c: char| {
             c.is_whitespace() || matches!(c, '「' | '」' | '"' | '\'' | '《' | '》')
         });
@@ -4769,7 +5395,14 @@ fn extract_expected_open_app(goal: &str) -> Option<String> {
             "回答", "这个", "那个", "它",
         ]
         .iter()
-        .any(|w| tl == *w || tl.contains(".docx") || tl.contains(".pdf"));
+        .any(|w| {
+            tl == *w
+                || tl.contains(".docx")
+                || tl.contains(".pdf")
+                || tl.ends_with("标签页")
+                || tl.ends_with("文档")
+                || tl.ends_with("文件")
+        });
         if non_app {
             continue;
         }
@@ -4786,49 +5419,45 @@ pub(crate) fn app_matches_observed(
     expected: &str,
     bundle: Option<&str>,
     ax_app_name: Option<&str>,
-    action_app: Option<&str>,
 ) -> bool {
-    let exp = expected.trim().to_ascii_lowercase();
-    if exp.is_empty() {
+    use doudive_macos_sys::input::known_bundle_id;
+    let name = expected
+        .trim()
+        .trim_end_matches(['。', '？', '！', '?', '!'])
+        .trim();
+    if name.is_empty() {
         return false;
     }
-    const ALIAS_GROUPS: &[&[&str]] = &[
-        &["计算器", "calculator", "com.apple.calculator"],
-        &["微信", "wechat", "xinwechat", "com.tencent.xinwechat"],
-        &["word", "microsoft word", "com.microsoft.word"],
-        &["备忘录", "notes", "com.apple.notes"],
-        &["访达", "finder", "com.apple.finder"],
-        &["终端", "terminal", "iterm", "com.apple.terminal"],
-        &["safari", "浏览器", "com.apple.safari"],
-        &["chrome", "google chrome", "com.google.chrome"],
-        &["飞书", "lark", "feishu", "com.electron.lark"],
-        &["邮件", "mail", "com.apple.mail"],
-        &["日历", "calendar", "com.apple.ical"],
-        &[
-            "设置",
-            "系统设置",
-            "system settings",
-            "systempreferences",
-            "com.apple.systempreferences",
-        ],
-    ];
-    let mut keys: Vec<&str> = vec![exp.as_str()];
-    for group in ALIAS_GROUPS {
-        if group
-            .iter()
-            .any(|a| exp.contains(a) || a.contains(exp.as_str()))
-        {
-            keys.extend_from_slice(group);
-        }
+    let bundle = bundle.filter(|s| !s.is_empty());
+    if let Some(id) = known_bundle_id(name) {
+        return match bundle {
+            Some(observed) => observed.eq_ignore_ascii_case(id),
+            None => ax_app_name
+                .and_then(known_bundle_id)
+                .is_some_and(|app| app.eq_ignore_ascii_case(id)),
+        };
     }
-    let check = |cand: &str| {
-        let cl = cand.trim().to_ascii_lowercase();
-        !cl.is_empty()
-            && keys
-                .iter()
-                .any(|k| cl.contains(k) || k.contains(cl.as_str()))
-    };
-    bundle.is_some_and(check) || ax_app_name.is_some_and(check) || action_app.is_some_and(check)
+    if matches!(name, "浏览器" | "默认浏览器") {
+        return bundle.is_some_and(|id| {
+            [
+                "com.apple.Safari",
+                "com.google.Chrome",
+                "org.mozilla.firefox",
+                "com.microsoft.edgemac",
+                "com.brave.Browser",
+                "company.thebrowser.Browser",
+            ]
+            .iter()
+            .any(|browser| browser.eq_ignore_ascii_case(id))
+        });
+    }
+    bundle.is_some_and(|id| {
+        id.eq_ignore_ascii_case(name)
+            || id
+                .rsplit('.')
+                .next()
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(name))
+    }) || ax_app_name.is_some_and(|app| app.trim().eq_ignore_ascii_case(name))
 }
 
 fn derive_requirements(goal: &str) -> TaskRequirements {
@@ -4859,13 +5488,15 @@ fn derive_requirements(goal: &str) -> TaskRequirements {
         && !goal.contains("不要加粗")
         && !goal.contains("取消加粗")
         && !goal.contains("不加粗");
-    let expected_open_app = if mentions_doc && (needs_rewrite || needs_bold) {
-        // Document-workflow goals (e.g. "从微信打开Word附件并改写加粗") are verified via Word
-        // document readback rather than requiring WeChat to remain frontmost at completion!
-        None
-    } else {
-        extract_expected_open_app(goal)
-    };
+    let expected_site = expected_site(goal);
+    let expected_open_app =
+        if expected_site.is_some() || (mentions_doc && (needs_rewrite || needs_bold)) {
+            // Document-workflow goals (e.g. "从微信打开Word附件并改写加粗") are verified via Word
+            // document readback rather than requiring WeChat to remain frontmost at completion!
+            None
+        } else {
+            extract_expected_open_app(goal)
+        };
     let needs_send_delivery = evaluate_send_authorization(goal);
     let target_paragraphs = extract_paragraph_targets(goal);
     let requires_execution_evidence = expected_open_app.is_some()
@@ -4877,6 +5508,7 @@ fn derive_requirements(goal: &str) -> TaskRequirements {
         needs_word_rewrite: needs_rewrite,
         needs_word_bold: needs_bold,
         target_paragraphs,
+        expected_site,
         expected_open_app,
         needs_send_delivery,
         requires_execution_evidence,
@@ -5226,6 +5858,11 @@ fn is_navigation_click_target(target: &str) -> bool {
         "refresh",
         "前进",
         "后退",
+        "标签页",
+        "选项卡",
+        "页签",
+        " tab",
+        "tab ",
     ]
     .iter()
     .any(|kw| t.contains(kw))
@@ -5304,7 +5941,7 @@ fn canonical_effect_descriptor(
             }
             (
                 format!(
-                    "click:{pid}:{}:{}:sr{scene_rev}:d{dirty_gen}:v{intent_rev}",
+                    "click:{pid}:{}:{}:{clean_t}:sr{scene_rev}:s{selection_gen}:d{dirty_gen}:v{intent_rev}",
                     (*x as i32) / 6,
                     (*y as i32) / 6
                 ),
@@ -5480,7 +6117,7 @@ mod tests {
             .contains("SPEECH_FREEZE_ACTIVE"));
 
         // Atomic amendment applies "别发" and bumps intent_rev BEFORE unfreezing!
-        let (_, rev2, _) = ledger.apply_live_amendment("别发，先给我看", 280);
+        let (_, rev2, _) = ledger.apply_live_amendment_with_seq("别发，先给我看", 280, Some(seq2));
         assert_eq!(rev2, 2);
         assert!(!ledger.is_speech_frozen());
         assert!(!ledger.is_send_authorized());

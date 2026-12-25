@@ -357,6 +357,10 @@ impl Check {
             | "markclear" => guide::follow(self, mode).await?,
             "mark" | "markbench" | "markvoice" => guide::exercise(self, mode).await?,
             "marknative" => guide::native(self).await?,
+            "local-marker" => {
+                guide::native(self).await?;
+                guide::reference_replacement(self).await?;
+            }
             "markdrift" => guide::drift(self).await?,
             "marktoggle" => guide::toggle(self).await?,
             "markrace" => guide::race(self).await?,
@@ -2039,7 +2043,9 @@ async fn perform(runtime: Arc<DoudiveRuntime>, dir: PathBuf, mode: String) -> Re
         clock: tokio::sync::Mutex::new(timer),
     };
     runtime.bind_fixture(pid);
-    *runtime.settings.write() = Settings::default();
+    if mode != "local-marker" {
+        *runtime.settings.write() = Settings::default();
+    }
     if let Ok(m) = fs::read_to_string(dir.join("model")) {
         println!("TEST model={m}");
         runtime.settings.write().active_model = m;
@@ -2137,23 +2143,113 @@ async fn perform(runtime: Arc<DoudiveRuntime>, dir: PathBuf, mode: String) -> Re
     check.perform(&mode).await
 }
 
+/// NSWorkspace updates its foreground snapshot on the AppKit run loop.
+/// A libtest worker alone can keep reading the previous app forever.
+fn check_local_launch(rt: &tokio::runtime::Runtime, dir: PathBuf) -> Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let app = DoudiveRuntime::for_isolated_test(
+        rt.handle().clone(),
+        &format!("http://{}/v1", listener.local_addr()?),
+        dir.join("memory.json"),
+    );
+    // Disable the independent, empty websocket handshake on editor focus
+    // so even a DNS/TCP attempt by the command under test fails the check.
+    app.settings.write().enable_session_cache = false;
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let start = ready.clone();
+    bridge::init_bridge(move |event| {
+        if matches!(event, BridgeEvent::UiReady) {
+            start.notify_one();
+        }
+    });
+    let job = rt.spawn(async move {
+        let result = async {
+            tokio::time::timeout(Duration::from_secs(10), ready.notified()).await?;
+            let before = std::time::Instant::now();
+            app.handle_bridge_event(BridgeEvent::EditorFocus(true));
+            app.handle_bridge_event(BridgeEvent::TextSubmit("打开计算器".into()));
+            app.handle_bridge_event(BridgeEvent::EditorFocus(false));
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while app.is_task_running() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            let elapsed = before.elapsed().as_millis();
+            ensure!(
+                matches!(listener.accept(),Err(ref e) if e.kind()==std::io::ErrorKind::WouldBlock),
+                "unexpected provider request"
+            );
+            ensure!(
+                bridge::frontmost_bundle_id().as_deref() == Some("com.apple.calculator"),
+                "wrong foreground application"
+            );
+            ensure!(
+                app.task_ledger.is_verified_done_or_answered().is_some(),
+                "unverified task {:?}",
+                app.task_ledger.current_phase()
+            );
+            println!("CHECK PASS verified=com.apple.calculator elapsed_ms={elapsed} requests=0");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        bridge::quit_app();
+        result
+    });
+    bridge::run_cocoa_app();
+    rt.block_on(job)?
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let dir = PathBuf::from(args.next().context("fixture directory")?);
     let mode = args.next().context("suite")?;
     let rt = tokio::runtime::Runtime::new()?;
-    let runtime = DoudiveRuntime::new(rt.handle().clone())?;
+    if mode == "local-launch" {
+        return check_local_launch(&rt, dir);
+    }
+    // Keep the actual provider router and AppKit controls. Only synthetic
+    // window pixels and a dummy, loopback-only API key are available.
+    let isolated = mode == "local-marker";
+    bridge::set_mirror_logs_to_stdout(isolated);
+    let listener = if isolated {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        Some(listener)
+    } else {
+        None
+    };
+    let runtime = if let Some(listener) = &listener {
+        let app = DoudiveRuntime::for_isolated_test(
+            rt.handle().clone(),
+            &format!("http://{}/v1", listener.local_addr()?),
+            dir.join("memory.json"),
+        );
+        app.settings.write().enable_session_cache = false;
+        app
+    } else {
+        DoudiveRuntime::new(rt.handle().clone())?
+    };
     let app = runtime.clone();
     bridge::init_bridge(move |ev| match ev {
         BridgeEvent::StopClicked
         | BridgeEvent::EditorFocus(_)
         | BridgeEvent::ConfirmDecision(_)
+        | BridgeEvent::BriefAction(_)
         | BridgeEvent::TextSubmit(_)
         | BridgeEvent::ToggleVoice(_) => app.handle_bridge_event(ev),
         _ => {}
     });
     rt.spawn(async move {
-        let result = perform(runtime.clone(), dir.clone(), mode).await;
+        let result = perform(runtime.clone(), dir.clone(), mode).await.and_then(|()| {
+            if let Some(listener) = &listener {
+                ensure!(matches!(listener.accept(),Err(ref e) if e.kind()==std::io::ErrorKind::WouldBlock), "unexpected provider request");
+                ensure!(runtime.task_ledger.current_ids().0 > 0, "flagship executor bypassed");
+                println!("CHECK native AppKit + OpenAI executor requests=0");
+            }
+            Ok(())
+        });
         runtime.stop_active_task();
         // Stop the frame producer while the log files are still present.
         let _ = fs::write(dir.join("end-check"), []);

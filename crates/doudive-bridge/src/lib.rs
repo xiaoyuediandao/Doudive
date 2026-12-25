@@ -13,6 +13,7 @@ struct RawCallbacks {
     on_frame_bgra: extern "C" fn(*const u8, u32, u32, u32, u32, f64, f64, f64, f64, f64),
     on_audio_pcm: extern "C" fn(*const f32, u32),
     on_clip_ready: extern "C" fn(*const u8, u32),
+    on_brief_action: extern "C" fn(*const c_char),
     on_text_submit: extern "C" fn(*const c_char),
     on_editor_focus: extern "C" fn(bool),
     on_stop_clicked: extern "C" fn(),
@@ -128,6 +129,7 @@ extern "C" {
     fn doudive_pill_pass_through(enabled: bool);
     fn doudive_pill_avoid(x: f64, y: f64) -> bool;
     fn doudive_ui_set_task_caption(caption: *const c_char);
+    fn doudive_ui_set_voice_route(route: *const c_char, sharing: bool);
     fn doudive_ui_set_status(state_code: i32, status_text: *const c_char);
     fn doudive_ui_set_voice_progress(characters: u32, ended: bool);
     fn doudive_ui_voice_stage(stage: u32);
@@ -156,7 +158,7 @@ extern "C" {
 
     fn doudive_overlay_move_cursor(lx: f64, ly: f64, visible: bool);
     fn doudive_overlay_click_ripple(lx: f64, ly: f64);
-    fn doudive_overlay_add_circle(lx: f64, ly: f64, radius: f64, label: *const c_char);
+    fn doudive_overlay_add_circle(lx: f64, ly: f64, radius: f64, label: *const c_char) -> u64;
     fn doudive_overlay_add_box(
         lx1: f64,
         ly1: f64,
@@ -164,8 +166,14 @@ extern "C" {
         ly2: f64,
         label: *const c_char,
         dashed_dry_run: bool,
-    );
-    fn doudive_overlay_add_arrow(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: *const c_char);
+    ) -> u64;
+    fn doudive_overlay_add_arrow(
+        lx1: f64,
+        ly1: f64,
+        lx2: f64,
+        ly2: f64,
+        label: *const c_char,
+    ) -> u64;
     fn doudive_overlay_add_callout(
         lx1: f64,
         ly1: f64,
@@ -175,8 +183,16 @@ extern "C" {
         step_number: i32,
         spotlight: bool,
         tip: *const c_char,
-    );
-    fn doudive_overlay_add_spotlight(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: *const c_char);
+    ) -> u64;
+    fn doudive_overlay_add_spotlight(
+        lx1: f64,
+        ly1: f64,
+        lx2: f64,
+        ly2: f64,
+        label: *const c_char,
+    ) -> u64;
+    fn doudive_annotation_mounted(receipt: u64) -> bool;
+    fn doudive_brief_mounted(session_gen: u64, display_rev: u64) -> bool;
     fn doudive_visible_marker() -> u64;
     fn doudive_overlay_point(
         epoch: u64,
@@ -190,7 +206,7 @@ extern "C" {
         count: i32,
     );
     fn doudive_overlay_tip(text: *const c_char);
-    fn doudive_overlay_add_note(lx: f64, ly: f64, text: *const c_char);
+    fn doudive_overlay_add_note(lx: f64, ly: f64, text: *const c_char) -> u64;
     fn doudive_overlay_set_theme(
         bg_hex: *const c_char,
         text_hex: *const c_char,
@@ -211,6 +227,7 @@ pub enum BridgeEvent {
     },
     AudioPcm(Vec<f32>),
     ClipReady(Option<Vec<u8>>),
+    BriefAction(String),
     TextSubmit(String),
     EditorFocus(bool),
     StopClicked,
@@ -314,6 +331,9 @@ fn cstr_to_string(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
 }
 
+extern "C" fn cb_brief(s: *const c_char) {
+    emit(BridgeEvent::BriefAction(cstr_to_string(s)));
+}
 extern "C" fn cb_text(s: *const c_char) {
     emit(BridgeEvent::TextSubmit(cstr_to_string(s)));
 }
@@ -395,6 +415,7 @@ where
         on_frame_bgra: cb_frame,
         on_audio_pcm: cb_audio,
         on_clip_ready: cb_clip,
+        on_brief_action: cb_brief,
         on_text_submit: cb_text,
         on_editor_focus: cb_focus,
         on_stop_clicked: cb_stop,
@@ -983,7 +1004,7 @@ pub fn sanitize_pill_status_text(code: PillStatusCode, raw_hint: &str) -> &'stat
             {
                 "Working · 核对画面"
             } else {
-                "Working · 规划中"
+                "Working · 处理指令"
             }
         }
         PillStatusCode::Executing => {
@@ -1013,6 +1034,41 @@ pub fn sanitize_pill_status_text(code: PillStatusCode, raw_hint: &str) -> &'stat
                 "Working · 执行操作"
             }
         }
+    }
+}
+
+/// A separate media indicator cannot clear a running task or replace an
+/// in-progress IME composition. Never forward user text to this surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceRoute {
+    ConnectingLive,
+    LiveAudio,
+    LiveScreen,
+    ScreenPaused,
+    LiveNoVideo,
+    ConnectingTranscript,
+    Transcription,
+    LiveFallback,
+    Reconnecting,
+    Repeat,
+}
+
+pub fn set_voice_route(route: VoiceRoute) {
+    use VoiceRoute::*;
+    let caption = match route {
+        ConnectingLive => "GPT-Live · 正在连接",
+        LiveAudio => "GPT-Live · 语音",
+        LiveScreen => "GPT-Live · 共享屏幕",
+        ScreenPaused => "GPT-Live · 共享暂停",
+        LiveNoVideo => "GPT-Live · 仅语音",
+        ConnectingTranscript => "正在连接语音转写",
+        Transcription => "实时转写 · 聆听中",
+        LiveFallback => "Live 不可用 · 已转写",
+        Reconnecting => "语音掉线 · 重连中",
+        Repeat => "请重说刚才的指令",
+    };
+    if let Ok(text) = CString::new(caption) {
+        unsafe { doudive_ui_set_voice_route(text.as_ptr(), route == LiveScreen) };
     }
 }
 
@@ -1187,21 +1243,34 @@ pub fn overlay_click_ripple(lx: f64, ly: f64) {
     unsafe { doudive_overlay_click_ripple(lx, ly) };
 }
 
-pub fn overlay_add_circle(lx: f64, ly: f64, radius: f64, label: &str) {
+pub fn overlay_add_circle(lx: f64, ly: f64, radius: f64, label: &str) -> u64 {
     if let Ok(c) = CString::new(label) {
-        unsafe { doudive_overlay_add_circle(lx, ly, radius, c.as_ptr()) };
+        unsafe { doudive_overlay_add_circle(lx, ly, radius, c.as_ptr()) }
+    } else {
+        0
     }
 }
 
-pub fn overlay_add_box(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str, dashed_dry_run: bool) {
+pub fn overlay_add_box(
+    lx1: f64,
+    ly1: f64,
+    lx2: f64,
+    ly2: f64,
+    label: &str,
+    dashed_dry_run: bool,
+) -> u64 {
     if let Ok(c) = CString::new(label) {
-        unsafe { doudive_overlay_add_box(lx1, ly1, lx2, ly2, c.as_ptr(), dashed_dry_run) };
+        unsafe { doudive_overlay_add_box(lx1, ly1, lx2, ly2, c.as_ptr(), dashed_dry_run) }
+    } else {
+        0
     }
 }
 
-pub fn overlay_add_arrow(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str) {
+pub fn overlay_add_arrow(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str) -> u64 {
     if let Ok(c) = CString::new(label) {
-        unsafe { doudive_overlay_add_arrow(lx1, ly1, lx2, ly2, c.as_ptr()) };
+        unsafe { doudive_overlay_add_arrow(lx1, ly1, lx2, ly2, c.as_ptr()) }
+    } else {
+        0
     }
 }
 
@@ -1214,7 +1283,7 @@ pub fn overlay_add_callout(
     step_number: u8,
     spotlight: bool,
     tip: &str,
-) {
+) -> u64 {
     if let Ok(c) = CString::new(tip) {
         let [l, t, r, b] = rect;
         unsafe {
@@ -1228,14 +1297,26 @@ pub fn overlay_add_callout(
                 spotlight,
                 c.as_ptr(),
             )
-        };
+        }
+    } else {
+        0
     }
 }
 
-pub fn overlay_add_spotlight(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str) {
+pub fn overlay_add_spotlight(lx1: f64, ly1: f64, lx2: f64, ly2: f64, label: &str) -> u64 {
     if let Ok(c) = CString::new(label) {
-        unsafe { doudive_overlay_add_spotlight(lx1, ly1, lx2, ly2, c.as_ptr()) };
+        unsafe { doudive_overlay_add_spotlight(lx1, ly1, lx2, ly2, c.as_ptr()) }
+    } else {
+        0
     }
+}
+
+pub fn annotation_mounted(receipt: u64) -> bool {
+    unsafe { doudive_annotation_mounted(receipt) }
+}
+
+pub fn brief_mounted(session_gen: u64, display_rev: u64) -> bool {
+    unsafe { doudive_brief_mounted(session_gen, display_rev) }
 }
 
 pub fn visible_marker() -> u64 {
@@ -1289,9 +1370,11 @@ pub fn overlay_tip(text: &str) {
     }
 }
 
-pub fn overlay_add_note(lx: f64, ly: f64, text: &str) {
+pub fn overlay_add_note(lx: f64, ly: f64, text: &str) -> u64 {
     if let Ok(c) = CString::new(text) {
-        unsafe { doudive_overlay_add_note(lx, ly, c.as_ptr()) };
+        unsafe { doudive_overlay_add_note(lx, ly, c.as_ptr()) }
+    } else {
+        0
     }
 }
 

@@ -14,6 +14,7 @@
 #import "doudive_style.h"
 
 // Atomic UI visibility & geometry caches to keep hot worker threads off the AppKit main queue.
+static _Atomic(bool) gRuntimeLogging = false;
 static _Atomic(bool) gUIInitialized = false;
 static _Atomic(bool) gSettingsVisible = false;
 static _Atomic(bool) gLogFlushScheduled = false;
@@ -127,6 +128,39 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
     return vev;
 }
 
+// Native NSButtons retain keyboard navigation, focus rings, hit testing and
+// accessibility. A long file label truncates in the middle so both ends survive.
+@interface DDBriefChoice : DDButton
+@property(nonatomic, copy) NSString *optionID;
+@property(nonatomic) NSInteger ordinal;
+@end
+@implementation DDBriefChoice
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    BOOL on = self.enabled && (self.highlighted || self.hovering);
+    NSBezierPath *back = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5) xRadius:9 yRadius:9];
+    [DDColor(on ? DDSelection : DDWash) setFill]; [back fill];
+    [DDColor(on ? DDAccentFill : DDBorder) setStroke]; [back stroke];
+    CGFloat h = NSHeight(self.bounds), w = NSWidth(self.bounds);
+    NSFont *font = self.font ?: [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    CGFloat line = ceil(font.ascender - font.descender + font.leading);
+    [self.title drawInRect:NSMakeRect(43, round((h-line)*.5), w-76, line + 2)
+        withAttributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:DDColor(DDInk), NSParagraphStyleAttributeName:style}];
+    NSRect badge = NSMakeRect(11, round(h/2-10), 20, 20);
+    [DDColor(DDAccentFill) setFill]; [[NSBezierPath bezierPathWithOvalInRect:badge] fill];
+    NSString *num = [NSString stringWithFormat:@"%ld", (long)self.ordinal];
+    NSDictionary *attrs = @{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName:DDColor(DDOnAccent)};
+    NSSize size = [num sizeWithAttributes:attrs];
+    [num drawAtPoint:NSMakePoint(round(NSMidX(badge)-size.width/2),round(NSMidY(badge)-size.height/2)) withAttributes:attrs];
+    [DDSymbol(@"chevron.right", 12, NSFontWeightMedium)
+        drawInRect:NSMakeRect(w-24,round(h/2-6),10,12) fromRect:NSZeroRect
+        operation:NSCompositingOperationSourceOver fraction:0.6 respectFlipped:YES hints:nil];
+}
+@end
+
 @interface DoudiveFloatingPanel : NSPanel
 @property(nonatomic) BOOL yieldingKeyboard;
 @property(nonatomic,copy) void (^geometryDidChange)(void);
@@ -172,10 +206,10 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 
 #ifdef DOUDIVE_SPARKLE
 #import <Sparkle/Sparkle.h>
-@interface DoudiveUIController : NSObject <NSApplicationDelegate, NSTextFieldDelegate, SPUUpdaterDelegate>
+@interface DoudiveUIController : NSObject <NSApplicationDelegate, NSTextViewDelegate, NSTextFieldDelegate, SPUUpdaterDelegate>
 @property(nonatomic,strong) SPUStandardUpdaterController *updates;
 #else
-@interface DoudiveUIController : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
+@interface DoudiveUIController : NSObject <NSApplicationDelegate, NSTextViewDelegate, NSTextFieldDelegate>
 #endif
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSSecureTextField *realtimeKeyField;
@@ -192,6 +226,10 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) NSTextView *answerTextView;
 @property (nonatomic, strong) NSScrollView *answerScrollView;
 @property (nonatomic, strong) NSTextField *answerTitleLabel;
+@property (nonatomic, strong) DDPane *briefControls;
+@property (nonatomic, copy) NSArray<NSButton *> *briefButtons;
+@property (nonatomic, strong) NSButton *applySelection;
+@property (nonatomic, copy) NSDictionary *briefActionContext;
 @property (nonatomic, strong) DDPane *answerBodyPane;
 @property (nonatomic, copy) NSString *currentBriefId;
 @property (nonatomic, copy) NSString *lastBriefJson;
@@ -295,6 +333,19 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) NSScrollView *memoryListScroll;
 @property (nonatomic, strong) DDPane *memoryListContainer;
 @property (nonatomic, copy) NSArray<NSDictionary *> *memoryEntries;
+@property (nonatomic, assign) BOOL enableOpenAiLive;
+@property (nonatomic, strong) DDPane *recoveryRow;
+@property (nonatomic, strong) DDPane *openAiVoiceRow;
+@property (nonatomic, strong) DDPane *openAiInput;
+@property (nonatomic, strong) DDPane *seedInput;
+@property (nonatomic, strong) DDPane *seedFallback;
+@property (nonatomic, strong) DDPane *openAiFallback;
+@property (nonatomic, strong) NSPopUpButton *openAiVoicePicker;
+@property (nonatomic, strong) NSTextField *openAiVoiceHelp;
+@property (nonatomic, strong) DDToggle *openAiLiveCheck;
+@property (nonatomic, strong) DDToggle *openAiVideoCheck;
+@property (nonatomic, strong) DDToggle *openAiSteerCheck;
+@property (nonatomic, strong) DDToggle *openAiMicCheck;
 @property (nonatomic, assign) BOOL enableOpenAiSteer;
 @property (nonatomic, assign) BOOL enableOpenAiLiveVideo;
 @property (nonatomic, strong) NSTextField *permScreenLabel;
@@ -1030,6 +1081,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     DoudiveFloatingPanel *panel=self.floatingPanel;
     panel.yieldingKeyboard=YES;
     [self returnKeyboardToTarget];
+    [self.bar updateFocus];
     [self.bar setStatusCode:2];
     [self.bar render:YES];
     [self syncPillGeometryCache];
@@ -1064,7 +1116,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     self.voiceMode=voice;
     self.bar.voice=voice;
     if(!voice){
-        if(self.bar.code==1 || self.bar.voicePrompt)self.bar.code=0;
+        if(self.bar.code==1)self.bar.code=0;
         self.bar.voicePrompt=nil;
         self.bar.voiceNotice=nil;
         self.bar.diagnosticLevel=nil;
@@ -1086,6 +1138,20 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
 - (void)onClearAnnotationsClicked:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_clear_annotations) c.on_clear_annotations(); }
 - (void)onTestConnClicked:(id)sender {
     (void)sender;
+    if (self.backendSeg.selectedSegment == 1 && self.enableOpenAiLive && !self.bar.voice) {
+        NSAlert *notice = [NSAlert new];
+        notice.messageText = @"同时测试 GPT-Live 1.2 和执行模型？";
+        notice.informativeText = @"测试会建立一次 Live 连接，默认起收 15 秒语音费用。不会打开麦克风，也不会发送屏幕画面。";
+        [notice addButtonWithTitle:@"测试连接"];
+        [notice addButtonWithTitle:@"取消"];
+        [notice beginSheetModalForWindow:self.settingsWindow completionHandler:^(NSModalResponse choice){
+            if (choice == NSAlertFirstButtonReturn) [self checkModelConnections];
+        }];
+        return;
+    }
+    [self checkModelConnections];
+}
+- (void)checkModelConnections {
     self.testConnectionButton.enabled=NO;
     self.testConnectionButton.title=@"检测中";
     self.connectionStatus.stringValue=@"正在检测语音与模型连接…";
@@ -1132,6 +1198,30 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
         else if (backend == 2) self.geminiModelId=presetId;
         else self.arkModelId=presetId;
     }
+    if (backend == 1) {
+        if (sender == self.openAiVoicePicker) {
+            NSInteger index = self.openAiVoicePicker.indexOfSelectedItem;
+            self.enableOpenAiLive = index > 0;
+            self.enableOpenAiLiveVideo = index == 2;
+        } else if (sender == self.openAiLiveCheck) {
+            self.enableOpenAiLive = self.openAiLiveCheck.state == NSControlStateValueOn;
+            if (!self.enableOpenAiLive) self.enableOpenAiLiveVideo = NO;
+        } else if (sender == self.openAiVideoCheck) {
+            self.enableOpenAiLiveVideo = self.openAiVideoCheck.state == NSControlStateValueOn && self.enableOpenAiLive;
+        } else if (sender == self.openAiSteerCheck) {
+            self.enableOpenAiSteer = self.openAiSteerCheck.state == NSControlStateValueOn;
+        } else if (sender == self.openAiMicCheck) {
+            self.captureModeSeg.selectedSegment = self.openAiMicCheck.state == NSControlStateValueOn ? 1 : 2;
+        }
+        if ([self.openaiModelId.lowercaseString isEqual:@"gpt-live-1.2"]) {
+            self.enableOpenAiLive = YES;
+            self.openaiModelId = @"gpt-6.1-terra";
+            [self rebuildModelPopupForBackend:1];
+        } else if ([self.openaiModelId.lowercaseString containsString:@"realtime"]) {
+            self.enableOpenAiLive = NO;
+            self.enableOpenAiLiveVideo = NO;
+        }
+    }
     NSString *modelId=self.currentModelId ?: presetId;
     if (!modelId.length) return;
     if (!self.arkModelId.length) self.arkModelId = self.defaultModelId ?: @"doubao-seed-2-1-lite-ultra-vision-260920";
@@ -1152,6 +1242,9 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
         @"live_backend": backends[backend],
         @"active_model": self.arkModelId,
         @"openai_model": self.openaiModelId,
+        @"enable_openai_live": @(self.enableOpenAiLive),
+        @"enable_openai_live_video": @(self.enableOpenAiLiveVideo),
+        @"enable_openai_steer": @(self.enableOpenAiSteer),
         @"openai_base_url": oaiUrl,
         @"gemini_live_model": self.geminiModelId,
         @"adaptive_recovery": self.recoveryCheck.settingValue,
@@ -1247,6 +1340,12 @@ void doudive_bridge_init(DoudiveCallbacks callbacks) { gCallbacks = callbacks; }
 void doudive_app_run(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        // Only the installed GUI owns the incident log. In standalone tools
+        // resolving NSBundle from a media thread can take several seconds.
+        atomic_store_explicit(&gRuntimeLogging,
+            [NSBundle.mainBundle.bundleURL.pathExtension isEqualToString:@"app"] &&
+            [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.doudive.macos"],
+            memory_order_release);
         gUI = [[DoudiveUIController alloc] init];
         [NSApp setDelegate:gUI];
         [NSApp run];
@@ -2533,13 +2632,30 @@ void doudive_ui_answer(const char *text) {
     dispatch_async(dispatch_get_main_queue(), ^{ [gUI displayAnswer:reply]; });
 }
 
+static _Atomic uint64_t gMountedBriefSession;
+static _Atomic uint64_t gMountedBriefRevision;
+bool doudive_brief_mounted(uint64_t session, uint64_t rev) {
+    return rev && atomic_load(&gMountedBriefRevision) == rev
+        && atomic_load(&gMountedBriefSession) == session;
+}
+
 void doudive_ui_present_brief(const char *snapshot_json) {
     NSString *json = snapshot_json && *snapshot_json ? [NSString stringWithUTF8String:snapshot_json] : nil;
     if (!json.length) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ [gUI presentBriefFromJson:json forceReopen:NO]; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gUI presentBriefFromJson:json forceReopen:NO];
+        if (gUI.answerPanel.visible && gUI.answerTextView.window == gUI.answerPanel
+            && [gUI.lastBriefJson isEqualToString:json]) {
+            [gUI.answerPanel displayIfNeeded];
+            atomic_store(&gMountedBriefRevision, 0);
+            atomic_store(&gMountedBriefSession, gUI.briefSessionGen);
+            atomic_store(&gMountedBriefRevision, gUI.briefDisplayRev);
+        }
+    });
 }
 
 void doudive_ui_clear_session(uint64_t new_session_gen) {
+    atomic_store(&gMountedBriefRevision, 0);
     dispatch_async(dispatch_get_main_queue(), ^{ [gUI clearSessionBriefAndAnswers:new_session_gen]; });
 }
 
@@ -2548,6 +2664,20 @@ void doudive_ui_set_task_caption(const char *caption) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if(value.length && !gUI.briefPersistent) [gUI dismissAnswer:nil];
         gUI.bar.taskCaption=value;
+        [gUI syncPillGeometryCache];
+    });
+}
+
+void doudive_ui_set_voice_route(const char *route, bool sharing) {
+    NSString *label = route ? [NSString stringWithUTF8String:route] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        DDCommandBar *bar = gUI.bar;
+        if (!bar.voice) return;
+        if ([bar.voicePrompt isEqualToString:bar.voiceRoute]) bar.voicePrompt=nil;
+        bar.voiceRoute=label;
+        bar.sharingScreen=sharing;
+        [bar updateMic];
+        [bar refresh];
         [gUI syncPillGeometryCache];
     });
 }
@@ -2737,24 +2867,25 @@ static NSString *DDRedactForDisk(NSString *line) {
 }
 
 static void DDAppendRuntimeLogFile(NSString *entry) {
+    // A cargo test or standalone helper has no app bundle. Keep test commands
+    // and synthetic utterances out of the installed application's incident log.
+    if (!atomic_load_explicit(&gRuntimeLogging, memory_order_acquire) || !entry.length) return;
     static dispatch_queue_t logIOQueue = nil;
-    static NSString *logFilePath = nil;
-    static NSString *rotatedFilePath = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         logIOQueue = dispatch_queue_create("com.doudive.runtime.logio", DISPATCH_QUEUE_SERIAL);
-        NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Doudive"];
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                  withIntermediateDirectories:YES
-                                                   attributes:@{NSFilePosixPermissions: @0700}
-                                                        error:nil];
-        logFilePath = [dir stringByAppendingPathComponent:@"runtime.log"];
-        rotatedFilePath = [dir stringByAppendingPathComponent:@"runtime.log.1"];
     });
-    if (!logFilePath.length || !entry.length) return;
     NSString *copy = DDRedactForDisk(entry);
     dispatch_async(logIOQueue, ^{
         @autoreleasepool {
+            static NSString *logFilePath, *rotatedFilePath;
+            if (!logFilePath) {
+                NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Doudive"];
+                if (![[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES
+                        attributes:@{NSFilePosixPermissions: @0700} error:nil]) return;
+                logFilePath = [dir stringByAppendingPathComponent:@"runtime.log"];
+                rotatedFilePath = [dir stringByAppendingPathComponent:@"runtime.log.1"];
+            }
             const char *path = logFilePath.fileSystemRepresentation;
             struct stat st;
             if (stat(path, &st) == 0 && st.st_size > 512 * 1024) {
@@ -2852,6 +2983,7 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
         }
         gUI.enableOpenAiSteer = d[@"enable_openai_steer"] ? [d[@"enable_openai_steer"] boolValue] : NO;
         gUI.enableOpenAiLiveVideo = d[@"enable_openai_live_video"] ? [d[@"enable_openai_live_video"] boolValue] : NO;
+        gUI.enableOpenAiLive = [d[@"enable_openai_live"] boolValue] || gUI.enableOpenAiLiveVideo;
         if ([d[@"memories"] isKindOfClass:NSArray.class]) {
             gUI.memoryEntries = d[@"memories"];
             [gUI reloadMemoryListUI];

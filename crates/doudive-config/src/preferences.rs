@@ -28,6 +28,7 @@ const EDITABLE: &[&str] = &[
     "pause_on_other_mic",
     "enable_auto_memory",
     "enable_openai_steer",
+    "enable_openai_live",
     "enable_openai_live_video",
     "enable_openai_priority_tier",
 ];
@@ -59,6 +60,14 @@ impl Settings {
         );
         ensure!(!next.active_model.is_empty(), "empty model");
         ensure!(!next.openai_model.is_empty(), "empty openai model");
+        next.normalize_live_model();
+        ensure!(
+            !next
+                .openai_model
+                .to_ascii_lowercase()
+                .starts_with("gpt-live"),
+            "Live model is not a Responses executor"
+        );
         ensure!(!next.gemini_live_model.is_empty(), "empty gemini model");
         Ok(next)
     }
@@ -81,7 +90,7 @@ mod tests {
             .copied()
             .filter(|field| initial[*field].is_boolean())
             .collect();
-        assert_eq!(switches.len(), 14);
+        assert_eq!(switches.len(), 15);
         for field in switches {
             let before = initial[field].as_bool().unwrap();
             for value in [!before, before] {
@@ -93,6 +102,37 @@ mod tests {
                 assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
             }
         }
+    }
+
+    #[test]
+    fn live_is_a_separate_explicit_channel_never_a_responses_model() {
+        let settings = Settings::default()
+            .with_ui_patch(r#"{"live_backend":"openai","openai_model":"gpt-6.1-terra"}"#)
+            .unwrap();
+        assert!(!settings.use_openai_live());
+        let live = settings
+            .with_ui_patch(r#"{"openai_model":"gpt-live-1.2"}"#)
+            .unwrap();
+        assert_eq!(live.effective_action_model(), "gpt-6.1-terra");
+        assert!(live.use_openai_live());
+        assert!(!live.enable_openai_live_video);
+        assert!(!live.enable_openai_priority_tier);
+        assert!(live
+            .with_ui_patch(r#"{"openai_model":"gpt-live-transcribe"}"#)
+            .is_err());
+        let legacy = settings
+            .with_ui_patch(r#"{"enable_openai_live_video":true}"#)
+            .unwrap();
+        assert!(legacy.use_openai_live());
+        assert!(!legacy.enable_openai_steer);
+        let rt = live
+            .with_ui_patch(r#"{"openai_model":"gpt-realtime-2.1"}"#)
+            .unwrap();
+        assert!(!rt.use_openai_live());
+        assert!(!live
+            .with_ui_patch(r#"{"live_backend":"volcengine"}"#)
+            .unwrap()
+            .use_openai_live());
     }
 
     #[test]

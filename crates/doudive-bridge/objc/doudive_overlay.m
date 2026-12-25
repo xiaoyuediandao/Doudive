@@ -404,6 +404,42 @@ static const CGFloat DDBubbleInsetX = 18;
 static NSWindow *gOverlayWin = nil;
 static DoudiveOverlayView *gOverlayView = nil;
 static _Atomic(bool) gOverlayCursorVisible = false;
+// Each submitted annotation gets a unique receipt. Neither a previous arrow
+// nor an unrelated UI callback can acknowledge a failed or cancelled mount.
+static _Atomic uint64_t gAnnotationNext = 1;
+static _Atomic uint64_t gAnnotationCancelledBefore = 0;
+static _Atomic uint64_t gAnnotationReceipts[128];
+
+bool doudive_annotation_mounted(uint64_t receipt) {
+    return receipt && receipt >= atomic_load(&gAnnotationCancelledBefore)
+        && atomic_load(&gAnnotationReceipts[receipt % 128]) == receipt;
+}
+
+static uint64_t DDQueueAnnotation(dispatch_block_t draw) {
+    uint64_t receipt = atomic_fetch_add(&gAnnotationNext, 1);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gOverlayView || gOverlayView.hidden
+            || gOverlayView.window != gOverlayWin || receipt < atomic_load(&gAnnotationCancelledBefore)) return;
+        CALayer *root = gOverlayView.annotationsRoot;
+        NSUInteger count = root.sublayers.count;
+        draw();
+        if (gOverlayWin.visible && root.sublayers.count > count && !root.hidden && root.opacity > 0.0f && root.superlayer) {
+            [gOverlayWin displayIfNeeded];
+            atomic_store(&gAnnotationReceipts[receipt % 128], receipt);
+        }
+    });
+    return receipt;
+}
+
+// AppKit global rect of the latest target and its caption, main queue only.
+static NSRect gCalloutAvoid;
+bool doudive_callout_avoid_rect(double rect[4]) {
+    if (!NSThread.isMainThread || NSIsEmptyRect(gCalloutAvoid) ||
+        !gOverlayWin.visible || !gOverlayView.annotationsRoot.sublayers.count) return false;
+    rect[0] = NSMinX(gCalloutAvoid); rect[1] = NSMinY(gCalloutAvoid);
+    rect[2] = NSWidth(gCalloutAvoid); rect[3] = NSHeight(gCalloutAvoid);
+    return true;
+}
 static uint64_t gAnnotationEpoch = 0;
 static id gCalloutClickMonitor = nil;
 static id gCalloutAppObserver = nil;
@@ -622,9 +658,9 @@ void doudive_overlay_click_ripple(double lx, double ly) {
     });
 }
 
-void doudive_overlay_add_circle(double lx, double ly, double radius, const char *label) {
+uint64_t doudive_overlay_add_circle(double lx, double ly, double radius, const char *label) {
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
+    return DDQueueAnnotation(^{
         if (!gOverlayView) return;
         CGPoint orig = DDOverlayOriginForPoint(lx, ly);
         double sx = lx - orig.x, sy = ly - orig.y;
@@ -675,18 +711,18 @@ static void DDAddBox(CGRect frame, NSString *label, BOOL dashed) {
     DDScheduleAnnotationAutoFade();
 }
 
-void doudive_overlay_add_box(double lx1, double ly1, double lx2, double ly2, const char *label, bool dashed_dry_run) {
+uint64_t doudive_overlay_add_box(double lx1, double ly1, double lx2, double ly2, const char *label, bool dashed_dry_run) {
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
+    return DDQueueAnnotation(^{
         if (!gOverlayView) return;
         CGPoint orig = DDOverlayOriginForPoint((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
         DDAddBox(DDOverlayBox(lx1 - orig.x, ly1 - orig.y, lx2 - orig.x, ly2 - orig.y, 24), lbl, dashed_dry_run);
     });
 }
 
-void doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, const char *label) {
+uint64_t doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, const char *label) {
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
+    return DDQueueAnnotation(^{
         if (!gOverlayView) return;
         CGPoint orig = DDOverlayOriginForPoint((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
         double sx1 = lx1 - orig.x, sy1 = ly1 - orig.y, sx2 = lx2 - orig.x, sy2 = ly2 - orig.y;
@@ -732,10 +768,10 @@ void doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly2, c
 // Skydive-grade callout: optional spotlight cutout, white-outlined target frame/circle,
 // 8-direction collision-avoiding floating Tips pill (with optional 1-9 step badge),
 // and a crisp contrast-haloed animated leader arrow shooting from the Tips pill into the target.
-void doudive_overlay_add_callout(double lx1, double ly1, double lx2, double ly2, int32_t style, int32_t step_number, bool spotlight, const char *tip) {
+uint64_t doudive_overlay_add_callout(double lx1, double ly1, double lx2, double ly2, int32_t style, int32_t step_number, bool spotlight, const char *tip) {
     NSString *lbl = tip ? [NSString stringWithUTF8String:tip] : @"";
-    if (!lbl.length) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    if (!lbl.length) return 0;
+    return DDQueueAnnotation(^{
         if (!gOverlayView) return;
         CGPoint orig = DDOverlayOriginForPoint((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
         CGRect rawTarget = DDOverlayBox(lx1 - orig.x, ly1 - orig.y, lx2 - orig.x, ly2 - orig.y, 28);
@@ -897,6 +933,10 @@ void doudive_overlay_add_callout(double lx1, double ly1, double lx2, double ly2,
         [gOverlayView.annotationsRoot addSublayer:arrow];
         [gOverlayView.annotationsRoot addSublayer:card];
 
+        CGRect reserved = CGRectUnion(target, card.frame);
+        gCalloutAvoid = NSMakeRect(NSMinX(gOverlayWin.frame)+CGRectGetMinX(reserved),
+            NSMaxY(gOverlayWin.frame)-CGRectGetMaxY(reserved), reserved.size.width, reserved.size.height);
+        doudive_pill_avoid(tx + orig.x, ty + orig.y);
         // Subtle arrival pulse right where the leader arrow meets the target.
         doudive_overlay_click_ripple(to.x + orig.x, to.y + orig.y);
         DDScheduleAnnotationAutoFade();
@@ -904,9 +944,9 @@ void doudive_overlay_add_callout(double lx1, double ly1, double lx2, double ly2,
     });
 }
 
-void doudive_overlay_add_spotlight(double lx1, double ly1, double lx2, double ly2, const char *label) {
+uint64_t doudive_overlay_add_spotlight(double lx1, double ly1, double lx2, double ly2, const char *label) {
     NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
+    return DDQueueAnnotation(^{
         if (!gOverlayView) return;
         CGPoint orig = DDOverlayOriginForPoint((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
         CGRect focus = CGRectInset(DDOverlayBox(lx1 - orig.x, ly1 - orig.y, lx2 - orig.x, ly2 - orig.y, 36), -8, -8);
@@ -944,9 +984,9 @@ void doudive_overlay_tip(const char *text) {
     });
 }
 
-void doudive_overlay_add_note(double lx, double ly, const char *text) {
+uint64_t doudive_overlay_add_note(double lx, double ly, const char *text) {
     NSString *txt = text ? [NSString stringWithUTF8String:text] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
+    return DDQueueAnnotation(^{
         if (!gOverlayView) return;
         CGPoint orig = DDOverlayOriginForPoint(lx, ly);
         CALayer *badge = [gOverlayView makeSpeechBubble:txt atPoint:CGPointMake(lx - orig.x, ly - orig.y)];
@@ -982,11 +1022,13 @@ void doudive_overlay_flash_border(void) {
 }
 
 void doudive_overlay_clear(void) {
+    atomic_store(&gAnnotationCancelledBefore, atomic_load(&gAnnotationNext));
     doudive_guide_clear();
     atomic_store_explicit(&gOverlayCursorVisible, false, memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;
         ++gAnnotationEpoch;
+        gCalloutAvoid = NSZeroRect;
         DDClearCalloutMonitors();
         [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
         [CATransaction begin];

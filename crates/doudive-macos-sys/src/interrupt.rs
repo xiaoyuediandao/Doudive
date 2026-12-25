@@ -303,6 +303,18 @@ impl HumanInterruptMonitor {
             .store(executing && !self.is_interrupted(), Ordering::Release);
     }
 
+    /// Adjust takeover monitoring only for the caller's task. Double Esc and
+    /// observation of real key/button holds remain active in read-only mode.
+    pub fn observe_execution(&self, token: &Arc<AtomicBool>, can_write: bool) {
+        let current = self.interrupted.lock();
+        if Arc::ptr_eq(&current, token) {
+            self.agent_executing.store(
+                can_write && !current.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+        }
+    }
+
     pub fn cancel(&self) {
         let owner = self.interrupted.lock();
         owner.store(true, Ordering::Release);

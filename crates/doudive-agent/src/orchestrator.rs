@@ -31,6 +31,25 @@ use focus::Origin;
 
 /// Only an unambiguous, standalone stop can bypass the online planner.
 /// A normal utterance can never grant input authority through this path.
+pub(crate) fn literal_or_clear(text: &str) -> bool {
+    guide::literal_instruction(text) || guide::clear_requested(text)
+}
+
+pub(crate) fn wants_marker(text: &str) -> bool {
+    guide::requested(text).is_some()
+}
+
+pub(crate) fn marker_style(text: &str) -> Option<&'static str> {
+    use guide::Style;
+    Some(match guide::requested(text)? {
+        Style::Frame => "frame",
+        Style::Arrow => "arrow",
+        Style::Circle => "circle",
+        Style::Both => "both",
+        Style::Check => "check",
+    })
+}
+
 pub(crate) fn is_streaming_stop(text: &str) -> bool {
     let text = text.trim();
     !text.contains(['?', '？'])
@@ -43,6 +62,7 @@ mod forms;
 mod grounding;
 #[path = "guide.rs"]
 mod guide;
+pub(crate) use guide::quoted;
 #[path = "handbook.rs"]
 mod handbook;
 #[path = "input_watch.rs"]
@@ -452,6 +472,8 @@ pub(crate) struct TestSceneOverride {
 
 pub struct DoudiveRuntime {
     #[cfg(feature = "desktop-check")]
+    isolated_transport: bool,
+    #[cfg(feature = "desktop-check")]
     fixture_pid: Mutex<Option<i32>>,
     #[cfg(feature = "desktop-check")]
     fixture_word: Mutex<Option<Vec<std::path::PathBuf>>>,
@@ -474,6 +496,7 @@ pub struct DoudiveRuntime {
     realtime_key: RwLock<(SecretKey, KeySource)>,
     live: Mutex<Option<live::LiveInput>>,
     openai_live: Mutex<Option<crate::openai_live_runner::OpenAiVoiceSession>>,
+    pub(crate) utterance_point: Mutex<Option<Arc<crate::pointing::Point>>>,
     pub(crate) live_ax: Arc<AxEngine>,
     pub(crate) warm_openai_rt:
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmOpenAiRealtime>>,
@@ -493,6 +516,11 @@ pub struct DoudiveRuntime {
     /// Optional lower-layer test doubles for production-route verification without `has_fixture()` bypass.
     pub(crate) test_word_open_docs: Mutex<Option<Vec<doudive_macos_sys::ax::OpenDocument>>>,
     pub(crate) test_word_open_hook: Mutex<Option<TestWordOpenHookFn>>,
+    #[cfg(test)]
+    pub(crate) test_voice_routes: Mutex<Vec<(Instant, bridge::VoiceRoute)>>,
+    #[cfg(test)]
+    pub(crate) test_live_counters:
+        Mutex<Option<Arc<doudive_ark::openai_live_session::LiveMediaCounters>>>,
     pub(crate) test_live_session_factory: Mutex<Option<TestLiveSessionFactoryFn>>,
     pub(crate) test_action_intercept: Mutex<Option<TestActionInterceptFn>>,
     pub(crate) test_scene_override: Mutex<Option<TestSceneOverride>>,
@@ -538,9 +566,38 @@ pub struct DoudiveRuntime {
     pub(crate) rt_handle: tokio::runtime::Handle,
 }
 
+fn model_route_summary(s: &Settings) -> String {
+    let executor = s.effective_action_model();
+    if s.live_backend != LiveBackendKind::OpenAi
+        || doudive_config::is_openai_realtime_model(executor)
+    {
+        return format!("{} · {executor}", s.live_backend.label());
+    }
+    let voice = if s.capture_strategy == CaptureStrategy::ImageOnly {
+        "语音已关".to_owned()
+    } else if s.use_openai_live() {
+        let live = doudive_ark::openai_live_session::DEFAULT_OPENAI_LIVE_MODEL;
+        let media = if s.enable_openai_live_video {
+            "语音和屏幕"
+        } else {
+            "仅语音"
+        };
+        format!("开麦后 {live}（{media}）")
+    } else {
+        format!(
+            "开麦后 {}",
+            doudive_ark::DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL
+        )
+    };
+    let steer = if s.enable_openai_steer { "开" } else { "关" };
+    format!("OpenAI · {voice} · 执行 {executor} · 中途纠正{steer}")
+}
+
 impl DoudiveRuntime {
-    #[cfg(test)]
-    pub(crate) fn for_isolated_test(
+    /// Developer-only integration runtime. No user credentials, global
+    /// event tap, saved settings or remote provider warmup.
+    #[cfg(any(test, feature = "desktop-check"))]
+    pub fn for_isolated_test(
         rt_handle: tokio::runtime::Handle,
         base_url: &str,
         memory_file: std::path::PathBuf,
@@ -565,6 +622,8 @@ impl DoudiveRuntime {
 
         let rt = Arc::new(Self {
             #[cfg(feature = "desktop-check")]
+            isolated_transport: true,
+            #[cfg(feature = "desktop-check")]
             fixture_pid: Mutex::new(None),
             #[cfg(feature = "desktop-check")]
             fixture_word: Mutex::new(None),
@@ -587,6 +646,7 @@ impl DoudiveRuntime {
             realtime_key: RwLock::new((SecretKey::default(), KeySource::Missing)),
             live: Mutex::new(None),
             openai_live: Mutex::new(None),
+            utterance_point: Mutex::new(None),
             live_ax: Arc::new(AxEngine::new()),
             warm_openai_rt: tokio::sync::Mutex::new(None),
             warm_responses_ws: tokio::sync::Mutex::new(None),
@@ -598,6 +658,10 @@ impl DoudiveRuntime {
             memories: RwLock::new(doudive_config::MemoryStore::with_path(memory_file)),
             test_word_open_docs: Mutex::new(None),
             test_word_open_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_voice_routes: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_live_counters: Mutex::new(None),
             test_live_session_factory: Mutex::new(None),
             test_action_intercept: Mutex::new(None),
             test_scene_override: Mutex::new(None),
@@ -693,6 +757,8 @@ impl DoudiveRuntime {
 
         Ok(Arc::new(Self {
             #[cfg(feature = "desktop-check")]
+            isolated_transport: false,
+            #[cfg(feature = "desktop-check")]
             fixture_pid: Mutex::new(None),
             #[cfg(feature = "desktop-check")]
             fixture_word: Mutex::new(None),
@@ -715,6 +781,7 @@ impl DoudiveRuntime {
             realtime_key: RwLock::new(resolve_realtime_key()),
             live: Mutex::new(None),
             openai_live: Mutex::new(None),
+            utterance_point: Mutex::new(None),
             live_ax: Arc::new(AxEngine::new().with_native_container(bridge::native_container)),
             warm_openai_rt: tokio::sync::Mutex::new(None),
             warm_responses_ws: tokio::sync::Mutex::new(None),
@@ -726,6 +793,10 @@ impl DoudiveRuntime {
             memories: RwLock::new(doudive_config::MemoryStore::load()),
             test_word_open_docs: Mutex::new(None),
             test_word_open_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_voice_routes: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_live_counters: Mutex::new(None),
             test_live_session_factory: Mutex::new(None),
             test_action_intercept: Mutex::new(None),
             test_scene_override: Mutex::new(None),
@@ -781,15 +852,11 @@ impl DoudiveRuntime {
             LiveBackendKind::GeminiLive => self.gemini_key.read().1.label(),
             LiveBackendKind::Volcengine => self.api_key.read().1.label(),
         };
-        bridge::append_log(&format!(
-            "{} · {} · {}",
-            s.live_backend.label(),
-            cred_label,
-            s.effective_action_model()
-        ));
+        bridge::append_log(&format!("{} · {cred_label}", model_route_summary(&s)));
         self.refresh_permissions();
-        if !check_permissions().screen_recording {
-            bridge::append_log("请在「macOS 权限」中允许录屏和辅助功能");
+        let permissions = check_permissions();
+        if !permissions.screen_recording || !permissions.accessibility || !permissions.post_events {
+            bridge::append_log("请在「设置 → 隐私与权限」检查屏幕录制和辅助功能");
         }
         self.prewarm_openai_connections();
     }
@@ -802,6 +869,7 @@ impl DoudiveRuntime {
         }
         let s = self.settings.read().clone();
         if s.live_backend != LiveBackendKind::OpenAi
+            || !s.enable_session_cache
             || doudive_config::is_openai_realtime_model(&s.openai_model)
         {
             return;
@@ -841,7 +909,7 @@ impl DoudiveRuntime {
     }
 
     fn ensure_capture(&self) {
-        if self.has_fixture() {
+        if cfg!(test) || self.has_fixture() {
             return;
         }
         self.capture_release_seq.fetch_add(1, Ordering::AcqRel);
@@ -895,6 +963,79 @@ impl DoudiveRuntime {
             mic,
             self.interrupt.monitoring(),
         );
+    }
+
+    /// AppKit can emit a mute, a new start and a text submission in one run-loop
+    /// cycle. A separate spawn_blocking per event reorders those commands. Use
+    /// one ordered off-main-thread consumer. Media and stop signals bypass it.
+    pub fn ui_handler(self: &Arc<Self>) -> Result<impl Fn(BridgeEvent) + Send + Sync + 'static> {
+        use std::sync::atomic::AtomicU64;
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, u64, BridgeEvent)>();
+        let runtime = Arc::clone(self);
+        let tasks = Arc::new(AtomicU64::new(0));
+        let mic = Arc::new(AtomicU64::new(0));
+        let current = tasks.clone();
+        let capture = mic.clone();
+        std::thread::Builder::new()
+            .name("doudive-controls".into())
+            .spawn(move || {
+                let _guard = runtime.rt_handle.enter();
+                for (generation, mic_generation, event) in rx {
+                    match event {
+                        BridgeEvent::TextSubmit(_) | BridgeEvent::BriefAction(_)
+                            if generation != current.load(Ordering::Acquire) =>
+                        {
+                            continue
+                        }
+                        BridgeEvent::ToggleVoice(true) | BridgeEvent::StartVoiceReport(_)
+                            if mic_generation != capture.load(Ordering::Acquire) =>
+                        {
+                            continue
+                        }
+                        BridgeEvent::UiReady => {
+                            runtime.sync_initial_ui();
+                            runtime.load_unfinished();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    runtime.handle_bridge_event(event);
+                }
+            })?;
+        let runtime = self.clone();
+        Ok(move |event| {
+            if matches!(
+                event,
+                BridgeEvent::FrameBgra { .. }
+                    | BridgeEvent::AudioPcm(_)
+                    | BridgeEvent::ClipReady(_)
+                    | BridgeEvent::ConfirmDecision(_)
+                    | BridgeEvent::EditorFocus(_)
+            ) {
+                runtime.handle_bridge_event(event);
+                return;
+            }
+            let stop = matches!(
+                event,
+                BridgeEvent::StopClicked | BridgeEvent::ClearMemory | BridgeEvent::CycleMode
+            ) || matches!(&event,BridgeEvent::TextSubmit(text) if is_streaming_stop(text));
+            if stop || matches!(event, BridgeEvent::ToggleVoice(false)) {
+                mic.fetch_add(1, Ordering::AcqRel);
+                // Drop invalidates the media writer's permit before returning.
+                runtime.openai_live.lock().take();
+            }
+            if stop {
+                tasks.fetch_add(1, Ordering::AcqRel);
+                runtime.interrupt.trigger_manual_stop();
+                runtime.task_ledger.trigger_hard_stop();
+                runtime.takeover.notify_one();
+            }
+            let _ = tx.send((
+                tasks.load(Ordering::Acquire),
+                mic.load(Ordering::Acquire),
+                event,
+            ));
+        })
     }
 
     /// Central event dispatcher invoked by macOS Cocoa/ScreenCaptureKit/Audio callbacks.
@@ -953,16 +1094,31 @@ impl DoudiveRuntime {
                     crate::openai_live_runner::begin_flagship_input(self);
                 }
             }
+            BridgeEvent::BriefAction(json) => {
+                use crate::task_ledger::BriefResponse;
+                let result = serde_json::from_str(&json)
+                    .ok()
+                    .and_then(|action| self.task_ledger.apply_brief_action(action));
+                match result {
+                    Some(BriefResponse::Source(cmd)) => self.handle_local_brief_command(*cmd),
+                    Some(BriefResponse::Answer(answer)) => self.continue_answer(answer, None),
+                    Some(BriefResponse::Select(items)) => self.continue_subset(*items, None),
+                    None => self.tip("这份选择已失效或任务仍在进行，请核对最新简报。"),
+                }
+            }
             BridgeEvent::TextSubmit(text) => {
                 self.stop_voice_reply();
                 let probe = self.diagnostic();
                 measure!(probe, "typed", chars = text.chars().count());
                 probe.text("typed", &text);
-                if self
-                    .openai_live
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|oai| oai.inject_text(text.clone()))
+                if !is_streaming_stop(text.trim())
+                    && !self.task_ledger.is_awaiting_answer()
+                    && !self.is_task_running()
+                    && self
+                        .openai_live
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|oai| oai.inject_text(text.clone()))
                 {
                     return;
                 }
@@ -1008,7 +1164,6 @@ impl DoudiveRuntime {
                 }
             }
             BridgeEvent::SettingsPatchJson(raw) => {
-                self.clear_session();
                 self.apply_settings_patch(&raw);
                 self.prewarm_openai_connections();
             }
@@ -1097,23 +1252,49 @@ impl DoudiveRuntime {
                 let endpoint_changed = next.openai_base_url != settings.openai_base_url;
                 let model_changed =
                     next.effective_action_model() != settings.effective_action_model();
+                // Changing a live media route ends this capture. Opening another
+                // microphone, endpoint, or display always requires a new click.
+                let stop_capture = backend_changed
+                    || endpoint_changed
+                    || model_changed
+                    || next.use_openai_live() != settings.use_openai_live()
+                    || next.enable_openai_live_video != settings.enable_openai_live_video
+                    || next.locked_display_id != settings.locked_display_id
+                    || next.capture_strategy != settings.capture_strategy;
                 // Keep the user's privacy choices in effect even when the
                 // config directory becomes unwritable. Report that separately.
+                let reset_task = backend_changed
+                    || endpoint_changed
+                    || model_changed
+                    || next.operating_mode != settings.operating_mode
+                    || next.enable_ax_tree != settings.enable_ax_tree
+                    || next.enable_document_edits != settings.enable_document_edits
+                    || next.custom_instructions != settings.custom_instructions
+                    || next.capture_strategy != settings.capture_strategy
+                    || next.locked_display_id != settings.locked_display_id;
+                let stop_capture = stop_capture
+                    || next.require_wake_word != settings.require_wake_word
+                    || next.pause_on_other_mic != settings.pause_on_other_mic;
+                let summary = (stop_capture
+                    || next.enable_openai_steer != settings.enable_openai_steer)
+                    .then(|| model_route_summary(&next));
                 *settings = next;
-                let saved = settings.save();
-                let summary = (backend_changed || model_changed).then(|| {
-                    format!(
-                        "{} · {}",
-                        settings.live_backend.label(),
-                        settings.effective_action_model()
-                    )
-                });
                 drop(settings);
+                let was_listening = self.voice_mode.lock().is_some();
+                if reset_task {
+                    self.clear_session();
+                } else if stop_capture && was_listening {
+                    self.mute();
+                }
+                if (reset_task || stop_capture) && was_listening {
+                    self.tip("输入方式已切换，麦克风和共享已关闭。点击麦克风重新连接。");
+                }
+                let saved = self.settings.read().save();
                 if backend_changed || endpoint_changed {
                     self.sync_active_responses_client();
                 }
                 if let Some(name) = summary {
-                    bridge::append_log(&format!("[SYS] 模型已切换为: {name}"));
+                    bridge::append_log(&format!("[SYS] {name}"));
                 }
                 if saved.is_err() {
                     self.tip("设置仅本次生效，请检查配置目录权限");
@@ -1287,9 +1468,26 @@ impl DoudiveRuntime {
         }
     }
 
-    pub(crate) fn on_openai_live_closed(&self, reason: Option<&str>) {
-        if self.openai_live.lock().is_some() {
-            self.mute();
+    #[cfg(test)]
+    pub(crate) fn attach_synthetic_ears(
+        &self,
+        handle: crate::openai_live_runner::OpenAiEarsHandle,
+    ) {
+        *self.openai_live.lock() =
+            Some(crate::openai_live_runner::OpenAiVoiceSession::StreamingEars(handle));
+    }
+
+    pub(crate) fn voice_route(&self, source: &AtomicBool, route: bridge::VoiceRoute) {
+        let _change = self.voice_change.lock();
+        if source.load(Ordering::Acquire) {
+            #[cfg(test)]
+            self.test_voice_routes.lock().push((Instant::now(), route));
+            bridge::set_voice_route(route);
+        }
+    }
+
+    pub(crate) fn on_openai_live_closed(&self, source: &AtomicBool, reason: Option<&str>) {
+        if self.mute_source(Some(source)) {
             if let Some(msg) = reason {
                 self.tip(msg);
             }
@@ -1364,21 +1562,53 @@ impl DoudiveRuntime {
         text: &str,
         freeze_seq: Option<u64>,
     ) {
+        self.deliver_streaming_clause_at(source, lost, text, freeze_seq, None);
+    }
+
+    pub(crate) fn deliver_streaming_clause_at(
+        self: &Arc<Self>,
+        source: &AtomicBool,
+        lost: &watch::Sender<bool>,
+        text: &str,
+        freeze_seq: Option<u64>,
+        point: Option<Arc<crate::pointing::Point>>,
+    ) {
         // The mic can be stopped and restarted while the old socket is unwinding.
         // Serialize checking the session and publishing its last clause with mute.
         let _change = self.voice_change.lock();
         if !source.load(Ordering::Acquire) || text.is_empty() {
             return;
         }
-        bridge::append_log(&format!("[VOICE] {text}"));
         if is_streaming_stop(text) {
             self.stop_locked();
+        } else if freeze_seq.is_some_and(|token| !self.task_ledger.has_speech_lease(token)) {
+            bridge::append_log("[VOICE] 已丢弃过期语音片段");
         } else {
+            if crate::pointing::refers(text) {
+                self.bind_utterance_point(point);
+            }
             self.deliver_user_utterance_with_seq(
                 text.to_owned(),
                 Some(lost.subscribe()),
                 freeze_seq,
             );
+        }
+    }
+
+    fn bind_utterance_point(self: &Arc<Self>, point: Option<Arc<crate::pointing::Point>>) {
+        *self.utterance_point.lock() = point.clone();
+        if let Some(point) = point {
+            let me = Arc::downgrade(self);
+            let point = Arc::downgrade(&point);
+            self.rt_handle.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(25)).await;
+                if let (Some(me), Some(point)) = (me.upgrade(), point.upgrade()) {
+                    let mut slot = me.utterance_point.lock();
+                    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(&point, cur)) {
+                        slot.take();
+                    }
+                }
+            });
         }
     }
 
@@ -1399,7 +1629,10 @@ impl DoudiveRuntime {
         true
     }
 
-    pub(crate) fn handle_local_brief_command(&self, cmd: crate::task_ledger::LocalBriefCommand) {
+    pub(crate) fn handle_local_brief_command(
+        self: &Arc<Self>,
+        cmd: crate::task_ledger::LocalBriefCommand,
+    ) {
         use crate::task_ledger::LocalBriefCommand;
         match cmd {
             LocalBriefCommand::StatusReport(snap)
@@ -1413,46 +1646,20 @@ impl DoudiveRuntime {
                 self.clear_marks();
                 bridge::append_log("[SYS] 已清除屏幕箭头标注（原位简报保留）");
             }
+            LocalBriefCommand::SourceUnavailable => self.tip("没有核实到这条依据，请重新指定来源"),
             LocalBriefCommand::HighlightSource { source, snapshot } => {
-                self.push_brief_snapshot(&snapshot);
-                if let Some([x1, y1, x2, y2]) = source.rect {
-                    if let Some(frame) = self.frames.latest() {
-                        let (lx1, ly1) = frame.geometry.norm_to_logical(x1, y1);
-                        let (lx2, ly2) = frame.geometry.norm_to_logical(x2, y2);
-                        bridge::overlay_add_callout(
-                            [lx1, ly1, lx2, ly2],
-                            3,
-                            source.number as u8,
-                            false,
-                            &source.label,
-                        );
-                    }
-                } else {
-                    self.tip(&format!("依据 {}：{}", source.number, source.label));
-                }
+                self.show_brief_source(source, snapshot);
             }
             LocalBriefCommand::HighlightChecklistItem {
                 item,
                 source,
                 snapshot,
             } => {
-                self.push_brief_snapshot(&snapshot);
                 if let Some(src) = source {
-                    if let Some([x1, y1, x2, y2]) = src.rect {
-                        if let Some(frame) = self.frames.latest() {
-                            let (lx1, ly1) = frame.geometry.norm_to_logical(x1, y1);
-                            let (lx2, ly2) = frame.geometry.norm_to_logical(x2, y2);
-                            bridge::overlay_add_callout(
-                                [lx1, ly1, lx2, ly2],
-                                3,
-                                item.number as u8,
-                                false,
-                                &format!("{} {}", item.label, src.label),
-                            );
-                            return;
-                        }
-                    }
+                    self.show_brief_source(src, snapshot);
+                    return;
                 }
+                self.push_brief_snapshot(&snapshot);
                 let para_hint = item
                     .paragraph
                     .map(|p| format!("（对应第 {p} 段）"))
@@ -1463,6 +1670,199 @@ impl DoudiveRuntime {
                 ));
             }
         }
+    }
+
+    fn show_brief_source(
+        self: &Arc<Self>,
+        source: crate::task_ledger::BriefSource,
+        snapshot: crate::task_ledger::BriefSnapshot,
+    ) {
+        let Some(anchor) = source.anchor else {
+            self.tip(&format!("依据 {} · {}", source.number, source.label));
+            return;
+        };
+        let epoch = self.guide_epoch.load(Ordering::Acquire);
+        let rt = self.clone();
+        self.rt_handle.spawn(async move {
+            let tip = source.label;
+            let number = source.number;
+            let verified = tokio::task::spawn_blocking(move || anchor.revalidate())
+                .await
+                .ok()
+                .flatten();
+            let _state = rt.guide_anchor.lock();
+            if rt.guide_epoch.load(Ordering::Acquire) != epoch
+                || rt.task_ledger.is_hard_stopped()
+                || rt.task_ledger.current_brief().is_none_or(|b| {
+                    b.session_gen != snapshot.session_gen
+                        || b.display_rev != snapshot.display_rev
+                        || b.collapsed
+                })
+            {
+                return;
+            }
+            if let Some(rect) = verified {
+                bridge::overlay_add_callout(rect, 3, number as u8, false, &tip);
+            } else {
+                rt.tip("页面已变化，无法在原位置核实这条依据。");
+            }
+        });
+    }
+
+    fn continue_answer(
+        self: &Arc<Self>,
+        resolved: crate::task_ledger::ResolvedQuestion,
+        link: Option<watch::Receiver<bool>>,
+    ) {
+        self.active_task.lock().invalidate();
+        bridge::set_held(false);
+        bridge::set_waiting(None);
+        if let Some(snap) = self.task_ledger.current_brief() {
+            self.push_brief_snapshot(&snap);
+        }
+        let choice_desc = resolved
+            .selected_option
+            .as_ref()
+            .map(|o| format!("{} ({})", o.label, o.value.as_deref().unwrap_or(&o.label)))
+            .unwrap_or_else(|| resolved.raw_reply.clone());
+        let run_prompt = format!(
+            "{}\n[系统接续提示：用户已回答刚才的提问({}) -> {}；保留同一任务与只读/禁发约束，不得借答复获得发送权]\n{}",
+            resolved.goal, resolved.kind, choice_desc, resolved.summary_checkpoint
+        );
+        let work_goal = resolved.goal;
+        let disp_goal = work_goal.clone();
+        self.start_work(
+            Origin::Typed,
+            Some(work_goal),
+            move |job| async move {
+                let work = Box::pin(job.run_task(UserInputTurn::Continuation {
+                    display_goal: disp_goal,
+                    prompt: run_prompt,
+                }));
+                guard_speech_task(link, &job.token, work).await
+            },
+            false,
+        );
+    }
+
+    fn continue_subset(
+        self: &Arc<Self>,
+        sel: crate::task_ledger::ChecklistSelectionResult,
+        link: Option<watch::Receiver<bool>>,
+    ) {
+        self.active_task.lock().invalidate();
+        bridge::set_held(false);
+        bridge::set_waiting(None);
+        self.push_brief_snapshot(&sel.snapshot);
+        let run_prompt = format!(
+            "{}\n[系统清单执行提示：固定 list_rev={}，仅执行用户选中的第 {:?} 项，严禁改动已跳过的第 {:?} 项]\n{}",
+            sel.goal, sel.list_rev, sel.selected_numbers, sel.skipped_numbers, sel.checkpoint
+        );
+        let work_goal = sel.goal;
+        let disp_goal = work_goal.clone();
+        self.start_work(
+            Origin::Typed,
+            Some(work_goal),
+            move |job| async move {
+                let work = Box::pin(job.run_task(UserInputTurn::Continuation {
+                    display_goal: disp_goal,
+                    prompt: run_prompt,
+                }));
+                guard_speech_task(link, &job.token, work).await
+            },
+            false,
+        );
+    }
+
+    /// Local session controls must precede both the streaming inbox and
+    /// pending questions. On the streaming path voice_change is already held.
+    fn handle_session_control(self: &Arc<Self>, text: &str) -> bool {
+        if text.contains(['?', '？']) || guide::literal_instruction(text) {
+            return false;
+        }
+        if is_streaming_stop(text) {
+            self.stop_locked();
+            return true;
+        }
+        if guide::follow::requested(text) {
+            let stamp = self.stamp();
+            if stamp.occupied || stamp.paused {
+                if stamp.occupied {
+                    self.task_ledger.mark_paused("请先重新指明要点击的控件");
+                    self.interrupt.cancel();
+                    self.takeover.notify_one();
+                }
+                self.tip("请重新指明要点的控件，未点击旧位置");
+            } else {
+                self.follow_mark(stamp, None, text);
+            }
+            return true;
+        }
+        match focus::session_control(text, false) {
+            Some(focus::SessionControl::Mute) => {
+                self.stop_voice_reply();
+                self.mute_locked(None);
+                self.tip("麦克风已关 · 点麦克风恢复");
+            }
+            Some(focus::SessionControl::Pause) => {
+                let slot = self.active_task.lock();
+                if slot.stamp().occupied {
+                    self.task_ledger
+                        .mark_paused("已暂停，说「继续」或输入新指令");
+                    self.interrupt.cancel();
+                    self.takeover.notify_one();
+                    bridge::set_status(PillStatusCode::Confirming, "Paused · 已暂停");
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// AppKit can display a mark and submit the next command before the
+    /// Rust task has observed the display receipt. A second complete locator
+    /// replaces the first one. Never append it to an unrelated editing task.
+    fn replace_visible_point(
+        self: &Arc<Self>,
+        text: &str,
+        link: Option<watch::Receiver<bool>>,
+    ) -> bool {
+        if !self.is_task_running()
+            || self.task_ledger.is_awaiting_answer()
+            || self.task_ledger.is_paused()
+            || self.task_ledger.is_hard_stopped()
+            || self.task_ledger.current_capability().allows_os_mutation()
+        {
+            return false;
+        }
+        let current_is_point = self.active_task.lock().goal.as_deref().is_some_and(|goal| {
+            crate::presentation::Presentation::for_goal(goal).single_point(goal)
+        });
+        if !current_is_point {
+            return false;
+        }
+        if crate::task_ledger::clear_point_command(text) {
+            let ids = self.task_ledger.current_ids();
+            self.cancel_work();
+            self.task_ledger.cancel_pending_point(ids);
+            self.idle();
+            return true;
+        }
+        if !crate::presentation::Presentation::for_goal(text).single_point(text)
+            || (guide::quoted(text).is_none() && bridge::visible_marker() == 0)
+        {
+            return false;
+        }
+        let next = text.to_owned();
+        self.start_work(
+            Origin::Typed,
+            Some(next.clone()),
+            move |job| async move {
+                let work = Box::pin(job.run_task(UserInputTurn::Text(next)));
+                guard_speech_task(link, &job.token, work).await
+            },
+            false,
+        )
     }
 
     pub(crate) fn deliver_user_utterance(
@@ -1487,13 +1887,14 @@ impl DoudiveRuntime {
         let unfreeze_matching = |ledger: &crate::task_ledger::TaskLedger| {
             if let Some(seq) = freeze_seq {
                 ledger.unfreeze_for_speech_seq(seq);
-            } else {
-                ledger.set_speech_freeze(false);
             }
         };
-        // 0) Hard stop ALWAYS takes highest priority!
-        if is_streaming_stop(trimmed) {
-            self.stop_locked();
+        if self.handle_session_control(trimmed) {
+            unfreeze_matching(&self.task_ledger);
+            return;
+        }
+        if self.replace_visible_point(trimmed, link.clone()) {
+            unfreeze_matching(&self.task_ledger);
             return;
         }
         // 1) PURE local display/status/clear-arrow commands (ZERO stop/veto/scope/action intent!)
@@ -1507,7 +1908,10 @@ impl DoudiveRuntime {
         //    AND any embedded display tweak like `"先别发，把简报收起来"`) ATOMICALLY BEFORE unfreezing
         //    so NO in-flight stale WriteTicket can slip past unfreeze before intent_rev/send_authorized updates!
         if let Some((_, tx)) = self.agent_inbox.lock().as_ref() {
-            if !tx.is_closed() {
+            if !tx.is_closed()
+                && !self.task_ledger.is_awaiting_answer()
+                && !self.task_ledger.is_paused()
+            {
                 let (_, new_rev, updated_brief) = self
                     .task_ledger
                     .apply_live_amendment_with_seq(trimmed, 280, freeze_seq);
@@ -1535,62 +1939,17 @@ impl DoudiveRuntime {
         // 3) Pending `ask_user` question: resolve user's direct answer (e.g. "第二份") and
         //    continue the SAME task WITHOUT granting outbound send permission!
         if let Some(resolved) = self.task_ledger.resolve_pending_question(trimmed) {
-            self.active_task.lock().invalidate();
-            bridge::set_held(false);
-            bridge::set_waiting(None);
-            if let Some(snap) = self.task_ledger.current_brief() {
-                self.push_brief_snapshot(&snap);
-            }
-            let choice_desc = resolved
-                .selected_option
-                .as_ref()
-                .map(|o| format!("{} ({})", o.label, o.value.as_deref().unwrap_or(&o.label)))
-                .unwrap_or_else(|| resolved.raw_reply.clone());
-            let run_prompt = format!(
-                "{}\n[系统接续提示：用户已回答刚才的提问({}) -> {}；保留同一任务与只读/禁发约束，不得借答复获得发送权]\n{}",
-                resolved.goal, resolved.kind, choice_desc, resolved.summary_checkpoint
-            );
-            let work_goal = resolved.goal;
-            let disp_goal = work_goal.clone();
-            self.start_work(
-                Origin::Typed,
-                Some(work_goal),
-                move |job| async move {
-                    let work = Box::pin(job.run_task(UserInputTurn::Continuation {
-                        display_goal: disp_goal,
-                        prompt: run_prompt,
-                    }));
-                    guard_speech_task(link, &job.token, work).await
-                },
-                false,
-            );
+            self.continue_answer(resolved, link);
+            return;
+        }
+        if self.task_ledger.is_awaiting_answer() {
+            self.tip("没有听清选哪一项，请点击选项或说一个序号。");
             return;
         }
         // 4) Checklist subset selection (e.g. "只做前两项，另存一份给我看，先别发"):
         //    keep the SAME task & bound docs, mark unselected items Skipped, upgrade capability.
         if let Some(sel) = self.task_ledger.try_select_checklist_subset(trimmed) {
-            self.active_task.lock().invalidate();
-            bridge::set_held(false);
-            bridge::set_waiting(None);
-            self.push_brief_snapshot(&sel.snapshot);
-            let run_prompt = format!(
-                "{}\n[系统清单执行提示：固定 list_rev={}，仅执行用户选中的第 {:?} 项，严禁改动已跳过的第 {:?} 项]\n{}",
-                sel.goal, sel.list_rev, sel.selected_numbers, sel.skipped_numbers, sel.checkpoint
-            );
-            let work_goal = sel.goal;
-            let disp_goal = work_goal.clone();
-            self.start_work(
-                Origin::Typed,
-                Some(work_goal),
-                move |job| async move {
-                    let work = Box::pin(job.run_task(UserInputTurn::Continuation {
-                        display_goal: disp_goal,
-                        prompt: run_prompt,
-                    }));
-                    guard_speech_task(link, &job.token, work).await
-                },
-                false,
-            );
+            self.continue_subset(sel, link);
             return;
         }
         // 5) Unified "继续" resume check BEFORE starting a new task.
@@ -1713,6 +2072,16 @@ impl DoudiveRuntime {
         (self.pending_confirm.lock().is_some(), finished)
     }
 
+    /// The offline OpenAI desktop check replaces capture and transport
+    /// independently. Other fixture suites use the legacy planner.
+    pub(crate) fn uses_provider_executor(&self) -> bool {
+        #[cfg(feature = "desktop-check")]
+        if self.isolated_transport {
+            return true;
+        }
+        !self.has_fixture()
+    }
+
     pub(crate) fn has_fixture(&self) -> bool {
         #[cfg(feature = "desktop-check")]
         {
@@ -1786,6 +2155,9 @@ impl DoudiveRuntime {
             // Dual-Brain architecture: stream mic continuously to Realtime Ears WebSocket
             // while flagship OpenAI Responses models (gpt-6.1-terra, gpt-6.2-sol, etc.) execute.
             let oai_key = self.openai_key.read().0.clone();
+            if s.enable_openai_live_video {
+                self.task_ledger.reopen_live_after_stop();
+            }
             let ears =
                 crate::openai_live_runner::OpenAiEarsHandle::start(Arc::clone(self), oai_key, s);
             *self.openai_live.lock() =
@@ -1981,6 +2353,7 @@ impl DoudiveRuntime {
         self.openai_live.lock().take();
         self.live.lock().take();
         self.last_tip.lock().take();
+        self.task_ledger.close_reopened_live();
         // Muting the microphone ONLY stops audio capture; it MUST preserve the active task,
         // dialogue context, and persistent in-place brief/checklist!
         self.fallback_active.store(false, Ordering::Release);
@@ -2007,6 +2380,7 @@ impl DoudiveRuntime {
         self.stop_voice_reply();
         self.mute();
         self.cancel_work();
+        self.utterance_point.lock().take();
         let new_session_gen = self.task_ledger.clear_session_task();
         self.recent_document.lock().take();
         *self.skills.lock() = Default::default();
@@ -2043,6 +2417,7 @@ impl DoudiveRuntime {
     }
 
     fn stop_locked(&self) {
+        self.utterance_point.lock().take();
         self.task_ledger.trigger_hard_stop();
         self.stop_voice_reply();
         self.mute_locked(None);
@@ -2178,6 +2553,13 @@ impl DoudiveRuntime {
         self.recover_capture();
     }
 
+    pub(crate) fn prepare_execution_capture(self: &Arc<Self>) {
+        self.ensure_capture();
+        if !self.has_fixture() && !*self.capturing.lock() {
+            self.recover_capture();
+        }
+    }
+
     fn recover_capture(self: &Arc<Self>) {
         if self.restarting_capture.swap(true, Ordering::AcqRel) {
             return;
@@ -2235,7 +2617,12 @@ impl DoudiveRuntime {
     {
         let mut slot = self.active_task.lock();
         let report = self.diagnostic();
-        if self.editing_command.load(Ordering::Acquire) || !slot.permits(&origin) {
+        // Return already committed this input. AppKit may report the old
+        // field editor as focused until its next run-loop pass. Do not drop
+        // the committed command. Voice/pointer input still respects drafts.
+        if (!matches!(origin, Origin::Typed) && self.editing_command.load(Ordering::Acquire))
+            || !slot.permits(&origin)
+        {
             measure!(
                 report,
                 "work_blocked",
@@ -2340,12 +2727,33 @@ impl DoudiveRuntime {
         self.interrupt.reset();
         self.task_ledger
             .sync_takeover_epoch(self.interrupt.takeover_epoch());
-        self.interrupt.set_agent_executing(true);
+        // Following a guide means the user is expected to click and scroll.
+        // These inputs still invalidate observations but must not pause guidance.
+        let can_write = slot.goal.as_deref().is_none_or(|s| {
+            let cfg = self.settings.read();
+            cfg.live_backend != LiveBackendKind::OpenAi
+                || !self.uses_provider_executor()
+                || doudive_config::is_openai_realtime_model(&cfg.openai_model)
+                || crate::task_ledger::derive_turn_capability(cfg.operating_mode, s)
+                    .allows_os_mutation()
+        });
+        self.interrupt.set_agent_executing(can_write);
         self.last_error.lock().take();
         self.last_tip.lock().take();
-        self.ensure_capture();
-        if !self.has_fixture() && !*self.capturing.lock() {
-            self.recover_capture();
+        // Exact launches only require a foreground bundle check. In particular,
+        // avoid cold ScreenCaptureKit startup on the AppKit event thread.
+        let defer_capture = {
+            let cfg = self.settings.read();
+            cfg.live_backend == LiveBackendKind::OpenAi
+                && !self.has_fixture()
+                && !doudive_config::is_openai_realtime_model(&cfg.openai_model)
+                && slot
+                    .goal
+                    .as_deref()
+                    .is_some_and(|s| crate::native_launch::request(s).is_some())
+        };
+        if !defer_capture {
+            self.prepare_execution_capture();
         }
         let token = self.interrupt.abort_flag();
         let me = self.clone();
@@ -2507,8 +2915,13 @@ impl DoudiveRuntime {
                 slot.pause_until_continue();
                 slot.completed_at = None;
                 bridge::set_held(true);
-                bridge::set_waiting(Some("已暂停"));
+                bridge::set_waiting(Some("已暂停，可说「继续」"));
                 bridge::set_status(PillStatusCode::Confirming, "Paused · 需要确认");
+                if let Some(crate::task_ledger::TaskPhase::Paused { reason }) =
+                    me.task_ledger.current_phase()
+                {
+                    me.tip(&reason);
+                }
                 *me.last_outer_status.lock() = Some("Paused · 需要确认".into());
                 return;
             }
@@ -2613,9 +3026,16 @@ impl DoudiveRuntime {
         if let UserInputTurn::Text(text) = &turn {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                // Safety/stop ALWAYS takes strict precedence over display commands!
-                if is_streaming_stop(trimmed) {
-                    self.stop_locked();
+                {
+                    let _change = self.voice_change.lock();
+                    if self.handle_session_control(trimmed) {
+                        return;
+                    }
+                }
+                if crate::pointing::refers(trimmed) {
+                    self.bind_utterance_point(crate::pointing::Point::capture(self));
+                }
+                if self.replace_visible_point(trimmed, None) {
                     return;
                 }
                 // Only PURE local display/status commands short-circuit without amending intent!
@@ -2636,63 +3056,12 @@ impl DoudiveRuntime {
                     self.push_brief_snapshot(&snap);
                     return;
                 }
-                if self.task_ledger.pending_question().is_some() {
-                    if let Some(resolved) = self.task_ledger.resolve_pending_question(trimmed) {
-                        self.active_task.lock().invalidate();
-                        bridge::set_held(false);
-                        bridge::set_waiting(None);
-                        if let Some(snap) = self.task_ledger.current_brief() {
-                            self.push_brief_snapshot(&snap);
-                        }
-                        let choice_desc = resolved
-                            .selected_option
-                            .as_ref()
-                            .map(|o| {
-                                format!("{} ({})", o.label, o.value.as_deref().unwrap_or(&o.label))
-                            })
-                            .unwrap_or_else(|| resolved.raw_reply.clone());
-                        let resumed_prompt = format!(
-                            "{}\n[系统接续提示：用户已回答刚才的提问({}) -> {}；保留同一任务与禁发约束，不得借答复获得发送权]\n{}",
-                            resolved.goal, resolved.kind, choice_desc, resolved.summary_checkpoint
-                        );
-                        let disp = resolved.goal.clone();
-                        self.start_work(
-                            Origin::Typed,
-                            Some(resolved.goal),
-                            move |job| async move {
-                                job.run_task(UserInputTurn::Continuation {
-                                    display_goal: disp,
-                                    prompt: resumed_prompt,
-                                })
-                                .await
-                            },
-                            false,
-                        );
-                        return;
-                    }
+                if self.task_ledger.is_awaiting_answer() {
+                    self.deliver_user_utterance(trimmed.to_owned(), None);
+                    return;
                 }
                 if let Some(sel) = self.task_ledger.try_select_checklist_subset(trimmed) {
-                    self.active_task.lock().invalidate();
-                    bridge::set_held(false);
-                    bridge::set_waiting(None);
-                    self.push_brief_snapshot(&sel.snapshot);
-                    let resumed_prompt = format!(
-                        "{}\n[系统清单执行提示：固定 list_rev={}，仅执行用户选中的第 {:?} 项，严禁改动已跳过的第 {:?} 项]\n{}",
-                        sel.goal, sel.list_rev, sel.selected_numbers, sel.skipped_numbers, sel.checkpoint
-                    );
-                    let disp = sel.goal.clone();
-                    self.start_work(
-                        Origin::Typed,
-                        Some(sel.goal),
-                        move |job| async move {
-                            job.run_task(UserInputTurn::Continuation {
-                                display_goal: disp,
-                                prompt: resumed_prompt,
-                            })
-                            .await
-                        },
-                        false,
-                    );
+                    self.continue_subset(sel, None);
                     return;
                 }
                 if let Some((amended, updated_brief)) = self
@@ -2812,10 +3181,13 @@ impl DoudiveRuntime {
                 if doudive_config::is_openai_realtime_model(&s.openai_model) {
                     return "OpenAI 全双工内置语音".into();
                 }
-                return format!(
-                    "OpenAI 语音转写 ({})",
-                    doudive_config::DEFAULT_OPENAI_TRANSCRIBE_MODEL
-                );
+                if s.use_openai_live() {
+                    if self.voice_mode.lock().is_some() {
+                        return "请看悬浮条上的当前语音通道".into();
+                    }
+                    return crate::openai_live_runner::check_live_connection(&oai_key, &s).await;
+                }
+                return "语音模式为实时转写".into();
             }
             if key.is_empty() {
                 return "语音未配置".into();
@@ -3025,7 +3397,7 @@ impl Execution {
         // - Flagship Responses models (`gpt-6.1-terra`, `gpt-6.2-sol`, etc.) run on the Thin
         //   Skydive Direct Streaming Executor (`tool_choice=required`, no premature `final=true`
         //   termination, 15-30fps motion settle, AX center snapping + `PillPassThrough`).
-        if settings.live_backend == LiveBackendKind::OpenAi && !self.has_fixture() {
+        if settings.live_backend == LiveBackendKind::OpenAi && self.uses_provider_executor() {
             let (goal, trusted_resume) = match &initial {
                 UserInputTurn::Text(g) => (g.clone(), false),
                 UserInputTurn::Continuation { prompt, .. } => (prompt.clone(), true),

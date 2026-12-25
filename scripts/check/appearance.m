@@ -1,5 +1,18 @@
-// Render the production AppKit views into bitmaps, without ordering a
-// window on screen, capturing a desktop or connecting to a model.
+// Exercise real AppKit views (including visible mount checks) without
+// capturing the desktop or connecting to a model.
+#import <AppKit/AppKit.h>
+static NSPasteboard *testAnswerPasteboard;
+#define DD_ANSWER_TEST_PASTEBOARD testAnswerPasteboard
+static NSDictionary *lastBriefEvent;
+static void captureBriefEvent(const char *raw) {
+    NSData *data = [[NSString stringWithUTF8String:raw] dataUsingEncoding:NSUTF8StringEncoding];
+    lastBriefEvent = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+}
+static NSDictionary *lastSettingsEvent;
+static void captureSettingsEvent(const char *raw) {
+    NSData *data = [[NSString stringWithUTF8String:raw] dataUsingEncoding:NSUTF8StringEncoding];
+    lastSettingsEvent = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+}
 #import "doudive_ui.m"
 #import "doudive_guide.m"
 #import "doudive_overlay.m"
@@ -638,6 +651,48 @@ int main(int argc, char **argv) {
         }
         comparisonSheet([NSString stringWithUTF8String:argv[1]]);
 
+        {
+            gCallbacks.on_settings_json = captureSettingsEvent;
+            gUI.openaiPresets=@[@{@"id":@"gpt-realtime-2.1",@"label":@"GPT-Realtime 2.1"},
+                @{@"id":@"gpt-6.1-terra",@"label":@"GPT-6.1 Terra (高精度视觉)"}];
+            gUI.openaiModelId=@"gpt-6.1-terra";
+            gUI.openaiBaseUrlField.stringValue=@"https://api.openai.com/v1";
+            gUI.openaiStatusText=@"已配置 · macOS 钥匙串";
+            gUI.haveOpenAi=YES;
+            gUI.haveVoice=NO;
+            gUI.backendSeg.selectedSegment=1;
+            [gUI onSettingsChanged:gUI.backendSeg];
+            flushAnnotations();
+            [gUI selectPage:1];
+            require(!gUI.openAiVoiceRow.hidden && gUI.recoveryRow.hidden && gUI.openAiVoicePicker.enabled,
+                    @"OpenAI voice selector missing");
+            [gUI.openAiVoicePicker selectItemAtIndex:1];
+            [gUI onSettingsChanged:gUI.openAiVoicePicker];
+            flushAnnotations();
+            require([lastSettingsEvent[@"enable_openai_live"] boolValue] && ![lastSettingsEvent[@"enable_openai_live_video"] boolValue]
+                && [lastSettingsEvent[@"openai_model"] isEqual:@"gpt-6.1-terra"], @"audio-only Live should not enable video");
+            [gUI selectPage:2];
+            gUI.openAiVideoCheck.state=NSControlStateValueOn;
+            [gUI onSettingsChanged:gUI.openAiVideoCheck];
+            gUI.openAiSteerCheck.state=NSControlStateValueOn;
+            [gUI onSettingsChanged:gUI.openAiSteerCheck];
+            flushAnnotations();
+            require([lastSettingsEvent[@"enable_openai_live_video"] boolValue] && [lastSettingsEvent[@"enable_openai_steer"] boolValue]
+                && !gUI.openAiInput.hidden && gUI.seedInput.hidden && [gUI.speechStatus.stringValue containsString:@"屏幕"], @"Live + steer switches");
+            folder=[NSString stringWithUTF8String:argv[1]];
+            savePNG(inSRGB(capture(gUI.settingsWindow.contentView,2)),@"live-voice");
+            [gUI selectPage:1];
+            require(gUI.openAiVoicePicker.indexOfSelectedItem==2 && [gUI.modelStatus.stringValue containsString:@"屏幕"], @"Live selection not reflected");
+            savePNG(inSRGB(capture(gUI.settingsWindow.contentView,2)),@"live-model");
+            [gUI.openAiVoicePicker selectItemAtIndex:0];
+            [gUI onSettingsChanged:gUI.openAiVoicePicker];
+            flushAnnotations();
+            require(![lastSettingsEvent[@"enable_openai_live_video"] boolValue] && ![lastSettingsEvent[@"enable_openai_live"] boolValue]
+                && [lastSettingsEvent[@"enable_openai_steer"] boolValue], @"turning off Live cannot disable steer");
+            gCallbacks.on_settings_json = NULL;
+            puts("native-live-route-and-consent PASS");
+        }
+
         // Real AppKit verification of persistent in-place brief lifecycle:
         // in-place reuse preserving scroll & text selection, monotonic display_rev/session_gen,
         // collapse/reopen, copy without auto-hide, and hard session clear rejecting late replay!
@@ -647,6 +702,7 @@ int main(int argc, char **argv) {
             NSDictionary *snap1 = @{
                 @"session_gen": @1,
                 @"display_rev": @1,
+                @"task_id": @21,
                 @"brief_id": @"brief_1_1",
                 @"list_rev": @1,
                 @"title": @"两版区别",
@@ -668,6 +724,18 @@ int main(int argc, char **argv) {
             require(gUI.briefPersistent && gUI.answerProgressTimer == nil, @"persistent brief must not auto-hide");
             NSPanel *origPanel = gUI.answerPanel;
             NSTextView *origText = gUI.answerTextView;
+            gCallbacks.on_brief_action=captureBriefEvent;
+            NSRange sourceRange=[origText.string rangeOfString:@"第一行报价单"];
+            require(sourceRange.location!=NSNotFound,@"source caption is visible");
+            id sourceLink=[origText.textStorage attribute:NSLinkAttributeName atIndex:sourceRange.location effectiveRange:NULL];
+            require(sourceLink && origText.delegate==gUI,@"source is a local AppKit action");
+            [gUI textView:origText clickedOnLink:sourceLink atIndex:sourceRange.location];
+            require([lastBriefEvent[@"source_id"] isEqual:@"s1"] && [lastBriefEvent[@"task_id"] isEqual:@21]
+                && !lastBriefEvent[@"ids"] && [lastBriefEvent[@"display_rev"] isEqual:@1],@"source sends immutable identity only");
+            lastBriefEvent=nil;
+            [gUI textView:origText clickedOnLink:@"https://example.invalid/" atIndex:sourceRange.location];
+            require(!lastBriefEvent,@"arbitrary links may not invoke a source");
+            printf("native-source-link PASS\n");
             NSRange chosenSel = NSMakeRange(10, 12);
             [origText setSelectedRange:chosenSel];
             [gUI.answerScrollView.contentView scrollToPoint:NSMakePoint(0, 60)];
@@ -692,8 +760,10 @@ int main(int argc, char **argv) {
 
             // Real copyAnswer: click copies text to pasteboard AND keeps persistent brief visible!
             NSButton *copyBtn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 24, 24)];
+            testAnswerPasteboard = [NSPasteboard pasteboardWithUniqueName];
             [gUI copyAnswer:copyBtn];
-            NSString *copied = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+            NSString *copied = [testAnswerPasteboard stringForType:NSPasteboardTypeString];
+            [testAnswerPasteboard releaseGlobally];
             require(copied.length > 0 && [copied containsString:@"修订稿已保存"], @"copyAnswer must populate pasteboard");
             require(gUI.answerPanel != nil && gUI.answerPanel.isVisible && gUI.answerProgressTimer == nil, @"copyAnswer must never auto-hide persistent brief");
 
@@ -730,6 +800,56 @@ int main(int argc, char **argv) {
             require(gUI.answerPanel == nil && gUI.briefDisplayRev == 5, @"locally collapsed brief stays hidden on background update");
             [gUI reopenAnswer:nil];
             require(gUI.answerPanel != nil && gUI.answerPanel.isVisible && [gUI.answerTextView.string containsString:@"后台更新已保存"], @"menu reopen restores latest brief");
+
+            gCallbacks.on_brief_action = captureBriefEvent;
+            NSMutableDictionary *ask = [snap1 mutableCopy];
+            ask[@"display_rev"] = @6;
+            ask[@"task_id"] = @21;
+            ask[@"list_rev"] = @3;
+            ask[@"title"] = @"选择一份报价单";
+            ask[@"sections"] = @[];
+            ask[@"checklist"] = @[];
+            ask[@"sources"] = @[];
+            ask[@"status_note"] = @"";
+            ask[@"pending_question"] = @{@"task_id":@21,@"question_id":@7,
+                @"question":@"找到两份同名文件，你想查看哪一份？",
+                @"options":@[@{@"id":@"v1", @"label":@"产品组 · 报价单.docx"},
+                             @{@"id":@"v2", @"label":@"项目组 · 报价单.docx"}]};
+            void (^renderBrief)(NSDictionary *) = ^(NSDictionary *brief) {
+                NSString *doc = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:brief options:0 error:nil] encoding:NSUTF8StringEncoding];
+                doudive_ui_present_brief(doc.UTF8String);
+                flushAnnotations();
+            };
+            renderBrief(ask);
+            require(gUI.briefButtons.count == 2 && doudive_brief_mounted(1,6), @"mounted native choices");
+            NSButton *second = gUI.briefButtons.lastObject;
+            require([second.accessibilityLabel containsString:@"项目组"] && [second.keyEquivalent isEqual:@"2"], @"choice is accessible by name and keyboard");
+            require(!NSIntersectsRect(gUI.answerScrollView.frame, gUI.briefControls.frame), @"choice footer overlaps text");
+            [gUI.answerBodyPane layoutSubtreeIfNeeded];
+            savePNG(inSRGB(capture(gUI.answerBodyPane,2)),@"question");
+            [second performClick:nil];
+            require([lastBriefEvent[@"ids"] isEqual:@[@"v2"]] && [lastBriefEvent[@"question_id"] isEqual:@7]
+                && [lastBriefEvent[@"task_id"] isEqual:@21] && [lastBriefEvent[@"display_rev"] isEqual:@6], @"choice sends only bound identifiers");
+            lastBriefEvent = nil;
+            [ask removeObjectForKey:@"pending_question"];
+            ask[@"display_rev"] = @7;
+            ask[@"title"] = @"报价单修改建议";
+            ask[@"sections"] = @[@{@"heading":@"交付条款", @"body":@"两处条款需要核对。可以只修改选中的段落。"}];
+            ask[@"checklist"] = @[
+                @{@"id":@"a", @"number":@1, @"label":@"精简报价说明", @"detail":@"第 2 段的有效期重复了两次。", @"status":@"proposed", @"kind":@"rewrite", @"doc_target":@"doc1", @"paragraph":@2},
+                @{@"id":@"b", @"number":@2, @"label":@"加粗交付日期", @"detail":@"突出第 4 段的交付期限。", @"status":@"proposed", @"kind":@"format_bold", @"doc_target":@"doc1", @"paragraph":@4}];
+            renderBrief(ask);
+            require(![gUI.answerTextView.string containsString:@"精简报价说明"] && [gUI.lastAnswer containsString:@"精简报价说明"]
+                && [gUI.briefButtons.firstObject.accessibilityHelp containsString:@"有效期"], @"no duplicate label, keep details and copyable text");
+            [second performClick:nil];
+            require(!lastBriefEvent && gUI.briefButtons.count == 2 && !gUI.applySelection.enabled, @"stale controls cannot submit");
+            [gUI.briefButtons.firstObject performClick:nil];
+            require(!lastBriefEvent && gUI.applySelection.enabled, @"selection alone never dispatches");
+            savePNG(inSRGB(capture(gUI.answerBodyPane,2)),@"checklist");
+            [gUI.applySelection performClick:nil];
+            require([lastBriefEvent[@"ids"] isEqual:@[@"a"]] && !lastBriefEvent[@"question_id"], @"only chosen item submitted");
+            gCallbacks.on_brief_action = NULL;
+            puts("native-choice-checklist PASS");
 
             // Session clear -> wipes reopenable state AND blocks late replay from old session_gen=1!
             [gUI clearSessionBriefAndAnswers:2];

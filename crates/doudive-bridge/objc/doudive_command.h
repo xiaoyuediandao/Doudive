@@ -168,6 +168,8 @@ static const CGFloat DDParagraphInset=12;
 @property(nonatomic,copy) NSString *statusStage;
 @property(nonatomic,copy) NSString *waiting;
 @property(nonatomic,copy) NSString *voicePrompt;
+@property(nonatomic,copy) NSString *voiceRoute;
+@property(nonatomic) BOOL sharingScreen;
 @property(nonatomic,copy) NSString *voiceNotice;
 @property(nonatomic) NSUInteger voiceNoticeID;
 @property(nonatomic,copy) NSString *diagnosticLevel;
@@ -479,16 +481,19 @@ static const CGFloat DDParagraphInset=12;
 - (void)updateMic {
     if (!self.voice) {
         self.voiceNoticeID++;
+        self.voiceRoute=nil;
+        self.sharingScreen=NO;
         self.voiceNotice=nil;
         self.voicePrompt=nil;
     }
     self.mic.listening=self.voice;
     self.stop.listening=self.voice;
     [self.stop setNeedsDisplay:YES];
-    self.mic.image=DDSymbol(self.voice?@"waveform":@"mic",self.voice?15:14.5,NSFontWeightMedium);
+    self.mic.image=DDSymbol(self.voice?(self.sharingScreen?@"rectangle.inset.filled.and.person.filled":@"waveform"):@"mic",self.voice?15:14.5,NSFontWeightMedium);
     self.mic.contentTintColor=self.voice?DDAccent():DDColor(DDInk);
-    self.mic.toolTip=DDVoiceToolTip(self.voice);
-    [self.mic setAccessibilityLabel:self.voice?@"关闭麦克风":@"开启语音并共享屏幕"];
+    self.mic.toolTip=self.voice && self.voiceRoute.length ?
+        [NSString stringWithFormat:@"%@ · 点击关麦并停止共享", self.voiceRoute] : DDVoiceToolTip(self.voice);
+    [self.mic setAccessibilityLabel:self.voice?(self.sharingScreen?@"关麦并停止共享屏幕":@"关闭麦克风"):@"开启语音"];
 }
 - (void)setTaskCaption:(NSString *)caption {
     if(!caption)caption=@"";
@@ -515,7 +520,7 @@ static const CGFloat DDParagraphInset=12;
     if(!characters && !ended)self.voiceNotice=nil;
     // Never overwrite an active task stage (code >= 2), a Done flash, or a Paused state!
     if(self.held || self.taskCaption.length || self.code>=2){[self refresh];return;}
-    NSString *prompt=characters?[NSString stringWithFormat:ended?@"已识别 %u 字":@"正在听 · %u 字",characters]:(ended?@"正在识别…":@"Listening · 聆听中");
+    NSString *prompt=characters?[NSString stringWithFormat:ended?@"已识别 %u 字":@"正在听 · %u 字",characters]:(ended?@"正在识别…":(self.voiceRoute?:@"Listening · 聆听中"));
     int32_t code=1;
     if(self.code==code && [self.voicePrompt isEqual:prompt])return;
     self.voicePrompt=prompt;
@@ -525,7 +530,7 @@ static const CGFloat DDParagraphInset=12;
 - (void)setVoiceStage:(uint32_t)stage {
     if(!self.voice)return;
     NSArray<NSString *> *labels=@[@"", @"接着听上一句", @"正在核对整句", @"已收到，正在规划",
-        @"已收到，正在操作", @"已收音，未识别", @"前一句未执行，正在听", @"执行中，可直接说新指令",
+        @"已收到，正在操作", @"没听清，请再说一次", @"前一句未执行，正在听", @"执行中，可直接说新指令",
         @"已暂停，说「继续」或新指令", @"第二路暂不可用", @"没听全，未操作", @"未识别到操作指令"];
     if(!stage || stage>=labels.count)return;
     NSUInteger notice=++self.voiceNoticeID;
@@ -547,7 +552,7 @@ static const CGFloat DDParagraphInset=12;
 
     // Generate visible status text and accessibility label from ONE unified sanitized state source.
     // Task state (Paused / Confirming / Working / Guiding / Done) ALWAYS takes precedence over open-mic Listening!
-    NSString *listening=self.voicePrompt?:self.diagnosticLevel?:@"Listening · 聆听中";
+    NSString *listening=self.voicePrompt?:self.diagnosticLevel?:self.voiceRoute?:@"Listening · 聆听中";
     NSString *taskText=nil;
     if (state == 5) {
         taskText = self.waiting.length ? [NSString stringWithFormat:@"Paused · %@", self.waiting] : @"Paused · 需要确认";
@@ -560,7 +565,7 @@ static const CGFloat DDParagraphInset=12;
     } else if (state == 4) {
         taskText = @"Guiding · 屏幕领航";
     } else if (state == 2) {
-        taskText = @"Working · 规划中";
+        taskText = @"Working · 处理指令";
     }
 
     NSString *displayStatus = nil;

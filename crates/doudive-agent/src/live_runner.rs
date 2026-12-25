@@ -1244,13 +1244,19 @@ pub(crate) async fn dispatch_live_action_raw(
         || frames.latest().map(|f| f.luma_sig.clone()),
     )
     .await?;
-    let geom = frames
-        .latest()
-        .map(|f| f.geometry)
-        .context("无可用屏幕几何信息")?;
+    let geom = if matches!(action, AgentAction::OpenApp { .. })
+        && matches!(mode, OperatingMode::Live | OperatingMode::Background)
+    {
+        // App activation never uses coordinates or needs a screenshot.
+        doudive_vision::DisplayGeometry::default()
+    } else {
+        frames
+            .latest()
+            .map(|f| f.geometry)
+            .context("无可用屏幕几何信息")?
+    };
     let action = action.clone();
     let bundle = bridge::frontmost_bundle_id();
-    let prev_front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
     let before_open_sig = if matches!(action, AgentAction::OpenApp { .. }) {
         frames
             .latest()
@@ -1265,7 +1271,17 @@ pub(crate) async fn dispatch_live_action_raw(
         sleep_abortable_ms(ms, &token).await?;
         return Ok(format!("Waited {ms}ms"));
     }
-    if let Some(out) = draw_overlay_action(&action, geom, ax_snap.as_deref()) {
+    if let Some((out, ticket)) = draw_overlay_action(&action, geom, ax_snap.as_deref()) {
+        if let Some(ticket) = ticket {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
+            while !bridge::annotation_mounted(ticket) {
+                anyhow::ensure!(
+                    ticket != 0 && std::time::Instant::now() < deadline,
+                    "标注未能显示，请核实目标位置"
+                );
+                sleep_abortable_ms(8, &token).await?;
+            }
+        }
         return Ok(out);
     }
     match mode {
@@ -1638,8 +1654,12 @@ pub(crate) async fn dispatch_live_action_raw(
                 Ok(format!("Pressed {count} keys ({})", keys.join("→")))
             }
             AgentAction::OpenApp { app_name } => {
+                let exact = doudive_macos_sys::input::known_bundle_id(&app_name);
                 let (target_pid, resolved_name) =
-                    if let Some((pid, name)) = bridge::open_or_activate_app(&app_name) {
+                    if exact.is_some() {
+                        ctl.open_app(&app_name)?;
+                        (None, app_name.clone())
+                    } else if let Some((pid, name)) = bridge::open_or_activate_app(&app_name) {
                         (Some(pid), name)
                     } else {
                         let canonical = bridge::system_app_name(&app_name);
@@ -1656,23 +1676,24 @@ pub(crate) async fn dispatch_live_action_raw(
                     };
                 // Wait for macOS app activation / Space-switch animation to bring the target
                 // window into foreground before the next step captures a screenshot.
-                let deadline = Instant::now() + Duration::from_millis(850);
-                while Instant::now() < deadline {
-                    if abort_flag.load(Ordering::Acquire) {
-                        break;
+                let deadline = Instant::now() + Duration::from_millis(1250);
+                loop {
+                    let verified = match exact {
+                        Some(id) => bridge::frontmost_bundle_id().is_some_and(|v| v.eq_ignore_ascii_case(id)),
+                        None => bridge::frontmost_app_info().is_some_and(|(pid,name)| {
+                            target_pid.is_some_and(|target| target > 0 && target == pid)
+                                || name.eq_ignore_ascii_case(&resolved_name)
+                                || doudive_macos_sys::input::app_bundle_named(pid,&resolved_name)
+                        }),
+                    };
+                    if verified {
+                        return Ok(format!("Opened and activated app {resolved_name}"));
                     }
-                    if let Some((cur_pid, _)) = bridge::frontmost_app_info() {
-                        let switched = match target_pid {
-                            Some(pid) if pid > 0 => cur_pid == pid,
-                            _ => prev_front_pid.is_some_and(|old| cur_pid != old),
-                        };
-                        if switched {
-                            break;
-                        }
+                    if abort_flag.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        return Err(doudive_macos_sys::input::UnconfirmedLaunch::Application.into());
                     }
-                    std::thread::sleep(Duration::from_millis(35));
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                Ok(format!("Opened and activated app {resolved_name}"))
             }
             AgentAction::OpenUrl { url, browser } => {
                 ctl.open_url(&url, browser.as_deref())?;
@@ -1798,7 +1819,7 @@ pub(crate) async fn dispatch_live_action_raw(
     .await
     .context("join live action worker")??;
     if !before_open_sig.is_empty() {
-        let _ = frames.wait_for_settle(&before_open_sig, 40, 70, 320).await;
+        let _ = frames.wait_for_settle(&before_open_sig, 20, 45, 140).await;
     }
     Ok(res)
 }
@@ -1808,7 +1829,8 @@ fn draw_overlay_action(
     action: &AgentAction,
     geom: doudive_vision::DisplayGeometry,
     ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> Option<String> {
+) -> Option<(String, Option<u64>)> {
+    let mut ticket = None;
     let out = match action {
         AgentAction::AnnotateCallout {
             x,
@@ -1821,14 +1843,17 @@ fn draw_overlay_action(
             ..
         } => {
             let (rect, (nx, ny)) = callout_logical_rect(geom, *x, *y, target, ax_snap);
-            bridge::overlay_add_callout(
+            ticket = Some(bridge::overlay_add_callout(
                 rect,
                 callout_style_code(style),
                 step_number.unwrap_or(0),
                 *spotlight,
                 tip,
-            );
-            return Some(format!("Callout displayed at ({nx:.0},{ny:.0}): {tip}"));
+            ));
+            return Some((
+                format!("Callout displayed at ({nx:.0},{ny:.0}): {tip}"),
+                ticket,
+            ));
         }
         AgentAction::AnnotateCircle {
             x,
@@ -1837,7 +1862,7 @@ fn draw_overlay_action(
             label,
         } => {
             let (lx, ly) = geom.norm_to_logical(*x, *y);
-            bridge::overlay_add_circle(lx, ly, *radius, label);
+            ticket = Some(bridge::overlay_add_circle(lx, ly, *radius, label));
             "Circle annotation displayed"
         }
         AgentAction::AnnotateBox {
@@ -1849,7 +1874,7 @@ fn draw_overlay_action(
         } => {
             let (a, b) = geom.norm_to_logical(*x1, *y1);
             let (c, d) = geom.norm_to_logical(*x2, *y2);
-            bridge::overlay_add_box(a, b, c, d, label, false);
+            ticket = Some(bridge::overlay_add_box(a, b, c, d, label, false));
             "Box annotation displayed"
         }
         AgentAction::AnnotateArrow {
@@ -1861,7 +1886,7 @@ fn draw_overlay_action(
         } => {
             let (a, b) = geom.norm_to_logical(*from_x, *from_y);
             let (c, d) = geom.norm_to_logical(*to_x, *to_y);
-            bridge::overlay_add_arrow(a, b, c, d, label);
+            ticket = Some(bridge::overlay_add_arrow(a, b, c, d, label));
             "Arrow annotation displayed"
         }
         AgentAction::AnnotateSpotlight {
@@ -1873,12 +1898,12 @@ fn draw_overlay_action(
         } => {
             let (a, b) = geom.norm_to_logical(*x1, *y1);
             let (c, d) = geom.norm_to_logical(*x2, *y2);
-            bridge::overlay_add_spotlight(a, b, c, d, label);
+            ticket = Some(bridge::overlay_add_spotlight(a, b, c, d, label));
             "Spotlight annotation displayed"
         }
         AgentAction::AnnotateNote { x, y, text } => {
             let (lx, ly) = geom.norm_to_logical(*x, *y);
-            bridge::overlay_add_note(lx, ly, text);
+            ticket = Some(bridge::overlay_add_note(lx, ly, text));
             "Floating note displayed"
         }
         AgentAction::SetOverlayTheme {
@@ -1895,7 +1920,7 @@ fn draw_overlay_action(
         }
         _ => return None,
     };
-    Some(out.to_owned())
+    Some((out.to_owned(), ticket))
 }
 
 /// Dry-Run: show where the action would land without injecting any OS event.
@@ -1932,11 +1957,13 @@ fn preview_action(action: &AgentAction, geom: doudive_vision::DisplayGeometry) {
             let (c, d) = geom.norm_to_logical(*end_x, *end_y);
             bridge::overlay_add_arrow(a, b, c, d, &format!("[Dry-Run] 拖拽 {target}"));
         }
-        other => bridge::overlay_add_note(
-            geom.logical_width * 0.5 - 120.0,
-            96.0,
-            &format!("[Dry-Run] {}", other.short_description()),
-        ),
+        other => {
+            bridge::overlay_add_note(
+                geom.logical_width * 0.5 - 120.0,
+                96.0,
+                &format!("[Dry-Run] {}", other.short_description()),
+            );
+        }
     }
 }
 

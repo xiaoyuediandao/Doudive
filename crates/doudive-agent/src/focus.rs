@@ -709,6 +709,10 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
                 "先关掉麦克风",
                 "关掉麦克风",
                 "关闭麦克风",
+                "关麦",
+                "先关麦",
+                "关掉收音",
+                "麦克风关了",
                 "暂停听令",
                 "先别听",
                 "暂停收音",
@@ -1586,7 +1590,20 @@ impl DoudiveRuntime {
                     self.tip("当前没有暂停的任务");
                 }
             }
-            Route::Mark(text, style) => self.mark_request(text.to_owned(), style, stamp, session),
+            Route::Mark(text, style) => {
+                let flagship = {
+                    let s = self.settings.read();
+                    s.live_backend == LiveBackendKind::OpenAi
+                        && self.uses_provider_executor()
+                        && !doudive_config::is_openai_realtime_model(&s.openai_model)
+                };
+                // Use the same task, native acknowledgements and read-only
+                // tool set as a spoken request. Keep isolated side questions.
+                if flagship && !stamp.occupied && !stamp.paused {
+                    return Some(raw);
+                }
+                self.mark_request(text.to_owned(), style, stamp, session)
+            }
             Route::Forward(text) => {
                 return Some(if typed || wake(trim(raw)).is_none() {
                     raw

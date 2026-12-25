@@ -153,9 +153,19 @@ static void annotationChecks(void) {
     flushAnnotations();
     require(!root.sublayers.count, @"annotation reappeared after clear");
     // Verify Skydive multi-callout placement: numbered Tips bubbles + leader arrows never cover targets or each other.
-    doudive_overlay_add_callout(140, 200, 220, 232, 3, 1, false, "第 1 步：点这里搜索");
+    uint64_t hidden = doudive_overlay_add_circle(50, 50, 16, "隐藏");
+    flushAnnotations();
+    require(!doudive_annotation_mounted(hidden), @"hidden marker incorrectly acknowledged");
+    doudive_overlay_clear();
+    gOverlayWin.backgroundColor = NSColor.clearColor;
+    gOverlayWin.opaque = NO;
+    gOverlayWin.ignoresMouseEvents = YES;
+    [gOverlayWin orderFrontRegardless];
+    uint64_t marker = doudive_overlay_add_callout(140, 200, 220, 232, 3, 1, false, "第 1 步：点这里搜索");
     doudive_overlay_add_callout(140, 246, 220, 278, 3, 2, true, "第 2 步：勾选这个开关");
     flushAnnotations();
+    require(doudive_annotation_mounted(marker) && !doudive_annotation_mounted(hidden), @"marker receipt must match actual mount");
+    [gOverlayWin orderOut:nil];
     NSMutableArray<CALayer *> *calloutCards = [NSMutableArray array];
     for (CALayer *l in root.sublayers) {
         if ([l isKindOfClass:DDBubbleLayer.class]) [calloutCards addObject:l];

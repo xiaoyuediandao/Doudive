@@ -2443,14 +2443,46 @@ impl InputController {
             !trimmed.is_empty() && !trimmed.starts_with('-') && !trimmed.contains('/'),
             "无效的应用名"
         );
-        let resolved = canonical_app_name(trimmed);
+        let args = match known_bundle_id(trimmed) {
+            Some(id) => ["-b", id],
+            None => ["-a", canonical_app_name(trimmed)],
+        };
         let status = Command::new("/usr/bin/open")
-            .args(["-a", resolved])
+            .args(args)
             .status()
             .map_err(|_| UnconfirmedLaunch::Application)?;
         anyhow::ensure!(status.success(), UnconfirmedLaunch::Application);
         Ok(())
     }
+}
+
+/// Exact names only. A substring, homophone or web page title cannot
+/// authorize an automatic launch. IDs are also used for foreground readback.
+pub fn known_bundle_id(name: &str) -> Option<&'static str> {
+    let name = name.trim().to_ascii_lowercase();
+    let id = match name.as_str() {
+        "计算器" | "calculator" => "com.apple.calculator",
+        "系统设置" | "系统偏好设置" | "system settings" | "system preferences" => {
+            "com.apple.systempreferences"
+        }
+        "备忘录" | "notes" => "com.apple.Notes",
+        "访达" | "finder" => "com.apple.finder",
+        "日历" | "calendar" => "com.apple.iCal",
+        "预览" | "preview" => "com.apple.Preview",
+        "提醒事项" | "reminders" => "com.apple.reminders",
+        "邮件" | "mail" => "com.apple.mail",
+        "文本编辑" | "textedit" => "com.apple.TextEdit",
+        "地图" | "maps" => "com.apple.Maps",
+        "safari" | "safari浏览器" => "com.apple.Safari",
+        "chrome" | "谷歌浏览器" | "google chrome" => "com.google.Chrome",
+        "微信" | "wechat" => "com.tencent.xinWeChat",
+        "飞书" | "feishu" | "lark" => "com.electron.lark",
+        "word" | "microsoft word" => "com.microsoft.Word",
+        "excel" | "microsoft excel" => "com.microsoft.Excel",
+        "powerpoint" | "microsoft powerpoint" => "com.microsoft.Powerpoint",
+        _ => return None,
+    };
+    Some(id)
 }
 
 pub(crate) fn canonical_app_name(name: &str) -> &str {

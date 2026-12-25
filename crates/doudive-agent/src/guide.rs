@@ -21,7 +21,7 @@ pub(super) enum Style {
 fn has(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|p| text.contains(p))
 }
-fn literal_instruction(text: &str) -> bool {
+pub(super) fn literal_instruction(text: &str) -> bool {
     let mut t = text.trim();
     for _ in 0..3 {
         let Some(s) = [
@@ -158,6 +158,9 @@ pub(super) fn requested(text: &str) -> Option<Style> {
             "圈出来",
             "圈一下",
             "圈出",
+            "用圆圈",
+            "画个圆圈",
+            "画一个圆圈",
             "圈住",
             "圈选",
             "打个圈",
@@ -193,6 +196,11 @@ pub(super) fn requested(text: &str) -> Option<Style> {
             "指一指",
             "指出来",
             "指出位置",
+            "在屏幕上画",
+            "画出来给我看",
+            "在屏幕上指",
+            "直接标出",
+            "标出这个",
             "标给我",
             "标一下",
             "标记一下",
@@ -210,6 +218,9 @@ pub(super) fn requested(text: &str) -> Option<Style> {
             "旁边标上",
             "高亮一下",
             "框出来",
+            "框出",
+            "画框标",
+            "用方框",
             "框起来",
             "框一下",
             "框住",
@@ -448,7 +459,7 @@ fn clip_label(text: &str) -> String {
 
 // Quoted control names and captions are data. A label may itself
 // contain a command, the name of another button or a marker style.
-fn quoted(text: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn quoted(text: &str) -> Option<(&str, &str, &str)> {
     let (start, left) = text
         .char_indices()
         .find(|(_, c)| matches!(c, '「' | '『' | '“' | '"' | '‘' | '«'))?;
@@ -622,6 +633,33 @@ impl DoudiveRuntime {
         bridge::overlay_clear();
     }
 
+    /// Shortcut for a single, unambiguous native control. Visual-only
+    /// targets and mixed instructions stay in the shared Responses loop.
+    pub(crate) async fn try_native_marker(
+        self: &Arc<Self>,
+        question: &str,
+        ids: (u64, u64, u64),
+    ) -> bool {
+        let Some(style) = requested(question) else {
+            return false;
+        };
+        if cfg!(test) || !self.settings.read().enable_ax_tree {
+            return false;
+        }
+        let epoch = self.guide_epoch.load(Ordering::Acquire);
+        let result = self
+            .locate(question.to_owned(), style, epoch, true, Some(ids))
+            .await;
+        #[cfg(feature = "desktop-check")]
+        if let Err(e) = &result {
+            eprintln!("MARK verify failed: {e}");
+        }
+        result.is_ok()
+            && self.guide_epoch.load(Ordering::Acquire) == epoch
+            && bridge::visible_marker() == epoch
+            && self.task_ledger.current_ids() == ids
+    }
+
     pub(super) fn mark_request(
         self: &Arc<Self>,
         question: String,
@@ -642,7 +680,7 @@ impl DoudiveRuntime {
                     if stamp.paused {
                         me.ensure_capture();
                     }
-                    let _ = me.locate(question, style, id, false).await;
+                    let _ = me.locate(question, style, id, false, None).await;
                     if stamp.paused {
                         let slot = me.active_task.lock();
                         if !slot.stamp().occupied && me.voice_mode.lock().is_none() {
@@ -660,7 +698,7 @@ impl DoudiveRuntime {
             move |job| async move {
                 job.check()?;
                 let id = job.guide_epoch.load(Ordering::Acquire);
-                let result = job.runtime.locate(question, style, id, true).await;
+                let result = job.runtime.locate(question, style, id, true, None).await;
                 // An obsolete network or focus error would otherwise put
                 // a failure tip over the new cue after a clear or replace.
                 if job.guide_epoch.load(Ordering::Acquire) == id {
@@ -679,7 +717,9 @@ impl DoudiveRuntime {
         style: Style,
         epoch: u64,
         remember: bool,
+        native_task: Option<(u64, u64, u64)>,
     ) -> Result<()> {
+        let share_epoch = self.task_ledger.share_epoch();
         let start = Instant::now();
         let settings = self.settings.read().clone();
         let (frame, _) = self.grab_frame().await?;
@@ -707,7 +747,7 @@ impl DoudiveRuntime {
                 };
             }
             let first = ax.observe_frontmost_with_hint(Some(pid), Some(&app), geom, 88);
-            if needs_retry(&first, &question_for_ax) {
+            if native_task.is_none() && needs_retry(&first, &question_for_ax) {
                 // This full read already gives lazily activated renderers
                 // their wake interval. Do not add another fixed delay.
                 ax.retry_frontmost_with_hint(Some(pid), Some(&app), geom, 150)
@@ -719,8 +759,44 @@ impl DoudiveRuntime {
         if self.guide_epoch.load(Ordering::Acquire) != epoch {
             return Ok(());
         }
-        let window = window.await?;
         let local = named(&question, &view);
+        #[cfg(feature = "desktop-check")]
+        eprintln!(
+            "MARK local={} incomplete={} controls={}",
+            local.is_some(),
+            view.incomplete,
+            view.elements.len()
+        );
+        if native_task.is_some() {
+            let Some(t) = &local else {
+                return Ok(());
+            };
+            if view.incomplete {
+                // Some apps time out reading an unrelated attribute. Never
+                // downgrade a named, visible native control to a model guess.
+                // A second hit has to identify the exact same retained object.
+                if view.web.is_some() || view.document.is_some() {
+                    return Ok(());
+                }
+                let Some(el) = view.elements.iter().find(|e| t.id.as_ref() == Some(&e.id)) else {
+                    return Ok(());
+                };
+                let Some(object) = handles.control_identity(el) else {
+                    return Ok(());
+                };
+                let role = el.role.clone();
+                let name = el.title.clone();
+                let center = geom.norm_to_logical(el.cx as f64, el.cy as f64);
+                if !tokio::task::spawn_blocking(move || {
+                    object.visible_at(center, pid, &role, &name)
+                })
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let window = window.await?;
         let local_only = local.is_some();
         #[cfg(feature = "desktop-check")]
         let read_ms = start.elapsed().as_millis();
@@ -732,6 +808,24 @@ impl DoudiveRuntime {
             let raw = frame.clone();
             let jpeg =
                 tokio::task::spawn_blocking(move || encode_frame_jpeg(&raw, 1560, 82)).await??;
+            let surface = crate::openai_live_runner::build_egress_surface(
+                self,
+                bridge::frontmost_app_info().map(|p| p.0),
+                bridge::frontmost_bundle_id(),
+                bridge::frontmost_window_id(),
+                Some(geom.display_id),
+            );
+            ensure!(
+                surface.front_pid == Some(pid) && self.guide_epoch.load(Ordering::Acquire) == epoch,
+                "目标窗口已变化，未发送定位请求"
+            );
+            for kind in [
+                crate::task_ledger::EgressKind::TerraKeyframe,
+                crate::task_ledger::EgressKind::AxContext,
+            ] {
+                self.task_ledger
+                    .verify_egress(kind, &surface, Some(share_epoch))?;
+            }
             let result = client
                 .locate(
                     settings.effective_action_model(),
@@ -866,10 +960,28 @@ impl DoudiveRuntime {
             target.id.is_some(),
             saved.is_some()
         );
+        if let Some(ids) = native_task {
+            ensure!(
+                self.task_ledger.current_ids() == ids
+                    && !self.task_ledger.is_speech_frozen()
+                    && self.task_ledger.share_epoch() == share_epoch
+                    && !self.task_ledger.is_paused()
+                    && !self.task_ledger.is_hard_stopped(),
+                "标注目标已经改变"
+            );
+        }
         if !self.publish_mark(saved, epoch, || {
             bridge::overlay_point(epoch, [l, t, r, b], style as i32, &target.tip, &obstacles)
         }) {
             return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_millis(450);
+        while bridge::visible_marker() != epoch {
+            ensure!(
+                self.guide_epoch.load(Ordering::Acquire) == epoch && Instant::now() < deadline,
+                "屏幕标注未能显示，请重新定位"
+            );
+            tokio::time::sleep(Duration::from_millis(8)).await;
         }
         #[cfg(feature = "desktop-check")]
         eprintln!(

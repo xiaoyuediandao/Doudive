@@ -581,8 +581,11 @@ pub(super) async fn native(check: &Check) -> Result<()> {
                 }
                 ensure!(
                     now() < t + 3300 && rt.last_error().is_none(),
-                    "native mark {n} missing for {name}, err={:?}",
-                    rt.last_error()
+                    "native mark {n} missing for {name}, err={:?} phase={:?} active={} tip={:?}",
+                    rt.last_error(),
+                    rt.task_ledger.current_phase(),
+                    rt.is_task_running(),
+                    rt.last_tip()
                 );
                 sleep(Duration::from_millis(2)).await;
             };
@@ -631,6 +634,45 @@ pub(super) async fn native(check: &Check) -> Result<()> {
             "native clear failed"
         );
     }
+    Ok(())
+}
+
+pub(super) async fn reference_replacement(check: &Check) -> Result<()> {
+    check.require_target()?;
+    let items: Vec<(String, [f64; 4])> =
+        serde_json::from_slice(&fs::read(check.dir.join("native-5.json"))?)?;
+    // The second control is a real NSButton on round 5.
+    let [l, t, r, b] = items[1].1;
+    let position = ((l + r) * 0.5, (t + b) * 0.5);
+    let rt = &check.runtime;
+    ensure!(
+        rt.fixture_reference_valid(Some(position)).await,
+        "unable to anchor the native button"
+    );
+    ensure!(
+        rt.fixture_reference_valid(None).await,
+        "same native button failed recheck"
+    );
+    fs::write(check.dir.join("native-change"), "replace")?;
+    let started = now();
+    while !check.dir.join("native-ack").exists() {
+        ensure!(now() < started + 1400, "native replacement failed");
+        sleep(Duration::from_millis(4)).await;
+    }
+    check.require_target()?;
+    ensure!(
+        !rt.fixture_reference_valid(None).await,
+        "same label and location reused the old identity"
+    );
+    ensure!(
+        rt.fixture_reference_valid(Some(position)).await,
+        "new button could not be identified"
+    );
+    ensure!(
+        check.events().is_empty(),
+        "anchor testing sent actual input"
+    );
+    println!("CHECK pointing same=true replacement=false rebound=true input=0");
     Ok(())
 }
 

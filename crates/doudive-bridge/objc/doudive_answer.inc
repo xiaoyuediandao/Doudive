@@ -38,9 +38,13 @@
     } else if ([anchor isEqualToString:@"right"]) {
         x = NSMaxX(safe) - w - 8;
     } else {
-        // Default ("auto"): dock cleanly in open whitespace on the right side of the screen
-        // below the top command pill, keeping center-left document/list views unobstructed.
-        x = NSMaxX(safe) - w - 12;
+        double rect[4];
+        NSRect avoid = doudive_callout_avoid_rect(rect) ? NSMakeRect(rect[0], rect[1], rect[2], rect[3])
+            : NSInsetRect((NSRect){NSEvent.mouseLocation, NSZeroSize}, -40, -40);
+        NSRect left = NSMakeRect(NSMinX(safe)+8, NSMaxY(safe)-72-h, w, h);
+        NSRect right = NSMakeRect(NSMaxX(safe)-w-8, NSMinY(left), w, h);
+        NSRect l = NSIntersectionRect(avoid, left), r = NSIntersectionRect(avoid, right);
+        x = NSWidth(r)*NSHeight(r) > NSWidth(l)*NSHeight(l) ? NSMinX(left) : NSMinX(right);
     }
     CGFloat topLimit = NSMaxY(safe) - 72;
     CGFloat y = MAX(NSMinY(safe), topLimit - h);
@@ -63,6 +67,10 @@
     self.answerScrollView = nil;
     self.answerTitleLabel = nil;
     self.answerBodyPane = nil;
+    self.briefControls = nil;
+    self.briefButtons = nil;
+    self.applySelection = nil;
+    self.briefActionContext = nil;
     [panel orderOut:nil];
     [self syncPillGeometryCache];
 }
@@ -161,7 +169,11 @@
     NSString *visible = self.answerTextView ? self.answerTextView.string
         : (self.lastAnswer.length ? [self styledAnswer:self.lastAnswer].string : nil);
     if (!visible.length) return;
+#ifdef DD_ANSWER_TEST_PASTEBOARD
+    NSPasteboard *pb = DD_ANSWER_TEST_PASTEBOARD;
+#else
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
+#endif
     [pb clearContents];
     if ([pb setString:visible forType:NSPasteboardTypeString]) {
         sender.image = DDSymbol(@"checkmark", 13, NSFontWeightMedium);
@@ -320,6 +332,26 @@ static NSString *DDCircledNumber(NSInteger n) {
         }
     };
 
+    // Pending question first, even for a long brief (`ask_user`) rendered inside the brief without destroying suggestions
+    NSDictionary *pq = [dict[@"pending_question"] isKindOfClass:NSDictionary.class] ? dict[@"pending_question"] : nil;
+    if (pq) {
+        NSString *qText = [pq[@"question"] isKindOfClass:NSString.class] ? pq[@"question"] : @"";
+        if (qText.length) {
+            appendNewline();
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"待您确认" attributes:@{
+                NSFontAttributeName: headingFont,
+                NSForegroundColorAttributeName: DDColor(DDWarning),
+                NSParagraphStyleAttributeName: hPara
+            }]];
+            appendNewline();
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:qText attributes:@{
+                NSFontAttributeName: itemFont,
+                NSForegroundColorAttributeName: ink,
+                NSParagraphStyleAttributeName: bPara
+            }]];
+        }
+    }
+
     // 1) Sections (blue headings + crisp body)
     NSArray *sections = [dict[@"sections"] isKindOfClass:NSArray.class] ? dict[@"sections"] : @[];
     for (id rawSec in sections) {
@@ -372,7 +404,7 @@ static NSString *DDCircledNumber(NSInteger n) {
                 NSForegroundColorAttributeName: rowColor,
                 NSParagraphStyleAttributeName: itemPara
             }]];
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"  [%@]", badge] attributes:@{
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"  %@", badge] attributes:@{
                 NSFontAttributeName: metaFont,
                 NSForegroundColorAttributeName: badgeColor,
                 NSParagraphStyleAttributeName: itemPara
@@ -383,41 +415,6 @@ static NSString *DDCircledNumber(NSInteger n) {
                     NSForegroundColorAttributeName: muted,
                     NSParagraphStyleAttributeName: itemPara
                 }]];
-            }
-        }
-    }
-
-    // 3) Pending question (`ask_user`) rendered inside the brief without destroying suggestions
-    NSDictionary *pq = [dict[@"pending_question"] isKindOfClass:NSDictionary.class] ? dict[@"pending_question"] : nil;
-    if (pq) {
-        NSString *qText = [pq[@"question"] isKindOfClass:NSString.class] ? pq[@"question"] : @"";
-        if (qText.length) {
-            appendNewline();
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"待您确认" attributes:@{
-                NSFontAttributeName: headingFont,
-                NSForegroundColorAttributeName: DDColor(DDWarning),
-                NSParagraphStyleAttributeName: hPara
-            }]];
-            appendNewline();
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:qText attributes:@{
-                NSFontAttributeName: itemFont,
-                NSForegroundColorAttributeName: ink,
-                NSParagraphStyleAttributeName: bPara
-            }]];
-            NSArray *opts = [pq[@"options"] isKindOfClass:NSArray.class] ? pq[@"options"] : @[];
-            NSInteger idx = 1;
-            for (id rawOpt in opts) {
-                if (![rawOpt isKindOfClass:NSDictionary.class]) continue;
-                NSString *optLbl = [rawOpt[@"label"] isKindOfClass:NSString.class] ? rawOpt[@"label"] : @"";
-                if (optLbl.length) {
-                    appendNewline();
-                    [out appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@ %@", DDCircledNumber(idx), optLbl] attributes:@{
-                        NSFontAttributeName: bodyFont,
-                        NSForegroundColorAttributeName: accent,
-                        NSParagraphStyleAttributeName: itemPara
-                    }]];
-                    idx++;
-                }
             }
         }
     }
@@ -433,28 +430,177 @@ static NSString *DDCircledNumber(NSInteger n) {
         }]];
     }
 
-    // 5) Sources footer ("依据  ① ...   ② ...")
-    NSArray *sources = [dict[@"sources"] isKindOfClass:NSArray.class] ? dict[@"sources"] : @[];
-    if (sources.count > 0) {
-        NSMutableArray<NSString *> *parts = [NSMutableArray array];
-        for (id rawSrc in sources) {
-            if (![rawSrc isKindOfClass:NSDictionary.class]) continue;
-            NSInteger num = [rawSrc[@"number"] respondsToSelector:@selector(integerValue)] ? [rawSrc[@"number"] integerValue] : (NSInteger)parts.count + 1;
-            NSString *lbl = [rawSrc[@"label"] isKindOfClass:NSString.class] ? rawSrc[@"label"] : @"";
-            if (lbl.length) [parts addObject:[NSString stringWithFormat:@"%@ %@", DDCircledNumber(num), lbl]];
-        }
-        if (parts.count > 0) {
+    // 5) Each link refers to a verified local source. Model text,
+    // Markdown links and URLs never become active links.
+    NSArray *sources=[dict[@"sources"] isKindOfClass:NSArray.class] ? dict[@"sources"] : @[];
+    BOOL haveSource=NO;
+    for (NSDictionary *src in sources) {
+        if (![src isKindOfClass:NSDictionary.class] || ![src[@"label"] isKindOfClass:NSString.class] ||
+            ![src[@"id"] isKindOfClass:NSString.class] || ![src[@"number"] isKindOfClass:NSNumber.class]) continue;
+        if (!haveSource) {
             appendNewline();
-            NSString *line = [NSString stringWithFormat:@"依据  %@", [parts componentsJoinedByString:@"   "]];
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:line attributes:@{
-                NSFontAttributeName: metaFont,
-                NSForegroundColorAttributeName: muted,
-                NSParagraphStyleAttributeName: bPara
-            }]];
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"依据  " attributes:@{
+                NSFontAttributeName:metaFont,NSForegroundColorAttributeName:muted,NSParagraphStyleAttributeName:bPara}]];
+        } else {
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"   " attributes:@{NSFontAttributeName:metaFont}]];
         }
+        haveSource=YES;
+        NSString *caption=[NSString stringWithFormat:@"%@ %@",DDCircledNumber([src[@"number"] integerValue]),src[@"label"]];
+        NSMutableDictionary *attributes=[@{NSFontAttributeName:metaFont,NSForegroundColorAttributeName:muted,
+            NSParagraphStyleAttributeName:bPara} mutableCopy];
+        if (![dict[@"pending_question"] isKindOfClass:NSDictionary.class] && dict[@"task_id"]) {
+            NSDictionary *binding=@{@"session_gen":dict[@"session_gen"] ?: @0, @"task_id":dict[@"task_id"],
+                @"display_rev":dict[@"display_rev"] ?: @0,@"list_rev":dict[@"list_rev"] ?: @0,@"source_id":src[@"id"]};
+            attributes[@"DoudiveSourceBinding"]=binding;
+            attributes[NSLinkAttributeName]=[NSString stringWithFormat:@"doudive-source:%@/%@/%@",binding[@"session_gen"],binding[@"display_rev"],src[@"number"]];
+            attributes[NSToolTipAttributeName]=[src[@"rect"] isKindOfClass:NSArray.class] ? @"在屏幕上指出这条依据" : @"查看对应段落";
+            attributes[NSForegroundColorAttributeName]=accent;
+        }
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:caption attributes:attributes]];
     }
 
     return out;
+}
+
+- (BOOL)textView:(NSTextView *)view clickedOnLink:(id)link atIndex:(NSUInteger)index {
+    // Always consume locally. Only accept the exact binding rendered in this
+    // revision. Never hand an arbitrary URL to NSWorkspace.
+    if (view!=self.answerTextView || !self.answerPanel.visible || !self.briefPersistent ||
+        index>=view.textStorage.length || ![link isKindOfClass:NSString.class]) return YES;
+    NSDictionary *attrs=[view.textStorage attributesAtIndex:index effectiveRange:NULL];
+    NSDictionary *event=attrs[@"DoudiveSourceBinding"];
+    if (!event || ![link isEqual:attrs[NSLinkAttributeName]]) return YES;
+    NSData *data=[NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
+    NSString *json=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    DoudiveCallbacks cb=doudive_get_callbacks();
+    if (cb.on_brief_action && json.length) cb.on_brief_action(json.UTF8String);
+    return YES;
+}
+
+- (void)sendBriefSelection:(NSButton *)sender {
+    if (!self.answerPanel.visible || sender.window != self.answerPanel || !sender.enabled
+        || !self.briefActionContext || !sender.superview) return;
+    NSMutableArray *ids = [NSMutableArray array];
+    if (sender == self.applySelection) {
+        for (NSButton *button in self.briefButtons) {
+            if (button.state == NSControlStateValueOn) [ids addObject:button.identifier];
+        }
+    } else if ([self.briefButtons containsObject:sender] && [sender isKindOfClass:DDBriefChoice.class]) {
+        [ids addObject:((DDBriefChoice *)sender).optionID];
+    }
+    if (!ids.count) return;
+    NSMutableDictionary *event = self.briefActionContext.mutableCopy;
+    event[@"ids"] = ids;
+    NSData *payload = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
+    NSString *json = [[NSString alloc] initWithData:payload encoding:NSUTF8StringEncoding];
+    DoudiveCallbacks cb = doudive_get_callbacks();
+    if (cb.on_brief_action && json.length) cb.on_brief_action(json.UTF8String);
+}
+
+- (void)briefItemToggled:(NSButton *)sender {
+    if (![self.briefButtons containsObject:sender]) return;
+    NSInteger n = 0;
+    for (NSButton *button in self.briefButtons) if (button.state == NSControlStateValueOn) ++n;
+    self.applySelection.enabled = n != 0;
+    self.applySelection.title = n ? [NSString stringWithFormat:@"修改所选 %ld 项", (long)n] : @"修改所选项";
+}
+
+static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width, CGFloat scale) {
+    if (question || ![item[@"detail"] isKindOfClass:NSString.class] || ![item[@"detail"] length]) return ceil(42*scale);
+    NSFont *font = [NSFont systemFontOfSize:12*scale];
+    NSRect rect = [item[@"detail"] boundingRectWithSize:NSMakeSize(width-42, CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+        attributes:@{NSFontAttributeName:font} context:nil];
+    return ceil(40*scale + NSHeight(rect) + 4);
+}
+
+// The footer stays in view while the explanation above it scrolls. Its own
+// scroll view keeps any number of choices reachable in a small window.
+- (void)installBriefControls:(NSDictionary *)dict options:(NSArray *)items
+                     frame:(NSRect)frame question:(BOOL)isQuestion scale:(CGFloat)scale {
+    NSMutableSet *selected = [NSMutableSet set];
+    if (!isQuestion && [self.briefActionContext[@"list_rev"] isEqual:dict[@"list_rev"]]
+        && [self.briefActionContext[@"task_id"] isEqual:dict[@"task_id"]]) {
+        for (NSButton *b in self.briefButtons) if (b.state == NSControlStateValueOn && b.identifier) [selected addObject:b.identifier];
+    }
+    [self.briefControls removeFromSuperview];
+    self.briefButtons = nil;
+    self.applySelection = nil;
+    self.briefControls = nil;
+    self.briefActionContext = nil;
+    if (!items.count) return;
+    NSDictionary *q = isQuestion ? dict[@"pending_question"] : nil;
+    NSMutableDictionary *context = [@{@"session_gen":dict[@"session_gen"] ?: @0,
+        @"task_id":q[@"task_id"] ?: dict[@"task_id"] ?: @0,
+        @"display_rev":dict[@"display_rev"] ?: @0, @"list_rev":dict[@"list_rev"] ?: @0} mutableCopy];
+    if (q) context[@"question_id"] = q[@"question_id"] ?: @0;
+    self.briefActionContext = context;
+    DDPane *container = DDPanel(self.answerBodyPane, frame, nil, 0);
+    self.briefControls = container;
+    CGFloat width = NSWidth(frame);
+    DDDivider(container,0);
+    CGFloat y = 0;
+    CGFloat listHeight = NSHeight(frame) - (isQuestion ? 34 : 70);
+    DDText(container, isQuestion ? @"点击选择，或说出序号" : @"勾选要修改的项目", NSMakeRect(2, 6, width-4, 20),
+        12, NSFontWeightMedium, DDMuted());
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 30, width, listHeight)];
+    scroll.drawsBackground = NO;
+    scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
+    scroll.scrollerStyle = NSScrollerStyleOverlay;
+    DDPane *rows = [[DDPane alloc] initWithFrame:NSMakeRect(0,0,width,listHeight)];
+    NSMutableArray *buttons = [NSMutableArray array];
+    for (NSDictionary *item in items) {
+        NSUInteger idx = buttons.count;
+        NSString *label = item[@"label"];
+        NSButton *button;
+        if (isQuestion) {
+            DDBriefChoice *choice = [[DDBriefChoice alloc] initWithFrame:NSZeroRect];
+            choice.optionID = item[@"id"];
+            choice.ordinal = idx + 1;
+            choice.title = label;
+            choice.target = self;
+            choice.action = @selector(sendBriefSelection:);
+            if (idx < 9) {
+                choice.keyEquivalent = [NSString stringWithFormat:@"%lu", (unsigned long)idx+1];
+                choice.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+            }
+            [choice setAccessibilityLabel:[NSString stringWithFormat:@"选项 %lu，%@", (unsigned long)idx+1, label]];
+            button = choice;
+        } else {
+            button = [NSButton checkboxWithTitle:[NSString stringWithFormat:@"%@  %@", item[@"number"], label]
+                target:self action:@selector(briefItemToggled:)];
+            button.identifier = item[@"id"];
+            button.lineBreakMode = NSLineBreakByTruncatingMiddle;
+            button.state = [selected containsObject:item[@"id"]] ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        button.font = [NSFont systemFontOfSize:13*scale weight:NSFontWeightMedium];
+        button.toolTip = label;
+        CGFloat rowH = DDBriefRowHeight(item, isQuestion, width, scale);
+        CGFloat buttonH = ceil((isQuestion ? 37 : 32)*scale);
+        button.frame = NSMakeRect(2, y+1, width-10, buttonH);
+        [rows addSubview:button];
+        if (!isQuestion && [item[@"detail"] isKindOfClass:NSString.class] && [item[@"detail"] length]) {
+            [button setAccessibilityHelp:item[@"detail"]];
+            DDWrap(rows, item[@"detail"], NSMakeRect(26,y+buttonH,width-42,rowH-buttonH-6), 12*scale);
+        }
+        y += rowH;
+        [buttons addObject:button];
+    }
+    self.briefButtons = buttons;
+    [rows setFrameSize:NSMakeSize(width, MAX(y, listHeight))];
+    scroll.documentView = rows;
+    [container addSubview:scroll];
+    if (!isQuestion) {
+        DDText(container, @"另存修订稿，不发送", NSMakeRect(2, NSHeight(frame)-31, width-158, 22), 12, NSFontWeightRegular, DDMuted());
+        DDButton *apply = [[DDButton alloc] initWithFrame:NSMakeRect(width-151,NSHeight(frame)-36,148,33)];
+        apply.target = self;
+        apply.action = @selector(sendBriefSelection:);
+        apply.title = @"修改所选项";
+        [container addSubview:apply];
+        self.applySelection = apply;
+        [self briefItemToggled:buttons.firstObject];
+    }
 }
 
 - (void)presentBriefFromJson:(NSString *)jsonStr forceReopen:(BOOL)forceReopen {
@@ -528,8 +674,27 @@ static NSString *DDCircledNumber(NSInteger n) {
         forcedApp = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     }
 
+    NSDictionary *question = [dict[@"pending_question"] isKindOfClass:NSDictionary.class] ? dict[@"pending_question"] : nil;
+    NSArray *rawControls = question ? question[@"options"] : dict[@"checklist"];
+    NSMutableArray *items = [NSMutableArray array];
+    if ([rawControls isKindOfClass:NSArray.class]) for (NSDictionary *item in rawControls) {
+        if (![item isKindOfClass:NSDictionary.class] || ![item[@"label"] isKindOfClass:NSString.class]
+            || ![item[@"id"] isKindOfClass:NSString.class] || ![item[@"id"] length] || ![item[@"label"] length]) continue;
+        if (!question && (![@[@"rewrite", @"format_bold", @"format_other"] containsObject:item[@"kind"]]
+            || ![item[@"status"] isEqual:@"proposed"] || ![item[@"doc_target"] isKindOfClass:NSString.class]
+            || ![item[@"paragraph"] isKindOfClass:NSNumber.class])) continue;
+        [items addObject:item];
+    }
     NSAttributedString *styled = [self styledBriefFromDict:dict inkColor:inkColor mutedColor:mutedColor];
     self.lastAnswer = styled.string;
+    // Keep the full copyable answer, with only one visible row per action.
+    if (!question && items.count) {
+        NSMutableDictionary *display = [dict mutableCopy];
+        NSMutableArray *readOnly = [rawControls mutableCopy];
+        [readOnly removeObjectsInArray:items];
+        display[@"checklist"] = readOnly;
+        styled = [self styledBriefFromDict:display inkColor:inkColor mutedColor:mutedColor];
+    }
 
     // If the user locally collapsed this brief in-session, store the latest snapshot without popping back up.
     if (self.briefCollapsedByUser && !shouldReopen) {
@@ -547,8 +712,16 @@ static NSString *DDCircledNumber(NSInteger n) {
     NSRect inkRect = [styled boundingRectWithSize:NSMakeSize(contentWidth - 8, CGFLOAT_MAX)
         options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
     CGFloat textHeight = MAX(56.0, ceil(NSHeight(inkRect)) + 26.0);
-    CGFloat viewport = MIN(textHeight, MIN(560.0, floor(NSHeight(screen.visibleFrame) * 0.68)));
+    CGFloat scale = [style[@"font_scale"] respondsToSelector:@selector(doubleValue)] ?
+        MAX(1, MIN(1.45,[style[@"font_scale"] doubleValue])) : 1;
+    CGFloat maxH = MIN(680.0, floor(NSHeight(screen.visibleFrame) * 0.74));
+    CGFloat rowsH = 0;
+    for (NSDictionary *item in items) rowsH += DDBriefRowHeight(item, question != nil, width-36, scale);
+    CGFloat controlsH = items.count ? MIN(rowsH+(question ? 34:70), MAX(140, floor(maxH*.52))) : 0;
+    CGFloat viewport = MIN(textHeight, MIN(560.0, MAX(60, maxH-controlsH)));
     CGFloat headerH = 40.0;
+    NSRect controlsFrame = NSMakeRect(18,headerH+viewport+6,width-36,controlsH);
+
 
     // IN-PLACE REUSE: preserve scroll offset and text selection when updating the same brief!
     if (self.answerPanel && self.answerTextView && self.answerScrollView
@@ -557,8 +730,9 @@ static NSString *DDCircledNumber(NSInteger n) {
         self.answerProgressTimer = nil;
         if (self.answerProgressFill) self.answerProgressFill.hidden = YES;
 
-        NSPoint savedScroll = self.answerScrollView.contentView.bounds.origin;
-        NSArray<NSValue *> *savedSel = [self.answerTextView.selectedRanges copy];
+        BOOL newQuestion = question && ![question[@"question_id"] isEqual:self.briefActionContext[@"question_id"]];
+        NSPoint savedScroll = newQuestion ? NSZeroPoint : self.answerScrollView.contentView.bounds.origin;
+        NSArray<NSValue *> *savedSel = newQuestion ? @[] : [self.answerTextView.selectedRanges copy];
 
         self.answerPanel.appearance = forcedApp;
         self.answerBodyPane.tint = bgColor;
@@ -571,7 +745,7 @@ static NSString *DDCircledNumber(NSInteger n) {
 
         // Resize gently if needed while preserving scroll & selection.
         NSRect frame = self.answerPanel.frame;
-        CGFloat desiredH = headerH + viewport + 16.0;
+        CGFloat desiredH = headerH + viewport + controlsH + 16.0;
         if (fabs(frame.size.height - desiredH) > 8.0 || fabs(frame.size.width - width) > 8.0) {
             frame.size = NSMakeSize(width, desiredH);
             [self.answerPanel setFrame:frame display:YES];
@@ -581,6 +755,9 @@ static NSString *DDCircledNumber(NSInteger n) {
         } else {
             [self.answerTextView setFrameSize:NSMakeSize(contentWidth, MAX(viewport, textHeight))];
         }
+
+        self.answerScrollView.frame = NSMakeRect(16, headerH + 6, width - 28, viewport);
+        [self installBriefControls:dict options:items frame:controlsFrame question:question != nil scale:scale];
 
         // Restore selection clamped to new string bounds
         NSUInteger newLen = self.answerTextView.string.length;
@@ -614,7 +791,7 @@ static NSString *DDCircledNumber(NSInteger n) {
     self.briefPersistent = !ephemeral;
     self.answerVersion++;
 
-    NSRect frame = NSMakeRect(0, 0, width, headerH + viewport + 16.0);
+    NSRect frame = NSMakeRect(0, 0, width, headerH + viewport + controlsH + 16.0);
     DoudiveFloatingPanel *panel = [[DoudiveFloatingPanel alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
@@ -664,6 +841,8 @@ static NSString *DDCircledNumber(NSInteger n) {
     value.verticallyResizable = YES;
     value.autoresizingMask = NSViewWidthSizable;
     [value.textStorage setAttributedString:styled];
+    value.delegate=self;
+    value.linkTextAttributes=@{NSForegroundColorAttributeName:DDAccent(),NSUnderlineStyleAttributeName:@(NSUnderlineStyleSingle)};
     [value setAccessibilityLabel:@"原位简报与清单"];
     scroll.documentView = value;
     [body addSubview:scroll];
@@ -676,6 +855,7 @@ static NSString *DDCircledNumber(NSInteger n) {
     self.answerTextView = value;
     self.answerProgressFill = nil;
 
+    [self installBriefControls:dict options:items frame:controlsFrame question:question != nil scale:scale];
     [self positionBriefPanelWithAnchor:anchor];
     [panel orderFrontRegardless];
     [self syncPillGeometryCache];

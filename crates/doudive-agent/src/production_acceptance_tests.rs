@@ -1490,8 +1490,8 @@ async fn counterexample_1_send_veto_late_approval_chat_switch_and_search_box() {
 
     // Wait until Step 2's outbound send click pauses at confirmation -> freeze + deliver "别发" -> THEN send late approval!
     confirm1_entered_rx.await.unwrap();
-    let _freeze_seq = rt.task_ledger.freeze_for_speech();
-    rt.deliver_user_utterance("别发，先给我看".into(), None);
+    let freeze_seq = rt.task_ledger.freeze_for_speech();
+    rt.deliver_user_utterance_with_seq("别发，先给我看".into(), None, Some(freeze_seq));
     assert!(!rt.task_ledger.is_send_authorized());
     let _ = confirm1_release_tx.send(Ok(()));
 
@@ -2066,7 +2066,6 @@ async fn counterexample_4_walkthrough_false_triggers_and_batch_truncation() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
 
     let (step2_ready_tx, step2_ready_rx) = tokio::sync::oneshot::channel::<u64>();
-    let (step3_ready_tx, step3_ready_rx) = tokio::sync::oneshot::channel::<u64>();
 
     let rt = DoudiveRuntime::for_isolated_test(
         tokio::runtime::Handle::current(),
@@ -2170,8 +2169,8 @@ async fn counterexample_4_walkthrough_false_triggers_and_batch_truncation() {
             req3_str.contains("DO NOT assume") && !req3_str.contains("User completed"),
             "dismissed marker must request verification instead of assuming completion: {req3_str}"
         );
-        // After model verifies the real menu opened, advance by 1 step to Step 2 and finish!
-        let _ = step3_ready_tx.send(rt_srv.current_guide_epoch());
+        // There is no AX evidence in this fixture. A disappearing marker must
+        // not let the model promote a misclick into a verified step.
         send_ws_turn(
             &mut ws,
             "resp_ce4_3",
@@ -2191,14 +2190,16 @@ async fn counterexample_4_walkthrough_false_triggers_and_batch_truncation() {
         .await;
 
         let req4 = recv_ws_json(&mut ws).await;
-        assert!(req4.to_string().contains("DO NOT assume"));
+        assert!(req4
+            .to_string()
+            .contains("Walkthrough advancement rejected"));
         send_ws_turn(
             &mut ws,
             "resp_ce4_4",
             vec![fn_call_item(
-                "c_ce4_done",
-                "done",
-                json!({ "summary": "已陪您完成导出操作" }),
+                "c_ce4_ask",
+                "ask_user",
+                json!({ "kind":"blocked","question":"文件菜单是否已经打开？","options":["已打开","还没有"] }),
             )],
             None,
         )
@@ -2220,31 +2221,14 @@ async fn counterexample_4_walkthrough_false_triggers_and_batch_truncation() {
         tokio::time::sleep(Duration::from_millis(160)).await;
         // Simulate misclick / scroll dismissing marker
         rt_drv.test_visible_marker.store(0, Ordering::Release);
-
-        let before3 = step3_ready_rx.await.unwrap();
-        for _ in 0..100 {
-            if rt_drv.current_guide_epoch() > before3 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let ep3 = rt_drv.current_guide_epoch().saturating_sub(1);
-        rt_drv.test_visible_marker.store(ep3, Ordering::Release);
-        tokio::time::sleep(Duration::from_millis(160)).await;
-        rt_drv.test_visible_marker.store(0, Ordering::Release);
     });
 
     rt.submit_turn(UserInputTurn::Text("教我一步步导出文档".into()));
     wait_for_outer_turn(&rt, Duration::from_secs(8)).await;
     server.await.unwrap();
-
     assert_eq!(mutating_dispatches.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        rt.task_ledger.current_phase(),
-        Some(TaskPhase::Answered {
-            label: "Done · 已回答"
-        })
-    );
+    assert!(rt.task_ledger.is_awaiting_answer());
+    assert!(rt.task_ledger.is_verified_done_or_answered().is_none());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -3069,7 +3053,9 @@ async fn counterexample_8_zero_action_done_requires_real_local_observation() {
             });
         }
 
-        rt.submit_turn(UserInputTurn::Text("打开计算器".into()));
+        // An extra constraint intentionally takes the provider route. The bare
+        // launch has dedicated local foreground/readback tests.
+        rt.submit_turn(UserInputTurn::Text("打开计算器，核实窗口".into()));
         wait_for_outer_turn(&rt, Duration::from_secs(6)).await;
         server.await.unwrap();
 
@@ -3146,23 +3132,13 @@ async fn r1_takeover_epoch_and_same_pid_window_switch_block_stale_writes() {
         )
         .await;
 
-        // Step 3: Verify HUMAN_TAKEOVER blocked click 2, then pause cleanly via ask_user.
-        let req3 = recv_ws_json(&mut ws).await;
+        // A physical takeover now pauses locally. A third request would expose
+        // the newly selected window and waste an unnecessary generation.
+        let next = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
         assert!(
-            req3.to_string().contains("HUMAN_TAKEOVER"),
-            "human takeover during confirm + post-140ms cooldown MUST block with HUMAN_TAKEOVER: {req3}"
+            !matches!(next, Ok(Some(Ok(Message::Text(_))))),
+            "must not replan after takeover"
         );
-        send_ws_turn(
-            &mut ws,
-            "resp_r1_3",
-            vec![fn_call_item(
-                "r1_ask",
-                "ask_user",
-                json!({ "kind": "blocked", "question": "检测到您接管了鼠标，是否继续？", "options": [] }),
-            )],
-            None,
-        )
-        .await;
     });
 
     let rt = DoudiveRuntime::for_isolated_test(
@@ -3249,6 +3225,7 @@ async fn r1_takeover_epoch_and_same_pid_window_switch_block_stale_writes() {
 
     wait_for_outer_turn(&rt, Duration::from_secs(6)).await;
     server.await.unwrap();
+    assert!(rt.task_ledger.is_paused());
     assert_eq!(
         dispatches.load(Ordering::SeqCst),
         0,
@@ -4864,8 +4841,8 @@ async fn four_switch_matrix_and_live_video_continuous_perception_during_blocking
                     let _ = tx.send(start);
                 }
                 if live_video {
-                    // Simulate a 1.1s blocking OS action while Live video streams continuously!
-                    std::thread::sleep(Duration::from_millis(1100));
+                    // Exercise the full three-second T12 blocking action.
+                    std::thread::sleep(Duration::from_secs(3));
                 }
                 *t1_win_ref.lock() = Some((start, Instant::now()));
             }
@@ -4900,8 +4877,17 @@ async fn four_switch_matrix_and_live_video_continuous_perception_during_blocking
                     at: Instant::now(),
                 })
                 .unwrap();
-            // Let `live_task` process `SessionStarted` before starting the tool turn.
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            // Live audio must operate independently of VideoToolbox startup.
+            let audio_started = Instant::now();
+            cmd_tx.send(LiveUserCmd::Audio(vec![0.15; 320])).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), peer.audio_rx.recv())
+                .await
+                .expect("microphone must not block on cold encoder")
+                .unwrap();
+            println!(
+                "LIVE pre-encoder audio={}ms",
+                audio_started.elapsed().as_millis()
+            );
 
             // Background synthetic desktop frame producer (960x540 BGRA changing every 200ms)
             let frames_hub = rt.frames.clone();
@@ -4927,21 +4913,42 @@ async fn four_switch_matrix_and_live_video_continuous_perception_during_blocking
                 }
             });
 
+            // T12 measures perception during a tool, after video is operational.
+            // Cold startup is checked separately above and never gates real actions.
+            tokio::time::timeout(Duration::from_secs(12), peer.video_rx.recv())
+                .await
+                .expect("cold VideoToolbox initialization timed out")
+                .unwrap();
+            println!("LIVE first H264={}ms", audio_started.elapsed().as_millis());
             // Launch outer task (no send permission!)
             rt.submit_turn(UserInputTurn::Text(
                 "打开报表并核对数据，先给我看，别发".into(),
             ));
 
-            // Wait until Tool 1 starts its 1.1s blocking execution, then wait 350ms and inject
-            // a Live visual popup `DelegationCreated` MID-ACTION!
+            // A visual delegation requires two different transmitted frames.
+            // At 4 fps a fixed 350 ms sleep may see only the very first frame.
             let t1_start = t1_rx.await.unwrap();
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            let baseline = peer.counters.video_frames_sent.load(Ordering::Acquire);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while peer.counters.video_frames_sent.load(Ordering::Acquire) < baseline + 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "expected two transmissions, got {} live ended={}, now {}ms",
+                    peer.counters.video_frames_sent.load(Ordering::Acquire),
+                    live_task.is_finished(),
+                    t1_start.elapsed().as_millis()
+                )
+            });
             peer.event_tx
                 .send(LiveSessionEvent::DelegationCreated {
                     event_id: "ev_mid_popup".into(),
                     delegation_id: "del_mid_popup".into(),
                     target: "client".into(),
-                    offset_ms: 400,
+                    offset_ms: t1_start.elapsed().as_millis() as u64 + 60,
                 })
                 .unwrap();
 
@@ -4967,8 +4974,8 @@ async fn four_switch_matrix_and_live_video_continuous_perception_during_blocking
                 }
             }
             assert!(
-                frames_during_tool >= 2,
-                "Live Video enabled MUST continuously encode & stream >=2 real H.264 frames DURING blocking tool execution (got during={frames_during_tool}, total={total_frames_seen}, before={before_tool}, after={after_tool}, counter={}, latest_seq={:?}, share_active={})",
+                frames_during_tool >= 6,
+                "Live Video enabled MUST continuously encode & stream >=6 real H.264 frames DURING blocking tool execution (got during={frames_during_tool}, total={total_frames_seen}, before={before_tool}, after={after_tool}, counter={}, latest_seq={:?}, share_active={})",
                 peer.counters.video_frames_sent.load(Ordering::Relaxed),
                 rt.frames.latest().map(|f| f.seq),
                 rt.task_ledger.is_screen_share_active(),
@@ -4976,6 +4983,7 @@ async fn four_switch_matrix_and_live_video_continuous_perception_during_blocking
 
             // Verify stale Tool 2 (`旧坐标继续按钮`) was SKIPPED due to mid-action Live popup,
             // AND visual recheck NEVER widened `send_authorized`!
+            println!("LIVE T12 steer={steer_enabled}, frames_during_3s_tool={frames_during_tool}, total={total_frames_seen}");
             let log = dispatched.lock().clone();
             assert_eq!(
                 log.len(),
@@ -5023,3 +5031,9 @@ async fn four_switch_matrix_and_live_video_continuous_perception_during_blocking
         .expect_err("missing session.started must timeout and fail cleanly");
     assert!(err.to_string().contains("超时"));
 }
+
+#[path = "interaction_regressions.rs"]
+mod interaction_regressions;
+
+#[path = "live_provider_acceptance.rs"]
+mod live_provider_acceptance;

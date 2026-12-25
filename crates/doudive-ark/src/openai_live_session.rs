@@ -413,7 +413,7 @@ impl LiveTimelineTracker {
     /// never double-dispatch an already-flushed utterance, while two separate utterances of the
     /// exact same phrase at distinct timestamps remain distinct!).
     pub fn mark_consumed(&mut self, start_ms: u64, end_ms: u64, dispatched_text: &str) {
-        let eff_end = end_ms.max(start_ms).max(self.last_observed_end_ms);
+        let eff_end = end_ms.max(start_ms);
         self.consumed_until_ms = self.consumed_until_ms.max(eff_end);
         if self.dispatched_spans.len() >= 32 {
             self.dispatched_spans.pop_front();
@@ -429,7 +429,12 @@ impl LiveTimelineTracker {
             return None;
         }
         let window_start = self.consumed_until_ms.saturating_add(1);
-        let txt = self.transcript_in_window(window_start, up_to_ms.saturating_add(150));
+        let txt: String = self
+            .fragments
+            .values()
+            .filter(|(end, _)| *end >= window_start && *end <= up_to_ms)
+            .map(|(_, text)| text.as_str())
+            .collect();
         let trimmed = txt.trim();
         if trimmed.is_empty() {
             return None;
@@ -512,10 +517,18 @@ impl LiveTimelineTracker {
     }
 }
 
+/// The owner of the microphone can synchronously close this gate even if
+/// the event loop is stalled. A later session cannot reopen the old one.
+struct CapturePermit {
+    active: Arc<AtomicBool>,
+    video_allowed: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
 /// Latest-frame single-slot H.264 queue: congestion drops stale pending frames and flags
 /// `needs_keyframe` so real-time audio and control messages never stall behind video bursts.
 #[derive(Clone, Default)]
 struct LatestVideoFrameSlot {
+    permit: Arc<OnceLock<CapturePermit>>,
     inner: Arc<Mutex<VideoSlotState>>,
     dropped_frames: Arc<AtomicU64>,
     needs_keyframe: Arc<AtomicBool>,
@@ -530,6 +543,7 @@ struct VideoSlotState {
 impl LatestVideoFrameSlot {
     fn new(sharing_enabled: bool) -> Self {
         Self {
+            permit: Arc::new(OnceLock::new()),
             inner: Arc::new(Mutex::new(VideoSlotState {
                 pending: None,
                 sharing_enabled,
@@ -556,8 +570,19 @@ impl LatestVideoFrameSlot {
         }
     }
 
+    fn capture_active(&self) -> bool {
+        self.permit
+            .get()
+            .is_none_or(|p| p.active.load(Ordering::Acquire))
+    }
+
     fn take(&self) -> Option<(Vec<u8>, bool)> {
-        self.inner.lock().ok()?.pending.take()
+        let frame = self.inner.lock().ok()?.pending.take()?;
+        if !self.capture_active() || self.permit.get().is_some_and(|p| !(p.video_allowed)()) {
+            self.needs_keyframe.store(true, Ordering::Release);
+            return None;
+        }
+        Some(frame)
     }
 
     fn set_sharing_enabled(&self, enabled: bool) {
@@ -639,7 +664,7 @@ impl OpenAiLiveSession {
             .name("doudive-synth-live-peer".into())
             .spawn(move || {
                 let mut pcm_carry: VecDeque<f32> = VecDeque::with_capacity(640);
-                while alive_worker.load(Ordering::Acquire) {
+                while alive_worker.load(Ordering::Acquire) && vs_worker.capture_active() {
                     while let Ok(cmd) = cmd_rx.try_recv() {
                         match cmd {
                             LiveControlCmd::Json(s) => {
@@ -713,6 +738,19 @@ impl OpenAiLiveSession {
 
     pub fn dropped_video_frames(&self) -> u64 {
         self.video_slot.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    /// Recheck the capture lifetime on the media thread, not just when
+    /// video was enqueued. The grant is immutable for a session.
+    pub fn bind_capture(
+        &self,
+        active: Arc<AtomicBool>,
+        video_allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        let _ = self.video_slot.permit.set(CapturePermit {
+            active,
+            video_allowed: Box::new(video_allowed),
+        });
     }
 
     /// Enables or immediately revokes outbound video sharing, purging any unsent buffered frame.
@@ -1034,7 +1072,7 @@ pub async fn connect_openai_live_webrtc(
         let mut media_tick = tokio::time::interval(Duration::from_millis(20));
         media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        loop {
+        while alive_driver.load(Ordering::Acquire) && video_reader.capture_active() {
             if let Some(since) = st.ice_disconnected_at {
                 if since.elapsed() >= ICE_DISCONNECT_GRACE {
                     st.close_reason = "Live WebRTC ICE 连接中断".to_owned();
@@ -1089,6 +1127,7 @@ pub async fn connect_openai_live_webrtc(
                     }
                 }
                 _ = media_tick.tick(), if st.dc_id.is_some() => {
+                    if !video_reader.capture_active() { break; }
                     // 1. Audio fast path first (bounded 20ms chunks, never blocked by video).
                     let _ = audio_reader.drain_into(&mut pcm_buf, FRAME_SAMPLES_16K * 8);
                     let mut audio_sent_this_tick = 0usize;
@@ -1255,6 +1294,27 @@ mod tests {
         assert!(tracker
             .reconcile_final_transcript("ev_5_done_dup", "发给客户", 4500, 5100)
             .is_none());
+    }
+
+    #[test]
+    fn mic_drop_and_share_revocation_block_queued_video_at_the_writer() {
+        let slot = LatestVideoFrameSlot::new(true);
+        let mic = Arc::new(AtomicBool::new(true));
+        let share = Arc::new(AtomicBool::new(true));
+        let grant = share.clone();
+        let _ = slot.permit.set(CapturePermit {
+            active: mic.clone(),
+            video_allowed: Box::new(move || grant.load(Ordering::Acquire)),
+        });
+        slot.push(vec![1], true);
+        share.store(false, Ordering::Release);
+        assert!(slot.take().is_none());
+        assert!(slot.capture_active(), "audio may continue without sharing");
+        share.store(true, Ordering::Release);
+        slot.push(vec![2], true);
+        mic.store(false, Ordering::Release);
+        assert!(!slot.capture_active());
+        assert!(slot.take().is_none());
     }
 
     #[test]

@@ -32,6 +32,12 @@ pub(crate) fn requested(input: &str) -> bool {
     .find_map(|verb| compact.strip_prefix(verb)) else {
         return false;
     };
+    if matches!(
+        obj.trim().trim_end_matches('吧'),
+        "刚才那个" | "刚才那一个" | "刚才那个按钮" | "刚刚那个" | "刚才那个输入框" | "刚才这个"
+    ) {
+        return true;
+    }
     let obj = obj
         .trim()
         .trim_start_matches("刚才")
