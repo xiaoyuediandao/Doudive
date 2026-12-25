@@ -28,6 +28,15 @@ mod focus;
 #[path = "perception.rs"]
 mod perception;
 use focus::Origin;
+
+/// Only an unambiguous, standalone stop can bypass the online planner.
+/// A normal utterance can never grant input authority through this path.
+pub(crate) fn is_streaming_stop(text: &str) -> bool {
+    let text = text.trim();
+    !text.contains(['?', '？'])
+        && (text.trim_end_matches(['。', '.', '!', '！']) == "停"
+            || focus::session_control(text, false) == Some(focus::SessionControl::Stop))
+}
 #[path = "forms.rs"]
 mod forms;
 #[path = "grounding.rs"]
@@ -78,7 +87,7 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -91,6 +100,31 @@ pub enum UserInputTurn {
         start_frame: Option<Arc<RawFrame>>,
         duration_ms: u64,
     },
+}
+
+/// Losing the ability to hear a correction revokes input for the speech
+/// task that owns this connection. An intentional mic mute drops the sender
+/// without signalling a fault, leaving an already accepted task alone.
+async fn guard_speech_task<T>(
+    link: Option<watch::Receiver<bool>>,
+    token: &AtomicBool,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(mut lost) = link else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        fault = async { lost.wait_for(|down| *down).await.is_ok() } => {
+            if fault {
+                token.store(true, Ordering::Release);
+                anyhow::bail!("语音连接中断，已暂停本次操作。重连后请重新确认指令");
+            }
+        }
+        result = &mut work => return result,
+    }
+    work.await
 }
 
 /// An outstanding response and *all* of its tool results travel together.
@@ -1032,7 +1066,27 @@ impl DoudiveRuntime {
         });
     }
 
-    pub(crate) fn deliver_user_utterance(self: &Arc<Self>, text: String) {
+    pub(crate) fn deliver_streaming_clause(
+        self: &Arc<Self>,
+        source: &AtomicBool,
+        lost: &watch::Sender<bool>,
+        text: &str,
+    ) {
+        // The mic can be stopped and restarted while the old socket is unwinding.
+        // Serialize checking the session and publishing its last clause with mute.
+        let _change = self.voice_change.lock();
+        if !source.load(Ordering::Acquire) || text.is_empty() {
+            return;
+        }
+        bridge::append_log(&format!("[VOICE] {text}"));
+        if is_streaming_stop(text) {
+            self.stop_locked();
+        } else {
+            self.deliver_user_utterance(text.to_owned(), Some(lost.subscribe()));
+        }
+    }
+
+    fn deliver_user_utterance(self: &Arc<Self>, text: String, link: Option<watch::Receiver<bool>>) {
         self.stop_voice_reply();
         if let Some((_, tx)) = self.agent_inbox.lock().as_ref() {
             if tx.send(text.clone()).is_ok() {
@@ -1040,17 +1094,13 @@ impl DoudiveRuntime {
                 return;
             }
         }
-        self.submit_direct_voice_goal(text);
-    }
-
-    /// Launches a finalized streaming-voice goal directly on the active flagship model without
-    /// local keyword whitelists.
-    pub(crate) fn submit_direct_voice_goal(self: &Arc<Self>, goal: String) {
-        let stored = goal.clone();
         self.start_work(
             Origin::Typed,
-            Some(stored),
-            move |job| async move { job.run_task(UserInputTurn::Text(goal)).await },
+            Some(text.clone()),
+            move |job| async move {
+                let work = Box::pin(job.run_task(UserInputTurn::Text(text)));
+                guard_speech_task(link, &job.token, work).await
+            },
             false,
         );
     }
@@ -1446,8 +1496,13 @@ impl DoudiveRuntime {
     }
 
     pub fn stop_active_task(&self) {
+        let _change = self.voice_change.lock();
+        self.stop_locked();
+    }
+
+    fn stop_locked(&self) {
         self.stop_voice_reply();
-        self.mute();
+        self.mute_locked(None);
         self.cancel_work();
         self.recent_document.lock().take();
         self.release_capture();
@@ -1952,7 +2007,7 @@ impl DoudiveRuntime {
                 .as_ref()
                 .is_some_and(|(_, tx)| !tx.is_closed());
             if alive && !text.trim().is_empty() {
-                self.deliver_user_utterance(text.trim().to_owned());
+                self.deliver_user_utterance(text.trim().to_owned(), None);
                 return;
             }
         }
@@ -9465,6 +9520,83 @@ fn can_reobserve(msg: &str) -> bool {
 
 fn valid_point(x: f64, y: f64) -> bool {
     (0.0..=1000.).contains(&x) && (0.0..=1000.).contains(&y)
+}
+
+#[cfg(test)]
+mod speech_guard_tests {
+    use super::*;
+
+    #[test]
+    fn only_standalone_stops_bypass_the_planner() {
+        for word in ["停", "停！", "停止任务", "豆豆，停止操作。", "Stop now"] {
+            assert!(is_streaming_stop(word), "{word}");
+        }
+        for other in [
+            "停止？",
+            "停在这个页面",
+            "停止播放",
+            "输入停止任务",
+            "他说停止任务",
+            "don't stop",
+            "stopwatch",
+            "",
+        ] {
+            assert!(!is_streaming_stop(other), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn link_loss_beats_a_ready_action_and_revokes_only_its_own_token() {
+        let (tx, rx) = watch::channel(false);
+        let token = AtomicBool::new(false);
+        tx.send(true).unwrap();
+        let result: Result<()> = guard_speech_task(Some(rx), &token, async {
+            panic!("stale action ran");
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(token.load(Ordering::Acquire));
+
+        let typed = AtomicBool::new(false);
+        assert!(guard_speech_task(None, &typed, async { Ok(()) })
+            .await
+            .is_ok());
+        assert!(!typed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn connection_loss_cancels_a_stalled_request_without_waiting_for_model_timeout() {
+        let (tx, rx) = watch::channel(false);
+        let token = AtomicBool::new(false);
+        let work = async {
+            tx.send(true).unwrap();
+            std::future::pending::<Result<()>>().await
+        };
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            guard_speech_task(Some(rx), &token, work),
+        )
+        .await
+        .expect("lost link was ignored");
+        assert!(result.is_err());
+        assert!(token.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn intentional_mute_keeps_an_accepted_task_running_once() {
+        let (tx, rx) = watch::channel(false);
+        let token = AtomicBool::new(false);
+        let mut runs = 0;
+        let work = async {
+            runs += 1;
+            drop(tx);
+            tokio::task::yield_now().await;
+            Ok(42)
+        };
+        assert_eq!(guard_speech_task(Some(rx), &token, work).await.unwrap(), 42);
+        assert_eq!(runs, 1);
+        assert!(!token.load(Ordering::Acquire));
+    }
 }
 
 #[cfg(test)]

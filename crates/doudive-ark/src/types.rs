@@ -1043,10 +1043,20 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
         }
         "gui_hotkey" | "hotkey" => {
             let a: HotkeyArgs = serde_json::from_str(args_json)?;
-            if let Some(ms) = a.hold_ms.filter(|v| v.0 >= 50) {
+            let has_cmd = a
+                .keys
+                .split(|c: char| c.is_whitespace() || c == '+' || c == '-')
+                .any(|tok| {
+                    matches!(
+                        tok.to_ascii_lowercase().as_str(),
+                        "cmd" | "command" | "meta" | "super" | "⌘"
+                    )
+                });
+            let min_hold_ms = if has_cmd { 250 } else { 120 };
+            if let Some(ms) = a.hold_ms.filter(|v| v.0 >= min_hold_ms) {
                 AgentAction::KeyHold {
                     keys: a.keys,
-                    hold_ms: ms.0.clamp(50, 5000) as u64,
+                    hold_ms: ms.0.clamp(min_hold_ms, 5000) as u64,
                     description: a.description,
                 }
             } else {
@@ -1515,6 +1525,38 @@ mod tests {
                 keys: "w".into(),
                 hold_ms: 800,
                 description: "前进".into(),
+            }
+        );
+
+        // Short hold_ms (<120ms) and brief cmd shortcuts (<250ms) normalize to plain Hotkey taps.
+        assert_eq!(
+            parse_tool_call("gui_hotkey", r#"{"keys": "down", "hold_ms": 50}"#).unwrap(),
+            AgentAction::Hotkey {
+                keys: "down".into(),
+                description: String::new(),
+            }
+        );
+        assert_eq!(
+            parse_tool_call("gui_hotkey", r#"{"keys": "cmd space", "hold_ms": 200}"#).unwrap(),
+            AgentAction::Hotkey {
+                keys: "cmd space".into(),
+                description: String::new(),
+            }
+        );
+        assert_eq!(
+            parse_tool_call("gui_hotkey", r#"{"keys": "w", "hold_ms": 150}"#).unwrap(),
+            AgentAction::KeyHold {
+                keys: "w".into(),
+                hold_ms: 150,
+                description: String::new(),
+            }
+        );
+        assert_eq!(
+            parse_tool_call("gui_hotkey", r#"{"keys": "cmd+z", "hold_ms": 300}"#).unwrap(),
+            AgentAction::KeyHold {
+                keys: "cmd+z".into(),
+                hold_ms: 300,
+                description: String::new(),
             }
         );
     }

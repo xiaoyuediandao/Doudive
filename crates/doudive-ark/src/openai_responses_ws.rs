@@ -92,7 +92,7 @@ impl OpenAiResponsesWs {
                 .context("invalid OpenAI Authorization header")?,
         );
         let t0 = Instant::now();
-        let ws = tokio::time::timeout(Duration::from_secs(15), connect_ws_fast(request))
+        let ws = tokio::time::timeout(Duration::from_secs(6), connect_ws_fast(request))
             .await
             .context("OpenAI Responses WebSocket 连接超时")?
             .context("OpenAI Responses WebSocket 连接失败")?;
@@ -189,8 +189,8 @@ impl OpenAiResponsesWs {
         options: InferenceOptions,
     ) -> Result<TurnCompletion> {
         let idle_timeout = match req.speed {
-            ModelSpeed::Fastest => Duration::from_secs(25),
-            ModelSpeed::Default => Duration::from_secs(35),
+            ModelSpeed::Fastest => Duration::from_secs(12),
+            ModelSpeed::Default => Duration::from_secs(18),
             ModelSpeed::Deep => Duration::from_secs(75),
         };
         let body = build_turn_body(&self.base_url, req, options, true)?;

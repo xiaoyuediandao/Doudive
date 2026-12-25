@@ -156,7 +156,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "gui_hotkey",
-            "description": "Press a single key or macOS shortcut, e.g. 'left', 'right', 'up', 'down', 'space', 'return', 'escape', 'tab', 'w', 'cmd space', 'cmd c', 'cmd z'. Optional hold_ms (50-5000) holds the key down before releasing (e.g. game movement/charge).",
+            "description": "Press a single key or macOS shortcut, e.g. 'left', 'right', 'up', 'down', 'space', 'return', 'escape', 'tab', 'w', 'cmd c', 'cmd z', 'cmd w'. Use gui_open_app to launch apps instead of Spotlight shortcuts. Omit hold_ms for normal taps/shortcuts; only set hold_ms (150-5000) when explicitly holding a key down (e.g. game movement/charge).",
             "parameters": {
                 "type": "object",
                 "properties": {

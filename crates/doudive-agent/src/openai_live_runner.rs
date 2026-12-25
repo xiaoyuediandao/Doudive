@@ -2,11 +2,9 @@
 //! executor for Responses models (`gpt-6.1-terra` etc.) and typed Realtime goals.
 //!
 //! Principles:
-//! 1. The model owns intent. Local code never classifies what the user meant; it only executes
-//!    tool calls, keeps the model's view fresh and delivers every new user utterance.
-//! 2. Speak while it works. With streaming ears, each spoken clause is delivered to the running
-//!    agent loop as soon as it is transcribed. The loop keeps going; the model decides whether
-//!    the clause adds to, corrects, replaces or stops the current work.
+//! 1. The model owns task intent. Standalone emergency stops are handled locally.
+//! 2. New words supersede pending actions. A lost transcription session revokes
+//!    input for the task started by that session.
 //! 3. A tool call is bound to the snapshot the model saw. AX ids are positional per snapshot, so
 //!    a queued call is never resolved against a newer tree. Queued pointer calls are dropped when
 //!    the screen changed under them; keyboard calls continue.
@@ -15,7 +13,7 @@ use crate::live_runner::{
     callout_logical_rect, callout_style_code, collect_callout_obstacles, dispatch_live_action_raw,
     effective_step_budget, is_pointer_action, live_wait_ms, sleep_abortable_ms, LiveConfirmGate,
 };
-use crate::orchestrator::{DoudiveRuntime, Execution};
+use crate::orchestrator::{is_streaming_stop, DoudiveRuntime, Execution};
 use anyhow::Result;
 use doudive_ark::responses::InferenceOptions;
 use doudive_ark::{
@@ -70,8 +68,10 @@ const MEMORY_CHARS: usize = 6000;
 const PRECONNECT_AUDIO_SAMPLES: usize = 16_000 * 4;
 
 /// A spoken clause without closing punctuation is delivered after this much transcript silence.
-/// Tightened to 380ms now that `NearFieldGate` + `near_field` noise reduction suppress ambient noise.
-const CLAUSE_IDLE_FLUSH: Duration = Duration::from_millis(380);
+/// Use a calmer window when idle so natural mid-sentence pauses don't launch premature half-tasks,
+/// while keeping fast 380ms interruption when a task is already running (or on stop phrases).
+const CLAUSE_IDLE_FLUSH_IDLE: Duration = Duration::from_millis(650);
+const CLAUSE_IDLE_FLUSH_ACTIVE: Duration = Duration::from_millis(380);
 
 /// Local near-field RMS gate for `gpt-live-transcribe` (`turn_detection: null`).
 /// Zeroes out room noise and distant voices so they are never transcribed into stray turns,
@@ -119,8 +119,8 @@ fn build_flagship_custom_instructions(user_custom: &str) -> String {
         "{DOUDIVE_IDENTITY_RULE}\n\
     【桌面执行器核心原则】\n\
     1. 行动优先：你是 Doudive（macOS 桌面智能领航精灵与操控执行器），不是纯聊天机器人。凡是可以通过操作电脑完成的需求（打开应用/网页、查资料核实页面、点击输入、操控任意桌面 App 或游戏、屏幕标注等），每一轮必须直接调用 `gui_*` / `annotate_*` 执行，严禁仅凭记忆用 `done(summary)` 口头回答来逃避操作。若用户提到的桌面应用当前不在画面中（例如在 `[运行中应用]` 的后台/其他空间或已安装），立即调用 `gui_open_app` 切到前台再操作，绝不要声称“看不到该应用”，也不要误操作同名的浏览器网页标签。只有在用户目标已彻底完成、用户明确纯提问且无需任何桌面操作、或用户要求停止时，才调用 `done(summary)`。\n\
-    2. 持续自主推进与同屏连贯派发：切勿做一两步就调用 `done` 等待催促，也不要用 `done` 复述当前画面或状态来代替行动。只要目标尚未达成，就持续依据最新画面与 `[AX_TREE]` 推进和纠错。同屏确定、低风险的连续动作优先单轮合并发 2–3 个工具减少往返停顿（例如 `gui_fill` 后直接跟 `gui_hotkey(\"return\")`、`gui_click` 点输入框/画布后接 `gui_type(submit=true)` 或 `gui_keys`、多字段表单一次用 `gui_form`）；遇到页面跳转、弹窗、联动菜单或布局不确定时只发 1 个工具；仅等待页面/面板加载完成时单独调用 `gui_wait(ms, until_stable=true)`。\n\
-    3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入，可能还没说完。若明显是旁人闲聊、视频声、口头禅或未对你说的话，直接忽略并继续当前任务（无活跃任务时静默 `done(summary=\"\")` 绝不弹窗）；若是补充、纠正、换任务或停止，立即服从；前半句已足以确定第一步（如先打开某应用）就立刻动手。\n\
+    2. 持续自主推进：按最新指令和画面操作。点击后先检查结果，尤其是开关和菜单项，达到目标就停止。画面、焦点或目标位置不确定时只执行一步再观察。不要提前提交、按回车或重复切换同一开关。相同方法两次没有进展时，重新定位，仍无法确认就用 `done(summary)` 说明阻碍并询问用户。等待页面加载时单独调用 `gui_wait(ms, until_stable=true)`。\n\
+    3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入，可能还没说完。若明显是旁人闲聊、视频声、口头禅或未对你说的话，直接忽略并继续当前任务（无活跃任务时静默 `done(summary=\"\")` 绝不弹窗）；若是补充、纠正、换任务或停止，立即服从；指令不完整时，不要猜测目标执行操作。\n\
     4. 精准定位与指哪问哪（全桌面 App 与手机镜像通用）：上下文附带的 `[用户鼠标位置]` 记录了用户当前鼠标坐标及悬停控件，当用户说「这个是干嘛的」「帮我点这里」「翻译这行」时直接依据它定位；若用户说「点你刚才指的」，参考记忆中刚标注过的坐标直接点击。点击/输入控件时若 `[AX_TREE]` 有对应控件，在 `target` 中带上 `e编号` 和名称（如 `e14 搜索`）；若目标为 iPhone 镜像、游戏、Electron/自绘/终端等无 AX 控件的视觉画面，直接依据最新画面坐标点击、拖拽滑动（`gui_drag`）和输入（`gui_fill`/`gui_type`），绝不要因“缺少输入焦点”而放弃；若附带了 `[聚焦小窗口原图特写]`，直接按其外框全局 0–1000 X/Y 刻度读取精确坐标，避免误触相邻小按钮（如清除/取消）；若上一步效果不符，立刻核对最新画面调整坐标，绝不反复来回点击。\n\
     5. Skydive 级 Tips+箭头标注、交互式分步领航与回答排版：需要指出位置、标记按钮或讲解界面时，首选 `annotate_callout`（悬浮 Tips 气泡 + 自动避让动态指示箭头，自动吸附 `target` 控件框；多点讲解可设 `step_number=1,2,3` 一次标 1–3 个具体小目标，绝不画巨框套住整块面板）；当用户让你「教我一步步做 / 带我操作一遍」时，使用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出当前步并等待用户亲自点击，待画面变化后自动推进到第 2、3 步直到完成！需要向用户汇报或回答问题时才填写 `done(summary)`——结论先行、简短分点（用 `- ` 列表、`**重点**`、`` `代码/网址` ``），纯操作任务完成后 `summary` 留空。"
     );
@@ -152,6 +152,61 @@ fn waveform_from_samples(samples: &[f32]) -> [f32; 16] {
 
 fn clip(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
+}
+
+/// Appends a new user instruction onto `current_goal` while keeping the newest words intact
+/// within `max_chars` (dropping oldest `；`-separated clauses first instead of cutting the tail).
+fn merge_goal_tail(current: &str, update: &str, max_chars: usize) -> String {
+    let current = current.trim();
+    let update = update.trim();
+    if update.is_empty() {
+        return current.chars().take(max_chars).collect();
+    }
+    if current.is_empty() {
+        let count = update.chars().count();
+        return update
+            .chars()
+            .skip(count.saturating_sub(max_chars))
+            .collect();
+    }
+    let combined = format!("{current}；{update}");
+    if combined.chars().count() <= max_chars {
+        return combined;
+    }
+    let mut parts: Vec<&str> = combined
+        .split('；')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    while parts.len() > 1 {
+        parts.remove(0);
+        let joined = parts.join("；");
+        if joined.chars().count() <= max_chars {
+            return joined;
+        }
+    }
+    let last = parts.pop().unwrap_or(update);
+    let len = last.chars().count();
+    last.chars().skip(len.saturating_sub(max_chars)).collect()
+}
+
+fn clause_idle_flush_delay(task_active: bool, pending_clause: &str) -> Duration {
+    if task_active || is_streaming_stop(pending_clause) {
+        CLAUSE_IDLE_FLUSH_ACTIVE
+    } else {
+        CLAUSE_IDLE_FLUSH_IDLE
+    }
+}
+
+fn should_flush_idle_clause(trimmed: &str, task_active: bool) -> bool {
+    let meaningful = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    if meaningful == 0 {
+        return false;
+    }
+    if is_streaming_stop(trimmed) {
+        return true;
+    }
+    task_active || meaningful >= 2
 }
 
 fn remember(rt: &DoudiveRuntime, entry: String) {
@@ -207,6 +262,20 @@ fn drain_flagship_updates(
         updates.push(m);
     }
     updates.iter().any(|m| crate::safety::ask_each(m))
+}
+
+/// The planner has seen neither a queued correction nor one received
+/// during this turn. This applies to the first tool as well as later ones.
+fn newer_input(inbox: &mpsc::UnboundedReceiver<String>, updates: &[String]) -> bool {
+    !updates.is_empty() || !inbox.is_empty()
+}
+
+fn stale_tool_message(partial_text: bool) -> &'static str {
+    if partial_text {
+        "Interrupted by new user input. A prefix was typed without pressing Return. Inspect the current field and do not replay already typed text."
+    } else {
+        SKIP_USER_SPOKE
+    }
 }
 
 /// An optional loading wait can only be the first tool of a fresh live
@@ -297,7 +366,6 @@ fn reuse_open_settle(frames: &FrameHub, settled: Option<u64>, canvas: bool) -> b
 /// stay buffered to join the real command instead of triggering an empty reply.
 fn take_clause(buffer: &mut String) -> Option<String> {
     const TERMINAL: [char; 6] = ['。', '！', '？', '.', '!', '?'];
-    const PAUSE: [char; 4] = ['，', '；', ',', ';'];
     const ALL_STOPS: [char; 10] = ['，', '。', '！', '？', '；', ',', '.', '!', '?', ';'];
 
     let cut = buffer.rfind(|c| ALL_STOPS.contains(&c))?;
@@ -312,19 +380,15 @@ fn take_clause(buffer: &mut String) -> Option<String> {
         return None;
     }
     let min_chars = if TERMINAL.contains(&ch) { 2 } else { 4 };
-    if meaningful < min_chars && PAUSE.contains(&ch) {
+    // Keep a one-character fragment until another word or the existing idle
+    // deadline. A standalone stop must not wait for the online planner.
+    if meaningful < min_chars && !is_streaming_stop(candidate) {
         return None;
     }
-    if meaningful < min_chars {
-        // Short 1-char sentence like "停。": flush immediately only on terminal stop if alphanumeric.
-        if TERMINAL.contains(&ch) && meaningful >= 1 {
-            let clause = candidate.to_owned();
-            buffer.drain(..end);
-            return Some(clause);
-        }
-        return None;
+    let mut clause = candidate.to_owned();
+    if matches!(ch, '?' | '？') {
+        clause.push(ch);
     }
-    let clause = candidate.to_owned();
     buffer.drain(..end);
     Some(clause)
 }
@@ -432,17 +496,20 @@ struct LiveSnapshot {
     is_zero_ax_visual: bool,
 }
 
-/// Keeps `ModelSpeed::Fastest` (`reasoning: "none"` on `gpt-6*`) across normal
-/// desktop AND pure-vision / iPhone Mirroring / game surfaces (which already receive
-/// high-detail ruled focus crops) for Skydive-grade responsiveness. Elevates to
-/// `ModelSpeed::Default` (`reasoning: "low"`) only when the model explicitly zoomed
-/// into fine detail (`has_manual_zoom`) or got stuck repeating/oscillating (`is_oscillating`).
+/// Elevates `ModelSpeed::Fastest` (`reasoning: "none"` on `gpt-6*`) to `ModelSpeed::Default`
+/// (`reasoning: "low"`) when operating on zero-AX pure-vision surfaces (e.g. iPhone Mirroring,
+/// games, remote canvases), zoomed detail views, or repeated/oscillating steps so visual spatial
+/// grounding and self-correction stay sharp without slowing normal AX-grounded desktop clicks.
 fn effective_flagship_speed(
     configured: ModelSpeed,
+    is_zero_ax_visual: bool,
+    has_focus_crop: bool,
     has_manual_zoom: bool,
     is_oscillating: bool,
 ) -> ModelSpeed {
-    if configured == ModelSpeed::Fastest && (has_manual_zoom || is_oscillating) {
+    if configured == ModelSpeed::Fastest
+        && (is_zero_ax_visual || has_focus_crop || has_manual_zoom || is_oscillating)
+    {
         ModelSpeed::Default
     } else {
         configured
@@ -456,6 +523,77 @@ fn is_action_oscillating(recent: &VecDeque<String>) -> bool {
         return true;
     }
     n >= 4 && recent[n - 1] == recent[n - 3] && recent[n - 2] == recent[n - 4]
+}
+
+/// A model can describe the same control several ways. Look for a return
+/// to the same point *and* screen in the same application. Keep at most six
+/// local luma signatures. Never persist the frames or compare key presses.
+#[derive(Default)]
+struct ClickHistory(VecDeque<ClickVisit>);
+
+struct ClickVisit {
+    pid: i32,
+    x: f64,
+    y: f64,
+    luma: Vec<u8>,
+}
+
+impl ClickHistory {
+    fn visit(
+        action: &AgentAction,
+        pid: Option<i32>,
+        view: Option<&LiveSnapshot>,
+    ) -> Option<ClickVisit> {
+        let (AgentAction::Click { x, y, target } | AgentAction::DoubleClick { x, y, target }) =
+            action
+        else {
+            return None;
+        };
+        let view = view?;
+        if view.luma_sig.is_empty() {
+            return None;
+        }
+        let (x, y) = crate::live_runner::snap_to_ax_center(*x, *y, target, view.ax_snap.as_deref());
+        Some(ClickVisit {
+            pid: pid?,
+            x,
+            y,
+            luma: view.luma_sig.clone(),
+        })
+    }
+
+    fn matches(a: &ClickVisit, b: &ClickVisit) -> bool {
+        if a.pid != b.pid || (a.x - b.x).hypot(a.y - b.y) > 5.0 {
+            return false;
+        }
+        let (g, t) = luma_change_metrics(&a.luma, &b.luma);
+        !is_significant_change(g, t)
+    }
+
+    fn needs_confirmation(&self, visit: &ClickVisit) -> bool {
+        self.0
+            .iter()
+            .filter(|old| Self::matches(old, visit))
+            .nth(1)
+            .is_some()
+    }
+
+    fn revisited(&self) -> bool {
+        let mut it = self.0.iter().rev();
+        it.next()
+            .is_some_and(|last| it.any(|old| Self::matches(old, last)))
+    }
+
+    fn record(&mut self, visit: Option<ClickVisit>) {
+        if let Some(click) = visit {
+            self.0.push_back(click);
+            if self.0.len() > 6 {
+                self.0.pop_front();
+            }
+        } else {
+            self.0.clear();
+        }
+    }
 }
 
 /// Builds the Realtime tool list, omitting `gui_form` when `AX_TREE` snapshots
@@ -1669,15 +1807,35 @@ async fn run_persistent_voice_session(
         transcribe_model: DEFAULT_OPENAI_TRANSCRIBE_MODEL.to_owned(),
     };
 
-    let mut session = match openai_realtime::connect(&api_key, cfg).await {
-        Ok(s) => s,
-        Err(err) => {
-            if alive.load(Ordering::Acquire) {
-                let msg = format!("OpenAI 实时连接失败: {err}");
-                bridge::append_log(&format!("[ERR] {msg}"));
-                rt.on_openai_live_closed(Some(&msg));
-            }
-            return;
+    let mut preconnect_audio: Vec<f32> = Vec::new();
+    let mut preconnect_texts: Vec<String> = Vec::new();
+    let connect_fut = openai_realtime::connect(&api_key, cfg);
+    tokio::pin!(connect_fut);
+    let mut session = loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => match cmd {
+                Some(LiveUserCmd::Audio(samples)) => {
+                    preconnect_audio.extend_from_slice(&samples);
+                    if preconnect_audio.len() > PRECONNECT_AUDIO_SAMPLES {
+                        let drop_n = preconnect_audio.len() - PRECONNECT_AUDIO_SAMPLES;
+                        preconnect_audio.drain(..drop_n);
+                    }
+                }
+                Some(LiveUserCmd::Text(text)) => preconnect_texts.push(text),
+                Some(LiveUserCmd::Shutdown) | None => return,
+            },
+            res = &mut connect_fut => match res {
+                Ok(s) => break s,
+                Err(err) => {
+                    if alive.load(Ordering::Acquire) {
+                        let msg = format!("OpenAI 实时连接失败: {err}");
+                        bridge::append_log(&format!("[ERR] {msg}"));
+                        rt.on_openai_live_closed(Some(&msg));
+                    }
+                    return;
+                }
+            },
         }
     };
 
@@ -1694,10 +1852,18 @@ async fn run_persistent_voice_session(
         transport.rtt_ms()
     ));
 
-    let Some((early_audio, early_texts)) = drain_preconnect(&mut cmd_rx) else {
+    let Some((more_audio, more_texts)) = drain_preconnect(&mut cmd_rx) else {
         transport.close();
         return;
     };
+    preconnect_audio.extend_from_slice(&more_audio);
+    if preconnect_audio.len() > PRECONNECT_AUDIO_SAMPLES {
+        let drop_n = preconnect_audio.len() - PRECONNECT_AUDIO_SAMPLES;
+        preconnect_audio.drain(..drop_n);
+    }
+    preconnect_texts.extend(more_texts);
+    let early_audio = preconnect_audio;
+    let early_texts = preconnect_texts;
     if !early_audio.is_empty() {
         let _ = transport.send_audio_f32_16k(&early_audio);
     }
@@ -2118,13 +2284,36 @@ fn online_reconnect_delay(attempt: u32) -> Duration {
     }
 }
 
-/// Runs `connect_ears` while continuously buffering any incoming mic audio (bounded to
-/// `MAX_PRECONNECT_SAMPLES`) and immediately aborting if the user stops the microphone.
+/// Hold only a complete opening. After a long outage the last four seconds
+/// alone can reverse the meaning of an instruction whose prefix was lost.
+#[derive(Default)]
+struct OpeningAudio {
+    samples: Vec<f32>,
+    overflow: bool,
+}
+
+impl OpeningAudio {
+    fn push(&mut self, samples: &[f32]) {
+        if samples.len() > PRECONNECT_AUDIO_SAMPLES - self.samples.len() {
+            self.overflow = true;
+            self.samples.clear();
+        } else if !self.overflow {
+            self.samples.extend_from_slice(samples);
+        }
+    }
+
+    fn take(&mut self) -> Option<Vec<f32>> {
+        let buffer = std::mem::take(self);
+        (!buffer.overflow).then_some(buffer.samples)
+    }
+}
+
+/// Buffer incoming mic audio while connecting and stop promptly on Shutdown.
 async fn connect_ears_while_buffering(
     api_key: &SecretKey,
     settings: &Settings,
     cmd_rx: &mut mpsc::UnboundedReceiver<LiveUserCmd>,
-    buffered_audio: &mut Vec<f32>,
+    buffered_audio: &mut OpeningAudio,
 ) -> Option<Result<(OpenAiRealtimeSession, bool)>> {
     let connect_fut = connect_ears(api_key, settings);
     tokio::pin!(connect_fut);
@@ -2132,13 +2321,7 @@ async fn connect_ears_while_buffering(
         tokio::select! {
             biased;
             cmd = cmd_rx.recv() => match cmd {
-                Some(LiveUserCmd::Audio(samples)) => {
-                    buffered_audio.extend_from_slice(&samples);
-                    if buffered_audio.len() > PRECONNECT_AUDIO_SAMPLES {
-                        let drop_n = buffered_audio.len() - PRECONNECT_AUDIO_SAMPLES;
-                        buffered_audio.drain(..drop_n);
-                    }
-                }
+                Some(LiveUserCmd::Audio(samples)) => buffered_audio.push(&samples),
                 Some(LiveUserCmd::Text(_)) => {}
                 Some(LiveUserCmd::Shutdown) | None => return None,
             },
@@ -2151,7 +2334,7 @@ async fn connect_ears_while_buffering(
 async fn sleep_while_buffering(
     dur: Duration,
     cmd_rx: &mut mpsc::UnboundedReceiver<LiveUserCmd>,
-    buffered_audio: &mut Vec<f32>,
+    buffered_audio: &mut OpeningAudio,
 ) -> bool {
     if dur.is_zero() {
         return true;
@@ -2162,13 +2345,7 @@ async fn sleep_while_buffering(
         tokio::select! {
             biased;
             cmd = cmd_rx.recv() => match cmd {
-                Some(LiveUserCmd::Audio(samples)) => {
-                    buffered_audio.extend_from_slice(&samples);
-                    if buffered_audio.len() > PRECONNECT_AUDIO_SAMPLES {
-                        let drop_n = buffered_audio.len() - PRECONNECT_AUDIO_SAMPLES;
-                        buffered_audio.drain(..drop_n);
-                    }
-                }
+                Some(LiveUserCmd::Audio(samples)) => buffered_audio.push(&samples),
                 Some(LiveUserCmd::Text(_)) => {}
                 Some(LiveUserCmd::Shutdown) | None => return false,
             },
@@ -2185,8 +2362,7 @@ async fn run_streaming_ears_session(
     alive: Arc<AtomicBool>,
 ) {
     let _interaction = bridge::InteractionRate::request();
-    let mut near_gate = NearFieldGate::new();
-    let mut pending_audio: Vec<f32> = Vec::new();
+    let mut pending_audio = OpeningAudio::default();
     let mut reconnect_attempt: u32 = 0;
 
     'online: while alive.load(Ordering::Acquire) {
@@ -2222,7 +2398,7 @@ async fn run_streaming_ears_session(
         } else {
             let delay = online_reconnect_delay(reconnect_attempt);
             if reconnect_attempt > 0 {
-                bridge::set_status(PillStatusCode::Thinking, "重连线上语音");
+                bridge::set_status(PillStatusCode::Thinking, "语音重连中 · 急停请点停止");
                 bridge::append_log(&format!(
                     "[NET] 线上语音第 {reconnect_attempt} 次自动重连（WebRTC 优先）…"
                 ));
@@ -2287,19 +2463,18 @@ async fn run_streaming_ears_session(
             transport.rtt_ms()
         ));
 
-        let Some((early_audio, _)) = drain_preconnect(&mut cmd_rx) else {
-            transport.close();
-            break 'online;
-        };
-        if !early_audio.is_empty() {
-            pending_audio.extend_from_slice(&early_audio);
-            if pending_audio.len() > PRECONNECT_AUDIO_SAMPLES {
-                let drop_n = pending_audio.len() - PRECONNECT_AUDIO_SAMPLES;
-                pending_audio.drain(..drop_n);
+        let mut near_gate = NearFieldGate::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                LiveUserCmd::Audio(samples) => pending_audio.push(&samples),
+                LiveUserCmd::Text(_) => {}
+                LiveUserCmd::Shutdown => {
+                    transport.close();
+                    break 'online;
+                }
             }
         }
-        if !pending_audio.is_empty() {
-            let to_send = std::mem::take(&mut pending_audio);
+        if let Some(to_send) = pending_audio.take() {
             let filtered = if live {
                 near_gate.filter_preconnect(&to_send)
             } else {
@@ -2308,19 +2483,29 @@ async fn run_streaming_ears_session(
             // Push pre-connect speech in 400ms chunks (<=10 entries for 4s) so the 25-entry
             // drop-oldest queue never evicts the opening syllable on cold connect.
             for chunk in filtered.chunks(6400) {
+                if !alive.load(Ordering::Acquire) {
+                    transport.close();
+                    break 'online;
+                }
                 let _ = transport.send_audio_f32_16k(chunk);
             }
+        } else {
+            bridge::append_log("[NET] 连接期间语音超过缓存上限，已丢弃不完整片段");
+            bridge::set_status(PillStatusCode::Listening, "语音已连接 · 请重说刚才的指令");
         }
 
         // Live transcription streams words with punctuation while the user talks. Each finished
         // clause goes to the agent immediately; a trailing clause flushes after a short silence.
+        let (lost, _) = tokio::sync::watch::channel(false);
         let mut clause = String::new();
         let mut last_delta = Instant::now();
         let mut connected_at = Instant::now();
         let mut user_stopped = false;
 
         while alive.load(Ordering::Acquire) {
-            let flush_at = tokio::time::Instant::from_std(last_delta + CLAUSE_IDLE_FLUSH);
+            let task_active = rt.agent_inbox.lock().is_some();
+            let flush_delay = clause_idle_flush_delay(task_active, clause.trim());
+            let flush_at = tokio::time::Instant::from_std(last_delta + flush_delay);
             tokio::select! {
                 biased;
                 cmd = cmd_rx.recv() => {
@@ -2345,8 +2530,9 @@ async fn run_streaming_ears_session(
                 _ = tokio::time::sleep_until(flush_at), if !clause.trim().is_empty() => {
                     let text = std::mem::take(&mut clause);
                     let trimmed = text.trim();
-                    if trimmed.chars().any(|c| c.is_alphanumeric()) {
-                        deliver_clause(&rt, trimmed);
+                    let active_now = rt.agent_inbox.lock().is_some();
+                    if should_flush_idle_clause(trimmed, active_now) {
+                        rt.deliver_streaming_clause(&alive, &lost, trimmed);
                     }
                 }
                 ev = session.events.recv() => {
@@ -2371,10 +2557,10 @@ async fn run_streaming_ears_session(
                                 clause.push_str(&text);
                                 last_delta = Instant::now();
                                 while let Some(done) = take_clause(&mut clause) {
-                                    deliver_clause(&rt, &done);
+                                    rt.deliver_streaming_clause(&alive, &lost, &done);
                                 }
                             } else if is_final && !live {
-                                deliver_clause(&rt, text.trim());
+                                rt.deliver_streaming_clause(&alive, &lost, text.trim());
                             }
                         }
                         OpenAiRealtimeEvent::Error(err) => {
@@ -2394,14 +2580,17 @@ async fn run_streaming_ears_session(
             }
         }
 
-        // Deliver any completed trailing words captured just before a disconnect.
-        let trailing = clause.trim();
-        if !user_stopped && trailing.chars().any(|c| c.is_alphanumeric()) {
-            deliver_clause(&rt, trailing);
+        // A dropped socket or a manual stop is not an utterance boundary.
+        // Never turn an incomplete tail into a fresh task.
+        if !user_stopped && alive.load(Ordering::Acquire) && lost.send(true).is_ok() {
+            bridge::append_log("[NET] 语音中断，暂停由本次语音连接启动的操作");
         }
         transport.close();
 
         if user_stopped || !alive.load(Ordering::Acquire) {
+            // Only replenish a healthy session. Stopping during a failed
+            // reconnect must not immediately trigger another connection.
+            rt.prewarm_openai_connections();
             break 'online;
         }
         // Reset backoff if the previous session stayed healthy for >15 seconds.
@@ -2411,18 +2600,6 @@ async fn run_streaming_ears_session(
             reconnect_attempt = reconnect_attempt.saturating_add(1).max(1);
         }
     }
-
-    // Replenish a fresh virgin standby WebRTC/WS transcription session silently (0 tokens)
-    // so the next microphone toggle connects instantaneously with zero trailing audio bleed.
-    rt.prewarm_openai_connections();
-}
-
-fn deliver_clause(rt: &Arc<DoudiveRuntime>, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    bridge::append_log(&format!("[VOICE] {text}"));
-    rt.deliver_user_utterance(text.to_owned());
 }
 
 /// Collects what the user said or typed while the socket was connecting, so the first words
@@ -2556,8 +2733,7 @@ async fn wait_for_walkthrough_step(
 /// Thin streaming executor for flagship OpenAI Responses models (`gpt-6.1-terra` etc.).
 ///
 /// - Executes each tool call the moment it completes in the SSE stream.
-/// - Stays alive while the user keeps talking: new utterances arrive through the agent inbox and
-///   are given to the model on the next step. Speech never cancels the loop.
+/// - Gives the model new utterances before dispatching any more OS actions.
 /// - Settles the screen between batched actions and drops stale pointer actions.
 /// - Carries a short cross-task memory so follow-ups keep their context.
 pub(crate) async fn run_openai_flagship_loop(
@@ -2599,6 +2775,7 @@ pub(crate) async fn run_openai_flagship_loop(
     let mut chain_steps: usize = 0;
     let mut action_history: Vec<String> = Vec::new();
     let mut recent_osc_keys: VecDeque<String> = VecDeque::with_capacity(6);
+    let mut click_history = ClickHistory::default();
     let mut pending_zoom_crop: Option<(Vec<u8>, String)> = None;
     let mut empty_text_nudges: usize = 0;
     let mut retries: usize = 0;
@@ -2726,9 +2903,14 @@ pub(crate) async fn run_openai_flagship_loop(
                 }
             }
         }
-        let oscillating = is_action_oscillating(&recent_osc_keys);
-        let effective_speed =
-            effective_flagship_speed(settings.model_speed, has_manual_zoom, oscillating);
+        let oscillating = is_action_oscillating(&recent_osc_keys) || click_history.revisited();
+        let effective_speed = effective_flagship_speed(
+            settings.model_speed,
+            snap.as_ref().is_some_and(|s| s.is_zero_ax_visual),
+            snap.as_ref().is_some_and(|s| s.focus_crop.is_some()),
+            has_manual_zoom,
+            oscillating,
+        );
 
         let mut prompt = String::new();
         if prev_response_id.is_none() {
@@ -2761,10 +2943,11 @@ pub(crate) async fn run_openai_flagship_loop(
         });
 
         if !user_updates.is_empty() {
+            click_history.record(None);
             let joined = user_updates.join("；");
-            // Keep `current_goal` up to date across KV rebases so later steps don't revert
-            // to an early clause after the user expanded or switched the task.
-            current_goal = clip(&format!("{current_goal}；{joined}"), 280);
+            // Keep `current_goal` up to date across KV rebases while preserving the newest
+            // corrections and task switches at the tail instead of truncating them away.
+            current_goal = merge_goal_tail(&current_goal, &joined, 280);
             prompt.push_str(&format!(
                 "[用户刚刚说（按时间顺序，若为无关环境音则忽略）] {joined}\n"
             ));
@@ -2798,12 +2981,11 @@ pub(crate) async fn run_openai_flagship_loop(
         };
 
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<StreamEvent>();
-        let stream_task: tokio::task::JoinHandle<(
-            Result<doudive_ark::TurnCompletion>,
-            Option<OpenAiResponsesWs>,
-        )> = if let Some(mut ws) = ws_conn.take() {
+        // Dropping this step on stop or link loss also cancels the network request.
+        let mut streams = tokio::task::JoinSet::new();
+        let stream_task = if let Some(mut ws) = ws_conn.take() {
             last_used_ws = true;
-            tokio::spawn(async move {
+            streams.spawn(async move {
                 let res = ws.stream_turn(req, Some(ev_tx), opts).await;
                 match res {
                     Ok(comp) => (Ok(comp), Some(ws)),
@@ -2813,7 +2995,7 @@ pub(crate) async fn run_openai_flagship_loop(
         } else {
             last_used_ws = false;
             let stream_client = client.clone();
-            tokio::spawn(async move {
+            streams.spawn(async move {
                 let res = stream_client
                     .stream_with_options(req, Some(ev_tx), opts)
                     .await;
@@ -2830,9 +3012,9 @@ pub(crate) async fn run_openai_flagship_loop(
             .map(|s| s.luma_sig.clone())
             .unwrap_or_default();
         let mut executed: usize = 0;
-        let mut replan = false;
         let mut settled_open_pixels = None;
         let mut refresh_after_wait = false;
+        let mut skip_after_screen_moved = false;
         let mut loading_elapsed_ms = 0;
         let mut cleared_overlay_for_annotations = false;
         let ax_snap_for_step = snap.as_ref().and_then(|s| s.ax_snap.clone());
@@ -2842,6 +3024,7 @@ pub(crate) async fn run_openai_flagship_loop(
             && !crate::safety::ask_each(&current_goal);
         let turn_front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
         let mut active_stream_typer: Option<crate::stream_typing::LiveStreamTyper> = None;
+        let mut interrupted_prefix = false;
 
         loop {
             let ev = tokio::select! {
@@ -2850,13 +3033,12 @@ pub(crate) async fn run_openai_flagship_loop(
                 m = inbox.recv(), if inbox_open => {
                     match m {
                         Some(m) => {
-                            if crate::safety::ask_each(&m) {
-                                require_confirmation = true;
-                                if let Some(typer) = active_stream_typer.take() {
-                                    if typer.abort_without_return().await {
-                                        executed += 1;
-                                        total_actions += 1;
-                                    }
+                            require_confirmation |= crate::safety::ask_each(&m);
+                            if let Some(typer) = active_stream_typer.take() {
+                                if typer.abort_without_return().await {
+                                    interrupted_prefix = true;
+                                    executed += 1;
+                                    total_actions += 1;
                                 }
                             }
                             remember(exec, format!("用户：{m}"));
@@ -2881,14 +3063,12 @@ pub(crate) async fn run_openai_flagship_loop(
             }
             let inv = match ev {
                 StreamEvent::TypeTextDelta { call_id, delta } => {
-                    let already_streaming = active_stream_typer
-                        .as_ref()
-                        .is_some_and(|t| t.call_id() == call_id && t.is_started());
                     if !refresh_after_wait
+                        && !skip_after_screen_moved
                         && stream_type_allowed
                         && executed == 0
                         && step_outputs.is_empty()
-                        && (already_streaming || user_updates.is_empty())
+                        && !newer_input(&inbox, &user_updates)
                     {
                         let typer = active_stream_typer.get_or_insert_with(|| {
                             crate::stream_typing::LiveStreamTyper::new(call_id.clone())
@@ -2951,6 +3131,25 @@ pub(crate) async fn run_openai_flagship_loop(
                 ));
                 continue;
             }
+            if skip_after_screen_moved {
+                // Screen already shifted mid-batch; skip remaining queued calls without
+                // aborting the stream so the persistent WS connection and KV chain stay hot.
+                step_outputs.push((inv.call_id, SKIP_SCREEN_MOVED.into()));
+                continue;
+            }
+            // Skip stale tools without dropping the socket. Return an output
+            // for every call so the next request can use the same chain.
+            if newer_input(&inbox, &user_updates) {
+                if let Some(typer) = active_stream_typer.take() {
+                    if typer.abort_without_return().await {
+                        interrupted_prefix = true;
+                        executed += 1;
+                        total_actions += 1;
+                    }
+                }
+                step_outputs.push((inv.call_id, stale_tool_message(interrupted_prefix).into()));
+                continue;
+            }
             let matching_stream_typer = if active_stream_typer
                 .as_ref()
                 .is_some_and(|t| t.call_id() == inv.call_id)
@@ -2999,6 +3198,7 @@ pub(crate) async fn run_openai_flagship_loop(
                         bridge::append_log(&format!("[ACT] 第 {step} 步 · {desc} (流式)"));
                         match typer.finish(content, *submit).await {
                             crate::stream_typing::StreamFinish::Completed => {
+                                click_history.record(None);
                                 executed += 1;
                                 total_actions += 1;
                                 recent_osc_keys.push_back(action_oscillation_key(&inv.action));
@@ -3145,11 +3345,11 @@ pub(crate) async fn run_openai_flagship_loop(
                             ));
                         }
                         WalkthroughWaitOutcome::UserSpoke(m) => {
+                            require_confirmation |= crate::safety::ask_each(&m);
                             remember(exec, format!("用户：{m}"));
                             user_updates.push(m);
-                            replan = true;
                             step_outputs.push((inv.call_id, SKIP_USER_SPOKE.into()));
-                            break;
+                            continue;
                         }
                         WalkthroughWaitOutcome::TimedOut => {
                             step_outputs.push((
@@ -3169,23 +3369,20 @@ pub(crate) async fn run_openai_flagship_loop(
                 continue;
             }
 
-            // The first action of a step reflects what the model heard so far, so it runs even if
-            // the user kept talking. Later actions yield to new words or a changed screen.
-            if executed > 0 && !user_updates.is_empty() {
-                replan = true;
-                step_outputs.push((inv.call_id, SKIP_USER_SPOKE.into()));
-                break;
-            }
             if executed > 0 && inv.action.is_mutating_os_action() && !before_sig.is_empty() {
                 let _ = exec.frames.wait_for_settle(&before_sig, 20, 40, 180).await;
+            }
+            if newer_input(&inbox, &user_updates) {
+                step_outputs.push((inv.call_id, SKIP_USER_SPOKE.into()));
+                continue;
             }
             if executed > 0
                 && is_pointer_action(&inv.action)
                 && snap.as_ref().is_some_and(|s| screen_moved(s, &exec.frames))
             {
-                replan = true;
+                skip_after_screen_moved = true;
                 step_outputs.push((inv.call_id, SKIP_SCREEN_MOVED.into()));
-                break;
+                continue;
             }
 
             if total_actions >= max_steps {
@@ -3236,9 +3433,17 @@ pub(crate) async fn run_openai_flagship_loop(
             let ask_each_now = require_confirmation
                 || crate::safety::ask_each(&current_goal)
                 || user_updates.iter().any(|u| crate::safety::ask_each(u));
-            let confirm_gate =
-                LiveConfirmGate::for_execution(exec, ask_each_now, settings.confirm_countdown_secs)
-                    .with_luma_sig(snap.as_ref().map(|s| s.luma_sig.clone()));
+            let visit = ClickHistory::visit(&inv.action, turn_front_pid, snap.as_ref());
+            let repeated_click = visit
+                .as_ref()
+                .is_some_and(|v| click_history.needs_confirmation(v));
+            let mut confirm_gate = LiveConfirmGate::for_execution(
+                exec,
+                ask_each_now || repeated_click,
+                settings.confirm_countdown_secs,
+            )
+            .with_luma_sig(snap.as_ref().map(|s| s.luma_sig.clone()));
+            confirm_gate.repeated_click = repeated_click;
             bridge::set_status(PillStatusCode::Executing, &desc);
             bridge::append_log(&format!("[ACT] 第 {step} 步 · {desc}"));
             if let Some(f) = exec.frames.latest() {
@@ -3283,6 +3488,9 @@ pub(crate) async fn run_openai_flagship_loop(
             }
             total_actions += 1;
             if inv.action.is_mutating_os_action() {
+                if res.is_ok() {
+                    click_history.record(visit);
+                }
                 executed += 1;
                 recent_osc_keys.push_back(action_oscillation_key(&inv.action));
                 while recent_osc_keys.len() > 6 {
@@ -3345,21 +3553,7 @@ pub(crate) async fn run_openai_flagship_loop(
             break;
         }
 
-        if replan {
-            // The rest of this response is stale. Its remaining calls have no outputs, so the
-            // chain cannot continue; start a fresh one with the new words or screen.
-            stream_task.abort();
-            prev_response_id = None;
-            pending_outputs.clear();
-            chain_steps = 0;
-            if !before_sig.is_empty() {
-                let _ = exec.frames.wait_for_settle(&before_sig, 20, 40, 180).await;
-            }
-            bridge::set_status(PillStatusCode::Thinking, "按最新指令继续");
-            continue;
-        }
-
-        let comp = match stream_task.await {
+        let comp = match streams.join_next().await.expect("one active response") {
             Ok((Ok(comp), returned_ws)) => {
                 ws_conn = returned_ws;
                 comp
@@ -3829,6 +4023,30 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_streamed_input_never_claims_nothing_was_typed() {
+        assert_eq!(stale_tool_message(false), SKIP_USER_SPOKE);
+        let reply = stale_tool_message(true);
+        assert!(reply.contains("prefix") && reply.contains("without pressing Return"));
+        assert!(!reply.contains("Not executed"));
+    }
+
+    #[test]
+    fn first_tool_yields_to_corrections_including_during_settle() {
+        let (tx, mut inbox) = mpsc::unbounded_channel();
+        let mut updates = Vec::new();
+        assert!(!newer_input(&inbox, &updates));
+        tx.send("等一下，选第二个".to_owned()).unwrap();
+        assert!(newer_input(&inbox, &updates));
+        assert!(!drain_flagship_updates(&mut inbox, &mut updates, |_| {}));
+        assert!(newer_input(&inbox, &updates));
+        assert_eq!(updates, ["等一下，选第二个"]);
+        updates.clear();
+        assert!(!newer_input(&inbox, &updates));
+        tx.send("先不要提交".to_owned()).unwrap();
+        assert!(newer_input(&inbox, &updates));
+    }
+
+    #[test]
     fn late_clauses_join_the_current_request_once_and_keep_confirmation() {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let mut updates = vec!["a".repeat(300)];
@@ -3977,7 +4195,8 @@ mod tests {
 
         let flag_prompt = build_flagship_custom_instructions("保持简洁");
         assert!(flag_prompt.contains("桌面执行器核心原则"));
-        assert!(flag_prompt.contains("同屏连贯派发"));
+        assert!(flag_prompt.contains("持续自主推进"));
+        assert!(!flag_prompt.contains("submit=true"));
         assert!(flag_prompt.contains("until_stable=true"));
         assert!(flag_prompt.contains("用户刚刚说"));
         assert!(flag_prompt.contains("保持简洁"));
@@ -4051,6 +4270,42 @@ mod tests {
         assert_eq!(format_step_tip(Some(1), "点这里"), "① 点这里");
         assert_eq!(format_step_tip(Some(2), "② 已带编号"), "② 已带编号");
         assert_eq!(format_step_tip(None, "搜索入口"), "搜索入口");
+    }
+
+    #[test]
+    fn a_one_character_stub_waits_but_a_stop_does_not() {
+        let mut buf = "打。".to_owned();
+        assert_eq!(take_clause(&mut buf), None);
+        assert_eq!(buf, "打。");
+        buf.push_str("开日历。");
+        assert_eq!(take_clause(&mut buf).as_deref(), Some("打。开日历"));
+        let mut stop = "停！".to_owned();
+        assert!(is_streaming_stop(&take_clause(&mut stop).unwrap()));
+        let mut question = "停止？".to_owned();
+        assert!(!is_streaming_stop(&take_clause(&mut question).unwrap()));
+    }
+
+    #[test]
+    fn clipped_speech_never_becomes_an_instruction_after_a_long_outage() {
+        let mut a = OpeningAudio::default();
+        a.push(&vec![0.4; PRECONNECT_AUDIO_SAMPLES]);
+        assert_eq!(a.take().unwrap().len(), PRECONNECT_AUDIO_SAMPLES);
+        a.push(&[0.4; 320]);
+        for _ in 0..500 {
+            a.push(&[0.2; 320]);
+        }
+        assert!(a.take().is_none());
+        a.push(&[0.5; 320]);
+        assert_eq!(a.take().unwrap(), [0.5; 320]);
+    }
+
+    #[tokio::test]
+    async fn stopping_during_reconnect_always_wins_over_buffered_audio() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(LiveUserCmd::Audio(vec![0.2; 320])).unwrap();
+        tx.send(LiveUserCmd::Shutdown).unwrap();
+        let mut a = OpeningAudio::default();
+        assert!(!sleep_while_buffering(Duration::from_secs(1), &mut rx, &mut a).await);
     }
 
     #[test]
@@ -4152,24 +4407,100 @@ mod tests {
     }
 
     #[test]
+    fn same_screen_repeat_ignores_names_and_small_coordinate_drift() {
+        let mut history = ClickHistory::default();
+        let view = LiveSnapshot {
+            seq: 5,
+            luma_sig: vec![42; 160 * 100],
+            jpeg: Arc::new(Vec::new()),
+            ax_text: None,
+            ax_snap: None,
+            focus_crop: None,
+            is_zero_ax_visual: false,
+        };
+        let mut labels = VecDeque::new();
+        for (i, name) in ["应用选项", "筛选菜单", "更多选项", "应用列表选项"]
+            .iter()
+            .enumerate()
+        {
+            let action = AgentAction::Click {
+                x: if i % 2 == 0 { 689. } else { 690. },
+                y: 304.,
+                target: name.to_string(),
+            };
+            labels.push_back(action_oscillation_key(&action));
+            assert!(!is_action_oscillating(&labels));
+            let visit = ClickHistory::visit(&action, Some(12), Some(&view)).unwrap();
+            assert_eq!(history.needs_confirmation(&visit), i >= 2);
+            history.record(Some(visit));
+            assert_eq!(history.revisited(), i >= 1);
+        }
+        let click = AgentAction::Click {
+            x: 689.,
+            y: 304.,
+            target: "菜单".into(),
+        };
+        let moved = LiveSnapshot {
+            luma_sig: vec![210; 160 * 100],
+            ..view.clone()
+        };
+        for (pid, v) in [(12, &moved), (13, &view)] {
+            let v = ClickHistory::visit(&click, Some(pid), Some(v)).unwrap();
+            assert!(!history.needs_confirmation(&v));
+        }
+        let key = AgentAction::KeyHold {
+            keys: "w".into(),
+            hold_ms: 150,
+            description: "移动".into(),
+        };
+        assert!(ClickHistory::visit(&key, Some(12), Some(&view)).is_none());
+        history.record(None);
+        assert!(!history.revisited());
+        assert!(!history
+            .needs_confirmation(&ClickHistory::visit(&click, Some(12), Some(&view)).unwrap()));
+    }
+
+    #[test]
+    fn returning_to_the_same_menu_needs_consent_on_third_visit() {
+        let mut history = ClickHistory::default();
+        for i in 0..4 {
+            for (x, y, luma) in [(689., 304., 0), (665., 382., 80)] {
+                let v = ClickVisit {
+                    pid: 42,
+                    x,
+                    y,
+                    luma: vec![luma; 160 * 100],
+                };
+                assert_eq!(history.needs_confirmation(&v), i >= 2);
+                history.record(Some(v));
+            }
+        }
+        assert_eq!(history.0.len(), 6);
+    }
+
+    #[test]
     fn adaptive_speed_and_oscillation_guard_behave_cleanly() {
-        // Normal desktop AND pure-vision/mirroring steps keep Fastest (effort "none")
+        // Normal AX-grounded desktop keeps Fastest (effort "none")
         assert_eq!(
-            effective_flagship_speed(ModelSpeed::Fastest, false, false),
+            effective_flagship_speed(ModelSpeed::Fastest, false, false, false, false),
             ModelSpeed::Fastest
         );
-        // Only explicit manual zoom or detected oscillation elevate Fastest -> Default ("low")
+        // Zero-AX visual surfaces, focus crops, manual zooms, or oscillation upgrade to Default ("low")
         assert_eq!(
-            effective_flagship_speed(ModelSpeed::Fastest, true, false),
+            effective_flagship_speed(ModelSpeed::Fastest, true, false, false, false),
             ModelSpeed::Default
         );
         assert_eq!(
-            effective_flagship_speed(ModelSpeed::Fastest, false, true),
+            effective_flagship_speed(ModelSpeed::Fastest, false, true, false, false),
+            ModelSpeed::Default
+        );
+        assert_eq!(
+            effective_flagship_speed(ModelSpeed::Fastest, false, false, false, true),
             ModelSpeed::Default
         );
         // Deep mode is never downgraded
         assert_eq!(
-            effective_flagship_speed(ModelSpeed::Deep, true, true),
+            effective_flagship_speed(ModelSpeed::Deep, true, true, true, true),
             ModelSpeed::Deep
         );
 
@@ -4292,6 +4623,57 @@ mod tests {
             completion.confirm_denied.is_some(),
             "denied confirmation must short-circuit before posting OS input"
         );
+    }
+
+    #[test]
+    fn merge_goal_tail_preserves_newest_user_corrections() {
+        let short = merge_goal_tail("打开微信", "给张三发消息", 280);
+        assert_eq!(short, "打开微信；给张三发消息");
+
+        // Long history past limit drops oldest clauses first and keeps newest correction intact.
+        let mut goal = "最早的旧指令需要执行很长一段内容".to_owned();
+        for i in 0..10 {
+            goal = merge_goal_tail(&goal, &format!("中间步骤补充说明编号{i}"), 60);
+        }
+        goal = merge_goal_tail(&goal, "算了改成打开备忘录", 60);
+        assert!(goal.chars().count() <= 60);
+        assert!(
+            goal.ends_with("算了改成打开备忘录"),
+            "newest correction must survive truncation: {goal}"
+        );
+        assert!(!goal.contains("最早的旧指令"));
+
+        // Single overlong update preserves its trailing characters.
+        let huge = "旧；".to_owned() + &"前".repeat(40) + "最新重点";
+        let kept = merge_goal_tail("更旧", &huge, 10);
+        assert_eq!(kept.chars().count(), 10);
+        assert!(kept.ends_with("最新重点"));
+    }
+
+    #[test]
+    fn adaptive_clause_idle_flush_balances_cold_start_and_active_interrupts() {
+        assert_eq!(
+            clause_idle_flush_delay(false, "帮我打开"),
+            CLAUSE_IDLE_FLUSH_IDLE
+        );
+        assert_eq!(
+            clause_idle_flush_delay(true, "不对"),
+            CLAUSE_IDLE_FLUSH_ACTIVE
+        );
+        assert_eq!(
+            clause_idle_flush_delay(false, "停"),
+            CLAUSE_IDLE_FLUSH_ACTIVE
+        );
+
+        // Idle cold-start drops 1-char ambient slips, keeps >=2-char commands and standalone stop.
+        assert!(!should_flush_idle_clause("嗯", false));
+        assert!(!should_flush_idle_clause("。。。", false));
+        assert!(should_flush_idle_clause("停", false));
+        assert!(should_flush_idle_clause("打开微信", false));
+
+        // Active task accepts even 1-char steering commands promptly.
+        assert!(should_flush_idle_clause("左", true));
+        assert!(should_flush_idle_clause("停", true));
     }
 
     #[tokio::test]

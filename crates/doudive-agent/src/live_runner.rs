@@ -33,6 +33,7 @@ pub(crate) type ConfirmActionFn = Arc<
 #[derive(Clone, Default)]
 pub(crate) struct LiveConfirmGate {
     pub(crate) ask_each: bool,
+    pub(crate) repeated_click: bool,
     pub(crate) expected_luma_sig: Option<Vec<u8>>,
     pub(crate) confirm: Option<ConfirmActionFn>,
 }
@@ -50,6 +51,7 @@ impl LiveConfirmGate {
         let task_token = exec.token.clone();
         Self {
             ask_each: true,
+            repeated_click: false,
             expected_luma_sig: None,
             confirm: Some(Arc::new(move |question, detail, abort| {
                 let rt = Arc::clone(&rt);
@@ -79,6 +81,7 @@ impl LiveConfirmGate {
         }
         Self {
             ask_each: true,
+            repeated_click: false,
             expected_luma_sig: None,
             confirm: Some(Arc::new(move |question, detail, abort| {
                 let rt = Arc::clone(&rt);
@@ -99,6 +102,7 @@ impl LiveConfirmGate {
     pub(crate) fn with_mock(ask_each: bool, confirm: ConfirmActionFn) -> Self {
         Self {
             ask_each,
+            repeated_click: false,
             expected_luma_sig: None,
             confirm: Some(confirm),
         }
@@ -856,9 +860,14 @@ where
         .clone()
         .or_else(&mut read_luma_sig);
     let desc = action.short_description();
+    let (question, reason) = if confirm.repeated_click {
+        ("要再点一次吗？", "已在相同画面点过这个位置两次")
+    } else {
+        ("允许这次操作吗？", "按你的要求逐步确认")
+    };
     confirm_fn(
-        "允许这次操作吗？".to_owned(),
-        format!("{desc} · 按你的要求逐步确认"),
+        question.to_owned(),
+        format!("{desc} · {reason}"),
         Arc::clone(token),
     )
     .await?;
@@ -1628,6 +1637,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeat_click_review_cannot_proceed_without_approval() {
+        let click = AgentAction::Click {
+            x: 689.,
+            y: 304.,
+            target: "菜单选项".into(),
+        };
+        let mut gate = LiveConfirmGate::with_mock(
+            true,
+            Arc::new(|q, d, _| {
+                assert!(q.contains("再点"));
+                assert!(d.contains("两次"));
+                assert!(!d.contains("按你的要求"));
+                Box::pin(async { anyhow::bail!("denied") })
+            }),
+        );
+        gate.repeated_click = true;
+        let result = enforce_live_action_guard_with(
+            &click,
+            OperatingMode::Live,
+            &Arc::new(AtomicBool::new(false)),
+            &gate,
+            || Some(7),
+            || None,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "denied");
+    }
+
+    #[tokio::test]
     async fn live_confirm_gate_enforces_ask_each_and_post_confirm_checks() {
         let click = AgentAction::Click {
             x: 320.0,
@@ -1639,6 +1677,7 @@ mod tests {
         // 1. Fail-closed when ask_each is true without a confirm channel.
         let missing_gate = LiveConfirmGate {
             ask_each: true,
+            repeated_click: false,
             expected_luma_sig: None,
             confirm: None,
         };

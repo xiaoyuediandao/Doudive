@@ -1990,12 +1990,77 @@ bool doudive_suggest_similar_apps(const char *query_c, char *buf, size_t buf_len
 // Finds the topmost normal window under global logical point (lx, ly), activates its owner
 // application when not already frontmost (so ScreenContinuity / games do not swallow Click #1
 // just to gain window focus), and reports its bundle identifier.
+// Never pierces floating panels or system chrome (layer > 0 such as Spotlight, Tahoe Apps panel,
+// dropdown menus, popovers, Menubar, or Dock) to activate a layer-0 window behind them.
 bool doudive_activate_window_at(double lx, double ly, bool *out_switched, char *bundle_buf, size_t bundle_len) {
     if (out_switched) *out_switched = false;
     if (bundle_buf && bundle_len > 0) bundle_buf[0] = '\0';
     @autoreleasepool {
         pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
         pid_t frontPid = [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier;
+        CGPoint pt = CGPointMake(lx, ly);
+
+        // 1. Identify the containing display's CG frame and visible desktop area (excluding Menubar
+        //    and non-autohidden Dock). Clicking in the Menubar/Dock strip must never activate a
+        //    layer-0 window underneath.
+        CGRect displayCg = CGRectZero;
+        NSArray<NSScreen *> *screens = NSScreen.screens;
+        NSScreen *primary = screens.firstObject ?: NSScreen.mainScreen;
+        if (primary) {
+            CGFloat primaryTop = NSMaxY(primary.frame);
+            for (NSScreen *scr in screens) {
+                NSRect f = scr.frame;
+                CGRect cgF = CGRectMake(NSMinX(f), primaryTop - NSMaxY(f), NSWidth(f), NSHeight(f));
+                if (CGRectContainsPoint(cgF, pt)) {
+                    displayCg = cgF;
+                    NSRect v = scr.visibleFrame;
+                    CGRect cgV = CGRectMake(NSMinX(v), primaryTop - NSMaxY(v), NSWidth(v), NSHeight(v));
+                    if (!CGRectContainsPoint(cgV, pt)) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 2. Fast AX hit-test (80ms timeout) catches auto-hidden Dock, Spotlight / Tahoe Apps
+        //    panel, Control Center, Notification Center, and open menus/popovers.
+        pid_t axHitPid = 0;
+        AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+        if (sysWide) {
+            AXUIElementSetMessagingTimeout(sysWide, 0.08f);
+            AXUIElementRef hitEl = NULL;
+            if (AXUIElementCopyElementAtPosition(sysWide, (float)lx, (float)ly, &hitEl) == kAXErrorSuccess && hitEl) {
+                pid_t p = 0;
+                if (AXUIElementGetPid(hitEl, &p) == kAXErrorSuccess && p > 0 && p != selfPid) {
+                    axHitPid = p;
+                    CFTypeRef roleRef = NULL;
+                    if (AXUIElementCopyAttributeValue(hitEl, kAXRoleAttribute, &roleRef) == kAXErrorSuccess && roleRef) {
+                        if (CFGetTypeID(roleRef) == CFStringGetTypeID()) {
+                            NSString *role = (__bridge NSString *)roleRef;
+                            if ([role isEqualToString:@"AXMenuItem"]
+                                || [role isEqualToString:@"AXMenu"]
+                                || [role isEqualToString:@"AXMenuBar"]
+                                || [role isEqualToString:@"AXMenuBarItem"]
+                                || [role isEqualToString:@"AXDockItem"]) {
+                                CFRelease(roleRef);
+                                CFRelease(hitEl);
+                                CFRelease(sysWide);
+                                return false;
+                            }
+                        }
+                        CFRelease(roleRef);
+                    }
+                }
+                CFRelease(hitEl);
+            }
+            CFRelease(sysWide);
+        }
+
+        // 3. Scan on-screen windows front-to-back. Stop immediately on any bounded non-self
+        //    layer > 0 panel (Spotlight, Tahoe Apps, popover, menu, floating window) so we never
+        //    activate a layer-0 background app behind it. Skip macOS's full-screen transparent
+        //    Dock/WindowServer backing layers when inside visibleFrame.
         pid_t hitPid = 0;
         CFArrayRef wins = CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
@@ -2007,19 +2072,54 @@ bool doudive_activate_window_at(double lx, double ly, bool *out_switched, char *
                 NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
                 NSNumber *ownerPid = info[(__bridge NSString *)kCGWindowOwnerPID];
                 NSDictionary *boundsDict = info[(__bridge NSString *)kCGWindowBounds];
-                if (!layer || layer.intValue != 0 || !ownerPid || !boundsDict) continue;
+                if (!layer || !ownerPid || !boundsDict) continue;
+                int layerVal = layer.intValue;
+                if (layerVal < 0) continue;
                 pid_t pid = ownerPid.intValue;
                 if (pid <= 0 || pid == selfPid) continue;
+                NSNumber *alpha = info[(__bridge NSString *)kCGWindowAlpha];
+                if (alpha && alpha.doubleValue <= 0.01) continue;
                 CGRect rect = CGRectZero;
                 if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
-                if (CGRectContainsPoint(rect, CGPointMake(lx, ly))) {
-                    hitPid = pid;
-                    break;
+                if (rect.size.width < 1.0 || rect.size.height < 1.0) continue;
+                if (!CGRectContainsPoint(rect, pt)) continue;
+
+                if (layerVal > 0) {
+                    BOOL coversDisplay = !CGRectIsEmpty(displayCg)
+                        && rect.size.width >= displayCg.size.width * 0.90
+                        && rect.size.height >= displayCg.size.height * 0.90;
+                    if (coversDisplay) {
+                        NSRunningApplication *ownerApp =
+                            [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                        NSString *ownerBundle = ownerApp.bundleIdentifier;
+                        if ((!ownerBundle || [ownerBundle isEqualToString:@"com.apple.dock"])
+                            && axHitPid != pid) {
+                            continue;
+                        }
+                    }
+                    CFRelease(wins);
+                    return false;
                 }
+
+                hitPid = pid;
+                break;
             }
             CFRelease(wins);
         }
         if (hitPid <= 0) return false;
+        if (axHitPid > 0 && axHitPid != hitPid) {
+            NSRunningApplication *axApp =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:axHitPid];
+            NSString *axBundle = axApp.bundleIdentifier;
+            BOOL isSystemOverlay = axBundle && ([axBundle isEqualToString:@"com.apple.dock"]
+                || [axBundle isEqualToString:@"com.apple.Spotlight"]
+                || [axBundle isEqualToString:@"com.apple.controlcenter"]
+                || [axBundle isEqualToString:@"com.apple.notificationcenterui"]
+                || [axBundle isEqualToString:@"com.apple.systemuiserver"]);
+            if (isSystemOverlay || axApp.activationPolicy == NSApplicationActivationPolicyRegular) {
+                return false;
+            }
+        }
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:hitPid];
         if (!app || app.terminated) return false;
         if (bundle_buf && bundle_len > 0 && app.bundleIdentifier.UTF8String) {
