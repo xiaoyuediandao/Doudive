@@ -74,6 +74,8 @@ mod kernel;
 #[path = "live.rs"]
 mod live;
 pub(crate) use live::{direct_key, direct_scroll, simple_click_label};
+#[path = "mic_start.rs"]
+mod mic_start;
 #[path = "research.rs"]
 mod research;
 #[path = "sequence.rs"]
@@ -618,6 +620,7 @@ pub struct DoudiveRuntime {
     clip_recording: Arc<Mutex<bool>>,
     speech_start_frame: Arc<Mutex<Option<Arc<RawFrame>>>>,
     voice_mode: Mutex<Option<Arc<()>>>,
+    mic_start: mic_start::MicStart,
     voice_change: Mutex<()>,
     voice_report: Mutex<voice_report::Probe>,
     // The transport counters contain no media. All task paths, including
@@ -760,6 +763,7 @@ impl DoudiveRuntime {
             clip_recording: Arc::new(Mutex::new(false)),
             speech_start_frame: Arc::new(Mutex::new(None)),
             voice_mode: Mutex::new(None),
+            mic_start: Default::default(),
             voice_change: Mutex::new(()),
             voice_report: Mutex::default(),
             live_stats: Mutex::default(),
@@ -897,6 +901,7 @@ impl DoudiveRuntime {
             clip_recording: Arc::new(Mutex::new(false)),
             speech_start_frame: Arc::new(Mutex::new(None)),
             voice_mode: Mutex::new(None),
+            mic_start: Default::default(),
             voice_change: Mutex::new(()),
             voice_report: Mutex::default(),
             live_stats: Mutex::default(),
@@ -924,6 +929,25 @@ impl DoudiveRuntime {
         let permissions = check_permissions();
         if !permissions.screen_recording || !permissions.accessibility || !permissions.post_events {
             bridge::append_log("请在「设置 → 隐私与权限」检查屏幕录制和辅助功能");
+        }
+        if !cfg!(test)
+            && !self.has_fixture()
+            && permissions.screen_recording
+            && s.capture_strategy != CaptureStrategy::ImageOnly
+            && bridge::mic_permission_granted()
+        {
+            // GUI startup only. Never start input or a media session here.
+            let runtime = Arc::clone(self);
+            self.rt_handle.spawn_blocking(move || {
+                runtime.mic_start.prepare(|| {
+                    let start = Instant::now();
+                    let prepared = bridge::prepare_idle_mic();
+                    bridge::append_log(&format!(
+                        "[PERF] mic_graph prepared={prepared} elapsed_ms={}",
+                        start.elapsed().as_millis()
+                    ));
+                });
+            });
         }
         self.prewarm_openai_connections();
     }
@@ -1040,9 +1064,7 @@ impl DoudiveRuntime {
         let (tx, rx) = std::sync::mpsc::channel::<(u64, u64, BridgeEvent)>();
         let runtime = Arc::clone(self);
         let tasks = Arc::new(AtomicU64::new(0));
-        let mic = Arc::new(AtomicU64::new(0));
         let current = tasks.clone();
-        let capture = mic.clone();
         std::thread::Builder::new()
             .name("doudive-controls".into())
             .spawn(move || {
@@ -1054,10 +1076,13 @@ impl DoudiveRuntime {
                         {
                             continue
                         }
-                        BridgeEvent::ToggleVoice(true) | BridgeEvent::StartVoiceReport(_)
-                            if mic_generation != capture.load(Ordering::Acquire) =>
-                        {
-                            continue
+                        BridgeEvent::ToggleVoice(true) => {
+                            runtime.begin_voice(None, mic_generation);
+                            continue;
+                        }
+                        BridgeEvent::StartVoiceReport(media) => {
+                            runtime.begin_voice(Some(media), mic_generation);
+                            continue;
                         }
                         BridgeEvent::UiReady => {
                             runtime.sync_initial_ui();
@@ -1071,6 +1096,9 @@ impl DoudiveRuntime {
             })?;
         let runtime = self.clone();
         Ok(move |event| {
+            if matches!(event, BridgeEvent::AudioPcm(_)) && !runtime.mic_start.accepting() {
+                return;
+            }
             if matches!(
                 event,
                 BridgeEvent::FrameBgra { .. }
@@ -1087,7 +1115,7 @@ impl DoudiveRuntime {
                 BridgeEvent::StopClicked | BridgeEvent::ClearMemory | BridgeEvent::CycleMode
             ) || matches!(&event,BridgeEvent::TextSubmit(text) if is_streaming_stop(text));
             if stop || matches!(event, BridgeEvent::ToggleVoice(false)) {
-                mic.fetch_add(1, Ordering::AcqRel);
+                runtime.mic_start.cancel();
                 // Drop invalidates the media writer's permit before returning.
                 runtime.openai_live.lock().take();
             }
@@ -1099,7 +1127,7 @@ impl DoudiveRuntime {
             }
             let _ = tx.send((
                 tasks.load(Ordering::Acquire),
-                mic.load(Ordering::Acquire),
+                runtime.mic_start.ticket(),
                 event,
             ));
         })
@@ -1192,10 +1220,12 @@ impl DoudiveRuntime {
                 self.submit_turn(UserInputTurn::Text(text));
             }
             BridgeEvent::StopClicked => self.stop_active_task(),
-            BridgeEvent::StartVoiceReport(media) => self.begin_voice(Some(media)),
+            BridgeEvent::StartVoiceReport(media) => {
+                self.begin_voice(Some(media), self.mic_start.ticket())
+            }
             BridgeEvent::ToggleVoice(active) => {
                 if active {
-                    self.begin_voice(None);
+                    self.begin_voice(None, self.mic_start.ticket());
                 } else {
                     self.mute();
                 }
@@ -2314,9 +2344,9 @@ impl DoudiveRuntime {
         }
     }
 
-    fn begin_voice(self: &Arc<Self>, diagnose: Option<bool>) {
+    fn begin_voice(self: &Arc<Self>, diagnose: Option<bool>, ticket: u64) {
         let change = self.voice_change.lock();
-        if self.voice_mode.lock().is_some() {
+        if ticket != self.mic_start.ticket() || self.voice_mode.lock().is_some() {
             return;
         }
         let s = self.settings.read().clone();
@@ -2358,6 +2388,10 @@ impl DoudiveRuntime {
         self.ensure_capture();
         *self.voice_boundary.lock() = live::Boundary::default();
         let baseline = s.pause_on_other_mic.then(|| self.input_baseline());
+        if ticket != self.mic_start.ticket() {
+            self.schedule_idle_capture_release();
+            return;
+        }
         let session = Arc::new(());
         *self.voice_mode.lock() = Some(session.clone());
         if let Some(media) = diagnose {
@@ -2392,7 +2426,13 @@ impl DoudiveRuntime {
         }
         // The handshake is already in progress. The socket will not send
         // any pixels until at least one microphone block has arrived.
-        let mic_ok = self.has_fixture() || bridge::start_mic_capture();
+        let Some(mic_ok) = self
+            .mic_start
+            .open(ticket, || self.has_fixture() || bridge::start_mic_capture())
+        else {
+            self.mute_locked(Some(&session));
+            return;
+        };
         measure!(
             self.diagnostic(),
             "mic_open",
@@ -2571,6 +2611,7 @@ impl DoudiveRuntime {
             }
             session.take().is_some()
         };
+        self.mic_start.close();
         self.openai_live.lock().take();
         self.live.lock().take();
         self.last_tip.lock().take();

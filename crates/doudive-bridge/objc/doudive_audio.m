@@ -297,6 +297,21 @@ static AudioDeviceID defaultInputDeviceID(void) {
     return kAudioObjectUnknown;
 }
 
+// Do not set up a headset route or disturb another app recording audio.
+// A route change while preparing invalidates the graph before it can be used.
+static BOOL canPrepareBuiltIn(AudioDeviceID input) {
+    AudioDeviceID output = kAudioObjectUnknown;
+    UInt32 kind = 0, busy = 1;
+    const AudioObjectPropertyScope scope = kAudioObjectPropertyScopeGlobal;
+    return input != kAudioObjectUnknown &&
+        micProperty(input, kAudioDevicePropertyTransportType, scope, &kind, sizeof(kind)) &&
+        kind == kAudioDeviceTransportTypeBuiltIn &&
+        micProperty(input, kAudioDevicePropertyDeviceIsRunningSomewhere, scope, &busy, sizeof(busy)) && !busy &&
+        micProperty(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, scope, &output, sizeof(output)) &&
+        micProperty(output, kAudioDevicePropertyTransportType, scope, &kind, sizeof(kind)) &&
+        kind == kAudioDeviceTransportTypeBuiltIn;
+}
+
 static void playMicStartCue(void) {
 #ifndef DOUDIVE_DESKTOP_CHECK
     if (getenv("DOUDIVE_DESKTOP_CHECK") != NULL) return;
@@ -812,6 +827,30 @@ static DoudiveAudioManager *ensureAudio(void) {
         gAudio = [[DoudiveAudioManager alloc] init];
     });
     return gAudio;
+}
+
+bool doudive_audio_prepare_idle(void) {
+    @autoreleasepool {
+        if (doudive_mic_permission_status() != 2) return false;
+        DoudiveAudioManager *audio = ensureAudio();
+        @synchronized(audio) {
+            if (audio.running || audio.enginePrepared) return false;
+            AudioDeviceID dev = defaultInputDeviceID();
+            if (!canPrepareBuiltIn(dev)) return false;
+            @try {
+                // AVAudioEngine.prepare allocates the graph. Only a user gesture
+                // may reach startPreparedSink or the fallback AudioQueue.
+                if ([audio prepareSinkWithVoiceProcessing:YES] &&
+                    !audio.engine.isRunning && !audio.engineNeedsRebuild &&
+                    audio.preparedDevice == dev && defaultInputDeviceID() == dev &&
+                    canPrepareBuiltIn(dev)) return true;
+            } @catch (NSException *exception) {
+                (void)exception;
+            }
+            [audio teardownSink];
+            return false;
+        }
+    }
 }
 
 bool doudive_audio_start(void) {

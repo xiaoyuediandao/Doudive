@@ -71,6 +71,8 @@ void doudive_mic_stats(DDMicStats *stats);
 void doudive_ui_voice_report(bool active, bool media);
 void doudive_ui_voice_meter(int32_t db, uint32_t samples, uint32_t seconds_left);
 void doudive_ui_export_voice_report(const uint8_t *bytes, size_t length, const char *log_path, bool media);
+// Allocate a local idle graph only. No authorization request, I/O, cue or callbacks.
+bool doudive_audio_prepare_idle(void);
 bool doudive_audio_start(void);
 void doudive_audio_stop(void);
 // In-memory, completed mono 16 kHz recording. Zero indicates no usable clip.
@@ -138,6 +140,7 @@ void doudive_ui_set_status(int32_t state_code, const char *status_text);
 void doudive_ui_set_voice_progress(uint32_t characters, bool ended);
 void doudive_ui_voice_stage(uint32_t stage);
 uint64_t doudive_registered_shortcuts(void);
+void doudive_ui_mic_ready(void);
 void doudive_ui_set_voice_mode(bool voice_mode);
 void doudive_ui_voice_input(uint32_t phase, uint32_t characters);
 void doudive_ui_set_mode_label(const char *mode_short_label);

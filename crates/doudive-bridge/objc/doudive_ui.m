@@ -1109,6 +1109,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
 
 - (void)applyVoiceModeUI:(BOOL)voice {
     if(voice && !self.voiceMode){
+        self.bar.openingMic=YES;
         [self returnKeyboardToTarget];
         [self.floatingPanel orderFrontRegardless];
     }
@@ -2775,6 +2776,15 @@ void doudive_ui_set_held(bool paused) {
     });
 }
 
+void doudive_ui_mic_ready(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        DDCommandBar *bar=gUI.bar;
+        if (!bar.voice || !bar.openingMic) return;
+        [bar micInputReady];
+        [gUI syncPillGeometryCache];
+    });
+}
+
 void doudive_ui_set_voice_mode(bool voice_mode) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gUI) [gUI applyVoiceModeUI:voice_mode];
@@ -3129,7 +3139,7 @@ bool doudive_fixture_preview(const char *dir, int page, bool dark) {
                 bar.ring.focused!=focus || !bar.dismiss.hidden || NSWidth(bar.glass.frame)>430 ||
                 (page==10 && (!bar.wrapped || NSHeight(bar.glass.frame)<70)) ||
                 (page==15 && (!bar.wrapped || NSHeight(bar.glass.frame)>180 || NSHeight(bar.editor.frame)<=NSHeight(bar.scroll.frame))) ||
-                (page==5 && (NSWidth(bar.glass.frame)!=240 || NSHeight(bar.glass.frame)!=36)))return;
+                (page==5 && (NSWidth(bar.glass.frame)!=DDCommandMinWidth || NSHeight(bar.glass.frame)!=36)))return;
             if(bar.active && fabs(NSMidX(bar.indicator.frame)-NSMidX(bar.window.frame))>1)return;
             // Verify actual mounted on-screen status text, typing draft chip, and VoiceOver labels
             // instead of unmounted legacy caption/badge subviews.
@@ -3214,23 +3224,26 @@ bool doudive_fixture_edit(int32_t phase){
             bar.hovering=YES;[bar updateFocus];if(bar.dismiss.hidden)return;
             bar.hovering=NO;[bar updateFocus];if(!bar.dismiss.hidden)return;
             [editor insertText:@"一段需要完整显示的中文指令，粘贴以后仍能看到最后一个字。" replacementRange:NSMakeRange(0,0)];
-            if(!bar.placeholder.hidden || NSWidth(bar.glass.frame)<=240 ||
+            if(!bar.placeholder.hidden || NSWidth(bar.glass.frame)<=DDCommandMinWidth ||
                !NSContainsRect(bar.scroll.documentVisibleRect,editor.bounds))return;
             [editor insertText:@"" replacementRange:NSMakeRange(0,editor.string.length)];
-            if(bar.placeholder.hidden || NSWidth(bar.glass.frame)!=240)return;
+            if(bar.placeholder.hidden || NSWidth(bar.glass.frame)!=DDCommandMinWidth)return;
             bar.voice=YES;
+            bar.openingMic=YES;
             [bar setVoiceProgress:0 ended:NO];
-            if(![bar.placeholder.stringValue isEqual:@"收音中…"])return;
+            if(![bar.placeholder.stringValue isEqual:@"正在开麦…"])return;
+            [bar micInputReady];
+            if(![bar.placeholder.stringValue isEqual:@"Listening · 聆听中"])return;
             [bar setVoiceProgress:0 ended:YES];
             if(![bar.placeholder.stringValue isEqual:@"正在识别…"])return;
             [bar setVoiceProgress:27 ended:YES];
             if(![bar.placeholder.stringValue isEqual:@"已识别 27 字"] || editor.string.length)return;
             [bar setStatusCode:1];
-            if(![bar.placeholder.stringValue isEqual:@"正在聆听"])return;
+            if(![bar.placeholder.stringValue isEqual:@"Listening · 聆听中"])return;
             bar.voice=NO;
             [bar setStatusCode:0];
             [bar setVoiceProgress:5 ended:YES];
-            if(![bar.placeholder.stringValue isEqual:@"操作电脑"] || bar.active)return;
+            if(![bar.placeholder.stringValue isEqual:@"待命"] || bar.active)return;
             bar.immediate=NO;
             __block NSInteger sent=0;
             void (^original)(void)=editor.submit;
@@ -3255,9 +3268,13 @@ bool doudive_fixture_edit(int32_t phase){
             bar.taskCaption=@"查找页面内容";
             NSRect running=bar.indicator.frame;
             [bar setStatusCode:2];[bar setStatusCode:3];
-            if(!NSEqualRects(running,bar.indicator.frame)||bar.badge.hidden||NSWidth(running)<70)return;
+            if(!NSEqualRects(running,bar.indicator.frame) ||
+               !NSEqualSizes(running.size,NSMakeSize(32,32)) ||
+               !bar.typingStatusPanel.visible || !bar.typingStatusLabel.stringValue.length ||
+               ![bar.mark.accessibilityLabel containsString:@"查找页面内容"])return;
             bar.taskCaption=@"";
-            if(NSWidth(bar.indicator.frame)!=32||!bar.badge.hidden)return;
+            if(!NSEqualRects(running,bar.indicator.frame) ||
+               [bar.mark.accessibilityLabel containsString:@"查找页面内容"])return;
             ok=YES;
         }else if(phase==1){
             if(bar.transition || !bar.active || bar.stop.hidden || !bar.indicator.visible ||
@@ -3270,7 +3287,7 @@ bool doudive_fixture_edit(int32_t phase){
         }else if(phase==2){
             if(bar.transition || bar.active || !bar.indicator.visible || !bar.stop.hidden ||
                 panel.firstResponder!=editor || !bar.ring.focused ||
-                ![editor.string isEqual:@"改成标题"] || NSWidth(bar.glass.frame)!=240 ||
+                ![editor.string isEqual:@"改成标题"] || NSWidth(bar.glass.frame)!=DDCommandMinWidth ||
                 NSHeight(bar.glass.frame)!=36 || fabs(NSMidX(panel.frame)-center)>.51 ||
                 NSMaxY(panel.frame)!=top)return;
             editor.string=@"";

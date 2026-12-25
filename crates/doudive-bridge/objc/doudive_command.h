@@ -167,6 +167,7 @@ static const CGFloat DDParagraphInset=12;
 @property(nonatomic,copy) NSString *taskCaption;
 @property(nonatomic,copy) NSString *statusStage;
 @property(nonatomic,copy) NSString *waiting;
+@property(nonatomic) BOOL openingMic;
 @property(nonatomic,copy) NSString *voicePrompt;
 @property(nonatomic,copy) NSString *voiceRoute;
 @property(nonatomic) BOOL sharingScreen;
@@ -480,6 +481,7 @@ static const CGFloat DDParagraphInset=12;
 }
 - (void)updateMic {
     if (!self.voice) {
+        self.openingMic=NO;
         self.voiceNoticeID++;
         self.voiceRoute=nil;
         self.sharingScreen=NO;
@@ -513,6 +515,11 @@ static const CGFloat DDParagraphInset=12;
     if (code <= 1) self.voicePrompt = nil;
     self.code = code;
     self.statusStage = (code >= 2 || [cleanStage hasPrefix:@"Done ·"]) ? cleanStage : nil;
+    [self refresh];
+}
+- (void)micInputReady {
+    if (!self.voice || !self.openingMic) return;
+    self.openingMic=NO;
     [self refresh];
 }
 - (void)setVoiceProgress:(uint32_t)characters ended:(BOOL)ended {
@@ -569,7 +576,9 @@ static const CGFloat DDParagraphInset=12;
     }
 
     NSString *displayStatus = nil;
-    if (self.voice && self.voiceNotice.length && !self.held && state < 2) {
+    if (self.voice && self.openingMic && !self.held && state < 2) {
+        displayStatus = @"正在开麦…";
+    } else if (self.voice && self.voiceNotice.length && !self.held && state < 2) {
         displayStatus = self.voiceNotice;
     } else if (taskText.length) {
         displayStatus = taskText;

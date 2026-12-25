@@ -276,8 +276,18 @@ fn check_devices() -> Result<()> {
         }
         _ => {}
     });
+    let prepared = bridge::prepare_idle_mic();
+    let prepare = started.elapsed();
+    let before_open = mic.lock().unwrap().len();
+    anyhow::ensure!(before_open == 0, "准备期间意外收到音频");
+    println!(
+        "Microphone graph prepared={prepared} elapsed_ms={} idle_buffers={before_open}",
+        prepare.as_millis()
+    );
     let external_before = bridge::other_mic_inputs();
+    let capture = started.elapsed();
     bridge::start_screen_capture(0);
+    let open = started.elapsed();
     let opened = bridge::start_mic_capture();
     let startup = started.elapsed();
     let mut missing = 0;
@@ -308,7 +318,7 @@ fn check_devices() -> Result<()> {
     if let Some((t, w, h)) = frames.first() {
         println!(
             "ScreenCaptureKit first={}ms {}x{} changed_frames={}",
-            t.as_millis(),
+            t.saturating_sub(capture).as_millis(),
             w,
             h,
             frames.len()
@@ -331,7 +341,7 @@ fn check_devices() -> Result<()> {
             );
         }
         println!("Microphone startup={}ms first={}ms buffers={} samples={} median_block={:.2}ms max_block={:.2}ms",
-            startup.as_millis(),t.as_millis(),blocks.len(),blocks.iter().sum::<usize>(),blocks[blocks.len()/2] as f64/16.,blocks[blocks.len()-1] as f64/16.);
+            startup.saturating_sub(open).as_millis(),t.saturating_sub(open).as_millis(),blocks.len(),blocks.iter().sum::<usize>(),blocks[blocks.len()/2] as f64/16.,blocks[blocks.len()-1] as f64/16.);
     }
     anyhow::ensure!(opened && !mic.is_empty(), "麦克风无输入");
     anyhow::ensure!(!frames.is_empty(), "屏幕采集无画面");

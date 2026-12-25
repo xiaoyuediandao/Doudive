@@ -621,8 +621,13 @@ int main(int argc, char **argv) {
                 [bar refresh]; [bar render:NO];
                 shot(bar,@"command");
                 if(palette==DDBay && !dark)whitePanel(bar,[NSString stringWithUTF8String:argv[1]]);
-                bar.voice=YES;
+                bar.voice=YES; bar.openingMic=YES;
                 [bar updateMic]; [bar refresh]; [bar render:NO];
+                [bar setVoiceProgress:0 ended:NO];
+                require([bar.placeholder.stringValue isEqual:@"正在开麦…"],@"route alone cannot promise a live mic");
+                [bar micInputReady];
+                require(!bar.openingMic && [bar.placeholder.stringValue containsString:@"聆听"],@"first audio block opens mic");
+                [bar setStatusCode:0];
                 bar.mic.level=.54;bar.ring.energy=.54;[bar.mic setNeedsDisplay:YES];[bar.ring setNeedsDisplay:YES];
                 require(NSEqualSizes(bar.indicator.frame.size,NSMakeSize(32,32)),@"listening indicator stays standalone 32x32 logo");
                 shot(bar,@"listening");
@@ -635,9 +640,11 @@ int main(int argc, char **argv) {
                 }
                 [bar positionActivity];
                 shot(bar.indicator.contentView,@"waveform");
-                bar.voice=NO; bar.held=YES;
+                bar.openingMic=YES; bar.voice=NO; bar.held=YES;
                 [bar updateMic]; [bar refresh]; [bar render:NO]; shot(bar,@"paused");
-                require(!bar.voiceNotice && !bar.voicePrompt,@"closing a session clears voice state");
+                [bar micInputReady];
+                require(!bar.openingMic && !bar.voice && !bar.voiceNotice && !bar.voicePrompt,
+                        @"late input cannot restore listening after mute");
                 bar.held=NO; [bar refresh];
                 bar.editor.string=@"帮我打开项目周报";
                 [bar render:NO]; bar.ring.focused=YES; [bar.ring setNeedsDisplay:YES]; shot(bar,@"editing");

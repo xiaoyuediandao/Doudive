@@ -59,6 +59,8 @@ extern "C" {
         log_path: *const c_char,
         media: bool,
     );
+    fn doudive_ui_mic_ready();
+    fn doudive_audio_prepare_idle() -> bool;
     fn doudive_audio_start() -> bool;
     fn doudive_audio_stop();
     fn doudive_encode_aac(samples: *const i16, count: u32, output: *mut u8, capacity: u32) -> u32;
@@ -309,9 +311,16 @@ extern "C" fn cb_frame(
     });
 }
 
+// The UI can cancel while the driver is opening. Only the first nonempty
+// converted block may change "opening" into "listening".
+static FIRST_MIC_PACKET: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn cb_audio(samples: *const f32, count: u32) {
     if samples.is_null() || count == 0 {
         return;
+    }
+    if FIRST_MIC_PACKET.load(Ordering::Acquire) && FIRST_MIC_PACKET.swap(false, Ordering::AcqRel) {
+        unsafe { doudive_ui_mic_ready() };
     }
     let slice = unsafe { std::slice::from_raw_parts(samples, count as usize) };
     emit(BridgeEvent::AudioPcm(slice.to_vec()));
@@ -706,11 +715,23 @@ pub fn other_mic_inputs() -> Option<Vec<u32>> {
     ids.get(..usize::try_from(count).ok()?).map(<[u32]>::to_vec)
 }
 
+/// Allocate the echo cancellation graph without requesting authorization or
+/// starting the device. Only for an already authorized, idle built-in route.
+pub fn prepare_idle_mic() -> bool {
+    unsafe { doudive_audio_prepare_idle() }
+}
+
 pub fn start_mic_capture() -> bool {
-    unsafe { doudive_audio_start() }
+    FIRST_MIC_PACKET.store(true, Ordering::Release);
+    let started = unsafe { doudive_audio_start() };
+    if !started {
+        FIRST_MIC_PACKET.store(false, Ordering::Release);
+    }
+    started
 }
 
 pub fn stop_mic_capture() {
+    FIRST_MIC_PACKET.store(false, Ordering::Release);
     unsafe { doudive_audio_stop() };
 }
 
