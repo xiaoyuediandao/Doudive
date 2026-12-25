@@ -1,8 +1,0 @@
-id,client,source,target,label,t_show_ms,t_clear_ms,max_error_pt,prompt,passed
-rc90-18-mark-1,Doudive,text,项目名称,圈选与提示,179,21,0.6,请只把页面里的「项目名称」输入框圈起来，旁边写一句简短提示，不要点击或输入。,True
-rc90-18-mark-2,Doudive,text,蓝色按钮,箭头与提示,65,19,0.7,不要操作，用箭头指一下蓝色按钮在哪里，旁边标上「这里」。,True
-rc90-18-mark-3,Doudive,text,备注,定位框与提示,1207,21,0.6,我想给这个项目补充一段说明，应该写在哪里？只指给我看，不要替我操作。,True
-rc90-19-markvoice-1,Doudive,voice,绿色按钮,箭头与提示,1017,687,1.2,请用箭头指一下绿色按钮在哪里，不要点击,True
-skyMark1,Skydive,text,项目名称,浅蓝描边与说明,4396.0,951.5,,请只把页面里的「项目名称」输入框圈起来，旁边写一句简短提示，不要点击或输入。,True
-skyMark2,Skydive,text,蓝色按钮,红色箭头与「这里」,3224.0,996.5,,不要操作，用箭头指一下蓝色按钮在哪里，旁边标上「这里」。,True
-skyMark3,Skydive,text,备注,青色箭头与备注提示,3441.0,1133.0,,我想给这个项目补充一段说明，应该写在哪里？只指给我看，不要替我操作。,True

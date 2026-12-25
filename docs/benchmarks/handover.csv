@@ -1,7 +1,0 @@
-id,client,t_first_s,t_open_s,t_attach_s,t_preview_s,t_verified_s,drag_starts,exact,checks,kept,clean,passed,clock_half_width_s
-hand1,Doudive,1.398,2.964,8.216,10.556,10.556,1,7,1111111,1,1,1,0.0
-hand2,Doudive,1.353,2.904,7.588,8.819,8.819,1,7,1111111,1,1,1,0.0
-hand3,Doudive,1.388,2.938,7.524,8.68,8.68,1,7,1111111,1,1,1,0.0
-skyCard,Skydive,1.939,3.712,20.605,21.184,21.184,3,7,1111111,1,1,1,0.189
-skyCardB,Skydive,1.6025,3.4185,22.6685,23.2445,23.2445,3,7,1111111,1,1,1,0.2775
-skyCardC,Skydive,1.6975,3.2785,21.2115,21.7715,,2,6,1111011,1,1,0,0.2595

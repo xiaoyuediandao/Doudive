@@ -1,4 +1,0 @@
----
-CHECK FAILED
-focus occupied=false route=locate
-focus occupied=false route=marked control

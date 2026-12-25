@@ -14,12 +14,12 @@
 
 ## 运行截图与界面展示
 
-> 以下全部截图均通过离线合成数据离屏渲染自生产 AppKit 视图，不含任何真实 API Key、个人桌面或隐私内容。更多明暗主题对比与 60 fps 动效演示见 [外观总览](docs/appearance/README.md)。
+> 以下全部截图均通过离线合成数据离屏渲染自生产 AppKit 视图，不含任何真实 API Key、个人桌面或隐私内容。
 
 ### 悬浮条、透明屏幕标注与四套主题
 ![悬浮条与自动淡出屏幕标注](docs/screenshots/runtime-overlay.webp)
 
-[![四种主题色的明暗对照](docs/appearance/overview.png)](docs/appearance/README.md)
+![四种主题色的明暗对照](docs/appearance/overview.png)
 
 ### 原生 Markdown 回答卡与高风险安全确认
 <table>
@@ -308,11 +308,9 @@ cargo clippy --workspace --locked --all-features --all-targets -- -D warnings
 # 离屏 AppKit 外观对比度与像素对齐回归
 ./scripts/check/appearance.sh
 
-# 源码安全审计、离线单测与基准校验
+# 源码安全审计与离线脚本单测
 python3 scripts/release/audit_source.py
 python3 -B -m unittest discover -s scripts/check -p 'test_*.py'
-python3 -B scripts/check/benchmark_summary.py --check
-python3 -B scripts/check/paired/audit.py
 ```
 
 通过已签名应用包运行 `doctor` / `check-devices`（确保使用应用自身权限而非终端权限）：
@@ -327,9 +325,7 @@ done
 ```
 
 ### 延伸文档
-- [架构设计与接口边界](docs/architecture.md) · [连续控制设计](docs/continuous-control.md) · [公开资料查阅范围](docs/public-reports.md)
-- [2.0 同机对照交互报告](docs/benchmarks/v2/index.html) · [验收说明](docs/benchmarks/v2/README.md) · [真实链路测试](docs/benchmarks/v2/transport/README.md) · [双路语音测试](docs/benchmarks/v2/voice-streaming/README.md)
-- [验证记录](docs/verification.md) · [真实窗口回归](docs/regression.md) · [连续执行测试清单](docs/continuity-checks.md) · [分发签名与自动更新](docs/release.md)
+- [安装、分发签名与自动更新](docs/release.md) · [版本更新记录](docs/releases/)
 
 ---
 

@@ -1,7 +1,0 @@
-1797595415845 operation down
-1797595415845 down Q-556-R7
-1797595416011 notes Q-556-R7
----
-FORECAST started
-TAIL simulated
-TAIL checked=true old=59 review=58 prefix=true

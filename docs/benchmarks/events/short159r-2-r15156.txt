@@ -1,5 +1,0 @@
-
----
-FORECAST started
-TAIL simulated
-TAIL checked=false old=55 review=57 prefix=false

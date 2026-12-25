@@ -1,9 +1,0 @@
-1797579633536 ready 0 素材库
-1797579646371 down 0 true 工作台
-1797579646455 pick 0 true 工作台
-1797579646455 wrong 0
----
-PATH_START 1797579643663 prompt=请先点击素材库，再点击演示文稿，再点击项目进度，再点击财务月报，再点击切换视图。
-CHECK FAILED unexpected event down 0 true 工作台
-STREAM pcm=794 video=30 expired=0 queue_us=5115 gap_us=31219
-CHECK FAILED did not independently verify the last label exactly once

@@ -1,7 +1,0 @@
-OVERLAP step=1 event_ms=103 ready_ms=1458 prior_open=false
-OVERLAP step=2 event_ms=122 ready_ms=1819 prior_open=false
-OVERLAP overall_ms=3693 receipt_to_new_request=[1458, 1819] inputs=2
-CHECK PASS
-tool 点击 (167, 397) 绿色按钮
-tool 点击 (500, 397) 红色按钮
-tool 任务结束

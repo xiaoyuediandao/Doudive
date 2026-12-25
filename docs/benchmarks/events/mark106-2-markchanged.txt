@@ -1,6 +1,0 @@
-1797572189551 event pointerdown BUTTON
-1797572189585 绿色按钮
----
-CHECK FAILED cleared or changed mark was followed
-focus occupied=false route=locate
-focus occupied=false route=marked control

@@ -1,6 +1,0 @@
-1797609501905 cover-ready
----
-CHECK PASS
-focus occupied=false route=forward
-focus occupied=false route=forward
-VOICE_WINDOW sent_matches=false accepted=false at_ms=1797609501975

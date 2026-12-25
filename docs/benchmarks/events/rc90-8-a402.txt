@@ -1,8 +1,0 @@
-1797566606135 sample {"rows":[{"name":"云图志","slot":"上午","talk":true,"cost":4,"people":108},{"name":"画框外","slot":"傍晚","talk":false,"cost":12,"people":128},{"name":"雾港","slot":"晚间","talk":true,"cost":3,"people":107},{"name":"南方草木","slot":"上午","talk":false,"cost":13,"people":136},{"name":"清晨来信","slot":"晚间","talk":true,"cost":10,"people":143},{"name":"长岛","slot":"傍晚","talk":true,"cost":13,"people":137},{"name":"信使","slot":"午后","talk":true,"cost":11,"people":149},{"name":"十二号线","slot":"午后","talk":false,"cost":4,"people":77}],"budget":25,"updated":23}
-1797566609285 choice {"budget":25,"cost":4,"people":108,"names":["云图志"]}
-1797566609602 choice {"budget":25,"cost":14,"people":251,"names":["云图志","清晨来信"]}
-1797566609933 choice {"budget":25,"cost":25,"people":400,"names":["云图志","清晨来信","信使"]}
-1797566610401 update {"budget":25,"cost":25,"people":400,"names":["云图志","清晨来信","信使"]}
-1797566614876 choice {"budget":23,"cost":15,"people":257,"names":["云图志","信使"]}
-1797566615102 choice {"budget":23,"cost":18,"people":364,"names":["云图志","雾港","信使"]}
-1797566615402 preview {"budget":23,"cost":18,"people":364,"names":["云图志","雾港","信使"]}

@@ -1,8 +1,0 @@
-1797595447129 sample B 218
----
-COPY_START 1797595458313
-COPY first=None complete=None checked=None stop=2920ms writes=0 error=None
-CHECK FAILED not an exact, preserved copy
-ENDPOINT preserving voice tail
-RECOVERY compared left=46 right=43 match=false
-RECOVERY checked=false ms=1192

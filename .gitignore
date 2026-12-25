@@ -12,7 +12,6 @@ __pycache__/
 
 /target/
 .codex-attachments/
-/docs/*.txt
 *.p8
 *.p12
 *.pem
@@ -28,3 +27,47 @@ __pycache__/
 *.mp4
 *.mov
 .venv/
+
+# Keep GitHub docs minimal (process notes, benchmarks, and extra captures stay local)
+/docs/*
+!/docs/release.md
+!/docs/releases/
+/docs/releases/*
+!/docs/releases/*.md
+!/docs/screenshots/
+/docs/screenshots/*
+!/docs/screenshots/about.png
+!/docs/screenshots/guide-outline.png
+!/docs/screenshots/install.png
+!/docs/screenshots/runtime-answer-card.webp
+!/docs/screenshots/runtime-logs.webp
+!/docs/screenshots/runtime-models-openai.webp
+!/docs/screenshots/runtime-overlay.webp
+!/docs/appearance/
+/docs/appearance/*
+!/docs/appearance/overview.png
+!/docs/appearance/bay-dark/
+/docs/appearance/bay-dark/*
+!/docs/appearance/bay-dark/appearance.webp
+!/docs/appearance/bay-dark/confirm.webp
+!/docs/appearance/bay-dark/models.webp
+!/docs/appearance/bay-dark/privacy.webp
+!/docs/appearance/bay-dark/voice.webp
+!/docs/appearance/bay-light/
+/docs/appearance/bay-light/*
+!/docs/appearance/bay-light/general.webp
+
+# Local-only historical benchmark report scripts (keep off GitHub)
+/scripts/check/paired/
+/scripts/check/calibration/
+/scripts/check/transport/
+/scripts/check/benchmark_summary.py
+/scripts/check/benchmark_report.html
+/scripts/check/check_report.mjs
+/scripts/check/phase_times.py
+/scripts/check/*_results.py
+/scripts/check/test_*_results.py
+/scripts/check/test_focus_window.py
+/scripts/check/test_inflight_delivery.py
+/scripts/check/test_transfers.py
+/scripts/check/test_voice_samples.py

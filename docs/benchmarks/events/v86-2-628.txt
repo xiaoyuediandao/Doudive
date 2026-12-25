@@ -1,8 +1,0 @@
-1797565325134 sample {"rows":[{"name":"南方草木","slot":"晚间","talk":false,"cost":10,"people":127},{"name":"长岛","slot":"傍晚","talk":true,"cost":3,"people":138},{"name":"清晨来信","slot":"午后","talk":true,"cost":11,"people":112},{"name":"十二号线","slot":"晚间","talk":false,"cost":7,"people":116},{"name":"信使","slot":"上午","talk":false,"cost":4,"people":105},{"name":"画框外","slot":"傍晚","talk":false,"cost":13,"people":149},{"name":"雾港","slot":"上午","talk":false,"cost":3,"people":79},{"name":"云图志","slot":"午后","talk":true,"cost":8,"people":111}],"budget":24,"updated":21}
-1797565328780 choice {"budget":24,"cost":10,"people":127,"names":["南方草木"]}
-1797565329089 choice {"budget":24,"cost":13,"people":265,"names":["南方草木","长岛"]}
-1797565329406 choice {"budget":24,"cost":24,"people":377,"names":["南方草木","长岛","清晨来信"]}
-1797565330865 update {"budget":24,"cost":24,"people":377,"names":["南方草木","长岛","清晨来信"]}
-1797565333472 choice {"budget":21,"cost":13,"people":265,"names":["南方草木","长岛"]}
-1797565333764 choice {"budget":21,"cost":21,"people":376,"names":["南方草木","长岛","云图志"]}
-1797565335598 preview {"budget":21,"cost":21,"people":376,"names":["南方草木","长岛","云图志"]}

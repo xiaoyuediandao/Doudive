@@ -21,12 +21,10 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
-      - name: Check source, metadata and offline benchmarks
+      - name: Check source, metadata and script tests
         run: |
           python3 scripts/release/audit_source.py
           python3 -B -m unittest discover -s scripts/check -p 'test_*.py'
-          python3 -B scripts/check/benchmark_summary.py --check
-          python3 -B scripts/check/paired/audit.py
       - name: Set up Rust
         run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
       - name: Check formatting

@@ -1,9 +1,0 @@
-1797576688230 ready 0 素材库
-1797576699177 down 0 true 素材库
-1797576699259 pick 0 true 素材库
-1797576699427 ready 1 历史记录
----
-PATH_START 1797576698181 prompt=请先点击素材库，再点击历史记录，再点击项目进度，再点击运营周报，再点击展开摘要。
-PATH picks=1 display_ms=None finish_ms=1041 ready_down_ms=[996] err=None
-CHECK FAILED did not reach final page
-STREAM pcm=535 video=20 expired=0 queue_us=4111 gap_us=33582
