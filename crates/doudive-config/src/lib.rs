@@ -287,6 +287,37 @@ pub fn is_openai_realtime_model(model: &str) -> bool {
     model.trim().to_ascii_lowercase().contains("realtime")
 }
 
+/// Returns true when the configured OpenAI Responses model natively accepts
+/// `input_audio` (`audio_url: data:audio/wav;base64,...`) alongside `input_image`
+/// in a single Responses API hop (empirically verified on `gpt-6.3-astra`).
+pub fn is_openai_native_audio_model(model: &str) -> bool {
+    model
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("gpt-6.3-astra")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AstraCostMode {
+    /// Eco / 极简省钱版: audio turns on `gpt-6.3-astra` Standard (no Fast, effort=low)
+    /// with seamless handoff to `gpt-6.1-terra` Standard ($1/$5) on Steps 2..N & typed turns.
+    #[default]
+    Eco,
+    /// Full / 满血旗舰版: full `gpt-6.3-astra` Fast (`priority`) end-to-end with adaptive effort
+    /// and cross-turn 6.3 WS conversation chains.
+    Full,
+}
+
+impl AstraCostMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Eco => "极简省钱版 (6.3 Std + Terra 接力)",
+            Self::Full => "满血旗舰版 (全程 6.3 Fast)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PillAnchor {
@@ -395,64 +426,14 @@ pub fn builtin_openai_model_presets() -> Vec<ModelPreset> {
             context_k,
             badge: badge.into(),
         };
-    vec![
-        preset(
-            DEFAULT_OPENAI_MODEL,
-            "GPT-Realtime 2.1 (全双工一体)",
-            true,
-            true,
-            128,
-            "全双工语音 · 视频帧 · 打断",
-        ),
-        preset(
-            "gpt-realtime-2.1-mini",
-            "GPT-Realtime 2.1 Mini (省流全双工)",
-            true,
-            true,
-            128,
-            "低成本全双工语音 · 视频帧",
-        ),
-        preset(
-            "gpt-6.1-terra",
-            "GPT-6.1 Terra (高精度视觉)",
-            true,
-            false,
-            1050,
-            "高精度视觉 · OpenAI 语音转写",
-        ),
-        preset(
-            "gpt-6.1-sol",
-            "GPT-6.1 Sol",
-            true,
-            false,
-            1050,
-            "强推理视觉 · OpenAI 语音",
-        ),
-        preset(
-            "gpt-6.2-sol",
-            "GPT-6.2 Sol",
-            true,
-            false,
-            1050,
-            "旗舰推理 · OpenAI 语音",
-        ),
-        preset(
-            "gpt-6.3-astra",
-            "GPT-6.3 Astra",
-            true,
-            false,
-            1050,
-            "超强推理 · OpenAI 语音",
-        ),
-        preset(
-            "gpt-5.4",
-            "GPT-5.4",
-            true,
-            false,
-            400,
-            "通用视觉 · OpenAI 语音",
-        ),
-    ]
+    vec![preset(
+        "gpt-6.3-astra",
+        "GPT-6.3 Astra (原声单跳 · 旗舰)",
+        true,
+        false,
+        1050,
+        "原声直听 · 屏幕大字 · 玻璃浮板",
+    )]
 }
 
 pub fn builtin_gemini_model_presets() -> Vec<ModelPreset> {
@@ -466,6 +447,10 @@ pub fn builtin_gemini_model_presets() -> Vec<ModelPreset> {
         context_k: 128,
         badge: "全双工视频 · 音频".into(),
     }]
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -507,6 +492,20 @@ pub struct Settings {
     pub enable_openai_live: bool,
     pub enable_openai_live_video: bool,
     pub enable_openai_priority_tier: bool,
+    /// Independent Fast/Priority tier toggle for the A/B branch (defaults to `true`
+    /// so both Route A Astra and Route B Terra run in Fast mode out of the box
+    /// without mutating legacy `enable_openai_priority_tier` in shared config).
+    #[serde(default = "default_true")]
+    pub ab_fast_tier: bool,
+    /// Parallel natural voice reply toggle for the Astra flagship branch (defaults to `true`
+    /// so concise voice replies accompany on-screen giant text / glass platters out of the box
+    /// without mutating legacy `enable_voice_reply` in shared config).
+    #[serde(default = "default_true")]
+    pub ab_voice_reply: bool,
+    /// Cost/performance profile for GPT-6.3 Astra (`eco` = 6.3 Standard first-hop + Terra
+    /// Standard handoff; `full` = end-to-end 6.3 Fast). Defaults to `eco` to protect balance.
+    #[serde(default)]
+    pub astra_cost_mode: AstraCostMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_openai_steer_pref: Option<bool>,
     pub custom_instructions: String,
@@ -552,6 +551,9 @@ impl Default for Settings {
             enable_openai_live: false,
             enable_openai_live_video: false,
             enable_openai_priority_tier: false,
+            ab_fast_tier: true,
+            ab_voice_reply: true,
+            astra_cost_mode: AstraCostMode::Eco,
             legacy_openai_steer_pref: None,
             custom_instructions: "在目标应用内完成操作，保留结果供检查。只在我提问时简短回答。"
                 .to_string(),
@@ -655,9 +657,33 @@ impl Settings {
     }
 
     pub fn use_openai_live(&self) -> bool {
+        // Retired in the A/B branch: GPT-Live 1.2 cold handshakes & slow transcripts
+        // are replaced by Route A (GPT-6.3 Astra native audio) and Route B (Whisper + Terra Fast).
+        false
+    }
+
+    pub fn use_openai_native_audio(&self) -> bool {
         self.live_backend == LiveBackendKind::OpenAi
-            && !is_openai_realtime_model(&self.openai_model)
-            && (self.enable_openai_live || self.enable_openai_live_video)
+            && is_openai_native_audio_model(&self.openai_model)
+    }
+
+    pub fn is_astra_eco_mode(&self) -> bool {
+        self.use_openai_native_audio() && self.astra_cost_mode == AstraCostMode::Eco
+    }
+
+    pub fn effective_openai_priority_tier(&self) -> bool {
+        if self.is_astra_eco_mode() {
+            return false;
+        }
+        self.ab_fast_tier || self.enable_openai_priority_tier
+    }
+
+    pub fn effective_voice_reply(&self) -> bool {
+        if self.live_backend == LiveBackendKind::OpenAi {
+            self.enable_voice_reply || self.ab_voice_reply
+        } else {
+            self.enable_voice_reply
+        }
     }
 
     fn load_from_path(path: &Path) -> Self {

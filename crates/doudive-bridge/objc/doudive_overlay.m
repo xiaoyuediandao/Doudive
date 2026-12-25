@@ -1024,6 +1024,7 @@ void doudive_overlay_flash_border(void) {
 void doudive_overlay_clear(void) {
     atomic_store(&gAnnotationCancelledBefore, atomic_load(&gAnnotationNext));
     doudive_guide_clear();
+    doudive_skydive_canvas_clear();
     atomic_store_explicit(&gOverlayCursorVisible, false, memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView) return;

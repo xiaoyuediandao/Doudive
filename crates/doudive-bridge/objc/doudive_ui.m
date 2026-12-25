@@ -221,6 +221,10 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic,strong) DDPermissionIntro *intro;
 @property (nonatomic) BOOL initialPermissionsReceived;
 @property (nonatomic,strong) NSMenuItem *modeMenu;
+@property (nonatomic,strong) NSMenuItem *ecoModeMenuItem;
+@property (nonatomic,strong) NSMenuItem *fullModeMenuItem;
+@property (nonatomic,strong) NSMenuItem *fastTierMenuItem;
+@property (nonatomic,strong) NSMenuItem *voiceReplyMenuItem;
 @property (nonatomic,strong) NSMenuItem *modelMenu;
 @property (nonatomic, strong) DoudiveFloatingPanel *answerPanel;
 @property (nonatomic, strong) NSTextView *answerTextView;
@@ -334,16 +338,21 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) DDPane *memoryListContainer;
 @property (nonatomic, copy) NSArray<NSDictionary *> *memoryEntries;
 @property (nonatomic, assign) BOOL enableOpenAiLive;
+@property (nonatomic, assign) BOOL abFastTier;
+@property (nonatomic, assign) BOOL legacyEnablePriorityTier;
+@property (nonatomic, assign) BOOL abVoiceReply;
+@property (nonatomic, assign) BOOL legacyEnableVoiceReply;
+@property (nonatomic, copy) NSString *astraCostMode;
 @property (nonatomic, strong) DDPane *recoveryRow;
 @property (nonatomic, strong) DDPane *openAiVoiceRow;
 @property (nonatomic, strong) DDPane *openAiInput;
 @property (nonatomic, strong) DDPane *seedInput;
 @property (nonatomic, strong) DDPane *seedFallback;
 @property (nonatomic, strong) DDPane *openAiFallback;
-@property (nonatomic, strong) NSPopUpButton *openAiVoicePicker;
+@property (nonatomic, strong) DDToggle *abFastTierModelCheck;
+@property (nonatomic, strong) NSSegmentedControl *costModeVoiceSeg;
+@property (nonatomic, strong) DDToggle *abFastTierVoiceCheck;
 @property (nonatomic, strong) NSTextField *openAiVoiceHelp;
-@property (nonatomic, strong) DDToggle *openAiLiveCheck;
-@property (nonatomic, strong) DDToggle *openAiVideoCheck;
 @property (nonatomic, strong) DDToggle *openAiSteerCheck;
 @property (nonatomic, strong) DDToggle *openAiMicCheck;
 @property (nonatomic, assign) BOOL enableOpenAiSteer;
@@ -467,6 +476,11 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
+    self.abFastTier = YES;
+    self.legacyEnablePriorityTier = NO;
+    self.abVoiceReply = YES;
+    self.legacyEnableVoiceReply = NO;
+    self.astraCostMode = @"eco";
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
     [self rememberTarget:workspace.frontmostApplication];
@@ -672,6 +686,15 @@ static NSRunningApplication *DDVisibleOwner(void) {
     [menu addItem:NSMenuItem.separatorItem];
     add(@"切换模式",@"cursorarrow.click",@selector(onCycleModeClicked:),@"");
     self.modeMenu=menu.itemArray.lastObject;
+    [menu addItem:NSMenuItem.separatorItem];
+    add(@"极简省钱版 · 6.3 听声 + Terra 接力 (省80%)",@"leaf",@selector(onSelectEcoMode:),@"");
+    self.ecoModeMenuItem=menu.itemArray.lastObject;
+    add(@"满血旗舰版 · 全程 6.3 Astra",@"sparkles",@selector(onSelectFullMode:),@"");
+    self.fullModeMenuItem=menu.itemArray.lastObject;
+    add(@"Fast 低延迟加速 (2×费用 · 仅满血版)",@"bolt",@selector(onToggleFastTierMenu:),@"");
+    self.fastTierMenuItem=menu.itemArray.lastObject;
+    add(@"语音播报回答 (并行)",@"speaker.wave.2",@selector(onToggleVoiceReplyMenu:),@"");
+    self.voiceReplyMenuItem=menu.itemArray.lastObject;
     add(@"模型与连接…",@"cpu",@selector(showModelPage:),@"");
     self.modelMenu=menu.itemArray.lastObject;
     add(@"查看上一条回答",@"text.bubble",@selector(reopenAnswer:),@"");
@@ -679,7 +702,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
     add(@"运行记录",@"chart.xyaxis.line",@selector(menuOpenLiveHud:),@"l");
     add(@"语音诊断…",@"waveform.badge.magnifyingglass",@selector(toggleVoiceReport:),@"");
     self.reportItem=menu.itemArray.lastObject;
-    add(@"清除屏幕标注",@"eraser",@selector(onClearAnnotationsClicked:),@"");
+    add(@"清除屏幕画布",@"eraser",@selector(onClearAnnotationsClicked:),@"");
     add(@"设置…",@"gearshape",@selector(menuOpenSettings:),@",");
     [menu addItem:NSMenuItem.separatorItem];
     [self addAboutAndUpdatesToMenu:menu icons:YES];
@@ -1137,19 +1160,68 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
 }
 - (void)onClearMemoryClicked:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_clear_memory) c.on_clear_memory(); }
 - (void)onClearAnnotationsClicked:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_clear_annotations) c.on_clear_annotations(); }
+- (void)onSelectEcoMode:(id)sender {
+    (void)sender;
+    self.astraCostMode = @"eco";
+    NSDictionary *patch = @{ @"astra_cost_mode": @"eco" };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
+    if (json) {
+        NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        DoudiveCallbacks cbs = doudive_get_callbacks();
+        if (cbs.on_settings_json) cbs.on_settings_json(str.UTF8String);
+    }
+    [self updateSettingsLabels];
+}
+- (void)onSelectFullMode:(id)sender {
+    (void)sender;
+    self.astraCostMode = @"full";
+    NSDictionary *patch = @{ @"astra_cost_mode": @"full" };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
+    if (json) {
+        NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        DoudiveCallbacks cbs = doudive_get_callbacks();
+        if (cbs.on_settings_json) cbs.on_settings_json(str.UTF8String);
+    }
+    [self updateSettingsLabels];
+}
+- (void)onToggleFastTierMenu:(id)sender {
+    (void)sender;
+    if (![self.astraCostMode isEqualToString:@"full"]) return;
+    self.abFastTier = !self.abFastTier;
+    if (!self.abFastTier) {
+        self.legacyEnablePriorityTier = NO;
+    }
+    NSDictionary *patch = self.abFastTier
+        ? @{ @"ab_fast_tier": @YES }
+        : @{ @"ab_fast_tier": @NO, @"enable_openai_priority_tier": @NO };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
+    if (json) {
+        NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        DoudiveCallbacks cbs = doudive_get_callbacks();
+        if (cbs.on_settings_json) cbs.on_settings_json(str.UTF8String);
+    }
+    [self updateSettingsLabels];
+}
+- (void)onToggleVoiceReplyMenu:(id)sender {
+    (void)sender;
+    self.abVoiceReply = !self.abVoiceReply;
+    if (!self.abVoiceReply) {
+        self.legacyEnableVoiceReply = NO;
+    }
+    self.voiceReplyCheck.state = self.abVoiceReply ? NSControlStateValueOn : NSControlStateValueOff;
+    NSDictionary *patch = self.abVoiceReply
+        ? @{ @"ab_voice_reply": @YES }
+        : @{ @"ab_voice_reply": @NO, @"enable_voice_reply": @NO };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
+    if (json) {
+        NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        DoudiveCallbacks cbs = doudive_get_callbacks();
+        if (cbs.on_settings_json) cbs.on_settings_json(str.UTF8String);
+    }
+    [self updateSettingsLabels];
+}
 - (void)onTestConnClicked:(id)sender {
     (void)sender;
-    if (self.backendSeg.selectedSegment == 1 && self.enableOpenAiLive && !self.bar.voice) {
-        NSAlert *notice = [NSAlert new];
-        notice.messageText = @"同时测试 GPT-Live 1.2 和执行模型？";
-        notice.informativeText = @"测试会建立一次 Live 连接，默认起收 15 秒语音费用。不会打开麦克风，也不会发送屏幕画面。";
-        [notice addButtonWithTitle:@"测试连接"];
-        [notice addButtonWithTitle:@"取消"];
-        [notice beginSheetModalForWindow:self.settingsWindow completionHandler:^(NSModalResponse choice){
-            if (choice == NSAlertFirstButtonReturn) [self checkModelConnections];
-        }];
-        return;
-    }
     [self checkModelConnections];
 }
 - (void)checkModelConnections {
@@ -1199,34 +1271,38 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
         else if (backend == 2) self.geminiModelId=presetId;
         else self.arkModelId=presetId;
     }
+    if (sender == self.voiceReplyCheck) {
+        self.abVoiceReply = self.voiceReplyCheck.state == NSControlStateValueOn;
+        if (!self.abVoiceReply) {
+            self.legacyEnableVoiceReply = NO;
+        }
+    }
     if (backend == 1) {
-        if (sender == self.openAiVoicePicker) {
-            NSInteger index = self.openAiVoicePicker.indexOfSelectedItem;
-            self.enableOpenAiLive = index > 0;
-            self.enableOpenAiLiveVideo = index == 2;
-        } else if (sender == self.openAiLiveCheck) {
-            self.enableOpenAiLive = self.openAiLiveCheck.state == NSControlStateValueOn;
-            if (!self.enableOpenAiLive) self.enableOpenAiLiveVideo = NO;
-        } else if (sender == self.openAiVideoCheck) {
-            self.enableOpenAiLiveVideo = self.openAiVideoCheck.state == NSControlStateValueOn && self.enableOpenAiLive;
+        if (sender == self.costModeVoiceSeg) {
+            self.astraCostMode = self.costModeVoiceSeg.selectedSegment == 1 ? @"full" : @"eco";
+        } else if (sender == self.abFastTierModelCheck) {
+            self.abFastTier = self.abFastTierModelCheck.state == NSControlStateValueOn;
+            if (!self.abFastTier) self.legacyEnablePriorityTier = NO;
+        } else if (sender == self.abFastTierVoiceCheck) {
+            self.abFastTier = self.abFastTierVoiceCheck.state == NSControlStateValueOn;
+            if (!self.abFastTier) self.legacyEnablePriorityTier = NO;
         } else if (sender == self.openAiSteerCheck) {
             self.enableOpenAiSteer = self.openAiSteerCheck.state == NSControlStateValueOn;
         } else if (sender == self.openAiMicCheck) {
             self.captureModeSeg.selectedSegment = self.openAiMicCheck.state == NSControlStateValueOn ? 1 : 2;
         }
+        self.enableOpenAiLive = NO;
+        self.enableOpenAiLiveVideo = NO;
         if ([self.openaiModelId.lowercaseString isEqual:@"gpt-live-1.2"]) {
-            self.enableOpenAiLive = YES;
-            self.openaiModelId = @"gpt-6.1-terra";
+            self.openaiModelId = @"gpt-6.3-astra";
+            self.currentModelId = self.openaiModelId;
             [self rebuildModelPopupForBackend:1];
-        } else if ([self.openaiModelId.lowercaseString containsString:@"realtime"]) {
-            self.enableOpenAiLive = NO;
-            self.enableOpenAiLiveVideo = NO;
         }
     }
     NSString *modelId=self.currentModelId ?: presetId;
     if (!modelId.length) return;
     if (!self.arkModelId.length) self.arkModelId = self.defaultModelId ?: @"doubao-seed-2-1-lite-ultra-vision-260920";
-    if (!self.openaiModelId.length) self.openaiModelId = @"gpt-realtime-2.1";
+    if (!self.openaiModelId.length) self.openaiModelId = @"gpt-6.3-astra";
     if (!self.geminiModelId.length) self.geminiModelId = @"gemini-4-live";
     NSString *oaiUrl = [self.openaiBaseUrlField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!oaiUrl.length || backend != 1) {
@@ -1243,9 +1319,13 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
         @"live_backend": backends[backend],
         @"active_model": self.arkModelId,
         @"openai_model": self.openaiModelId,
-        @"enable_openai_live": @(self.enableOpenAiLive),
-        @"enable_openai_live_video": @(self.enableOpenAiLiveVideo),
+        @"enable_openai_live": @NO,
+        @"enable_openai_live_video": @NO,
         @"enable_openai_steer": @(self.enableOpenAiSteer),
+        @"ab_fast_tier": @(self.abFastTier),
+        @"enable_openai_priority_tier": self.abFastTier ? @(self.legacyEnablePriorityTier) : @NO,
+        @"ab_voice_reply": @(self.abVoiceReply),
+        @"astra_cost_mode": self.astraCostMode ?: @"eco",
         @"openai_base_url": oaiUrl,
         @"gemini_live_model": self.geminiModelId,
         @"adaptive_recovery": self.recoveryCheck.settingValue,
@@ -1256,7 +1336,9 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
         @"capture_strategy": capModes[MAX(0, MIN(2, self.captureModeSeg.selectedSegment))],
         @"enable_system_one_probe": self.sysOneCheck.settingValue,
         @"completion_tip": self.completionCheck.settingValue,
-        @"enable_voice_reply": self.voiceReplyCheck.settingValue,
+        @"enable_voice_reply": backend == 1
+            ? (self.abVoiceReply ? @(self.legacyEnableVoiceReply) : @NO)
+            : self.voiceReplyCheck.settingValue,
         @"enable_document_edits": self.docCheck.settingValue,
         @"enable_ax_tree": self.axCheck.settingValue,
         @"require_wake_word": self.wakeCheck.settingValue,
@@ -2992,8 +3074,16 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
             gUI.autoMemoryCheck.state = [d[@"enable_auto_memory"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         }
         gUI.enableOpenAiSteer = d[@"enable_openai_steer"] ? [d[@"enable_openai_steer"] boolValue] : NO;
-        gUI.enableOpenAiLiveVideo = d[@"enable_openai_live_video"] ? [d[@"enable_openai_live_video"] boolValue] : NO;
-        gUI.enableOpenAiLive = [d[@"enable_openai_live"] boolValue] || gUI.enableOpenAiLiveVideo;
+        gUI.enableOpenAiLiveVideo = NO;
+        gUI.enableOpenAiLive = NO;
+        gUI.legacyEnablePriorityTier = d[@"enable_openai_priority_tier"] ? [d[@"enable_openai_priority_tier"] boolValue] : NO;
+        BOOL abFast = d[@"ab_fast_tier"] ? [d[@"ab_fast_tier"] boolValue] : YES;
+        gUI.abFastTier = abFast || gUI.legacyEnablePriorityTier;
+        NSString *costMode = [d[@"astra_cost_mode"] isKindOfClass:NSString.class] ? d[@"astra_cost_mode"] : @"eco";
+        gUI.astraCostMode = [costMode isEqualToString:@"full"] ? @"full" : @"eco";
+        gUI.legacyEnableVoiceReply = d[@"enable_voice_reply"] ? [d[@"enable_voice_reply"] boolValue] : NO;
+        BOOL abVoice = d[@"ab_voice_reply"] ? [d[@"ab_voice_reply"] boolValue] : YES;
+        gUI.abVoiceReply = abVoice || gUI.legacyEnableVoiceReply;
         if ([d[@"memories"] isKindOfClass:NSArray.class]) {
             gUI.memoryEntries = d[@"memories"];
             [gUI reloadMemoryListUI];
@@ -3014,7 +3104,7 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
         else if ([cap isEqualToString:@"image_only"]) gUI.captureModeSeg.selectedSegment = 2;
         else if ([cap isEqualToString:@"image_and_audio"]) gUI.captureModeSeg.selectedSegment = 1;
         gUI.completionCheck.state = [d[@"completion_tip"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
-        gUI.voiceReplyCheck.state = [d[@"enable_voice_reply"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        gUI.voiceReplyCheck.state = gUI.abVoiceReply ? NSControlStateValueOn : NSControlStateValueOff;
         gUI.sysOneCheck.state = [d[@"enable_system_one_probe"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         gUI.docCheck.state = [d[@"enable_document_edits"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         gUI.axCheck.state = [d[@"enable_ax_tree"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;

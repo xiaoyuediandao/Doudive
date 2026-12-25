@@ -109,7 +109,9 @@ impl TurnCapability {
                 name.starts_with("annotate_")
                     || matches!(
                         name,
-                        "present_brief"
+                        "record_intent"
+                            | "screen_draw"
+                            | "present_brief"
                             | "ask_user"
                             | "done"
                             | "gui_zoom"
@@ -122,7 +124,9 @@ impl TurnCapability {
                 name.starts_with("annotate_")
                     || matches!(
                         name,
-                        "present_brief"
+                        "record_intent"
+                            | "screen_draw"
+                            | "present_brief"
                             | "ask_user"
                             | "done"
                             | "gui_zoom"
@@ -222,7 +226,9 @@ pub fn classify_action_stage(
         AgentAction::OpenApp { .. } | AgentAction::OpenUrl { .. } => SanitizedStage::OpeningApp,
         AgentAction::Scroll { .. } => SanitizedStage::Navigating,
         AgentAction::Wait { .. } | AgentAction::ZoomRegion { .. } => SanitizedStage::Observing,
-        AgentAction::AnnotateCallout { .. }
+        AgentAction::RecordIntent { .. } => SanitizedStage::Planning,
+        AgentAction::ScreenDraw { .. }
+        | AgentAction::AnnotateCallout { .. }
         | AgentAction::AnnotateCircle { .. }
         | AgentAction::AnnotateBox { .. }
         | AgentAction::AnnotateArrow { .. }
@@ -2214,6 +2220,10 @@ impl TaskLedger {
             (Some(old), Some(new)) => old != new,
             _ => false,
         };
+        let is_messaging = is_messaging_bundle(
+            scene.front_bundle.as_deref().or(g.front_bundle.as_deref()),
+        ) || scene.web_messaging
+            || g.web_messaging;
         let recipient_changed = match (g.recipient_sig.as_deref(), scene.recipient_sig.as_deref()) {
             (Some(old), Some(new)) => old != new,
             _ => false,
@@ -2222,7 +2232,7 @@ impl TaskLedger {
             || pid_changed
             || win_id_changed
             || win_changed
-            || ax_changed
+            || (is_messaging && ax_changed)
             || recipient_changed
         {
             g.scene_rev = g.scene_rev.saturating_add(1);
@@ -2619,6 +2629,22 @@ impl TaskLedger {
     /// binding the choice into the SAME task WITHOUT granting `send_authorized`.
     pub fn resolve_pending_question(&self, user_reply: &str) -> Option<ResolvedQuestion> {
         Self::answer_locked(&mut self.inner.lock(), user_reply, None)
+    }
+
+    /// Clears an active `ask_user` question when the user replies with native audio
+    /// (`gpt-6.3-astra`), resuming the SAME task without granting `send_authorized`.
+    pub fn clear_pending_question_for_audio(&self) -> Option<String> {
+        let mut g = self.inner.lock();
+        let pq = g.pending_question.take()?;
+        g.intent_rev = g.intent_rev.saturating_add(1);
+        g.phase = Some(TaskPhase::Working(SanitizedStage::Planning));
+        g.display_rev = g.display_rev.saturating_add(1);
+        let next_drev = g.display_rev;
+        if let Some(b) = g.brief.as_mut() {
+            b.pending_question = None;
+            b.display_rev = next_drev;
+        }
+        Some(pq.question)
     }
 
     pub(crate) fn apply_brief_action(&self, action: BriefAction) -> Option<BriefResponse> {

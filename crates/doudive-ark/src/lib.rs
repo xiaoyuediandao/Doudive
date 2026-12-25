@@ -20,6 +20,7 @@ pub use live_backend::{
 pub use openai_realtime::{
     AdaptiveJpegProfile, OpenAiRealtimeConfig, OpenAiRealtimeEvent, OpenAiRealtimeSession,
     OpenAiRealtimeTransport, DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
+    DEFAULT_OPENAI_WHISPER_TRANSCRIBE_MODEL,
 };
 pub use openai_responses_ws::OpenAiResponsesWs;
 pub use responses::{DialogueReply, MultimodalPart, ResponsesClient, ResponsesTurnRequest};

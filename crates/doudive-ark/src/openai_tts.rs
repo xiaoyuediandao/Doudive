@@ -34,10 +34,25 @@ fn tts_http_client() -> Result<&'static reqwest::Client> {
     Ok(CLIENT.get().expect("initialized"))
 }
 
-/// Strips Markdown formatting symbols and trims text to a concise spoken summary.
+/// Strips Markdown formatting symbols and inline `[[sf:...]]` SF Symbol tokens for clean speech.
 pub fn clean_text_for_speech(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_SPOKEN_CHARS * 4));
-    for line in raw.lines() {
+    // Strip inline `[[sf:symbol.name]]` icons before line parsing.
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("[[sf:") {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start + 5..];
+        if let Some(end) = after.find("]]") {
+            rest = &after[end + 2..];
+        } else {
+            rest = after;
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+
+    let mut out = String::with_capacity(cleaned.len().min(MAX_SPOKEN_CHARS * 4));
+    for line in cleaned.lines() {
         let mut s = line.trim();
         if s.is_empty() {
             continue;
@@ -153,7 +168,7 @@ mod tests {
 
     #[test]
     fn strips_markdown_and_clips_cleanly_at_sentence_boundary() {
-        let raw = "## 结论\n- **设置入口** 在左上角 `偏好设置`\n- 点击后开启开关即可。";
+        let raw = "## 结论\n- [[sf:checkmark.circle.fill]] **设置入口** 在左上角 `偏好设置`\n- 点击后开启开关即可。";
         assert_eq!(
             clean_text_for_speech(raw),
             "结论。设置入口 在左上角 偏好设置。点击后开启开关即可。"

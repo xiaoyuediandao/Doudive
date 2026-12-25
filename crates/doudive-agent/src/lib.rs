@@ -10,6 +10,7 @@ pub(crate) mod presentation;
 #[cfg(test)]
 mod production_acceptance_tests;
 pub mod safety;
+pub(crate) mod skydive_canvas;
 mod speech_lead;
 pub(crate) mod stream_typing;
 pub mod task_ledger;

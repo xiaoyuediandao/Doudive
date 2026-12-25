@@ -274,6 +274,11 @@ impl OpenAiResponsesWs {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Result<Value, String>>();
 
         let io_task = tokio::spawn(async move {
+            let mut keepalive = tokio::time::interval(Duration::from_secs(18));
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate tick at t=0.
+            keepalive.tick().await;
+            let mut awaiting_pong = false;
             loop {
                 tokio::select! {
                     biased;
@@ -292,9 +297,21 @@ impl OpenAiResponsesWs {
                             None => break,
                         }
                     }
+                    _ = keepalive.tick() => {
+                        if awaiting_pong {
+                            let _ = inbound_tx.send(Err("OpenAI Responses WS 心跳超时，已关闭僵死连接".to_owned()));
+                            break;
+                        }
+                        if let Err(err) = ws_write.send(Message::Ping(vec![b'd', b'd'].into())).await {
+                            let _ = inbound_tx.send(Err(format!("OpenAI Responses WS 心跳发送失败: {err}")));
+                            break;
+                        }
+                        awaiting_pong = true;
+                    }
                     frame_opt = ws_read.next() => {
                         match frame_opt {
                             Some(Ok(Message::Text(t))) => {
+                                awaiting_pong = false;
                                 match serde_json::from_str::<Value>(&t) {
                                     Ok(v) => {
                                         if inbound_tx.send(Ok(v)).is_err() {
@@ -308,6 +325,7 @@ impl OpenAiResponsesWs {
                                 }
                             }
                             Some(Ok(Message::Binary(b))) => {
+                                awaiting_pong = false;
                                 match serde_json::from_slice::<Value>(&b) {
                                     Ok(v) => {
                                         if inbound_tx.send(Ok(v)).is_err() {
@@ -321,9 +339,13 @@ impl OpenAiResponsesWs {
                                 }
                             }
                             Some(Ok(Message::Ping(p))) => {
+                                awaiting_pong = false;
                                 let _ = ws_write.send(Message::Pong(p)).await;
                             }
-                            Some(Ok(Message::Pong(_)) | Ok(Message::Frame(_))) => {}
+                            Some(Ok(Message::Pong(_))) => {
+                                awaiting_pong = false;
+                            }
+                            Some(Ok(Message::Frame(_))) => {}
                             Some(Ok(Message::Close(c))) => {
                                 let _ = inbound_tx.send(Err(format!("OpenAI Responses WS 中途关闭: {c:?}")));
                                 break;

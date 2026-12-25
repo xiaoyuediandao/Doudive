@@ -1,6 +1,8 @@
 mod header;
+mod open_space;
 use anyhow::Result;
 pub use header::{header_boxes, panel_above, HeaderBox};
+pub use open_space::{find_open_space, sample_region_luma, OpenSpaceRect};
 use image::codecs::jpeg::JpegEncoder;
 use image::ColorType;
 use parking_lot::RwLock;

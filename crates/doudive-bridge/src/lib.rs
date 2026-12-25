@@ -218,6 +218,8 @@ extern "C" {
     );
     fn doudive_overlay_flash_border();
     fn doudive_overlay_clear();
+    fn doudive_skydive_canvas_apply_json(json_utf8: *const c_char) -> u64;
+    fn doudive_skydive_canvas_clear();
 }
 
 #[derive(Debug, Clone)]
@@ -1417,6 +1419,18 @@ pub fn overlay_flash_border() {
 
 pub fn overlay_clear() {
     unsafe { doudive_overlay_clear() };
+}
+
+pub fn skydive_canvas_apply_json(json_utf8: &str) -> u64 {
+    if let Ok(c) = CString::new(json_utf8) {
+        unsafe { doudive_skydive_canvas_apply_json(c.as_ptr()) }
+    } else {
+        0
+    }
+}
+
+pub fn skydive_canvas_clear() {
+    unsafe { doudive_skydive_canvas_clear() };
 }
 
 #[cfg(feature = "desktop-check")]

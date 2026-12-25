@@ -176,6 +176,8 @@ uint64_t doudive_overlay_add_note(double lx, double ly, const char *text);
 void doudive_overlay_set_theme(const char *bg_hex, const char *text_hex, const char *accent_hex);
 void doudive_overlay_flash_border(void);
 void doudive_overlay_clear(void);
+uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8);
+void doudive_skydive_canvas_clear(void);
 
 // Internal shared access to callbacks
 DoudiveCallbacks doudive_get_callbacks(void);

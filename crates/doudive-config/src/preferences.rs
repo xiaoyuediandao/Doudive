@@ -31,6 +31,9 @@ const EDITABLE: &[&str] = &[
     "enable_openai_live",
     "enable_openai_live_video",
     "enable_openai_priority_tier",
+    "ab_fast_tier",
+    "ab_voice_reply",
+    "astra_cost_mode",
 ];
 
 impl Settings {
@@ -90,7 +93,7 @@ mod tests {
             .copied()
             .filter(|field| initial[*field].is_boolean())
             .collect();
-        assert_eq!(switches.len(), 15);
+        assert_eq!(switches.len(), 17);
         for field in switches {
             let before = initial[field].as_bool().unwrap();
             for value in [!before, before] {
@@ -110,11 +113,34 @@ mod tests {
             .with_ui_patch(r#"{"live_backend":"openai","openai_model":"gpt-6.1-terra"}"#)
             .unwrap();
         assert!(!settings.use_openai_live());
+        assert!(!settings.use_openai_native_audio());
+        assert!(settings.effective_openai_priority_tier());
+        let astra = settings
+            .with_ui_patch(r#"{"openai_model":"gpt-6.3-astra"}"#)
+            .unwrap();
+        assert_eq!(astra.effective_action_model(), "gpt-6.3-astra");
+        assert!(astra.use_openai_native_audio());
+        assert!(!astra.use_openai_live());
+        // Default `astra_cost_mode` is `eco`, which forces Fast/Priority OFF to save 75-85%.
+        assert!(astra.is_astra_eco_mode());
+        assert!(!astra.effective_openai_priority_tier());
+        assert!(astra.effective_voice_reply());
+        let astra_full = astra
+            .with_ui_patch(r#"{"astra_cost_mode":"full"}"#)
+            .unwrap();
+        assert!(!astra_full.is_astra_eco_mode());
+        assert!(astra_full.effective_openai_priority_tier());
+        let astra_std = astra_full
+            .with_ui_patch(r#"{"ab_fast_tier":false,"ab_voice_reply":false}"#)
+            .unwrap();
+        assert!(!astra_std.effective_openai_priority_tier());
+        assert!(!astra_std.effective_voice_reply());
         let live = settings
             .with_ui_patch(r#"{"openai_model":"gpt-live-1.2"}"#)
             .unwrap();
         assert_eq!(live.effective_action_model(), "gpt-6.1-terra");
-        assert!(live.use_openai_live());
+        // A/B branch permanently retires gpt-live-1.2 in favor of Astra / Whisper+Terra.
+        assert!(!live.use_openai_live());
         assert!(!live.enable_openai_live_video);
         assert!(!live.enable_openai_priority_tier);
         assert!(live
@@ -123,12 +149,8 @@ mod tests {
         let legacy = settings
             .with_ui_patch(r#"{"enable_openai_live_video":true}"#)
             .unwrap();
-        assert!(legacy.use_openai_live());
+        assert!(!legacy.use_openai_live());
         assert!(!legacy.enable_openai_steer);
-        let rt = live
-            .with_ui_patch(r#"{"openai_model":"gpt-realtime-2.1"}"#)
-            .unwrap();
-        assert!(!rt.use_openai_live());
         assert!(!live
             .with_ui_patch(r#"{"live_backend":"volcengine"}"#)
             .unwrap()

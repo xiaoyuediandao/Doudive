@@ -39,6 +39,10 @@ use tracing::warn;
 /// mid-sentence with `turn_detection: null` over WebRTC or `wss://.../realtime?intent=transcription`).
 pub const DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL: &str = "gpt-live-transcribe";
 
+/// Low-latency high-accuracy streaming Whisper transcription model (`gpt-realtime-whisper`)
+/// supporting mid-speech incremental deltas plus explicit `input_audio_buffer.commit` completion.
+pub const DEFAULT_OPENAI_WHISPER_TRANSCRIBE_MODEL: &str = "gpt-realtime-whisper";
+
 /// Keeps mixed Chinese/English voice instructions in Simplified Chinese (avoiding Traditional drift)
 /// while preserving English app names and technical terms verbatim.
 pub const TRANSCRIBE_SIMPLIFIED_PROMPT: &str = "使用简体中文转写，保留英文应用名与技术术语原样。";
@@ -135,6 +139,7 @@ pub(crate) enum OutboundMsg {
     },
     TriggerResponse,
     CancelResponse,
+    CommitAudio,
     Close,
 }
 
@@ -337,6 +342,14 @@ impl OpenAiRealtimeTransport {
         let _ = self.cmd_tx.send(OutboundMsg::CancelResponse);
     }
 
+    /// Flushes buffered audio and explicitly commits the current utterance buffer so
+    /// `gpt-realtime-whisper` / `gpt-4o-transcribe` emits `completed` without artificial idle wait.
+    pub fn commit_audio_buffer(&self) -> Result<()> {
+        self.cmd_tx
+            .send(OutboundMsg::CommitAudio)
+            .map_err(|_| anyhow::anyhow!("OpenAI Realtime 通道已关闭"))
+    }
+
     /// Cleanly closes the WebSocket connection.
     pub fn close(&self) {
         self.video.close();
@@ -420,10 +433,11 @@ pub fn transcription_ws_url(base_url: &str) -> String {
 /// Empirically verified: `gpt-live-transcribe` requires `"turn_detection": null` and streams
 /// continuous incremental `conversation.item.input_audio_transcription.delta` fragments mid-speech.
 pub fn build_transcription_session_update(transcribe_model: &str) -> Value {
-    let is_live = transcribe_model
-        .to_ascii_lowercase()
-        .contains("live-transcribe");
-    let turn_detection = if is_live {
+    let lower = transcribe_model.to_ascii_lowercase();
+    let is_whisper = lower.contains("whisper");
+    let is_manual_or_live =
+        lower.contains("live-transcribe") || lower.contains("realtime-whisper");
+    let turn_detection = if is_manual_or_live {
         Value::Null
     } else {
         json!({
@@ -431,6 +445,14 @@ pub fn build_transcription_session_update(transcribe_model: &str) -> Value {
             "threshold": 0.58,
             "prefix_padding_ms": 200,
             "silence_duration_ms": 280
+        })
+    };
+    let transcription = if is_whisper {
+        json!({ "model": transcribe_model })
+    } else {
+        json!({
+            "model": transcribe_model,
+            "prompt": TRANSCRIBE_SIMPLIFIED_PROMPT
         })
     };
     json!({
@@ -446,10 +468,7 @@ pub fn build_transcription_session_update(transcribe_model: &str) -> Value {
                     "noise_reduction": {
                         "type": "near_field"
                     },
-                    "transcription": {
-                        "model": transcribe_model,
-                        "prompt": TRANSCRIBE_SIMPLIFIED_PROMPT
-                    },
+                    "transcription": transcription,
                     "turn_detection": turn_detection
                 }
             }
@@ -776,9 +795,15 @@ async fn connect_with_payload(
                     }
                 }
                 cmd = cmd_rx.recv() => {
-                    // Flush any queued audio before control/snapshot/tool frames.
-                    audio_buf.clear();
-                    if audio_writer.drain_available(&mut audio_buf, AUDIO_BATCH_BYTES * 4) && !audio_buf.is_empty() {
+                    // Flush ALL queued audio before control/commit/snapshot/tool frames so
+                    // `input_audio_buffer.commit` never truncates trailing speech.
+                    loop {
+                        audio_buf.clear();
+                        if !audio_writer.drain_available(&mut audio_buf, AUDIO_BATCH_BYTES * 4)
+                            || audio_buf.is_empty()
+                        {
+                            break;
+                        }
                         let payload = json!({
                             "type": "input_audio_buffer.append",
                             "audio": b64.encode(&audio_buf),
@@ -801,6 +826,9 @@ async fn connect_with_payload(
                                 }
                                 OutboundMsg::CancelResponse => {
                                     json_msgs.push(json!({ "type": "response.cancel" }));
+                                }
+                                OutboundMsg::CommitAudio => {
+                                    json_msgs.push(json!({ "type": "input_audio_buffer.commit" }));
                                 }
                                 OutboundMsg::TriggerResponse => {
                                     json_msgs.push(json!({ "type": "response.create" }));
@@ -1099,6 +1127,17 @@ mod tests {
             "gpt-live-transcribe"
         );
         assert!(live["session"]["audio"]["input"]["turn_detection"].is_null());
+
+        let whisper = build_transcription_session_update(DEFAULT_OPENAI_WHISPER_TRANSCRIBE_MODEL);
+        assert_eq!(whisper["session"]["type"], "transcription");
+        assert_eq!(
+            whisper["session"]["audio"]["input"]["transcription"]["model"],
+            "gpt-realtime-whisper"
+        );
+        assert!(whisper["session"]["audio"]["input"]["transcription"]
+            .get("prompt")
+            .is_none());
+        assert!(whisper["session"]["audio"]["input"]["turn_detection"].is_null());
 
         let vad = build_transcription_session_update("gpt-4o-mini-transcribe");
         assert_eq!(

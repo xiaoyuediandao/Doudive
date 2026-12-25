@@ -1166,7 +1166,7 @@ pub(crate) fn build_turn_body(
                 }));
             }
             MultimodalPart::AudioWav { bytes } => {
-                if !openai_mode {
+                if !openai_mode || doudive_config::is_openai_native_audio_model(&req.model) {
                     let encoded = b64.encode(bytes);
                     user_content.push(json!({
                         "type": "input_audio",
@@ -1236,7 +1236,7 @@ pub(crate) fn build_turn_body(
         tools.retain(|t| {
             matches!(
                 t["name"].as_str(),
-                Some("present_brief" | "gui_scroll" | "ask_user" | "done")
+                Some("screen_draw" | "present_brief" | "gui_scroll" | "ask_user" | "done")
             )
         });
         if let Some(tool) = tools.iter_mut().find(|tool| tool["name"] == "gui_scroll") {
@@ -1256,7 +1256,9 @@ pub(crate) fn build_turn_body(
             name.starts_with("annotate_")
                 || matches!(
                     name,
-                    "done"
+                    "record_intent"
+                        | "screen_draw"
+                        | "done"
                         | "gui_zoom"
                         | "present_brief"
                         | "ask_user"
@@ -1271,7 +1273,9 @@ pub(crate) fn build_turn_body(
             name.starts_with("annotate_")
                 || matches!(
                     name,
-                    "done"
+                    "record_intent"
+                        | "screen_draw"
+                        | "done"
                         | "gui_zoom"
                         | "gui_wait"
                         | "gui_scroll"
@@ -1562,7 +1566,14 @@ pub(crate) fn set_speed_for_openai(
         {
             // Preserve user's explicit Deep ("high") choice; otherwise allow controlled escalation
             // (e.g. "medium" on multi-constraint Word edits / conflict recovery).
-            let effort = if speed == ModelSpeed::Deep {
+            // Note: Astra & Sol models reject effort="none" (minimum supported is "low").
+            let requires_min_low = lower.starts_with("gpt-6.3-astra")
+                || lower.starts_with("gpt-6.2-astra")
+                || lower.starts_with("gpt-6-astra")
+                || lower.starts_with("gpt-6.1-sol")
+                || lower.starts_with("gpt-6.2-sol")
+                || lower.starts_with("gpt-6-sol");
+            let mut effort = if speed == ModelSpeed::Deep {
                 "high"
             } else if let Some(ov) =
                 effort_override.filter(|e| matches!(*e, "none" | "low" | "medium" | "high"))
@@ -1575,6 +1586,9 @@ pub(crate) fn set_speed_for_openai(
                     ModelSpeed::Deep => "high",
                 }
             };
+            if requires_min_low && effort == "none" {
+                effort = "low";
+            }
             body["reasoning"] = json!({ "effort": effort });
             return;
         }
@@ -2446,6 +2460,77 @@ mod transport_tests {
             Some("unknown:experimental_tier")
         );
         assert!(parse_service_tier(None).is_none());
+    }
+
+    #[test]
+    fn astra_native_audio_serializes_input_audio_and_clamps_effort_to_low() {
+        let make_req = |model: &str| ResponsesTurnRequest {
+            model: model.into(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: String::new(),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: None,
+            enable_session_cache: false,
+            tool_outputs: vec![],
+            parts: vec![
+                MultimodalPart::ImageJpeg {
+                    bytes: vec![0xFF, 0xD8, 0xFF],
+                    detail: "high".to_string(),
+                },
+                MultimodalPart::AudioWav {
+                    bytes: b"RIFFdemo".to_vec(),
+                },
+                MultimodalPart::Text("follow the audio".into()),
+            ],
+            max_output_tokens: Some(1024),
+        };
+
+        let opts = InferenceOptions {
+            openai_backend: true,
+            openai_priority_tier: true,
+            ..Default::default()
+        };
+
+        // Route A: gpt-6.3-astra keeps input_audio (WAV data URL) and clamps effort="none" -> "low".
+        let astra_body = build_turn_body(
+            doudive_config::DEFAULT_OPENAI_BASE_URL,
+            make_req("gpt-6.3-astra"),
+            opts,
+            true,
+        )
+        .unwrap();
+        assert_eq!(astra_body["reasoning"], json!({ "effort": "low" }));
+        assert_eq!(astra_body["service_tier"], json!("priority"));
+        let astra_content = astra_body["input"][1]["content"].as_array().unwrap();
+        let audio_part = astra_content
+            .iter()
+            .find(|p| p["type"] == "input_audio")
+            .expect("gpt-6.3-astra must preserve input_audio");
+        assert!(audio_part["audio_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:audio/wav;base64,"));
+
+        // Route B: gpt-6.1-terra drops raw AudioWav (uses Whisper transcript instead) and keeps effort="none".
+        let terra_body = build_turn_body(
+            doudive_config::DEFAULT_OPENAI_BASE_URL,
+            make_req("gpt-6.1-terra"),
+            opts,
+            true,
+        )
+        .unwrap();
+        assert_eq!(terra_body["reasoning"], json!({ "effort": "none" }));
+        assert_eq!(terra_body["service_tier"], json!("priority"));
+        let terra_content = terra_body["input"][1]["content"].as_array().unwrap();
+        assert!(
+            !terra_content.iter().any(|p| p["type"] == "input_audio"),
+            "gpt-6.1-terra should not send raw input_audio"
+        );
     }
 }
 

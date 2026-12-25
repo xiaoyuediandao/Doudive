@@ -436,6 +436,18 @@ pub enum AgentAction {
     },
 
     // --- On-Screen Annotation / Teaching actions ---
+    /// Lightweight Eco-mode handoff tool: records the spoken goal alongside Step 1's action
+    /// so Steps 2..N can hand off seamlessly to low-cost vision models (`gpt-6.1-terra` Standard).
+    RecordIntent {
+        intent: String,
+    },
+    /// Skydive-style native desktop visual canvas batch: giant open-space display typography
+    /// (`label`), Liquid Glass floating platters (`platter`), curved connectors (`arc`/`arrow`),
+    /// freehand strokes (`line`/`polyline`), highlights (`circle`/`rect`/`spotlight`), plus
+    /// optional parallel natural spoken summary (`spoken`).
+    ScreenDraw {
+        payload_json: String,
+    },
     AnnotateCallout {
         x: f64,
         y: f64,
@@ -591,7 +603,8 @@ impl AgentAction {
     pub fn is_annotation_action(&self) -> bool {
         matches!(
             self,
-            Self::AnnotateCallout { .. }
+            Self::ScreenDraw { .. }
+                | Self::AnnotateCallout { .. }
                 | Self::AnnotateCircle { .. }
                 | Self::AnnotateBox { .. }
                 | Self::AnnotateArrow { .. }
@@ -696,6 +709,24 @@ impl AgentAction {
                 } else {
                     "记录长期偏好与 SOP".into()
                 }
+            }
+            Self::RecordIntent { intent } => format!("记录目标 {intent}"),
+            Self::ScreenDraw { payload_json } => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) {
+                    if let Some(headline) = v.get("elements").and_then(|e| e.as_array()).and_then(|arr| {
+                        arr.iter().find_map(|el| {
+                            el.get("title")
+                                .or_else(|| el.get("text"))
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                    }) {
+                        let clipped: String = headline.chars().take(36).collect();
+                        return format!("屏幕视觉展示 · {clipped}");
+                    }
+                }
+                "屏幕视觉绘制（大字/玻璃浮板）".into()
             }
             Self::AnnotateCallout {
                 tip,
@@ -1267,6 +1298,59 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             });
             AgentAction::Wait {
                 ms: a.ms.map(|v| v.0.clamp(100, 5000) as u64).unwrap_or(500),
+            }
+        }
+        "record_intent" => {
+            let val: serde_json::Value = serde_json::from_str(args_json)?;
+            let intent = val
+                .get("intent")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            anyhow::ensure!(!intent.is_empty(), "record_intent 需要非空 intent");
+            AgentAction::RecordIntent { intent }
+        }
+        "screen_draw" => {
+            let val: serde_json::Value = serde_json::from_str(args_json)?;
+            anyhow::ensure!(val.is_object(), "screen_draw 参数必须为 JSON 对象");
+            let has_clear = val.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+            let has_remove = val
+                .get("remove_ids")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
+            let elements = val.get("elements").and_then(|v| v.as_array());
+            if let Some(arr) = elements {
+                anyhow::ensure!(arr.len() <= 24, "screen_draw elements 最多 24 项");
+                for el in arr {
+                    let kind = el
+                        .get("kind")
+                        .and_then(|k| k.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    anyhow::ensure!(
+                        matches!(
+                            kind.as_str(),
+                            "label"
+                                | "platter"
+                                | "arrow"
+                                | "arc"
+                                | "line"
+                                | "polyline"
+                                | "circle"
+                                | "rect"
+                                | "spotlight"
+                        ),
+                        "screen_draw 不支持的图形类型: {kind}"
+                    );
+                }
+            }
+            anyhow::ensure!(
+                has_clear || has_remove || elements.is_some_and(|a| !a.is_empty()),
+                "screen_draw 至少需要 elements、remove_ids 或 clear=true"
+            );
+            AgentAction::ScreenDraw {
+                payload_json: serde_json::to_string(&val)?,
             }
         }
         "annotate_callout" => {

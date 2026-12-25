@@ -132,10 +132,11 @@ pub fn realtime_calls_url(base_url: &str) -> String {
 /// Builds the GA `session` JSON object posted alongside the WebRTC SDP Offer for
 /// continuous live transcription (`gpt-live-transcribe`, `near_field`, `turn_detection: null`).
 pub fn build_webrtc_transcription_session_json(transcribe_model: &str) -> Value {
-    let is_live = transcribe_model
-        .to_ascii_lowercase()
-        .contains("live-transcribe");
-    let turn_detection = if is_live {
+    let lower = transcribe_model.to_ascii_lowercase();
+    let is_whisper = lower.contains("whisper");
+    let is_manual_or_live =
+        lower.contains("live-transcribe") || lower.contains("realtime-whisper");
+    let turn_detection = if is_manual_or_live {
         Value::Null
     } else {
         json!({
@@ -145,6 +146,14 @@ pub fn build_webrtc_transcription_session_json(transcribe_model: &str) -> Value 
             "silence_duration_ms": 280
         })
     };
+    let transcription = if is_whisper {
+        json!({ "model": transcribe_model })
+    } else {
+        json!({
+            "model": transcribe_model,
+            "prompt": TRANSCRIBE_SIMPLIFIED_PROMPT
+        })
+    };
     json!({
         "type": "transcription",
         "audio": {
@@ -152,10 +161,7 @@ pub fn build_webrtc_transcription_session_json(transcribe_model: &str) -> Value 
                 "noise_reduction": {
                     "type": "near_field"
                 },
-                "transcription": {
-                    "model": transcribe_model,
-                    "prompt": TRANSCRIBE_SIMPLIFIED_PROMPT
-                },
+                "transcription": transcription,
                 "turn_detection": turn_detection
             }
         }
@@ -194,6 +200,7 @@ struct DriverState {
     ice_connected: bool,
     ice_disconnected_at: Option<Instant>,
     dc_open: bool,
+    dc_id: Option<ChannelId>,
     ice_ms: u64,
     ready_tx: Option<oneshot::Sender<Result<u64>>>,
     close_reason: String,
@@ -230,9 +237,10 @@ fn drain_rtc(
                         _ => {}
                     }
                 }
-                Event::ChannelOpen(_, label) => {
+                Event::ChannelOpen(cid, label) => {
                     debug!(label = %label, "WebRTC data channel opened");
                     st.dc_open = true;
+                    st.dc_id = Some(cid);
                     let dc_ms = st.started.elapsed().as_millis() as u64;
                     let wire_rtt = dc_ms.saturating_sub(st.ice_ms).clamp(20, 600);
                     st.rtt_driver.store(wire_rtt, Ordering::Relaxed);
@@ -400,6 +408,7 @@ pub async fn connect_transcription_webrtc(
             ice_connected: false,
             ice_disconnected_at: None,
             dc_open: false,
+            dc_id: None,
             ice_ms: 0,
             ready_tx: Some(ready_tx),
             close_reason: "WebRTC 会话已关闭".to_owned(),
@@ -453,6 +462,14 @@ pub async fn connect_transcription_webrtc(
                 biased;
                 cmd = cmd_rx.recv() => {
                     match cmd {
+                        Some(OutboundMsg::CommitAudio) => {
+                            if let Some(cid) = st.dc_id {
+                                if let Some(mut ch) = rtc.channel(cid) {
+                                    let _ = ch.write(false, br#"{"type":"input_audio_buffer.commit"}"#);
+                                    mutated = true;
+                                }
+                            }
+                        }
                         Some(OutboundMsg::Close) | None => {
                             rtc.disconnect();
                             // Flush DTLS close_notify / SCTP shutdown datagrams before exit so

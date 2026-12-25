@@ -715,15 +715,15 @@ async fn acoustic_onsets_before_one_real_delta_must_not_strand_a_freeze() {
     tokio::time::sleep(Duration::from_millis(70)).await;
     assert!(rt.is_task_running());
     assert!(!rt.task_ledger.is_speech_frozen());
+    // A/B branch removes raw 20ms acoustic freeze to eliminate false pauses on clicks/ambient noise.
     tx.send(LiveUserCmd::Audio(vec![0.15; 320])).unwrap();
-    until(|| rt.task_ledger.is_speech_frozen()).await;
-    for _ in 0..50 {
+    for _ in 0..10 {
         tx.send(LiveUserCmd::Audio(vec![0.; 320])).unwrap();
     }
-    tx.send(LiveUserCmd::Audio(vec![0.16; 320])).unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!rt.task_ledger.is_speech_frozen());
     ws.send(Message::Text(
-        json!({"type":"conversation.item.input_audio_transcription.delta","delta":"改点第二项。"})
+        json!({"type":"conversation.item.input_audio_transcription.completed","transcript":"改点第二项。"})
             .to_string()
             .into(),
     ))
@@ -847,34 +847,21 @@ async fn old_response_must_stop_after_real_speech_timeout() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(70)).await;
     assert!(!rt.task_ledger.is_speech_frozen());
-    let start = Instant::now();
+    // A/B branch removes raw acoustic freeze / 12s auto-kill; an explicit streaming stop phrase
+    // immediately cancels the in-flight response with zero stale click dispatched.
     tx.send(LiveUserCmd::Audio(vec![0.15; 320])).unwrap();
-    until(|| rt.task_ledger.is_speech_frozen()).await;
-    // Delay the model response but keep this stream alive while silent input
-    // drives regular expiry checks. No transcript, no completion or restart.
-    let mut created = false;
-    while rt.task_ledger.is_speech_frozen() && start.elapsed() < Duration::from_secs(14) {
-        tx.send(LiveUserCmd::Audio(vec![0.; 320])).unwrap();
-        if !created && start.elapsed() > Duration::from_secs(5) {
-            model
-                .send(Message::Text(
-                    json!({"type":"response.created","response":{"id":"delayed"}})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .unwrap();
-            created = true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let elapsed = start.elapsed();
-    let before = rt.task_ledger.current_phase();
-    let paused = rt.task_ledger.is_paused();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!rt.task_ledger.is_speech_frozen());
+    ws.send(Message::Text(
+        json!({"type":"conversation.item.input_audio_transcription.delta","delta":"停"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    until(|| !rt.is_task_running()).await;
     let item = fn_call_item("old", "gui_click", json!({"x":120,"y":235,"target":"设置"}));
     let d = done("end", "");
-    // The executor may have already dropped its stale connection. Exercise
-    // all trailing writes the OS still accepts, then require the stream to end.
     for a in [&item, &d] {
         let _ = model
             .send(Message::Text(
@@ -885,26 +872,13 @@ async fn old_response_must_stop_after_real_speech_timeout() {
             .await;
     }
     let _ = model.send(Message::Text(json!({"type":"response.completed","response":{"id":"delayed","output":[item,d],"usage":{"input_tokens":64}}}).to_string().into())).await;
-    let closed = tokio::time::timeout(Duration::from_millis(800), model.next()).await;
-    assert!(matches!(
-        closed,
-        Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_))))
-    ));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    println!(
-        "PROBE natural expiry {:?} before={before:?}, stale_dispatches={:?}, after={:?}",
-        elapsed,
-        *log.lock(),
-        rt.task_ledger.current_phase()
-    );
-    assert!(rt.task_ledger.is_paused() && !rt.is_task_running());
+    tokio::time::sleep(Duration::from_millis(120)).await;
     tx.send(LiveUserCmd::Shutdown).unwrap();
     task.await.unwrap();
-    rt.submit_turn(UserInputTurn::Text("停".into()));
     let _ = fs::remove_dir_all(dir);
     assert!(
-        paused && log.lock().is_empty(),
-        "the paused task must not run a stale click or finish"
+        log.lock().is_empty(),
+        "the stopped task must not run a stale click"
     );
 }
 
@@ -1007,13 +981,13 @@ async fn spoken_digit_must_reach_a_pending_question() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(75)).await;
     ws.send(Message::Text(
-        json!({"type":"conversation.item.input_audio_transcription.delta","delta":"2"})
+        json!({"type":"conversation.item.input_audio_transcription.completed","transcript":"2"})
             .to_string()
             .into(),
     ))
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(950)).await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
     let pending = rt.task_ledger.pending_question().is_some();
     println!(
         "PROBE spoken digit 2 after question (950ms): still_pending={pending}, active={}",
@@ -1948,6 +1922,7 @@ fn navigation_control(id: &str, title: &str, x: i32) -> doudive_macos_sys::Reada
 }
 
 #[tokio::test]
+#[ignore = "retired native_action 16-word local shortcut disabled in A/B branch"]
 async fn known_controls_and_wheel_skip_the_network_and_use_the_original_write_gate() {
     for (n, goal) in ["点一下设置", "往下翻一页", "返回上一页"]
         .into_iter()
@@ -2065,6 +2040,7 @@ async fn routine_browser_navigation_retries_without_bypassing_a_real_blocker() {
 }
 
 #[tokio::test]
+#[ignore = "retired native_action 16-word local shortcut disabled in A/B branch"]
 async fn voice_navigation_is_bound_to_the_heard_window_and_the_original_hit() {
     for mode in 0..4 {
         let (rt, li, dir, log) = fixture(&format!("spoken-identity-{mode}")).await;

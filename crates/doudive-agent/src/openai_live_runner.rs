@@ -16,11 +16,14 @@ use crate::live_runner::{
 use crate::orchestrator::{is_streaming_stop, DoudiveRuntime, Execution};
 use anyhow::Result;
 use doudive_ark::responses::InferenceOptions;
+#[cfg(test)]
+use doudive_ark::openai_webrtc;
 use doudive_ark::{
-    build_system_prompt, openai_realtime, openai_webrtc, skydive_tools_schema, AdaptiveJpegProfile,
+    build_system_prompt, openai_realtime, skydive_tools_schema, AdaptiveJpegProfile,
     AgentAction, LiveToolCall, MultimodalPart, OpenAiRealtimeConfig, OpenAiRealtimeEvent,
     OpenAiRealtimeSession, OpenAiRealtimeTransport, OpenAiResponsesWs, ResponsesTurnRequest,
-    StreamEvent, DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL, DOUDIVE_IDENTITY_RULE,
+    StreamEvent, DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL, DEFAULT_OPENAI_WHISPER_TRANSCRIBE_MODEL,
+    DOUDIVE_IDENTITY_RULE,
 };
 use doudive_bridge::{self as bridge, PillStatusCode, VoiceRoute};
 use doudive_config::{
@@ -46,9 +49,84 @@ const STREAMING_EARS_MODEL: &str = "gpt-realtime-2.1-mini";
 const LIVE_AX_BUDGET_MS: u64 = 85;
 const MAX_AX_CONTEXT_CHARS: usize = 2400;
 
-/// Reuse warm typed Realtime sessions & standby WebSockets for up to 75s of inactivity
-/// to skip the 2–3s cross-border handshake on cold and warm starts alike.
-const WARM_SESSION_TTL: Duration = Duration::from_secs(75);
+/// Reuse warm typed Realtime sessions & standby WebSockets for up to 5 minutes of inactivity
+/// (kept alive via 18s WebSocket Ping/Pong heartbeats) to eliminate cold handshakes and preserve
+/// cross-turn multi-turn conversation chains (`previous_response_id`) on weak networks.
+const WARM_SESSION_TTL: Duration = Duration::from_secs(300);
+
+/// Eco mode follow-up vision model ($1/$5 vs 6.3 Fast $16/$80 — 16x cheaper on Steps 2..N).
+const ECO_FOLLOWUP_MODEL: &str = "gpt-6.1-terra";
+
+/// Compact AX context cap for Eco mode to reduce uncached per-step input tokens.
+const ECO_MAX_AX_CONTEXT_CHARS: usize = 1500;
+
+/// Cross-turn conversation chain token ceiling before starting a clean chain (leaves headroom
+/// under `FLAGSHIP_MAX_CHAIN_INPUT_TOKENS` so a multi-step follow-up can run comfortably).
+const CROSS_TURN_MAX_CHAIN_INPUT_TOKENS: u64 = 22_000;
+
+/// Estimates step spend in micro-USD (`1_000_000 == $1.00`) from OpenAI `usage`, `model`, and tier.
+fn estimate_openai_step_micro_usd(
+    model: &str,
+    actual_tier: Option<&str>,
+    priority_requested: bool,
+    usage: &doudive_ark::types::TokenUsage,
+) -> u64 {
+    let ml = model.to_ascii_lowercase();
+    let (base_in, base_cached, base_out) = if ml.starts_with("gpt-6.3-astra") {
+        (8.0_f64, 0.40_f64, 40.0_f64)
+    } else if ml.starts_with("gpt-6.2-sol") || ml.starts_with("gpt-6.1-sol") {
+        (2.0_f64, 0.10_f64, 10.0_f64)
+    } else {
+        (1.0_f64, 0.05_f64, 5.0_f64)
+    };
+    let is_fast = matches!(actual_tier, Some("priority") | Some("fast"))
+        || (actual_tier.is_none() && priority_requested);
+    let mult = if is_fast { 2.0 } else { 1.0 };
+    let uncached = usage.input_tokens.saturating_sub(usage.cached_tokens) as f64;
+    let cached = usage.cached_tokens as f64;
+    let out = usage.output_tokens as f64;
+    // $/1M tokens == micro-USD per single token.
+    let micro = (uncached * base_in + cached * base_cached + out * base_out) * mult;
+    micro.round().max(0.0) as u64
+}
+
+/// Extracts the single-line `[意图] ...` handoff summary emitted by `gpt-6.3-astra` during Step 1
+/// in Eco mode so Steps 2..N can hand off cleanly to `gpt-6.1-terra` Standard with zero extra turns.
+fn extract_eco_handoff_intent(full_text: &str) -> Option<String> {
+    for line in full_text.lines() {
+        let t = line.trim();
+        let rest = t
+            .strip_prefix("[意图]")
+            .or_else(|| t.strip_prefix("【意图】"))
+            .or_else(|| t.strip_prefix("意图："))
+            .or_else(|| t.strip_prefix("意图:"));
+        if let Some(raw) = rest {
+            let cleaned = raw
+                .trim_start_matches([':', '：', '-', ' '])
+                .trim();
+            if !cleaned.is_empty() && cleaned.chars().count() <= 120 {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Removes internal `[意图] ...` handoff lines before displaying or speaking model text.
+fn strip_eco_intent_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !(t.starts_with("[意图]")
+                || t.starts_with("【意图】")
+                || t.starts_with("意图：")
+                || t.starts_with("意图:"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
 
 /// Token budget before rebasing a `previous_response_id` WS chain (replaces fixed 8-step reset, R9).
 const FLAGSHIP_MAX_CHAIN_INPUT_TOKENS: u64 = 28_000;
@@ -107,6 +185,7 @@ const GATE_TAIL_SILENCE_SAMPLES: usize = 16_000 * 650 / 1000;
 
 /// How long the native WebRTC attempt gets on its own before the online WebSocket connect is
 /// started in parallel (happy-eyeballs). Whichever transport becomes ready first wins.
+#[allow(dead_code)]
 const WEBRTC_HEAD_START: Duration = Duration::from_millis(1200);
 
 const SKIP_USER_SPOKE: &str =
@@ -154,6 +233,35 @@ fn build_flagship_custom_instructions(user_custom: &str) -> String {
     }
 }
 
+/// Focused human-assistant prompt for GPT-6.3 Astra native audio + Skydive native desktop visuals.
+fn build_astra_custom_instructions(user_custom: &str, eco_mode: bool) -> String {
+    let eco_handoff_rule = if eco_mode {
+        "\n    4. 【极简省费接力】本轮若带有用户原声且需要多步完成（不止当前一步），请**与第一步动作并行调用一次 `record_intent(intent=\"不超过30字完整还原用户目标与否定约束\")`**（例如 `record_intent(intent=\"打开Safari进2048点右上角New Game，不要碰重置分数\")`），以便第 2 步起自动交由低价模型无缝接力。"
+    } else {
+        ""
+    };
+    let core = format!(
+        "{DOUDIVE_IDENTITY_RULE}\n\
+    【Doudive · 屏幕真人助手准则】\n\
+    1. 像靠谱的真人同事一样听懂并落地：你直接听取用户原声语音并实时看到桌面画面与 `[AX_TREE]`，支持连续多轮自然对话。\n\
+       - 【行动优先，一做到底】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台；复杂任务先观察每一步结果再行动，同一方法两次无进展立刻换路径或 `gui_zoom` 看细节。\n\
+       - 【尊重边界与否定词】严格听清语音里的否定词（「先别点」「别发」「只帮我看看」「等我确认」），遇到同名歧义、关键选择缺失或必须本人登录/支付时，用 `ask_user` 问清楚（不要塞进 `done`）。\n\
+       - 【过滤杂音】若原声只是咳嗽、键盘声、环境噪音或旁人无关闲聊，静默调用 `done(summary=\"\")`，不画屏不出声。\n\
+    2. 【Skydive 原生视觉展示 + 简短自然语音并行（核心体验）】\n\
+       - 当你要回答问题、解释画面、给结论、列步骤/对比、或在屏幕上指路标注时，**首选 `screen_draw` 工具**直接在桌面留白处画出原生视觉，并填写 `spoken` 字段同步用 1–2 句自然口语简短回应（像同事边指屏幕边说，切忌念长篇清单或弹出老旧 Markdown 框）：\n\
+         · **短结论 / 一句话回答 / 数值 / 确认**：用 `type=\"label\"`（`style=\"hero\"` 或 `\"largetitle\"`，省略 `x/y` 自动寻找最干净的桌面留白并自适应亮暗字色），屏幕大字一目了然。\n\
+         · **结构化回答 / 要点清单 / 对比总结**：用 `type=\"platter\"` 液态玻璃浮板（`title` + `body`/`items`，支持 `**加粗**` 和 `[[sf:checkmark.circle.fill]]` 等 SF Symbols，省略 `x/y` 自动放留白处，可配柔和 `tint`: blue/green/orange/purple/neutral）。\n\
+         · **指路 / 标出按钮 / 教学**：把 `label` 或 `platter` 与 `arc`（优雅弧线箭头，只需给 `to_x, to_y` 自动从卡片边缘引出）/ `circle` / `rect` 组合绘制；多步引导可带 `id` 就地更新，或用 `annotate_callout(..., wait_for_user=true)` 一步步等用户跟做。\n\
+       - 调完 `screen_draw` 且本轮无需再操作电脑时，直接调用 `done(summary=\"\")` 结束（不要再重复塞文字到 `done(summary)`）。\n\
+    3. 精准定位与鼠标指哪问哪：`[用户鼠标位置]` 标明了用户当前鼠标所指坐标和控件（「这里/这个」直接用它）；点击/输入优先带 `[AX_TREE]` 的 `e编号` 和名称，无 AX 控件的画面依据画面坐标操作。{eco_handoff_rule}"
+    );
+    if user_custom.trim().is_empty() {
+        core
+    } else {
+        format!("{core}\n用户偏好：{}", user_custom.trim())
+    }
+}
+
 /// Shared helper to construct `InferenceOptions` consistently across warm pre-connect and live turns.
 /// Adaptive reasoning effort (R11): escalates `gpt-6*` to `"medium"` on complex Word edits,
 /// cross-app workflows, or oscillation recovery while preserving `ModelSpeed::Deep` (`"high"`).
@@ -171,7 +279,7 @@ fn build_flagship_inference_options(
     InferenceOptions {
         fast_tier: false,
         openai_backend: is_openai,
-        openai_priority_tier: settings.enable_openai_priority_tier,
+        openai_priority_tier: settings.effective_openai_priority_tier(),
         openai_reasoning_effort,
         disable_thinking: false,
         require_tool_call: settings.operating_mode == OperatingMode::Live
@@ -186,16 +294,18 @@ fn build_flagship_inference_options(
 
 fn adaptive_flagship_reasoning_effort(
     settings: &Settings,
+    step_model: &str,
     goal: &str,
     oscillating: bool,
     has_bound_docs: bool,
 ) -> Option<&'static str> {
     if settings.model_speed == ModelSpeed::Deep
-        || !settings
-            .openai_model
-            .to_ascii_lowercase()
-            .starts_with("gpt-6")
+        || !step_model.to_ascii_lowercase().starts_with("gpt-6")
     {
+        return None;
+    }
+    // Eco mode locks `gpt-6.3-astra` at `low` so $40/1M reasoning tokens never spike unexpectedly.
+    if settings.is_astra_eco_mode() && doudive_config::is_openai_native_audio_model(step_model) {
         return None;
     }
     let gl = goal.to_ascii_lowercase();
@@ -1504,20 +1614,18 @@ struct LiveSnapshot {
     is_zero_ax_visual: bool,
 }
 
-/// Elevates `ModelSpeed::Fastest` (`reasoning: "none"` on `gpt-6*`) to `ModelSpeed::Default`
-/// (`reasoning: "low"`) when operating on zero-AX pure-vision surfaces (e.g. iPhone Mirroring,
-/// games, remote canvases), zoomed detail views, or repeated/oscillating steps so visual spatial
-/// grounding and self-correction stay sharp without slowing normal AX-grounded desktop clicks.
+/// Elevates `ModelSpeed::Fastest` (`reasoning: "none"` on `gpt-6.1-terra`) to `ModelSpeed::Default`
+/// (`reasoning: "low"`) only when recovering from repeated/oscillating actions or inspecting a
+/// manual zoom crop. Normal first-pass zero-AX canvas/browser clicks stay on `Fastest` so Terra
+/// maintains ~800ms latency with 0–1px visual grounding (Astra always clamps to `"low"` in Ark).
 fn effective_flagship_speed(
     configured: ModelSpeed,
-    is_zero_ax_visual: bool,
-    has_focus_crop: bool,
+    _is_zero_ax_visual: bool,
+    _has_focus_crop: bool,
     has_manual_zoom: bool,
     is_oscillating: bool,
 ) -> ModelSpeed {
-    if configured == ModelSpeed::Fastest
-        && (is_zero_ax_visual || has_focus_crop || has_manual_zoom || is_oscillating)
-    {
+    if configured == ModelSpeed::Fastest && (has_manual_zoom || is_oscillating) {
         ModelSpeed::Default
     } else {
         configured
@@ -2066,11 +2174,16 @@ pub(crate) struct WarmOpenAiRealtime {
 }
 
 /// Reusable warm OpenAI Responses WebSocket (`wss://api.openai.com/v1/responses`) for
-/// flagship models (`gpt-6.1-terra`, `gpt-6.2-sol`, etc.) so turns skip TLS/HTTP setup.
+/// flagship models (`gpt-6.3-astra`, `gpt-6.1-terra`, etc.) so turns skip TLS/HTTP setup
+/// and seamlessly retain cross-turn multi-turn conversation chains (`previous_response_id`).
 pub(crate) struct WarmResponsesWs {
     base_url: String,
+    model: String,
     socket: StandbySocket,
     last_used: Instant,
+    chain_response_id: Option<String>,
+    chain_pending_outputs: Vec<(String, String)>,
+    chain_input_tokens: u64,
 }
 
 enum StandbySocket {
@@ -2082,9 +2195,44 @@ impl WarmResponsesWs {
     fn ready(base_url: String, ws: OpenAiResponsesWs) -> Self {
         Self {
             base_url,
+            model: String::new(),
             socket: StandbySocket::Ready(Box::new(ws)),
             last_used: Instant::now(),
+            chain_response_id: None,
+            chain_pending_outputs: Vec::new(),
+            chain_input_tokens: 0,
         }
+    }
+
+    fn ready_with_chain(
+        base_url: String,
+        model: String,
+        ws: OpenAiResponsesWs,
+        chain_response_id: Option<String>,
+        chain_pending_outputs: Vec<(String, String)>,
+        chain_input_tokens: u64,
+    ) -> Self {
+        let keep_chain = chain_response_id.is_some()
+            && chain_input_tokens < CROSS_TURN_MAX_CHAIN_INPUT_TOKENS;
+        Self {
+            base_url,
+            model,
+            socket: StandbySocket::Ready(Box::new(ws)),
+            last_used: Instant::now(),
+            chain_response_id: if keep_chain { chain_response_id } else { None },
+            chain_pending_outputs: if keep_chain {
+                chain_pending_outputs
+            } else {
+                Vec::new()
+            },
+            chain_input_tokens: if keep_chain { chain_input_tokens } else { 0 },
+        }
+    }
+
+    pub(crate) fn clear_chain(&mut self) {
+        self.chain_response_id = None;
+        self.chain_pending_outputs.clear();
+        self.chain_input_tokens = 0;
     }
 
     fn fresh(&self, url: &str) -> bool {
@@ -2106,26 +2254,67 @@ impl WarmResponsesWs {
         });
         Self {
             base_url,
+            model: String::new(),
             socket: StandbySocket::Opening(rx),
             last_used: Instant::now(),
+            chain_response_id: None,
+            chain_pending_outputs: Vec::new(),
+            chain_input_tokens: 0,
         }
     }
 
+    #[allow(dead_code)]
     async fn claim(self, key: &SecretKey) -> Result<OpenAiResponsesWs> {
+        let (ws, _, _, _) = self.claim_with_chain(key, "").await?;
+        Ok(ws)
+    }
+
+    async fn claim_with_chain(
+        self,
+        key: &SecretKey,
+        expected_model: &str,
+    ) -> Result<(
+        OpenAiResponsesWs,
+        Option<String>,
+        Vec<(String, String)>,
+        u64,
+    )> {
         match self.socket {
-            StandbySocket::Ready(ws) => Ok(*ws),
-            StandbySocket::Opening(mut rx) => match rx.try_recv() {
-                Ok(Ok(ws)) if !ws.closed() => Ok(ws),
-                Ok(Ok(_)) => OpenAiResponsesWs::connect(key, &self.base_url).await,
-                // An idle connection attempt may have failed long before
-                // submission. Give the foreground request its normal chance.
-                Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    OpenAiResponsesWs::connect(key, &self.base_url).await
+            StandbySocket::Ready(ws) if !ws.closed() => {
+                let can_inherit = !expected_model.is_empty()
+                    && self.model == expected_model
+                    && self.chain_response_id.is_some()
+                    && self.chain_input_tokens < CROSS_TURN_MAX_CHAIN_INPUT_TOKENS;
+                if can_inherit {
+                    Ok((
+                        *ws,
+                        self.chain_response_id,
+                        self.chain_pending_outputs,
+                        self.chain_input_tokens,
+                    ))
+                } else {
+                    Ok((*ws, None, Vec::new(), 0))
                 }
-                // No second handshake (or second timeout) when joining an
-                // active attempt. Its error goes straight to HTTP fallback.
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => rx.await?,
-            },
+            }
+            StandbySocket::Ready(_) => {
+                let ws = OpenAiResponsesWs::connect(key, &self.base_url).await?;
+                Ok((ws, None, Vec::new(), 0))
+            }
+            StandbySocket::Opening(mut rx) => {
+                let ws = match rx.try_recv() {
+                    Ok(Ok(ws)) if !ws.closed() => ws,
+                    Ok(Ok(_)) => OpenAiResponsesWs::connect(key, &self.base_url).await?,
+                    // An idle connection attempt may have failed long before
+                    // submission. Give the foreground request its normal chance.
+                    Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        OpenAiResponsesWs::connect(key, &self.base_url).await?
+                    }
+                    // No second handshake (or second timeout) when joining an
+                    // active attempt. Its error goes straight to HTTP fallback.
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => rx.await??,
+                };
+                Ok((ws, None, Vec::new(), 0))
+            }
         }
     }
 }
@@ -2201,12 +2390,22 @@ async fn ensure_warm_responses_ws(
 
 /// Race only connection setup. Submitting the actual request twice would
 /// duplicate billing and, worse, could produce two independent action streams.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn foreground_transport<T>(
     socket: impl std::future::Future<Output = Result<T>>,
     pool: impl std::future::Future<Output = bool>,
 ) -> Result<T> {
+    foreground_transport_with_grace(socket, pool, 280).await
+}
+
+async fn foreground_transport_with_grace<T>(
+    socket: impl std::future::Future<Output = Result<T>>,
+    pool: impl std::future::Future<Output = bool>,
+    grace_ms: u64,
+) -> Result<T> {
+    let max_wait_ms = (grace_ms + 2400).max(2800);
     let fallback = async {
-        tokio::time::sleep(Duration::from_millis(280)).await;
+        tokio::time::sleep(Duration::from_millis(grace_ms)).await;
         if pool.await {
             // Let an almost-ready steered connection win a close race.
             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2218,8 +2417,36 @@ async fn foreground_transport<T>(
         biased;
         result=socket=>result,
         _=fallback=>anyhow::bail!("HTTP 连接已就绪，跳过未完成的 WS 握手"),
-        _=tokio::time::sleep(Duration::from_millis(2800))=>anyhow::bail!("WS 首次握手等待超时"),
+        _=tokio::time::sleep(Duration::from_millis(max_wait_ms))=>anyhow::bail!("WS 首次握手等待超时"),
     }
+}
+
+/// Only permanently disable persistent Responses WebSocket when the endpoint explicitly signals
+/// protocol non-support; transient weak-network timeouts or resets recover on the next step.
+fn is_permanent_ws_unsupported(err: &anyhow::Error) -> bool {
+    let s = err.to_string().to_ascii_lowercase();
+    s.contains("404")
+        || s.contains("405")
+        || s.contains("501")
+        || s.contains("not supported")
+        || s.contains("unsupported")
+}
+
+/// Ensures every `function_call` in a completed response has a matching `function_call_output`
+/// before saving `previous_response_id` for cross-turn reuse on the persistent WebSocket.
+fn build_chain_outputs(
+    tool_calls: &[doudive_ark::ToolInvocation],
+    mut step_outputs: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    for tc in tool_calls {
+        if !step_outputs.iter().any(|(id, _)| id == &tc.call_id) {
+            step_outputs.push((
+                tc.call_id.clone(),
+                "Completed or skipped at turn end.".to_owned(),
+            ));
+        }
+    }
+    step_outputs
 }
 
 #[tokio::test]
@@ -2281,8 +2508,9 @@ async fn ensure_warm_ears_ws(rt: &Arc<DoudiveRuntime>, api_key: &SecretKey, sett
     }
 }
 
-/// Pre-warms BOTH OpenAI WebSockets (`Responses WS` + virgin `gpt-live-transcribe`) in parallel
-/// at 0 tokens so the user's very first voice command starts with 0ms handshake wait.
+/// Pre-warms standby OpenAI WebSockets at 0 tokens:
+/// - Route A (`gpt-6.3-astra` native audio): only `Responses WS` (no cloud STT socket needed).
+/// - Route B (`gpt-realtime-whisper` + `gpt-6.1-terra`): BOTH `Responses WS` + `Whisper WS`.
 pub(crate) async fn prewarm_openai_standby(
     rt: Arc<DoudiveRuntime>,
     api_key: SecretKey,
@@ -2295,10 +2523,7 @@ pub(crate) async fn prewarm_openai_standby(
     {
         return;
     }
-    let _ = tokio::task::spawn_blocking(openai_webrtc::prewarm_dtls_cert).await;
-    if settings.use_openai_live() {
-        // Do not create a separate transcription session on startup or mute.
-        // Live itself is connected only when the user turns on the mic.
+    if settings.use_openai_native_audio() || settings.use_openai_live() {
         ensure_warm_responses_ws(&rt, &api_key, &settings).await;
     } else {
         tokio::join!(
@@ -2382,7 +2607,8 @@ impl OpenAiVoiceSession {
     pub(crate) fn status_label(&self) -> &'static str {
         match self {
             Self::FullDuplex(_) => "OpenAI 全双工 · 聆听中",
-            Self::StreamingEars(_) => "OpenAI 边说边做 · 聆听中",
+            Self::StreamingEars(h) if h.native_audio => "A · Astra 原声 · 聆听中",
+            Self::StreamingEars(_) => "B · Whisper+Terra · 聆听中",
         }
     }
 }
@@ -2447,12 +2673,14 @@ impl Drop for OpenAiLiveHandle {
 pub(crate) struct OpenAiEarsHandle {
     cmd_tx: mpsc::UnboundedSender<LiveUserCmd>,
     alive: Arc<AtomicBool>,
+    native_audio: bool,
 }
 
 impl OpenAiEarsHandle {
     pub(crate) fn start(rt: Arc<DoudiveRuntime>, api_key: SecretKey, settings: Settings) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let alive = Arc::new(AtomicBool::new(true));
+        let native_audio = settings.use_openai_native_audio();
         let alive_task = alive.clone();
         let handle = rt.rt_handle.clone();
         if settings.enable_ax_tree && settings.operating_mode == OperatingMode::Live {
@@ -2461,7 +2689,11 @@ impl OpenAiEarsHandle {
         handle.spawn(async move {
             run_streaming_ears_session(rt, api_key, settings, cmd_rx, alive_task).await;
         });
-        Self { cmd_tx, alive }
+        Self {
+            cmd_tx,
+            alive,
+            native_audio,
+        }
     }
 
     pub(crate) fn push_audio(&self, samples: Vec<f32>) {
@@ -3554,91 +3786,27 @@ async fn run_persistent_voice_session(
     }
 }
 
-/// Opens 100% online streaming transcription:
-/// 1. Native WebRTC (`str0m` UDP Opus 48 kHz + `oai-events` DataChannel) — immune to TCP EOFs.
-/// 2. Online WebSocket `gpt-live-transcribe` (if the current network blocks UDP 3478).
-/// 3. Online WebSocket server-VAD turn transcription (custom proxies without `?intent=transcription`).
-///
-/// Never degrades to local/offline chunked fallback models.
+/// Opens Route B cloud streaming transcription (`gpt-realtime-whisper`):
+/// 1. Prewarmed WebSocket `gpt-realtime-whisper` (`turn_detection: null` + strictly FIFO-ordered
+///    `input_audio_buffer.append` -> `input_audio_buffer.commit` on local 200ms silence).
+/// 2. Fallback to `gpt-live-transcribe` WebSocket if a proxy lacks `gpt-realtime-whisper`.
+/// 3. Fallback to `server_vad` turn transcription for older compatible proxies.
 async fn connect_ears(
     api_key: &SecretKey,
     settings: &Settings,
 ) -> Result<(OpenAiRealtimeSession, bool)> {
-    // Priority 1: Native WebRTC UDP Opus + DataChannel (lowest latency, ~24 kbps, jitter-tolerant),
-    // raced against online WebSocket (happy-eyeballs): if WebRTC is not ready within
-    // `WEBRTC_HEAD_START`, the WS live transcription connect starts in parallel and whichever
-    // becomes ready first wins. The losing WebRTC attempt is dropped and closes itself cleanly.
-    // Skip WebRTC entirely while a recent UDP 3478 timeout flagged a UDP-restricted network.
-    let opus = if openai_webrtc::is_udp_temporarily_skipped() {
-        None
-    } else {
-        bridge::OpusStreamEncoder::new(24_000)
-    };
-    if let Some(mut opus) = opus {
-        let rtc_fut = openai_webrtc::connect_transcription_webrtc(
-            api_key,
-            &settings.openai_base_url,
-            DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
-            move |frame_16k| opus.encode_16k_frame_20ms(frame_16k),
-        );
-        tokio::pin!(rtc_fut);
-        let head_start = tokio::time::sleep(WEBRTC_HEAD_START);
-        tokio::pin!(head_start);
-        let mut rtc_failed = tokio::select! {
-            biased;
-            res = &mut rtc_fut => match res {
-                Ok(s) => return Ok((s, true)),
-                Err(err) => {
-                    bridge::append_log(&format!(
-                        "[WARN] WebRTC UDP 语音建链未通（{err}），自动切至线上 WebSocket 实时听写"
-                    ));
-                    true
-                }
-            },
-            _ = &mut head_start => false,
-        };
-        if !rtc_failed {
-            let ws_fut = openai_realtime::connect_live_transcription(
-                api_key,
-                &settings.openai_base_url,
-                DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL,
-            );
-            tokio::pin!(ws_fut);
-            let mut ws_failed = false;
-            while !(rtc_failed && ws_failed) {
-                tokio::select! {
-                    res = &mut rtc_fut, if !rtc_failed => match res {
-                        Ok(s) => return Ok((s, true)),
-                        Err(err) => {
-                            rtc_failed = true;
-                            bridge::append_log(&format!(
-                                "[WARN] WebRTC UDP 语音建链未通（{err}），等待线上 WebSocket"
-                            ));
-                        }
-                    },
-                    res = &mut ws_fut, if !ws_failed => match res {
-                        Ok(s) => {
-                            if !rtc_failed {
-                                bridge::append_log(
-                                    "[NET] WebSocket 先于 WebRTC 就绪，采用 WebSocket 实时听写",
-                                );
-                            }
-                            return Ok((s, true));
-                        }
-                        Err(err) => {
-                            ws_failed = true;
-                            bridge::append_log(&format!(
-                                "[WARN] 逐字实时听写（WebSocket）不可用（{err}）"
-                            ));
-                        }
-                    },
-                }
-            }
-            return connect_vad_ears(api_key, settings).await;
-        }
+    match openai_realtime::connect_live_transcription(
+        api_key,
+        &settings.openai_base_url,
+        DEFAULT_OPENAI_WHISPER_TRANSCRIBE_MODEL,
+    )
+    .await
+    {
+        Ok(s) => return Ok((s, true)),
+        Err(err) => bridge::append_log(&format!(
+            "[WARN] gpt-realtime-whisper 不可用（{err}），回退 gpt-live-transcribe"
+        )),
     }
-
-    // Priority 2: Online WebSocket continuous live transcription (`gpt-live-transcribe`).
     match openai_realtime::connect_live_transcription(
         api_key,
         &settings.openai_base_url,
@@ -3787,6 +3955,7 @@ impl Drop for OpeningAudio {
 }
 
 /// Buffer incoming mic audio while connecting and stop promptly on Shutdown.
+#[allow(dead_code)]
 async fn connect_ears_while_buffering(
     api_key: &SecretKey,
     settings: &Settings,
@@ -4505,7 +4674,247 @@ pub(crate) async fn run_live_video_session_for_test(
     .await
 }
 
-async fn run_streaming_ears_session(
+/// Local calibrated utterance segmenter for Route A (`gpt-6.3-astra` native audio).
+/// Uses sustained onset debouncing (60ms) to reject keyboard clicks and ambient hum without
+/// ever freezing running tasks or triggering 12s deadlocks.
+struct AstraUtteranceGate {
+    noise_floor: f32,
+    preroll: VecDeque<f32>,
+    in_speech: bool,
+    onset_samples: usize,
+    voiced_samples: usize,
+    silence_samples: usize,
+    pcm16: Vec<i16>,
+    last_voice: Option<Instant>,
+}
+
+enum AstraGateEvent {
+    SpeechOnset,
+    Utterance {
+        pcm16: Vec<i16>,
+        duration_ms: u64,
+        speech_end: Instant,
+    },
+}
+
+impl AstraUtteranceGate {
+    const CHUNK: usize = 320; // 20ms @ 16kHz
+    const PREROLL_SAMPLES: usize = 16_000 * 240 / 1000;
+    const ONSET_MIN_SAMPLES: usize = 16_000 * 60 / 1000;
+    const MIN_VOICED_SAMPLES: usize = 16_000 * 180 / 1000;
+    /// Natural conversational pause window when idle (450ms) so complex multi-clause sentences
+    /// are not chopped mid-thought, while active tasks keep a snappier 320ms interruption window.
+    const IDLE_ENDPOINT_SILENCE_SAMPLES: usize = 16_000 * 450 / 1000;
+    const ACTIVE_ENDPOINT_SILENCE_SAMPLES: usize = 16_000 * 320 / 1000;
+    const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 20;
+
+    fn new() -> Self {
+        Self {
+            noise_floor: 0.0025,
+            preroll: VecDeque::with_capacity(Self::PREROLL_SAMPLES + Self::CHUNK),
+            in_speech: false,
+            onset_samples: 0,
+            voiced_samples: 0,
+            silence_samples: 0,
+            pcm16: Vec::new(),
+            last_voice: None,
+        }
+    }
+
+    fn f32_to_i16(s: f32) -> i16 {
+        (s.clamp(-1.0, 1.0) * 32767.0) as i16
+    }
+
+    fn push(
+        &mut self,
+        samples: &[f32],
+        task_active: bool,
+        tts_playing: bool,
+    ) -> Vec<AstraGateEvent> {
+        let mut events = Vec::new();
+        let endpoint_silence = if task_active {
+            Self::ACTIVE_ENDPOINT_SILENCE_SAMPLES
+        } else {
+            Self::IDLE_ENDPOINT_SILENCE_SAMPLES
+        };
+        for chunk in samples.chunks(Self::CHUNK) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let rms = NearFieldGate::rms(chunk);
+            if !self.in_speech {
+                self.preroll.extend(chunk.iter().copied());
+                while self.preroll.len() > Self::PREROLL_SAMPLES {
+                    self.preroll.pop_front();
+                }
+                let onset_th = if tts_playing {
+                    // Tighter onset threshold while our own TTS reply is playing so speaker bleed
+                    // does not trigger false turns, while deliberate close-mic barge-in still wins.
+                    (self.noise_floor * 4.5).clamp(0.032, 0.085)
+                } else {
+                    (self.noise_floor * 3.2).clamp(0.012, 0.065)
+                };
+                if rms >= onset_th {
+                    self.onset_samples = self.onset_samples.saturating_add(chunk.len());
+                    if self.onset_samples >= Self::ONSET_MIN_SAMPLES {
+                        self.in_speech = true;
+                        self.voiced_samples = self.onset_samples;
+                        self.onset_samples = 0;
+                        self.silence_samples = 0;
+                        self.last_voice = Some(Instant::now());
+                        self.pcm16.clear();
+                        self.pcm16.reserve(self.preroll.len() + 16_000);
+                        for s in self.preroll.drain(..) {
+                            self.pcm16.push(Self::f32_to_i16(s));
+                        }
+                        events.push(AstraGateEvent::SpeechOnset);
+                    }
+                } else {
+                    self.onset_samples = 0;
+                    if !tts_playing {
+                        self.noise_floor =
+                            (self.noise_floor * 0.93 + rms * 0.07).clamp(0.0008, 0.020);
+                    }
+                }
+            } else {
+                for &s in chunk {
+                    self.pcm16.push(Self::f32_to_i16(s));
+                }
+                let sustain_th = (self.noise_floor * 1.9).clamp(0.0055, 0.045);
+                if rms >= sustain_th {
+                    self.voiced_samples = self.voiced_samples.saturating_add(chunk.len());
+                    self.silence_samples = 0;
+                    self.last_voice = Some(Instant::now());
+                } else {
+                    self.silence_samples = self.silence_samples.saturating_add(chunk.len());
+                }
+                if self.silence_samples >= endpoint_silence
+                    || self.pcm16.len() >= Self::MAX_UTTERANCE_SAMPLES
+                {
+                    let pcm16 = std::mem::take(&mut self.pcm16);
+                    let voiced = self.voiced_samples;
+                    let speech_end = self.last_voice.take().unwrap_or_else(Instant::now);
+                    self.in_speech = false;
+                    self.voiced_samples = 0;
+                    self.silence_samples = 0;
+                    if voiced >= Self::MIN_VOICED_SAMPLES {
+                        let duration_ms = (pcm16.len() as u64 * 1000) / 16_000;
+                        events.push(AstraGateEvent::Utterance {
+                            pcm16,
+                            duration_ms,
+                            speech_end,
+                        });
+                    }
+                }
+            }
+        }
+        events
+    }
+}
+
+/// Local calibrated VAD + explicit commit gate for Route B (`gpt-realtime-whisper`).
+/// Streams audio only while the user is speaking and issues `input_audio_buffer.commit`
+/// after 200ms of silence — zero billed silence, zero 580-900ms clause hold, zero 12s freeze.
+struct WhisperUtteranceGate {
+    noise_floor: f32,
+    preroll: VecDeque<f32>,
+    in_speech: bool,
+    onset_samples: usize,
+    voiced_samples: usize,
+    silence_samples: usize,
+    total_samples: usize,
+    last_voice: Option<Instant>,
+}
+
+enum WhisperGateEvent {
+    SpeechOnset(Vec<f32>),
+    Audio(Vec<f32>),
+    Commit { speech_end: Instant },
+}
+
+impl WhisperUtteranceGate {
+    const CHUNK: usize = 320; // 20ms @ 16kHz
+    const PREROLL_SAMPLES: usize = 16_000 * 220 / 1000;
+    const ONSET_MIN_SAMPLES: usize = 16_000 * 60 / 1000;
+    const MIN_VOICED_SAMPLES: usize = 16_000 * 160 / 1000;
+    const COMMIT_SILENCE_SAMPLES: usize = 16_000 * 200 / 1000;
+    const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 18;
+
+    fn new() -> Self {
+        Self {
+            noise_floor: 0.0025,
+            preroll: VecDeque::with_capacity(Self::PREROLL_SAMPLES + Self::CHUNK),
+            in_speech: false,
+            onset_samples: 0,
+            voiced_samples: 0,
+            silence_samples: 0,
+            total_samples: 0,
+            last_voice: None,
+        }
+    }
+
+    fn push(&mut self, samples: &[f32]) -> Vec<WhisperGateEvent> {
+        let mut events = Vec::new();
+        for chunk in samples.chunks(Self::CHUNK) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let rms = NearFieldGate::rms(chunk);
+            if !self.in_speech {
+                self.preroll.extend(chunk.iter().copied());
+                while self.preroll.len() > Self::PREROLL_SAMPLES {
+                    self.preroll.pop_front();
+                }
+                let onset_th = (self.noise_floor * 3.0).clamp(0.010, 0.060);
+                if rms >= onset_th {
+                    self.onset_samples = self.onset_samples.saturating_add(chunk.len());
+                    if self.onset_samples >= Self::ONSET_MIN_SAMPLES {
+                        self.in_speech = true;
+                        self.voiced_samples = self.onset_samples;
+                        self.onset_samples = 0;
+                        self.silence_samples = 0;
+                        self.last_voice = Some(Instant::now());
+                        let audio: Vec<f32> = self.preroll.drain(..).collect();
+                        self.total_samples = audio.len();
+                        events.push(WhisperGateEvent::SpeechOnset(audio));
+                    }
+                } else {
+                    self.onset_samples = 0;
+                    self.noise_floor = (self.noise_floor * 0.93 + rms * 0.07).clamp(0.0008, 0.020);
+                }
+            } else {
+                self.total_samples = self.total_samples.saturating_add(chunk.len());
+                events.push(WhisperGateEvent::Audio(chunk.to_vec()));
+                let sustain_th = (self.noise_floor * 1.8).clamp(0.005, 0.042);
+                if rms >= sustain_th {
+                    self.voiced_samples = self.voiced_samples.saturating_add(chunk.len());
+                    self.silence_samples = 0;
+                    self.last_voice = Some(Instant::now());
+                } else {
+                    self.silence_samples = self.silence_samples.saturating_add(chunk.len());
+                }
+                if self.silence_samples >= Self::COMMIT_SILENCE_SAMPLES
+                    || self.total_samples >= Self::MAX_UTTERANCE_SAMPLES
+                {
+                    let voiced = self.voiced_samples;
+                    let speech_end = self.last_voice.take().unwrap_or_else(Instant::now);
+                    self.in_speech = false;
+                    self.voiced_samples = 0;
+                    self.silence_samples = 0;
+                    self.total_samples = 0;
+                    if voiced >= Self::MIN_VOICED_SAMPLES {
+                        events.push(WhisperGateEvent::Commit { speech_end });
+                    }
+                }
+            }
+        }
+        events
+    }
+}
+
+/// Route A (`gpt-6.3-astra`): local calibrated VAD -> 16kHz mono WAV -> direct single-hop
+/// OpenAI Responses WebSocket (zero cloud STT hop, zero speech-freeze deadlock).
+async fn run_astra_native_audio_session(
     rt: Arc<DoudiveRuntime>,
     api_key: SecretKey,
     settings: Settings,
@@ -4513,38 +4922,147 @@ async fn run_streaming_ears_session(
     alive: Arc<AtomicBool>,
 ) {
     let _interaction = bridge::InteractionRate::request();
-    // Only the transport that reaches session.started consumes the opening audio.
-    let mut pending_audio = OpeningAudio::for_session(&rt);
-    let requested_live = settings.use_openai_live();
-    if requested_live
-        && try_run_live_video_delegation_session(
-            &rt,
-            &api_key,
-            &settings,
-            &mut cmd_rx,
-            &alive,
-            &mut pending_audio,
-        )
-        .await
-    {
-        rt.prewarm_openai_connections();
+    let warm_rt = rt.clone();
+    let warm_key = api_key.clone();
+    let warm_settings = settings.clone();
+    tokio::spawn(async move {
+        ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+    });
+
+    rt.voice_route(&alive, VoiceRoute::Transcription);
+    bridge::append_log(&format!(
+        "[AUDIO] GPT-6.3 Astra 原声单跳就绪（Fast={} · 语音播报={} · 450ms 自然停顿 · 心跳保活）",
+        settings.effective_openai_priority_tier(),
+        settings.effective_voice_reply()
+    ));
+
+    let mut gate = AstraUtteranceGate::new();
+    let mut point: Option<Arc<crate::pointing::Point>> = None;
+
+    while alive.load(Ordering::Acquire) {
+        match cmd_rx.recv().await {
+            Some(LiveUserCmd::Audio(samples)) => {
+                let task_active = rt.is_task_running();
+                let tts_playing = rt.is_tts_playing();
+                for ev in gate.push(&samples, task_active, tts_playing) {
+                    match ev {
+                        AstraGateEvent::SpeechOnset => {
+                            rt.stop_voice_reply();
+                            begin_flagship_input(&rt);
+                            point = crate::pointing::Point::capture(&rt);
+                            if !rt.is_task_running() {
+                                bridge::set_status(
+                                    PillStatusCode::Listening,
+                                    "Listening · 聆听中",
+                                );
+                            }
+                        }
+                        AstraGateEvent::Utterance {
+                            pcm16,
+                            duration_ms,
+                            speech_end,
+                        } => {
+                            let wav_bytes = doudive_audio::encode_wav_16k_mono(&pcm16);
+                            bridge::append_log(&format!(
+                                "[PERF] route=astra phase=vad_end audio_ms={duration_ms} wav_kb={}",
+                                wav_bytes.len() / 1024
+                            ));
+                            rt.deliver_native_audio_utterance(
+                                &alive,
+                                wav_bytes,
+                                duration_ms,
+                                speech_end,
+                                point.take(),
+                            );
+                        }
+                    }
+                }
+            }
+            Some(LiveUserCmd::Text(_)) => {}
+            Some(LiveUserCmd::Shutdown) | None => break,
+        }
+    }
+
+    rt.prewarm_openai_connections();
+}
+
+/// Buffers raw 16kHz mic samples while Route B `gpt-realtime-whisper` connects.
+async fn connect_whisper_while_buffering(
+    api_key: &SecretKey,
+    settings: &Settings,
+    cmd_rx: &mut mpsc::UnboundedReceiver<LiveUserCmd>,
+    buffered: &mut Vec<f32>,
+) -> Option<Result<(OpenAiRealtimeSession, bool)>> {
+    let connect_fut = connect_ears(api_key, settings);
+    tokio::pin!(connect_fut);
+    loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => match cmd {
+                Some(LiveUserCmd::Audio(samples)) => {
+                    buffered.extend_from_slice(&samples);
+                    if buffered.len() > OPENING_VOICE_SAMPLES {
+                        let drop_n = buffered.len() - OPENING_VOICE_SAMPLES;
+                        buffered.drain(..drop_n);
+                    }
+                }
+                Some(LiveUserCmd::Text(_)) => {}
+                Some(LiveUserCmd::Shutdown) | None => return None,
+            },
+            res = &mut connect_fut => return Some(res),
+        }
+    }
+}
+
+async fn sleep_whisper_while_buffering(
+    dur: Duration,
+    cmd_rx: &mut mpsc::UnboundedReceiver<LiveUserCmd>,
+    buffered: &mut Vec<f32>,
+) -> bool {
+    if dur.is_zero() {
+        return true;
+    }
+    let sleep = tokio::time::sleep(dur);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => match cmd {
+                Some(LiveUserCmd::Audio(samples)) => {
+                    buffered.extend_from_slice(&samples);
+                    if buffered.len() > OPENING_VOICE_SAMPLES {
+                        let drop_n = buffered.len() - OPENING_VOICE_SAMPLES;
+                        buffered.drain(..drop_n);
+                    }
+                }
+                Some(LiveUserCmd::Text(_)) => {}
+                Some(LiveUserCmd::Shutdown) | None => return false,
+            },
+            _ = &mut sleep => return true,
+        }
+    }
+}
+
+async fn run_streaming_ears_session(
+    rt: Arc<DoudiveRuntime>,
+    api_key: SecretKey,
+    settings: Settings,
+    mut cmd_rx: mpsc::UnboundedReceiver<LiveUserCmd>,
+    alive: Arc<AtomicBool>,
+) {
+    // Route A: GPT-6.3 Astra native audio single-hop (no intermediate STT socket!).
+    if settings.use_openai_native_audio() {
+        run_astra_native_audio_session(rt, api_key, settings, cmd_rx, alive).await;
         return;
     }
+
+    // Route B: Prewarmed `gpt-realtime-whisper` + local 200ms silence commit -> `gpt-6.1-terra (Fast)`.
+    let _interaction = bridge::InteractionRate::request();
     let mut reconnect_attempt: u32 = 0;
+    let mut preconnect_samples: Vec<f32> = Vec::new();
 
     'online: while alive.load(Ordering::Acquire) {
-        // Retain the same recognizer and pending acknowledgements when
-        // the original Live handshake failed before draining the audio.
-        let lost = pending_audio
-            .gate
-            .local
-            .as_ref()
-            .map(|l| l.lost.clone())
-            .unwrap_or_else(|| tokio::sync::watch::channel(false).0);
-        if requested_live {
-            pending_audio.gate.attach_lead(&settings, &alive, &lost);
-        }
-        // Fast path on initial turn: claim pre-warmed virgin WebRTC/WS standby session (~0ms!).
+        let (lost, _) = tokio::sync::watch::channel(false);
         let cached = if reconnect_attempt == 0 {
             let mut guard = rt.warm_ears_ws.lock().await;
             match guard.take() {
@@ -4578,12 +5096,12 @@ async fn run_streaming_ears_session(
             if reconnect_attempt > 0 {
                 rt.voice_route(&alive, VoiceRoute::Reconnecting);
                 bridge::append_log(&format!(
-                    "[NET] 线上语音第 {reconnect_attempt} 次自动重连（WebRTC 优先）…"
+                    "[NET] B 路线 Whisper 第 {reconnect_attempt} 次自动重连…"
                 ));
             } else {
                 rt.voice_route(&alive, VoiceRoute::ConnectingTranscript);
             }
-            if !sleep_while_buffering(delay, &mut cmd_rx, &mut pending_audio).await {
+            if !sleep_whisper_while_buffering(delay, &mut cmd_rx, &mut preconnect_samples).await {
                 break 'online;
             }
             if !alive.load(Ordering::Acquire) {
@@ -4595,13 +5113,18 @@ async fn run_streaming_ears_session(
             tokio::spawn(async move {
                 ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
             });
-            match connect_ears_while_buffering(&api_key, &settings, &mut cmd_rx, &mut pending_audio)
-                .await
+            match connect_whisper_while_buffering(
+                &api_key,
+                &settings,
+                &mut cmd_rx,
+                &mut preconnect_samples,
+            )
+            .await
             {
                 Some(Ok((s, is_live))) => (s, is_live, false),
                 Some(Err(err)) => {
                     reconnect_attempt = reconnect_attempt.saturating_add(1);
-                    bridge::append_log(&format!("[WARN] 线上语音连接失败（{err}），继续自动重连"));
+                    bridge::append_log(&format!("[WARN] B 路线 Whisper 连接失败（{err}），继续重连"));
                     continue 'online;
                 }
                 None => break 'online,
@@ -4614,34 +5137,29 @@ async fn run_streaming_ears_session(
         }
 
         let transport = session.transport.clone();
-        let proto_tag = if transport.is_webrtc() {
-            "WebRTC UDP Opus"
-        } else {
-            "WebSocket"
-        };
-        rt.voice_route(
-            &alive,
-            if requested_live {
-                VoiceRoute::LiveFallback
-            } else {
-                VoiceRoute::Transcription
-            },
-        );
+        rt.voice_route(&alive, VoiceRoute::Transcription);
         bridge::append_log(&format!(
-            "[AUDIO] OpenAI 线上语音就绪（{}{proto_tag} · {}）→ {} · RTT ~{}ms",
+            "[AUDIO] B 路线就绪（{}{} · 200ms 停声直交）→ {} (Fast={}) · RTT ~{}ms",
             if from_cache { "预热秒连 · " } else { "" },
             if live {
-                "逐字实时听写"
+                DEFAULT_OPENAI_WHISPER_TRANSCRIBE_MODEL
             } else {
-                "分句转写"
+                "server_vad"
             },
             settings.openai_model,
+            settings.effective_openai_priority_tier(),
             transport.rtt_ms()
         ));
 
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                LiveUserCmd::Audio(samples) => pending_audio.push(&samples),
+                LiveUserCmd::Audio(samples) => {
+                    preconnect_samples.extend_from_slice(&samples);
+                    if preconnect_samples.len() > OPENING_VOICE_SAMPLES {
+                        let drop_n = preconnect_samples.len() - OPENING_VOICE_SAMPLES;
+                        preconnect_samples.drain(..drop_n);
+                    }
+                }
                 LiveUserCmd::Text(_) => {}
                 LiveUserCmd::Shutdown => {
                     transport.close();
@@ -4649,70 +5167,82 @@ async fn run_streaming_ears_session(
                 }
             }
         }
-        let (opening, mut near_gate, mut current_freeze_seq) = pending_audio.drain();
-        if let Some(to_send) = opening {
-            for chunk in to_send.chunks(OPENING_CHUNK) {
-                if !alive.load(Ordering::Acquire) {
-                    if let Some(seq) = current_freeze_seq.take() {
-                        rt.task_ledger.interrupt_unfinished_speech(seq);
-                    }
-                    transport.close();
-                    break 'online;
-                }
-                let _ = transport.send_audio_f32_16k(chunk);
-            }
-        } else {
-            bridge::append_log("[NET] 连接期间语音超过缓存上限，已丢弃不完整片段");
-            rt.voice_route(&alive, bridge::VoiceRoute::Repeat);
-        }
 
-        // Live transcription streams words with punctuation while the user talks. Each finished
-        // clause goes to the agent immediately; a trailing clause flushes after a short silence.
-        let mut clause = String::new();
-        let mut last_delta = Instant::now();
+        let mut gate = WhisperUtteranceGate::new();
+        let mut current_point: Option<Arc<crate::pointing::Point>> = None;
+        // FIFO queue of committed utterances: (speech_end, commit_sent_at, point_snapshot).
+        let mut pending_commits: VecDeque<(Instant, Instant, Option<Arc<crate::pointing::Point>>)> =
+            VecDeque::new();
+        let mut partial_clause = String::new();
         let mut connected_at = Instant::now();
         let mut user_stopped = false;
 
+        let handle_audio = |samples: &[f32],
+                            gate: &mut WhisperUtteranceGate,
+                            current_point: &mut Option<Arc<crate::pointing::Point>>,
+                            pending_commits: &mut VecDeque<(
+            Instant,
+            Instant,
+            Option<Arc<crate::pointing::Point>>,
+        )>| {
+            if !live {
+                let _ = transport.send_audio_f32_16k(samples);
+                return;
+            }
+            for ev in gate.push(samples) {
+                match ev {
+                    WhisperGateEvent::SpeechOnset(audio) => {
+                        rt.stop_voice_reply();
+                        begin_flagship_input(&rt);
+                        *current_point = crate::pointing::Point::capture(&rt);
+                        if !rt.is_task_running() {
+                            bridge::set_status(
+                                PillStatusCode::Listening,
+                                "B · Whisper 聆听中",
+                            );
+                        }
+                        for chunk in audio.chunks(OPENING_CHUNK) {
+                            let _ = transport.send_audio_f32_16k(chunk);
+                        }
+                    }
+                    WhisperGateEvent::Audio(chunk) => {
+                        let _ = transport.send_audio_f32_16k(&chunk);
+                    }
+                    WhisperGateEvent::Commit { speech_end } => {
+                        let now = Instant::now();
+                        while pending_commits
+                            .front()
+                            .is_some_and(|(_, sent, _)| sent.elapsed() > Duration::from_secs(8))
+                        {
+                            pending_commits.pop_front();
+                        }
+                        let _ = transport.commit_audio_buffer();
+                        pending_commits.push_back((speech_end, now, current_point.take()));
+                    }
+                }
+            }
+        };
+
+        if !preconnect_samples.is_empty() {
+            let buffered = std::mem::take(&mut preconnect_samples);
+            handle_audio(&buffered, &mut gate, &mut current_point, &mut pending_commits);
+        }
+
         while alive.load(Ordering::Acquire) {
-            let _ = rt
-                .task_ledger
-                .expire_stale_speech_freezes(crate::task_ledger::DEFAULT_FREEZE_MAX_AGE);
-            let task_active =
-                rt.agent_inbox.lock().is_some() || rt.task_ledger.is_awaiting_answer();
-            let flush_delay = clause_idle_flush_delay(task_active, clause.trim());
-            let flush_at = tokio::time::Instant::from_std(if near_gate.local.is_some() {
-                near_gate.deadline(&rt, &clause, last_delta)
-            } else {
-                last_delta + flush_delay
-            });
-            let missed_at = near_gate.no_words_deadline(connected_at);
+            let commit_timeout = pending_commits
+                .front()
+                .map(|(_, sent, _)| *sent + Duration::from_secs(6));
             tokio::select! {
                 biased;
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(LiveUserCmd::Audio(samples)) => {
-                            let gated = near_gate.process(&samples);
-                            if near_gate.take_speech_onset() {
-                                rt.stop_voice_reply();
-                                // R6: 0ms local acoustic freeze BEFORE network transcript RTT!
-                                if rt.is_task_running() {
-                                    current_freeze_seq.get_or_insert_with(||
-                                        rt.task_ledger.acquire_speech_freeze(None));
-                                }
-                                if near_gate.point.is_none() || clause.is_empty() {
-                                    near_gate.point=crate::pointing::Point::capture(&rt);
-                                }
-                            }
-                            if near_gate.local.is_some(){
-                                near_gate.local_audio(&rt,&gated,&clause,&mut current_freeze_seq);
-                            }
-                            if live {
-                                if near_gate.should_transmit() {
-                                    let _ = transport.send_audio_f32_16k(&gated);
-                                }
-                            } else {
-                                let _ = transport.send_audio_f32_16k(&samples);
-                            }
+                            handle_audio(
+                                &samples,
+                                &mut gate,
+                                &mut current_point,
+                                &mut pending_commits,
+                            );
                         }
                         Some(LiveUserCmd::Text(_)) => {}
                         Some(LiveUserCmd::Shutdown) | None => {
@@ -4721,29 +5251,15 @@ async fn run_streaming_ears_session(
                         }
                     }
                 }
-                _ = tokio::time::sleep_until(missed_at.unwrap_or(connected_at).into()), if missed_at.is_some() && clause.trim().is_empty() => {
-                    bridge::voice_stage(bridge::VoiceStage::Missed);
-                    bridge::append_log("[WARN] 语音连接未返回文字，已丢弃片段并重连");
+                _ = tokio::time::sleep_until(commit_timeout.unwrap_or(connected_at).into()), if commit_timeout.is_some() => {
+                    pending_commits.pop_front();
+                    partial_clause.clear();
+                    bridge::append_log("[WARN] B 路线 Whisper 转写超时（6s），自动重连…");
                     break;
-                }
-                _ = tokio::time::sleep_until(flush_at), if !clause.trim().is_empty() => {
-                    let text = std::mem::take(&mut clause);
-                    let trimmed = text.trim();
-                    let active_now = rt.agent_inbox.lock().is_some() || rt.task_ledger.is_awaiting_answer();
-                    if should_flush_idle_clause(trimmed, active_now) {
-                        let trimmed=near_gate.after_echo(trimmed); if trimmed.is_empty(){continue;}
-                        let trimmed=near_gate.delivered_live(&rt,trimmed,last_delta);
-                        if trimmed.is_empty(){continue;}
-                        let seq = current_freeze_seq.take();
-                        rt.deliver_streaming_clause_at(&alive, &lost, trimmed, seq,near_gate.point.take(),near_gate.last_voice);
-                    } else if let Some(seq) = current_freeze_seq.take() {
-                        // Stale utterance end can ONLY unlock its own freeze_seq, never a newer one!
-                        rt.task_ledger.unfreeze_for_speech_seq(seq);
-                    }
                 }
                 ev = session.events.recv() => {
                     let Some(ev) = ev else {
-                        bridge::append_log("[WARN] 线上语音事件流结束，立即自动重连…");
+                        bridge::append_log("[WARN] B 路线 Whisper 事件流结束，立即重连…");
                         break;
                     };
                     match ev {
@@ -4752,56 +5268,68 @@ async fn run_streaming_ears_session(
                         }
                         OpenAiRealtimeEvent::SpeechStarted => {
                             rt.stop_voice_reply();
-                            if near_gate.local.is_some() && near_gate.onset_at.is_none() {continue;}
-                            if rt.is_task_running() {
-                                // Freeze pending write dispatches while user starts speaking,
-                                // without overwriting the active task stage or closing the brief!
-                                current_freeze_seq.get_or_insert_with(|| rt.task_ledger.freeze_for_speech());
-                            } else {
-                                bridge::set_status(PillStatusCode::Listening, "Listening · 聆听中");
+                            if !rt.is_task_running() {
+                                bridge::set_status(
+                                    PillStatusCode::Listening,
+                                    "B · Whisper 聆听中",
+                                );
                             }
                         }
                         OpenAiRealtimeEvent::InputTranscript { text, is_final } => {
-                            if live && !is_final {
-                                let lexical=text.chars().any(char::is_alphanumeric);
-                                if clause.trim().is_empty() && !lexical {continue;}
-                                clause.push_str(&text);
-                                last_delta=Instant::now();
-                                if near_gate.local.as_mut().is_some_and(|l|l.lead.is_complete_echo(&clause))
-                                    && near_gate.after_echo(&clause).is_empty() {
-                                    clause.clear();
+                            if !is_final {
+                                partial_clause.push_str(&text);
+                                // Instant emergency stop on streaming delta (zero wait).
+                                if is_streaming_stop(partial_clause.trim()) {
+                                    let stop_text = std::mem::take(&mut partial_clause);
+                                    pending_commits.clear();
+                                    rt.deliver_streaming_clause_at(
+                                        &alive,
+                                        &lost,
+                                        stop_text.trim(),
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            } else {
+                                partial_clause.clear();
+                                let meta = pending_commits.pop_front();
+                                let trimmed = text.trim();
+                                if !trimmed.chars().any(char::is_alphanumeric) {
                                     continue;
                                 }
-                                if lexical && !near_gate.is_echo_prefix(&clause) {
-                                    near_gate.note_word();
-                                    if rt.is_task_running() {
-                                        let token=*current_freeze_seq.get_or_insert_with(||rt.task_ledger.freeze_for_speech());
-                                        rt.task_ledger.speech_progress(token);
-                                    } else if clause==text {begin_flagship_input(&rt);}
-                                }
-                                // With local VAD, wait for audio silence, not a
-                                // comma inside an unfinished multi-step command.
-                                if near_gate.local.is_none() {
-                                    while let Some(done)=take_clause(&mut clause) {
-                                        let seq=current_freeze_seq.take();
-                                        rt.deliver_streaming_clause_at(&alive,&lost,&done,seq,near_gate.point.take(),near_gate.last_voice);
+                                let (speech_end, stt_ms, pt) = match meta {
+                                    Some((se, sent, pt)) => {
+                                        (Some(se), sent.elapsed().as_millis() as i64, pt)
                                     }
-                                }
-                            } else if is_final && !live && text.chars().any(char::is_alphanumeric) {
-                                let text=near_gate.after_echo(&text); if text.is_empty(){continue;}
-                                let text=near_gate.delivered_live(&rt,text.trim(),Instant::now());
-                                if text.is_empty(){continue;}
-                                let seq=current_freeze_seq.take();
-                                rt.deliver_streaming_clause_at(&alive,&lost,text,seq,near_gate.point.take(),near_gate.last_voice);
+                                    None => (Some(Instant::now()), -1, current_point.take()),
+                                };
+                                bridge::append_log(&format!(
+                                    "[AB-PERF] route=B_whisper_terra phase=stt_completed vad_end_to_stt_ms={stt_ms} chars={} text={}",
+                                    trimmed.chars().count(),
+                                    clip(trimmed, 48)
+                                ));
+                                rt.deliver_streaming_clause_at(
+                                    &alive,
+                                    &lost,
+                                    trimmed,
+                                    None,
+                                    pt,
+                                    speech_end,
+                                );
                             }
                         }
                         OpenAiRealtimeEvent::Error(err) => {
-                            bridge::append_log(&format!("[WARN] OpenAI 语音 · {err}"));
+                            if err.contains("input_audio_buffer_commit_empty") {
+                                pending_commits.pop_front();
+                            } else {
+                                bridge::append_log(&format!("[WARN] B 路线 Whisper · {err}"));
+                            }
                         }
                         OpenAiRealtimeEvent::Closed(reason) => {
                             if alive.load(Ordering::Acquire) {
                                 bridge::append_log(&format!(
-                                    "[WARN] OpenAI 线上语音断开（{reason}），立即自动重连…"
+                                    "[WARN] B 路线 Whisper 断开（{reason}），立即重连…"
                                 ));
                             }
                             break;
@@ -4812,23 +5340,15 @@ async fn run_streaming_ears_session(
             }
         }
 
-        if let Some(seq) = current_freeze_seq.take() {
-            rt.task_ledger.interrupt_unfinished_speech(seq);
-        }
-        // A dropped socket or a manual stop is not an utterance boundary.
-        // Never turn an incomplete tail into a fresh task.
         if !user_stopped && alive.load(Ordering::Acquire) && lost.send(true).is_ok() {
-            bridge::append_log("[NET] 语音中断，暂停由本次语音连接启动的操作");
+            bridge::append_log("[NET] 语音连接中断，暂停由本次语音连接启动的操作");
         }
         transport.close();
 
         if user_stopped || !alive.load(Ordering::Acquire) {
-            // Only replenish a healthy session. Stopping during a failed
-            // reconnect must not immediately trigger another connection.
             rt.prewarm_openai_connections();
             break 'online;
         }
-        // Reset backoff if the previous session stayed healthy for >15 seconds.
         if connected_at.elapsed() >= Duration::from_secs(15) {
             reconnect_attempt = 1;
         } else {
@@ -4864,6 +5384,20 @@ struct InboxGuard<'a> {
 }
 
 impl Drop for InboxGuard<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock();
+        if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *slot = None;
+        }
+    }
+}
+
+struct AudioInboxGuard<'a> {
+    slot: &'a parking_lot::Mutex<Option<(u64, mpsc::UnboundedSender<(Vec<u8>, u64, Instant)>)>>,
+    id: u64,
+}
+
+impl Drop for AudioInboxGuard<'_> {
     fn drop(&mut self) {
         let mut slot = self.slot.lock();
         if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
@@ -4995,11 +5529,28 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
     settings: &Settings,
     trusted_resume: bool,
 ) -> Result<()> {
+    run_openai_flagship_loop_with_audio(exec, goal, None, settings, trusted_resume).await
+}
+
+/// Thin streaming executor supporting both text/Whisper goals (Route B) and native 16kHz WAV
+/// single-hop audio (Route A · `gpt-6.3-astra`), with explicit Rust-trusted `trusted_resume` flag.
+pub(crate) async fn run_openai_flagship_loop_with_audio(
+    exec: &Execution,
+    goal: &str,
+    mut initial_audio_wav: Option<Vec<u8>>,
+    settings: &Settings,
+    trusted_resume: bool,
+) -> Result<()> {
     let _interaction = bridge::InteractionRate::request();
     let client = exec.ark.read().clone();
     let max_steps = effective_step_budget(settings.max_steps_per_turn);
     let effective_pref = exec.effective_custom_instructions(settings);
-    let custom_instructions = build_flagship_custom_instructions(&effective_pref);
+    let eco_mode = settings.is_astra_eco_mode();
+    let custom_instructions = if settings.use_openai_native_audio() {
+        build_astra_custom_instructions(&effective_pref, eco_mode)
+    } else {
+        build_flagship_custom_instructions(&effective_pref)
+    };
 
     let base_goal = if trusted_resume {
         goal.split("\n[系统恢复提示：")
@@ -5034,11 +5585,29 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         slot: &exec.agent_inbox,
         id: loop_id,
     };
+    let (audio_inbox_tx, mut audio_inbox) =
+        mpsc::unbounded_channel::<(Vec<u8>, u64, Instant)>();
+    *exec.agent_audio_inbox.lock() = Some((loop_id, audio_inbox_tx));
+    let _audio_guard = AudioInboxGuard {
+        slot: &exec.agent_audio_inbox,
+        id: loop_id,
+    };
+    let mut audio_inbox_open = true;
+    let mut original_audio_wav: Option<Vec<u8>> = initial_audio_wav.clone();
+    let mut prior_audio_wavs: Vec<Vec<u8>> = initial_audio_wav.iter().cloned().collect();
+    let mut pending_audio_update: Option<(Vec<u8>, u64, Instant)> = None;
+    let is_voice_turn = exec.spoken_end().is_some() || initial_audio_wav.is_some();
 
-    bridge::overlay_clear();
-    remember(exec, format!("用户：{base_goal}"));
+    if !trusted_resume {
+        bridge::overlay_clear();
+    }
+    if !base_goal.starts_with("原声语音指令（") && !base_goal.starts_with("[系统接续提示：") {
+        remember(exec, format!("用户：{base_goal}"));
+    }
 
-    if crate::native_launch::eligible(base_goal) {
+    // Keep voice A/B benchmarks 100% authentic (no hardcoded 16-word whitelist or local launch bypass);
+    // preserve native launch/marker shortcuts only for typed commands where tests expect them.
+    if !is_voice_turn && crate::native_launch::eligible(base_goal) {
         if !trusted_resume
             && crate::native_launch::try_launch(
                 exec,
@@ -5052,22 +5621,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         {
             return Ok(());
         }
-        // Permission checks, follow-up and superseding instructions use
-        // the regular visual executor. Resume any deferred capture here.
         exec.runtime_arc().prepare_execution_capture();
-    }
-    if !trusted_resume
-        && crate::native_action::try_action(
-            exec,
-            base_goal,
-            settings,
-            &effective_pref,
-            loop_id,
-            &inbox,
-        )
-        .await
-    {
-        return Ok(());
     }
     // An on-device navigation guess has no authority to retarget after a
     // focus change or a rejected AX hit. A later correction owns its own turn.
@@ -5077,7 +5631,8 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         }
         return Ok(());
     }
-    if !trusted_resume && exec.task_ledger.presentation().single_point(base_goal) {
+    if !is_voice_turn && !trusted_resume && exec.task_ledger.presentation().single_point(base_goal)
+    {
         let ids = exec.task_ledger.current_ids();
         let started = Instant::now();
         if exec.runtime_arc().try_native_marker(base_goal, ids).await {
@@ -5102,9 +5657,18 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
     exec.task_ledger
         .set_working_stage(crate::task_ledger::SanitizedStage::Planning);
     bridge::set_status(PillStatusCode::Thinking, "Working · 处理指令");
+    let ab_route_tag = if eco_mode {
+        "astra_eco"
+    } else if settings.use_openai_native_audio() {
+        "astra_full"
+    } else {
+        "flagship"
+    };
     bridge::append_log(&format!(
-        "[NET] 启动流式执行 · {} · steer={} · live_video={}",
-        settings.openai_model, settings.enable_openai_steer, settings.enable_openai_live_video
+        "[NET] 启动流式执行 · mode={ab_route_tag} model={} fast={} native_audio={}",
+        settings.openai_model,
+        settings.effective_openai_priority_tier(),
+        initial_audio_wav.is_some()
     ));
     // AX enumeration may stall for seconds in an unresponsive Word.
     // Start it only for attachment workflows, after installing the inbox
@@ -5123,6 +5687,10 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
 
     let mut current_goal = base_goal.to_owned();
     let mut resume_banner = trusted_resume.then(|| goal.to_owned());
+    let mut eco_handoff_goal: Option<String> =
+        (eco_mode && initial_audio_wav.is_none()).then(|| base_goal.to_owned());
+    let mut active_chain_model: Option<String> = None;
+    let mut last_step_was_passive = false;
     let mut prev_response_id: Option<String> = None;
     let mut pending_outputs: Vec<(String, String)> = Vec::new();
     let mut cumulative_chain_input_tokens: u64 = 0;
@@ -5145,10 +5713,12 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
     use crate::walkthrough::Step as WalkthroughStepGate;
     let mut walkthrough_gate: Option<WalkthroughStepGate> = None;
 
-    // Prefer persistent `wss://api.openai.com/v1/responses` (TCP_NODELAY, zero per-turn HTTP setup),
-    // automatically degrading to HTTP `ResponsesClient` if a custom proxy does not support WS mode.
+    // Prefer persistent `wss://api.openai.com/v1/responses` (TCP_NODELAY, 18s Ping/Pong keepalive,
+    // cross-turn conversation chain), gracefully falling back to HTTP for a single step on transient
+    // weak-network glitches while re-warming WS in the background.
     let ws_api_key = exec.openai_key.read().0.clone();
     let mut ws_disabled = ws_api_key.is_empty();
+    let mut force_http_this_step = false;
     let mut standby = exec.warm_responses_ws.lock().await.take().filter(|w| {
         settings.enable_session_cache && !ws_disabled && w.fresh(&settings.openai_base_url)
     });
@@ -5256,24 +5826,43 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         });
         let document_only = article_snap.is_some();
         let mut first_evidence = None;
+        let skip_ws_now = std::mem::take(&mut force_http_this_step);
         // Overlap WebSocket connection/claim with desktop capture + AX read so cold or
         // in-flight handshakes never delay reading the current screen.
-        let (connect_ms, mut snap, snapshot_ms) = if !ws_disabled && ws_conn.is_none() {
+        let (connect_ms, mut snap, snapshot_ms) = if !ws_disabled && !skip_ws_now && ws_conn.is_none() {
             let pending = standby.take();
+            let ws_grace_ms = if settings.use_openai_native_audio() {
+                2200
+            } else {
+                280
+            };
+            let expected_claim_model = if eco_mode && initial_audio_wav.is_none() {
+                ECO_FOLLOWUP_MODEL
+            } else {
+                settings.openai_model.as_str()
+            };
             let ws_fut = async {
                 let t0 = Instant::now();
                 let connecting = async {
                     match pending {
-                        Some(warm) => warm.claim(&ws_api_key).await,
-                        None => {
-                            OpenAiResponsesWs::connect(&ws_api_key, &settings.openai_base_url).await
+                        Some(warm) => {
+                            warm.claim_with_chain(&ws_api_key, expected_claim_model)
+                                .await
                         }
+                        None => OpenAiResponsesWs::connect(&ws_api_key, &settings.openai_base_url)
+                            .await
+                            .map(|ws| (ws, None, Vec::new(), 0)),
                     }
                 };
                 let res = if settings.openai_base_url.trim_end_matches('/')
                     == doudive_config::DEFAULT_OPENAI_BASE_URL
                 {
-                    foreground_transport(connecting, client.warm_connection_ready()).await
+                    foreground_transport_with_grace(
+                        connecting,
+                        client.warm_connection_ready(),
+                        ws_grace_ms,
+                    )
+                    .await
                 } else {
                     connecting.await
                 };
@@ -5319,9 +5908,23 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             };
             let ((connection, conn_ms), (snap, snap_ms)) = tokio::join!(ws_fut, snap_fut);
             match connection {
-                Ok(ws) => {
-                    // A fresh WS connection does not carry prior connection-local `store: false` IDs.
-                    if last_used_ws {
+                Ok((ws, inherited_id, inherited_outputs, inherited_tokens)) => {
+                    if step == 1
+                        && settings.use_openai_native_audio()
+                        && settings.enable_session_cache
+                        && inherited_id.is_some()
+                    {
+                        // True cross-turn multi-turn conversation continuity on the same warm WS!
+                        prev_response_id = inherited_id;
+                        pending_outputs = inherited_outputs;
+                        cumulative_chain_input_tokens = inherited_tokens;
+                        active_chain_model = Some(expected_claim_model.to_owned());
+                        last_used_ws = true;
+                        bridge::append_log(&format!(
+                            "[NET] 复用多轮会话链（model={expected_claim_model} tokens={inherited_tokens} · 0ms 建连）"
+                        ));
+                    } else if last_used_ws {
+                        // A fresh WS connection does not carry prior connection-local `store: false` IDs.
                         prev_response_id = None;
                         pending_outputs.clear();
                         cumulative_chain_input_tokens = 0;
@@ -5329,10 +5932,23 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     ws_conn = Some(ws);
                 }
                 Err(err) => {
-                    bridge::append_log(&format!(
-                        "[WARN] Responses WS 不可用（{err}），回退 HTTP 流式"
-                    ));
-                    ws_disabled = true;
+                    if is_permanent_ws_unsupported(&err) {
+                        ws_disabled = true;
+                        bridge::append_log(&format!(
+                            "[WARN] 当前端点不支持 Responses WS（{err}），本次任务改用 HTTP 流式"
+                        ));
+                    } else {
+                        bridge::append_log(&format!(
+                            "[WARN] Responses WS 暂时未就绪（{err}），本步回退 HTTP 流式并后台重连 WS"
+                        ));
+                        if settings.enable_session_cache && !ws_api_key.is_empty() {
+                            standby = Some(WarmResponsesWs::opening(
+                                &exec.rt_handle,
+                                ws_api_key.clone(),
+                                settings.openai_base_url.clone(),
+                            ));
+                        }
+                    }
                     if last_used_ws {
                         prev_response_id = None;
                         pending_outputs.clear();
@@ -5499,10 +6115,22 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         }
 
         let mut parts: Vec<MultimodalPart> = Vec::with_capacity(5);
-        let detail = "high";
+        let oscillating = is_action_oscillating(&recent_osc_keys) || click_history.revisited();
         let has_manual_zoom = pending_zoom_crop
             .as_ref()
             .is_some_and(|(_, _, ep)| *ep == egress_epoch_now);
+        // Eco mode drops to `detail="low"` (~70% fewer vision tokens) on consecutive scroll/wait
+        // observation steps while keeping crisp `detail="high"` for Step 1, clicks, and recovery.
+        let detail = if eco_mode
+            && step > 1
+            && last_step_was_passive
+            && !has_manual_zoom
+            && !oscillating
+        {
+            "low"
+        } else {
+            "high"
+        };
         if let Some((crop_bytes, crop_note, crop_epoch)) = pending_zoom_crop.take() {
             if crop_epoch == egress_epoch_now
                 && exec
@@ -5536,7 +6164,6 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 }
             }
         }
-        let oscillating = is_action_oscillating(&recent_osc_keys) || click_history.revisited();
         let effective_speed = effective_flagship_speed(
             settings.model_speed,
             snap.as_ref().is_some_and(|s| s.is_zero_ax_visual),
@@ -5558,14 +6185,84 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             }
         };
 
-        // Stateless HTTP (`store=false`) cannot accept `previous_response_id` or orphaned tool outputs!
-        if ws_conn.is_none() {
+        // Dynamic per-step model routing:
+        // - Full mode: `gpt-6.3-astra` end-to-end (Fast or Standard per toggle).
+        // - Eco mode: steps carrying raw audio run on `gpt-6.3-astra` Standard (no Fast, effort=low);
+        //   once Step 1 extracts `[意图]` (or on pure typed goals), Steps 2..N seamlessly hand off
+        //   to `gpt-6.1-terra` Standard ($1/$5 — 16x cheaper than 6.3 Fast!).
+        let incoming_audio = pending_audio_update.is_some() || initial_audio_wav.is_some();
+        let step_model: String = if eco_mode && !incoming_audio && eco_handoff_goal.is_some() {
+            ECO_FOLLOWUP_MODEL.to_owned()
+        } else {
+            settings.openai_model.clone()
+        };
+        let step_supports_audio = doudive_config::is_openai_native_audio_model(&step_model);
+
+        // Stateless HTTP (`store=false`) or cross-model handoff (6.3 <-> Terra) cannot reuse
+        // `previous_response_id` or orphaned tool outputs from another model!
+        if ws_conn.is_none()
+            || (prev_response_id.is_some()
+                && active_chain_model.as_deref() != Some(step_model.as_str()))
+        {
+            if prev_response_id.is_some()
+                && active_chain_model.as_deref() != Some(step_model.as_str())
+            {
+                bridge::append_log(&format!(
+                    "[ECO] 第 {step} 步自动接力 {step_model} (Standard) · 目标：{}",
+                    clip(&current_goal, 60)
+                ));
+            }
             prev_response_id = None;
             pending_outputs.clear();
             cumulative_chain_input_tokens = 0;
         }
 
+        // Native audio attachment (only for audio-capable models like `gpt-6.3-astra`):
+        // - Mid-task voice interruption on warm WS: PRESERVES `prev_response_id` when on same model.
+        // - Stateless rebase: attaches saved WAV segments (up to 2) so split sentences are never lost.
+        let mut step_audio_interrupt_ms: Option<u64> = None;
+        let mut step_has_native_audio = false;
+        if step_supports_audio {
+            if let Some((wav_bytes, dur_ms, _at)) = pending_audio_update.take() {
+                prior_audio_wavs.push(wav_bytes.clone());
+                if prior_audio_wavs.len() > 2 {
+                    let excess = prior_audio_wavs.len() - 2;
+                    prior_audio_wavs.drain(..excess);
+                }
+                original_audio_wav = Some(wav_bytes.clone());
+                if prev_response_id.is_some() && ws_conn.is_some() {
+                    parts.push(MultimodalPart::AudioWav { bytes: wav_bytes });
+                } else {
+                    for seg in &prior_audio_wavs {
+                        parts.push(MultimodalPart::AudioWav { bytes: seg.clone() });
+                    }
+                }
+                step_audio_interrupt_ms = Some(dur_ms);
+                step_has_native_audio = true;
+            } else if let Some(wav_bytes) = initial_audio_wav.take() {
+                parts.push(MultimodalPart::AudioWav { bytes: wav_bytes });
+                step_has_native_audio = true;
+            } else if prev_response_id.is_none() {
+                if !prior_audio_wavs.is_empty() {
+                    for seg in &prior_audio_wavs {
+                        parts.push(MultimodalPart::AudioWav { bytes: seg.clone() });
+                    }
+                    step_has_native_audio = true;
+                } else if let Some(wav_bytes) = original_audio_wav.as_ref() {
+                    parts.push(MultimodalPart::AudioWav {
+                        bytes: wav_bytes.clone(),
+                    });
+                    step_has_native_audio = true;
+                }
+            }
+        }
+
         let mut prompt = String::new();
+        if let Some(dur_ms) = step_audio_interrupt_ms {
+            prompt.push_str(&format!(
+                "[用户刚刚说出新的补充/更正原声指令（{dur_ms}ms），请直接听取附带音频并立即服从最新要求；若用户要求停止/取消/别动，立即调用 done(summary=\"\")；若仅为环境噪音或无关杂音，忽略音频并继续当前画面任务。]\n"
+            ));
+        }
         if prev_response_id.is_none() {
             let memory = recall(exec);
             if !memory.is_empty() {
@@ -5575,6 +6272,14 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             }
             if let Some(resumed_txt) = resume_banner.take() {
                 prompt.push_str(&format!("{resumed_txt}\n"));
+            } else if step_has_native_audio && step_audio_interrupt_ms.is_none() {
+                prompt.push_str(
+                    "[原声语音指令] 请直接听取本轮附带的用户语音，结合当前桌面截图与控件立即执行对应操作（严格遵守否定词如「先别点/不要发」）；若语音是提问、讲解或屏幕指路，优先用 `screen_draw`（大字/液态玻璃浮板 + 简短自然口语 `spoken`）回复；若仅为无关环境噪音或咳嗽请静默调用 done(summary=\"\")。\n",
+                );
+                let checkpoint = exec.task_ledger.build_stateless_checkpoint();
+                if !checkpoint.is_empty() && step > 1 {
+                    prompt.push_str(&checkpoint);
+                }
             } else {
                 prompt.push_str(&format!("用户指令（当前目标）：{current_goal}\n"));
                 let checkpoint = exec.task_ledger.build_stateless_checkpoint();
@@ -5592,7 +6297,17 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     .collect();
                 prompt.push_str(&format!("[本任务最近已执行步骤] {}\n", recent.join(" → ")));
             }
-        } else {
+        } else if step == 1 && step_audio_interrupt_ms.is_none() {
+            if let Some(resumed_txt) = resume_banner.take() {
+                prompt.push_str(&format!("{resumed_txt}\n"));
+            } else if step_has_native_audio {
+                prompt.push_str(
+                    "[新一轮用户原声指令] 请直接听取本轮附带的用户语音，结合前面多轮对话上下文与当前最新画面行动或用 `screen_draw`（大字/液态玻璃浮板 + 简短 `spoken` 语音）回应；若仅为无关杂音请静默调用 done(summary=\"\")。\n",
+                );
+            } else {
+                prompt.push_str(&format!("[新一轮用户指令] {current_goal}\n"));
+            }
+        } else if step_audio_interrupt_ms.is_none() {
             prompt.push_str(&format!(
                 "[第 {step} 步最新画面] 请依据最新画面和控件继续完成用户目标；未完全达成前勿调用 done。\n"
             ));
@@ -5752,7 +6467,12 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 )
                 .is_ok()
             {
-                prompt.push_str(ax_text);
+                if eco_mode && ax_text.chars().count() > ECO_MAX_AX_CONTEXT_CHARS {
+                    let trimmed: String = ax_text.chars().take(ECO_MAX_AX_CONTEXT_CHARS).collect();
+                    prompt.push_str(&trimmed);
+                } else {
+                    prompt.push_str(ax_text);
+                }
             }
         }
         let response_ids = exec.task_ledger.current_ids();
@@ -5857,8 +6577,9 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         let has_bound_docs = !exec.task_ledger.bound_word_documents().is_empty();
         let adaptive_effort = adaptive_flagship_reasoning_effort(
             settings,
+            &step_model,
             &current_goal,
-            oscillating,
+            oscillating || retries > 0,
             has_bound_docs,
         );
         let mut opts = build_flagship_inference_options(settings, turn_capability, adaptive_effort);
@@ -5888,9 +6609,12 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         if settings.enable_auto_memory {
             context_tools.push(doudive_ark::tools::memory_tool_schema());
         }
+        if eco_mode && step_has_native_audio {
+            context_tools.push(doudive_ark::tools::record_intent_tool_schema());
+        }
 
         let req = ResponsesTurnRequest {
-            model: settings.openai_model.clone(),
+            model: step_model.clone(),
             mode: settings.operating_mode,
             speed: effective_speed,
             custom_instructions: if opts.single_marker || opts.read_article {
@@ -5961,6 +6685,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             .map(|s| s.luma_sig.clone())
             .unwrap_or_default();
         let mut executed: usize = 0;
+        let mut skip_reason: &'static str = "none";
         let mut settled_open_pixels = None;
         let mut refresh_after_wait = false;
         let mut truncate_batch_after_wait = false;
@@ -6032,6 +6757,33 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     abandon_stream = true;
                     stream_task.abort();
                     break;
+                }
+                // Route A mid-task native audio interruption: immediately cancel stale stream
+                // and re-plan with the new raw WAV + fresh screen on the next step.
+                a = audio_inbox.recv(), if audio_inbox_open => {
+                    match a {
+                        Some((wav_bytes, dur_ms, speech_end)) => {
+                            if let Some((typer, st_ticket)) = active_stream_typer.take() {
+                                if typer.abort_without_return().await {
+                                    exec.task_ledger.mark_partial_typing_unknown("audio_interrupt");
+                                    exec.task_ledger.record_write_outcome(
+                                        &st_ticket,
+                                        "gui_type(stream)",
+                                        Err("AUDIO_INTERRUPTED"),
+                                    );
+                                    executed += 1;
+                                    total_actions += 1;
+                                }
+                            }
+                            pending_audio_update = Some((wav_bytes, dur_ms, speech_end));
+                            skip_reason = "audio_interrupt";
+                            abandon_stream = true;
+                            stream_task.abort();
+                            break;
+                        }
+                        None => audio_inbox_open = false,
+                    }
+                    continue;
                 }
                 // Give queued corrections priority over a simultaneously ready tool.
                 m = inbox.recv(), if inbox_open => {
@@ -6387,6 +7139,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             };
             let expected_ids = (task_id, active_response_intent_rev, response_ids.2);
             if exec.task_ledger.current_ids().1 != active_response_intent_rev {
+                skip_reason = "stale_rev";
                 step_outputs.push((inv.call_id, stale_tool_message(interrupted_prefix).into()));
                 continue;
             }
@@ -6395,10 +7148,12 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     .task_ledger
                     .has_unapplied_newer_correction(active_response_intent_rev)
             {
+                skip_reason = "superseded";
                 step_outputs.push((inv.call_id, stale_tool_message(interrupted_prefix).into()));
                 continue;
             }
             if saw_done_in_batch {
+                skip_reason = "after_done";
                 step_outputs.push((
                     inv.call_id,
                     "Skipped: no mutating or trailing tool calls may execute after done() in the same batch."
@@ -6407,6 +7162,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 continue;
             }
             if truncate_batch_after_wait {
+                skip_reason = "after_wait";
                 step_outputs.push((
                     inv.call_id,
                     "Skipped: waiting for user reply or step verification before executing any further actions or done()."
@@ -6415,6 +7171,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 continue;
             }
             if refresh_after_wait {
+                skip_reason = "after_wait";
                 step_outputs.push((
                     inv.call_id,
                     "Skipped after loading wait. Inspect the new screen first.".into(),
@@ -6422,10 +7179,12 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 continue;
             }
             if skip_after_screen_moved {
+                skip_reason = "screen_moved";
                 step_outputs.push((inv.call_id, SKIP_SCREEN_MOVED.into()));
                 continue;
             }
             if newer_input(&inbox, &user_updates) || exec.task_ledger.is_speech_frozen() {
+                skip_reason = "user_spoke";
                 if let Some((typer, st_ticket)) = active_stream_typer.take() {
                     if typer.abort_without_return().await {
                         interrupted_prefix = true;
@@ -6683,7 +7442,65 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 continue;
             }
 
+            if let AgentAction::RecordIntent { intent } = &inv.action {
+                let cleaned = intent.trim();
+                if !cleaned.is_empty() {
+                    eco_handoff_goal = Some(cleaned.to_owned());
+                    current_goal = cleaned.to_owned();
+                    remember(exec, format!("用户意图：{cleaned}"));
+                    bridge::append_log(&format!("[ECO] 首跳并行提取意图：{cleaned}"));
+                }
+                step_outputs.push((inv.call_id, "Intent recorded for low-cost handoff.".into()));
+                continue;
+            }
+
+            if let AgentAction::ScreenDraw { payload_json } = &inv.action {
+                skip_reason = "screen_draw";
+                match crate::skydive_canvas::apply_screen_draw(
+                    &exec.frames,
+                    payload_json,
+                    front_wid_now,
+                    front_bundle_now.as_deref(),
+                ) {
+                    Ok(out) => {
+                        exec.voice_receipt("screen_drawn");
+                        if out.rendered_count > 0 {
+                            presented_brief_in_turn = true;
+                        }
+                        if let Some(spoken_txt) = &out.spoken {
+                            exec.speak_reply_if_enabled(spoken_txt);
+                            remember(
+                                exec,
+                                format!("Doudive口头回复：{}", clip(spoken_txt, 100)),
+                            );
+                        }
+                        remember(
+                            exec,
+                            format!("Doudive视觉展示：{}", clip(&out.memory_summary, 120)),
+                        );
+                        bridge::append_log(&format!(
+                            "[DRAW] Skydive画布绘制 {} 项 · {}",
+                            out.rendered_count,
+                            clip(&out.memory_summary, 80)
+                        ));
+                        step_outputs.push((
+                            inv.call_id,
+                            format!(
+                                "Screen visual rendered ({} elements, receipt {}).",
+                                out.rendered_count, out.receipt
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        bridge::append_log(&format!("[WARN] screen_draw 渲染失败: {err}"));
+                        step_outputs.push((inv.call_id, format!("ERROR: {err}")));
+                    }
+                }
+                continue;
+            }
+
             if let AgentAction::PresentBrief { payload_json } = &inv.action {
+                skip_reason = "brief";
                 if front_pid_now != host_front_pid() || front_wid_now != host_front_window_id() {
                     step_outputs.push((
                         inv.call_id,
@@ -6724,6 +7541,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 ..
             } = &inv.action
             {
+                skip_reason = "ask_user";
                 // Transfer input ownership to the question before the first pixel
                 // is visible. An immediate reply must never land in this old inbox.
                 let out = {
@@ -6745,12 +7563,17 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 paused_for_ask_user = true;
                 truncate_batch_after_wait = true;
                 finished_proof = None;
+                if settings.use_openai_native_audio() {
+                    exec.speak_reply_if_enabled(question);
+                }
+                remember(exec, format!("Doudive提问确认：{}", clip(question, 100)));
                 bridge::append_log(&format!("[ASK] 暂停等待用户回复 ({kind})：{question}"));
                 step_outputs.push((inv.call_id, out));
                 continue;
             }
 
             if let AgentAction::Done { summary } = &inv.action {
+                skip_reason = "done";
                 saw_done_in_batch = true;
                 if let Some(gate) = walkthrough_gate.as_ref() {
                     if !gate.finished(ax_snap_for_step.as_deref(), front_wid_now) {
@@ -6946,6 +7769,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                 reason,
             } = &inv.action
             {
+                skip_reason = "zoom";
                 // R7: Enforce egress gate before capturing/attaching a zoom crop!
                 let zoom_epoch = exec.task_ledger.share_epoch();
                 let zoom_surface = build_egress_surface(
@@ -7194,6 +8018,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     }
                     Ok(crate::task_ledger::WriteDecision::Proceed) => Some(t),
                     Err(gate_err) => {
+                        skip_reason = "blocked";
                         bridge::append_log(&format!("[WARN] 写前门禁拦截操作: {gate_err}"));
                         step_outputs.push((inv.call_id, format!("BLOCKED: {gate_err}")));
                         continue;
@@ -7259,6 +8084,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     anyhow::bail!("INTERRUPTED_BY_USER");
                 }
                 loading_elapsed_ms = elapsed as i64;
+                skip_reason = "wait";
                 action_history.push(format!("观察加载 {elapsed}ms（上限 {ms}ms）"));
                 step_outputs.push((
                     inv.call_id,
@@ -7697,6 +8523,10 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         let comp = match streams.join_next().await.expect("one active response") {
             Ok((Ok(comp), returned_ws)) => {
                 ws_conn = returned_ws;
+                // Fix SentToWs leak: if a steer correction was sent during this completed turn
+                // and no successor claimed it, immediately revert it to FallbackNextTurn so it
+                // never blocks subsequent `done()` commits!
+                exec.task_ledger.mark_all_sent_corrections_fallback();
                 comp
             }
             failed => {
@@ -7711,9 +8541,14 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     remember_actions(exec, &action_history);
                     return Err(err);
                 }
-                if last_used_ws && retries >= 2 {
-                    // Persistent WS failed twice; degrade cleanly to HTTP for remaining steps.
-                    ws_disabled = true;
+                if last_used_ws {
+                    if is_permanent_ws_unsupported(&err) {
+                        ws_disabled = true;
+                    } else if retries >= 2 {
+                        // Use HTTP for the final retry of this step without permanently
+                        // disabling persistent WS for the rest of the task.
+                        force_http_this_step = true;
+                    }
                 }
                 bridge::append_log(&format!("[WARN] 模型流中断（{err}），第 {retries} 次重连"));
                 prev_response_id = None;
@@ -7729,6 +8564,37 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             }
         };
         retries = 0;
+        // Eco mode zero-overhead intent extraction: capture `[意图]` from audio step so Steps 2..N
+        // can hand off cleanly to `gpt-6.1-terra` Standard ($1/$5) with complete semantic context.
+        if eco_mode && step_has_native_audio {
+            if let Some(intent) = extract_eco_handoff_intent(&comp.full_text) {
+                eco_handoff_goal = Some(intent.clone());
+                current_goal = intent.clone();
+                remember(exec, format!("用户意图：{intent}"));
+                bridge::append_log(&format!("[ECO] 首跳识别意图：{intent}"));
+            }
+        }
+        last_step_was_passive = !comp.tool_calls.is_empty()
+            && comp.tool_calls.iter().all(|tc| {
+                matches!(
+                    tc.action,
+                    AgentAction::Scroll { .. }
+                        | AgentAction::Wait { .. }
+                        | AgentAction::ZoomRegion { .. }
+                )
+            });
+        let step_micro_usd = estimate_openai_step_micro_usd(
+            &step_model,
+            comp.service_tier.as_deref(),
+            settings.effective_openai_priority_tier(),
+            &comp.usage,
+        );
+        let session_micro_usd = exec
+            .session_cost_micro_usd
+            .fetch_add(step_micro_usd, Ordering::AcqRel)
+            .saturating_add(step_micro_usd);
+        let step_usd = step_micro_usd as f64 / 1_000_000.0;
+        let session_usd = session_micro_usd as f64 / 1_000_000.0;
         let effort_code: i64 = match adaptive_effort {
             Some("medium") => 2,
             _ if settings.model_speed == ModelSpeed::Deep => 3,
@@ -7736,12 +8602,50 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             _ => 1,
         };
         let actual_tier_code: i64 = match comp.service_tier.as_deref() {
-            Some("priority") => 1,
+            Some("priority") | Some("fast") => 1,
             Some(other) if other.starts_with("unknown:") => 2,
             _ => 0,
         };
+        if executed == 0 && skip_reason == "none" && step_outputs.is_empty() {
+            skip_reason = "text_only";
+        }
+        let tier_label = comp.service_tier.as_deref().unwrap_or(
+            if settings.effective_openai_priority_tier() {
+                "priority_req"
+            } else {
+                "default"
+            },
+        );
+        let vad_to_tool_ms: i64 = if step == 1 && first_tool_ms >= 0 {
+            exec.spoken_end().map_or(-1, |se| {
+                (step_start + Duration::from_millis(first_tool_ms as u64))
+                    .saturating_duration_since(se)
+                    .as_millis() as i64
+            })
+        } else {
+            -1
+        };
+        let vad_to_action_ms: i64 = if step == 1 && first_dispatch_ms >= 0 {
+            exec.spoken_end().map_or(-1, |se| {
+                (step_start + Duration::from_millis(first_dispatch_ms as u64))
+                    .saturating_duration_since(se)
+                    .as_millis() as i64
+            })
+        } else {
+            -1
+        };
         // Times measured from step entry and transport times overlap. A
         // zoom / wait / done can have a tool timestamp but no OS dispatch.
+        bridge::append_log(&format!(
+            "[AB-PERF] mode={ab_route_tag} model={step_model} tier={tier_label} task={task_id} step={step} ws={} detail={detail} connect_ms={connect_ms} snap_ms={snapshot_ms} ttft_ms={:.0} tool_ms={first_tool_ms} dispatch_ms={first_dispatch_ms} total_ms={:.0} vad_to_tool_ms={vad_to_tool_ms} vad_to_action_ms={vad_to_action_ms} in_tok={} cached_tok={} out_tok={} reason_tok={} step_usd=${step_usd:.4} session_usd=${session_usd:.3} executed={executed} skip_reason={skip_reason}",
+            last_used_ws as u8,
+            comp.ttft_ms,
+            comp.total_ms,
+            comp.usage.input_tokens,
+            comp.usage.cached_tokens,
+            comp.usage.output_tokens,
+            comp.usage.reasoning_tokens
+        ));
         bridge::append_log(&format!(
             "[PERF] task={task_id} rev={} step={step} ws={} connect_ms={connect_ms} snapshot_ms={snapshot_ms} ttft_ms={:.0} first_tool_ms={first_tool_ms} first_dispatch_ms={first_dispatch_ms} speech_hold_ms={speech_hold_ms} stream_ms={:.0} executed={executed}",
             active_response_intent_rev, last_used_ws as u8, comp.ttft_ms, comp.total_ms
@@ -7770,23 +8674,67 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             ("effort_code", effort_code),
             (
                 "priority_requested",
-                settings.enable_openai_priority_tier as i64,
+                settings.effective_openai_priority_tier() as i64,
             ),
             ("actual_tier_code", actual_tier_code),
             ("zoom", pending_zoom_crop.is_some() as i64),
             ("loading_ms", loading_elapsed_ms),
             ("calls", comp.tool_calls.len() as i64),
         ]);
+        let route_short = if eco_mode {
+            if step_model == ECO_FOLLOWUP_MODEL {
+                "极简(Terra接力)"
+            } else {
+                "极简(6.3 Std)"
+            }
+        } else if settings.use_openai_native_audio() {
+            if settings.effective_openai_priority_tier() {
+                "满血(6.3 Fast)"
+            } else {
+                "满血(6.3 Std)"
+            }
+        } else {
+            "Flagship"
+        };
+        let e2e_part = if vad_to_action_ms >= 0 {
+            format!(" · 端到端 {vad_to_action_ms}ms")
+        } else if vad_to_tool_ms >= 0 {
+            format!(" · 停声→工具 {vad_to_tool_ms}ms")
+        } else {
+            String::new()
+        };
         bridge::set_telemetry(&format!(
-            "{} · 第 {step} 步 · 首包 {:.0}ms · 输入 {} 词元",
-            settings.openai_model, comp.ttft_ms, comp.usage.input_tokens
+            "{route_short} · 步{step} · 首包 {:.0}ms{e2e_part} · 本步${step_usd:.3}/累计${session_usd:.2}",
+            comp.ttft_ms
         ));
 
         if paused_for_ask_user {
             remember_actions(exec, &action_history);
             if let Some(ws) = ws_conn.take() {
                 let mut warm = exec.warm_responses_ws.lock().await;
-                *warm = Some(WarmResponsesWs::ready(settings.openai_base_url.clone(), ws));
+                if settings.use_openai_native_audio() && settings.enable_session_cache && last_used_ws
+                {
+                    let next_tokens =
+                        cumulative_chain_input_tokens.saturating_add(comp.usage.input_tokens);
+                    let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                    *warm = Some(WarmResponsesWs::ready_with_chain(
+                        settings.openai_base_url.clone(),
+                        step_model.clone(),
+                        ws,
+                        comp.response_id.clone(),
+                        chain_out,
+                        next_tokens,
+                    ));
+                } else {
+                    *warm = Some(WarmResponsesWs::ready(settings.openai_base_url.clone(), ws));
+                }
+            } else if settings.enable_session_cache && !ws_disabled && !ws_api_key.is_empty() {
+                let warm_rt = exec.runtime_arc();
+                let warm_key = ws_api_key.clone();
+                let warm_settings = settings.clone();
+                tokio::spawn(async move {
+                    ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+                });
             }
             return Ok(());
         }
@@ -7811,7 +8759,7 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         }
         if let Some((summary, proof)) = finished_proof {
             let reply = if summary.is_empty() && !presented_brief_in_turn {
-                comp.full_text.trim().to_owned()
+                strip_eco_intent_lines(&comp.full_text)
             } else {
                 summary
             };
@@ -7827,7 +8775,9 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                         | crate::task_ledger::TurnCapability::GuideOnly
                 ) || (total_actions == 0 && presented_brief_in_turn);
                 let show_reply = !reply.is_empty() && !presented_brief_in_turn;
+                let use_skydive_native_reply = settings.use_openai_native_audio();
                 if show_reply
+                    && !use_skydive_native_reply
                     && is_answer_only
                     && (total_actions == 0 || article.is_some())
                     && !present_answer_panel(
@@ -7861,7 +8811,14 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     Ok(done_lbl) => {
                         bridge::set_status(PillStatusCode::Executing, done_lbl);
                         if show_reply {
-                            if !is_answer_only {
+                            if use_skydive_native_reply {
+                                crate::skydive_canvas::present_skydive_reply(
+                                    &exec.frames,
+                                    &reply,
+                                    front_wid_now,
+                                    front_bundle_now.as_deref(),
+                                );
+                            } else if !is_answer_only {
                                 bridge::show_answer(&reply);
                             }
                             exec.speak_reply_if_enabled(&reply);
@@ -7877,8 +8834,37 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                         remember_actions(exec, &action_history);
                         if let Some(ws) = ws_conn.take() {
                             let mut warm = exec.warm_responses_ws.lock().await;
-                            *warm =
-                                Some(WarmResponsesWs::ready(settings.openai_base_url.clone(), ws));
+                            if settings.use_openai_native_audio()
+                                && settings.enable_session_cache
+                                && last_used_ws
+                            {
+                                let next_tokens = cumulative_chain_input_tokens
+                                    .saturating_add(comp.usage.input_tokens);
+                                let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                                *warm = Some(WarmResponsesWs::ready_with_chain(
+                                    settings.openai_base_url.clone(),
+                                    step_model.clone(),
+                                    ws,
+                                    comp.response_id.clone(),
+                                    chain_out,
+                                    next_tokens,
+                                ));
+                            } else {
+                                *warm = Some(WarmResponsesWs::ready(
+                                    settings.openai_base_url.clone(),
+                                    ws,
+                                ));
+                            }
+                        } else if settings.enable_session_cache
+                            && !ws_disabled
+                            && !ws_api_key.is_empty()
+                        {
+                            let warm_rt = exec.runtime_arc();
+                            let warm_key = ws_api_key.clone();
+                            let warm_settings = settings.clone();
+                            tokio::spawn(async move {
+                                ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+                            });
                         }
                         return Ok(());
                     }
@@ -7926,7 +8912,8 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
             }
         }
         if step_outputs.is_empty() {
-            let txt = comp.full_text.trim();
+            let clean_full_text = strip_eco_intent_lines(&comp.full_text);
+            let txt = clean_full_text.as_str();
             // R8: Plain text without tool calls can only finish pure Q&A / read-only turns;
             // BOTH Chinese and English operational goals are blocked from plain-text completion!
             let cap_now = exec.task_ledger.current_capability();
@@ -7951,7 +8938,9 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     if proof.intent_rev != active_response_intent_rev || proof.task_id != task_id {
                         continue;
                     }
+                    let use_skydive_native_reply = settings.use_openai_native_audio();
                     if !presented_brief_in_turn
+                        && !use_skydive_native_reply
                         && !present_answer_panel(
                             exec,
                             (task_id, proof.intent_rev, proof.scene_rev),
@@ -7982,14 +8971,50 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
                     if let Ok(lbl) = commit {
                         bridge::set_status(PillStatusCode::Executing, lbl);
                         if !presented_brief_in_turn {
+                            if use_skydive_native_reply {
+                                crate::skydive_canvas::present_skydive_reply(
+                                    &exec.frames,
+                                    txt,
+                                    front_wid_now,
+                                    front_bundle_now.as_deref(),
+                                );
+                            }
                             exec.speak_reply_if_enabled(txt);
                         }
                         remember(exec, format!("Doudive：{txt}"));
                         remember_actions(exec, &action_history);
                         if let Some(ws) = ws_conn.take() {
                             let mut warm = exec.warm_responses_ws.lock().await;
-                            *warm =
-                                Some(WarmResponsesWs::ready(settings.openai_base_url.clone(), ws));
+                            if settings.use_openai_native_audio()
+                                && settings.enable_session_cache
+                                && last_used_ws
+                            {
+                                let next_tokens = cumulative_chain_input_tokens
+                                    .saturating_add(comp.usage.input_tokens);
+                                *warm = Some(WarmResponsesWs::ready_with_chain(
+                                    settings.openai_base_url.clone(),
+                                    step_model.clone(),
+                                    ws,
+                                    comp.response_id.clone(),
+                                    Vec::new(),
+                                    next_tokens,
+                                ));
+                            } else {
+                                *warm = Some(WarmResponsesWs::ready(
+                                    settings.openai_base_url.clone(),
+                                    ws,
+                                ));
+                            }
+                        } else if settings.enable_session_cache
+                            && !ws_disabled
+                            && !ws_api_key.is_empty()
+                        {
+                            let warm_rt = exec.runtime_arc();
+                            let warm_key = ws_api_key.clone();
+                            let warm_settings = settings.clone();
+                            tokio::spawn(async move {
+                                ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+                            });
                         }
                         return Ok(());
                     }
@@ -8013,11 +9038,13 @@ pub(crate) async fn run_openai_flagship_loop_with_resume(
         empty_text_nudges = 0;
         if settings.enable_session_cache && last_used_ws && ws_conn.is_some() {
             prev_response_id = comp.response_id;
+            active_chain_model = Some(step_model);
             pending_outputs = step_outputs;
             cumulative_chain_input_tokens =
                 cumulative_chain_input_tokens.saturating_add(comp.usage.input_tokens);
         } else {
             prev_response_id = None;
+            active_chain_model = None;
             pending_outputs.clear();
             cumulative_chain_input_tokens = 0;
         }
@@ -8926,18 +9953,22 @@ mod tests {
 
     #[test]
     fn adaptive_speed_and_oscillation_guard_behave_cleanly() {
-        // Normal AX-grounded desktop keeps Fastest (effort "none")
+        // Normal desktop and first-pass zero-AX canvas/browser keep Fastest (effort "none" on Terra)
         assert_eq!(
             effective_flagship_speed(ModelSpeed::Fastest, false, false, false, false),
             ModelSpeed::Fastest
         );
-        // Zero-AX visual surfaces, focus crops, manual zooms, or oscillation upgrade to Default ("low")
         assert_eq!(
             effective_flagship_speed(ModelSpeed::Fastest, true, false, false, false),
-            ModelSpeed::Default
+            ModelSpeed::Fastest
         );
         assert_eq!(
             effective_flagship_speed(ModelSpeed::Fastest, false, true, false, false),
+            ModelSpeed::Fastest
+        );
+        // Manual zoom crop or oscillation recovery upgrades to Default ("low")
+        assert_eq!(
+            effective_flagship_speed(ModelSpeed::Fastest, false, false, true, false),
             ModelSpeed::Default
         );
         assert_eq!(
@@ -8949,6 +9980,114 @@ mod tests {
             effective_flagship_speed(ModelSpeed::Deep, true, true, true, true),
             ModelSpeed::Deep
         );
+
+        // GPT-6.3 Astra (`AstraUtteranceGate`) VAD + TTS echo guard + natural 450ms/320ms endpointing:
+        let quiet = vec![0.004f32; 320];
+        let click_impulse = vec![0.04f32; 320]; // single 20ms click (<60ms debounce)
+        let speech = vec![0.04f32; 320];
+        let tts_echo = vec![0.020f32; 320]; // moderate speaker bleed (<0.032 TTS guard)
+        let loud_barge_in = vec![0.06f32; 320];
+
+        let mut astra_gate = AstraUtteranceGate::new();
+        for _ in 0..10 {
+            assert!(
+                astra_gate.push(&quiet, false, false).is_empty(),
+                "ambient hum must not trigger Astra VAD"
+            );
+        }
+        assert!(
+            astra_gate.push(&click_impulse, false, false).is_empty(),
+            "20ms impulse must not trigger Astra VAD"
+        );
+        assert!(astra_gate.push(&quiet, false, false).is_empty());
+        // Speaker TTS bleed while `tts_playing=true` must NOT trigger false self-echo turns:
+        for _ in 0..10 {
+            assert!(
+                astra_gate.push(&tts_echo, false, true).is_empty(),
+                "moderate TTS speaker bleed must not trigger false Astra onset"
+            );
+        }
+        // Deliberate near-field human barge-in during TTS playback MUST still win:
+        let mut saw_barge_in = false;
+        for _ in 0..6 {
+            for ev in astra_gate.push(&loud_barge_in, true, true) {
+                if matches!(ev, AstraGateEvent::SpeechOnset) {
+                    saw_barge_in = true;
+                }
+            }
+        }
+        assert!(saw_barge_in, "loud near-field barge-in must interrupt TTS");
+        // Finalize barge-in after 320ms silence while task is active:
+        let mut saw_active_end = false;
+        for _ in 0..18 {
+            for ev in astra_gate.push(&quiet, true, false) {
+                if matches!(ev, AstraGateEvent::Utterance { .. }) {
+                    saw_active_end = true;
+                }
+            }
+        }
+        // Reset cleanly & test natural 450ms idle endpointing (240ms pause must NOT chop sentence!):
+        let mut astra_gate = AstraUtteranceGate::new();
+        for _ in 0..10 {
+            let _ = astra_gate.push(&quiet, false, false);
+        }
+        let mut saw_onset = false;
+        let mut saw_utterance = false;
+        for _ in 0..12 {
+            for ev in astra_gate.push(&speech, false, false) {
+                if matches!(ev, AstraGateEvent::SpeechOnset) {
+                    saw_onset = true;
+                }
+            }
+        }
+        assert!(saw_onset, "240ms speech must trigger Astra onset");
+        // 240ms mid-sentence pause (12 x 20ms) while idle must NOT finalize prematurely!
+        for _ in 0..12 {
+            assert!(
+                astra_gate.push(&quiet, false, false).is_empty(),
+                "240ms natural mid-sentence pause while idle must not chop sentence"
+            );
+        }
+        // Continuing past 450ms silence (additional 14 x 20ms) finalizes the utterance cleanly:
+        for _ in 0..14 {
+            for ev in astra_gate.push(&quiet, false, false) {
+                if let AstraGateEvent::Utterance {
+                    pcm16,
+                    duration_ms,
+                    ..
+                } = ev
+                {
+                    assert!(duration_ms >= 200);
+                    assert!(!pcm16.is_empty());
+                    saw_utterance = true;
+                }
+            }
+        }
+        assert!(saw_utterance, "450ms silence must finalize idle Astra WAV utterance");
+        let _ = saw_active_end;
+
+        let mut whisper_gate = WhisperUtteranceGate::new();
+        for _ in 0..10 {
+            assert!(whisper_gate.push(&quiet).is_empty(), "ambient hum must not trigger Whisper VAD");
+        }
+        let mut w_onset = false;
+        let mut w_commit = false;
+        for _ in 0..10 {
+            for ev in whisper_gate.push(&speech) {
+                if matches!(ev, WhisperGateEvent::SpeechOnset(_)) {
+                    w_onset = true;
+                }
+            }
+        }
+        assert!(w_onset, "200ms speech must trigger Whisper onset");
+        for _ in 0..12 {
+            for ev in whisper_gate.push(&quiet) {
+                if matches!(ev, WhisperGateEvent::Commit { .. }) {
+                    w_commit = true;
+                }
+            }
+        }
+        assert!(w_commit, "200ms silence must trigger Whisper explicit commit");
 
         let mut hist = VecDeque::new();
         hist.push_back("click:搜索:14,6".to_owned());
@@ -9465,5 +10604,582 @@ mod tests {
         session.transport.close();
         eprintln!("FINAL_TRANSCRIPT={transcripts:?}");
         assert!(!transcripts.trim().is_empty(), "got empty transcript!");
+    }
+
+    #[tokio::test]
+    async fn warm_responses_ws_retains_and_clears_multiturn_chain_safely() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let key = SecretKey::new("fixture");
+        let connect_fut = OpenAiResponsesWs::connect(&key, &url);
+        let accept_fut = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        };
+        let (ws_res, _server) = tokio::join!(connect_fut, accept_fut);
+        let ws = ws_res.unwrap();
+
+        let outputs = vec![("call_1".to_owned(), "Done.".to_owned())];
+        let warm = WarmResponsesWs::ready_with_chain(
+            url.clone(),
+            "gpt-6.3-astra".to_owned(),
+            ws,
+            Some("resp_turn_1".to_owned()),
+            outputs.clone(),
+            3_500,
+        );
+        // Matching model under token cap inherits the full cross-turn chain:
+        let (ws_back, id, outs, toks) = warm.claim_with_chain(&key, "gpt-6.3-astra").await.unwrap();
+        assert_eq!(id.as_deref(), Some("resp_turn_1"));
+        assert_eq!(outs, outputs);
+        assert_eq!(toks, 3_500);
+
+        // Clearing chain keeps the warm socket alive but resets conversation history:
+        let mut warm2 = WarmResponsesWs::ready_with_chain(
+            url.clone(),
+            "gpt-6.3-astra".to_owned(),
+            ws_back,
+            Some("resp_turn_2".to_owned()),
+            outputs,
+            4_200,
+        );
+        warm2.clear_chain();
+        let (_ws_back2, id2, outs2, toks2) =
+            warm2.claim_with_chain(&key, "gpt-6.3-astra").await.unwrap();
+        assert!(id2.is_none());
+        assert!(outs2.is_empty());
+        assert_eq!(toks2, 0);
+    }
+
+    #[tokio::test]
+    async fn astra_multiturn_ws_chain_and_screen_draw_loopback_e2e() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let key = SecretKey::new("sk-local-loopback");
+
+        // Local mock OpenAI Responses WebSocket server validating wire protocol across 2 chained turns:
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            // Turn 1: expect model=gpt-6.3-astra, service_tier=priority, input_audio, screen_draw in tools.
+            let msg1 = ws.next().await.unwrap().unwrap();
+            let req1: Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+            assert_eq!(req1["model"], "gpt-6.3-astra");
+            assert_eq!(req1["service_tier"], "priority");
+            assert!(req1.get("previous_response_id").is_none());
+            let has_screen_draw = req1["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "screen_draw");
+            assert!(has_screen_draw, "screen_draw schema must be advertised to Astra");
+            let req1_str = req1.to_string();
+            assert!(req1_str.contains("input_audio"), "Turn 1 must carry native input_audio");
+
+            for frame in [
+                json!({"type":"response.created","response":{"id":"resp_astra_t1","service_tier":"priority"}}),
+                json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_t1_click","name":"gui_click","arguments":"{\"x\":420,\"y\":310,\"target\":\"New Game\"}"}}),
+                json!({"type":"response.completed","response":{"id":"resp_astra_t1","service_tier":"priority","usage":{"input_tokens":1200,"output_tokens":45,"input_tokens_details":{"cached_tokens":0}}}}),
+            ] {
+                ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+            }
+
+            // Turn 2 on SAME socket: must carry `previous_response_id = "resp_astra_t1"` AND
+            // matching `function_call_output` for `call_t1_click`!
+            let msg2 = ws.next().await.unwrap().unwrap();
+            let req2: Value = serde_json::from_str(msg2.to_text().unwrap()).unwrap();
+            assert_eq!(req2["previous_response_id"], "resp_astra_t1");
+            let inputs2 = req2["input"].as_array().unwrap();
+            let has_call_out = inputs2.iter().any(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == "call_t1_click"
+            });
+            assert!(
+                has_call_out,
+                "Turn 2 MUST include function_call_output for Turn 1 call_id: {inputs2:?}"
+            );
+
+            let draw_args = json!({
+                "clear": true,
+                "spoken": "已经帮你标好了新游戏按钮的位置。",
+                "elements": [
+                    {"id": "card_1", "kind": "platter", "title": "2048 快捷指引", "body": "点击 **New Game** [[sf:arrow.clockwise]] 即可重新开局", "tint": "blue"},
+                    {"id": "arc_1", "kind": "arc", "to_x": 420.0, "to_y": 310.0}
+                ]
+            })
+            .to_string();
+            for frame in [
+                json!({"type":"response.created","response":{"id":"resp_astra_t2","service_tier":"priority"}}),
+                json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_t2_draw","name":"screen_draw","arguments":draw_args}}),
+                json!({"type":"response.completed","response":{"id":"resp_astra_t2","service_tier":"priority","usage":{"input_tokens":1450,"output_tokens":72,"input_tokens_details":{"cached_tokens":1100}}}}),
+            ] {
+                ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+            }
+        });
+
+        let mut settings = Settings::default();
+        settings.live_backend = doudive_config::LiveBackendKind::OpenAi;
+        settings.openai_model = "gpt-6.3-astra".into();
+        settings.openai_base_url = url.clone();
+        settings.model_speed = ModelSpeed::Fastest;
+        settings.astra_cost_mode = doudive_config::AstraCostMode::Full;
+        settings.ab_fast_tier = true;
+        settings.ab_voice_reply = true;
+
+        let ws = OpenAiResponsesWs::connect(&key, &url).await.unwrap();
+        let opts = build_flagship_inference_options(
+            &settings,
+            crate::task_ledger::TurnCapability::ExecuteAuthorized,
+            None,
+        );
+        let mut ws = ws;
+        let wav = doudive_audio::encode_wav_16k_mono(&[0i16; 1600]);
+        let req1 = ResponsesTurnRequest {
+            model: settings.openai_model.clone(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: build_astra_custom_instructions("", false),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: None,
+            enable_session_cache: true,
+            tool_outputs: vec![],
+            parts: vec![
+                MultimodalPart::AudioWav { bytes: wav },
+                MultimodalPart::Text("[原声语音指令] 开始新游戏".into()),
+            ],
+            max_output_tokens: Some(512),
+        };
+        let comp1 = ws.stream_turn_steerable(req1, None, opts, None).await.unwrap();
+        assert_eq!(comp1.response_id.as_deref(), Some("resp_astra_t1"));
+        assert_eq!(comp1.service_tier.as_deref(), Some("priority"));
+
+        // Persist socket + chain into WarmResponsesWs and reclaim on Turn 2:
+        let chain_out = build_chain_outputs(&comp1.tool_calls, Vec::new());
+        let warm = WarmResponsesWs::ready_with_chain(
+            url.clone(),
+            settings.openai_model.clone(),
+            ws,
+            comp1.response_id.clone(),
+            chain_out,
+            comp1.usage.input_tokens,
+        );
+        let (mut ws2, inherited_id, inherited_outputs, inherited_toks) = warm
+            .claim_with_chain(&key, &settings.openai_model)
+            .await
+            .unwrap();
+        assert_eq!(inherited_id.as_deref(), Some("resp_astra_t1"));
+        assert_eq!(inherited_toks, 1200);
+
+        let req2 = ResponsesTurnRequest {
+            model: settings.openai_model.clone(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: build_astra_custom_instructions("", false),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: inherited_id,
+            enable_session_cache: true,
+            tool_outputs: inherited_outputs,
+            parts: vec![MultimodalPart::Text("[新一轮用户指令] 指一下刚点的地方".into())],
+            max_output_tokens: Some(512),
+        };
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let comp2 = ws2
+            .stream_turn_steerable(req2, Some(tx2), opts, None)
+            .await
+            .unwrap();
+        assert_eq!(comp2.usage.cached_tokens, 1100);
+        let mut draw_outcome = None;
+        while let Ok(ev) = rx2.try_recv() {
+            if let StreamEvent::ToolCallReady(inv) = ev {
+                if let AgentAction::ScreenDraw { payload_json } = inv.action {
+                    let hub = FrameHub::new();
+                    put_test_frame(&hub, 220);
+                    draw_outcome = Some(
+                        crate::skydive_canvas::apply_screen_draw(&hub, &payload_json, None, None)
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+        let out = draw_outcome.expect("Turn 2 must deliver and resolve screen_draw");
+        assert_eq!(out.rendered_count, 2);
+        assert_eq!(
+            out.spoken.as_deref(),
+            Some("已经帮你标好了新游戏按钮的位置。")
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn eco_intent_extraction_and_cost_estimation_match_pricing_tiers() {
+        assert_eq!(
+            extract_eco_handoff_intent("[意图] 打开Safari进2048点New Game，别碰重置分数\n好的").as_deref(),
+            Some("打开Safari进2048点New Game，别碰重置分数")
+        );
+        assert_eq!(
+            strip_eco_intent_lines("[意图] 打开设置\n已经帮你打开系统设置。"),
+            "已经帮你打开系统设置。"
+        );
+        assert_eq!(extract_eco_handoff_intent("没有意图前缀"), None);
+
+        let usage = doudive_ark::types::TokenUsage {
+            input_tokens: 6_699,
+            cached_tokens: 0,
+            output_tokens: 34,
+            total_tokens: 6_733,
+            reasoning_tokens: 0,
+            audio_tokens: 0,
+        };
+        // 6.3 Fast: 6699*16 + 34*80 = 109,904 micro-USD (~$0.110)
+        assert_eq!(
+            estimate_openai_step_micro_usd("gpt-6.3-astra", Some("fast"), true, &usage),
+            109_904
+        );
+        // 6.3 Standard: exact 50% of Fast (~$0.055)
+        assert_eq!(
+            estimate_openai_step_micro_usd("gpt-6.3-astra", Some("default"), false, &usage),
+            54_952
+        );
+        // 6.1 Terra Standard: 1/16th of 6.3 Fast (~$0.0069)
+        assert_eq!(
+            estimate_openai_step_micro_usd("gpt-6.1-terra", Some("default"), false, &usage),
+            6_869
+        );
+        // Eco mode locks 6.3-astra to `low` (returns None even when oscillating), while Full escalates!
+        let mut s_eco = Settings::default();
+        s_eco.live_backend = doudive_config::LiveBackendKind::OpenAi;
+        s_eco.openai_model = "gpt-6.3-astra".into();
+        s_eco.astra_cost_mode = doudive_config::AstraCostMode::Eco;
+        assert_eq!(
+            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.3-astra", "改Word文档", true, true),
+            None
+        );
+        let mut s_full = s_eco.clone();
+        s_full.astra_cost_mode = doudive_config::AstraCostMode::Full;
+        assert_eq!(
+            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "改Word文档", true, true),
+            Some("medium")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live OpenAI Eco handoff (6.3 Std -> Terra Std) vs Full E2E"]
+    async fn live_astra_eco_handoff_e2e() {
+        let (key, source) = resolve_openai_api_key(None);
+        assert!(!key.is_empty(), "OpenAI key missing ({source:?})");
+        let wav_path = "/Users/xiaoli/.gemini/antigravity/brain/5a924b98-e11e-4e98-bbb3-44071249d59c/scratch/hard_16k.wav";
+        let jpg_path = "/Users/xiaoli/.gemini/antigravity/brain/5a924b98-e11e-4e98-bbb3-44071249d59c/scratch/test_desktop.jpg";
+        let wav_bytes = std::fs::read(wav_path).expect("read test wav");
+        let jpg_bytes = std::fs::read(jpg_path).expect("read test jpg");
+
+        let mut settings = Settings::default();
+        settings.live_backend = doudive_config::LiveBackendKind::OpenAi;
+        settings.openai_model = "gpt-6.3-astra".into();
+        settings.model_speed = ModelSpeed::Fastest;
+        settings.astra_cost_mode = doudive_config::AstraCostMode::Eco;
+        assert!(settings.is_astra_eco_mode());
+        assert!(!settings.effective_openai_priority_tier());
+
+        let mut ws = OpenAiResponsesWs::connect(&key, &settings.openai_base_url)
+            .await
+            .expect("connect WS");
+        let opts = build_flagship_inference_options(
+            &settings,
+            crate::task_ledger::TurnCapability::ExecuteAuthorized,
+            None,
+        );
+        // Step 1: 6.3 Astra Standard (no Fast) with native audio -> parallel `record_intent` + first tool!
+        let req1 = ResponsesTurnRequest {
+            model: "gpt-6.3-astra".into(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: build_astra_custom_instructions("", true),
+            context_tools: vec![doudive_ark::tools::record_intent_tool_schema()],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: None,
+            enable_session_cache: true,
+            tool_outputs: vec![],
+            parts: vec![
+                MultimodalPart::ImageJpeg {
+                    bytes: jpg_bytes.clone(),
+                    detail: "high".into(),
+                },
+                MultimodalPart::AudioWav { bytes: wav_bytes },
+                MultimodalPart::Text("[原声语音指令] 请直接听取用户语音，先并行调用 record_intent 记录完整目标与约束，并同时执行第一步操作。".into()),
+            ],
+            max_output_tokens: Some(512),
+        };
+        let t1 = Instant::now();
+        let comp1 = ws
+            .stream_turn_steerable(req1, None, opts, None)
+            .await
+            .expect("Eco Step 1 failed");
+        let s1_usd = estimate_openai_step_micro_usd(
+            "gpt-6.3-astra",
+            comp1.service_tier.as_deref(),
+            false,
+            &comp1.usage,
+        ) as f64
+            / 1e6;
+        let extracted_intent = comp1
+            .tool_calls
+            .iter()
+            .find_map(|tc| match &tc.action {
+                AgentAction::RecordIntent { intent } if !intent.trim().is_empty() => {
+                    Some(intent.trim().to_owned())
+                }
+                _ => None,
+            })
+            .or_else(|| extract_eco_handoff_intent(&comp1.full_text));
+        eprintln!(
+            "[LIVE-ECO] STEP1 model=gpt-6.3-astra tier={:?} ttft={:.0}ms total={}ms in={} out={} usd=${s1_usd:.4} extracted_intent={extracted_intent:?} calls={:?}",
+            comp1.service_tier,
+            comp1.ttft_ms,
+            t1.elapsed().as_millis(),
+            comp1.usage.input_tokens,
+            comp1.usage.output_tokens,
+            comp1.tool_calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+        );
+        let intent = extracted_intent.expect("Eco Step 1 MUST extract real spoken intent via record_intent");
+        assert!(!comp1.tool_calls.is_empty(), "Eco Step 1 must emit tool calls");
+
+        // Step 2: Seamless handoff on SAME WS to `gpt-6.1-terra` Standard ($1/$5)!
+        let req2 = ResponsesTurnRequest {
+            model: ECO_FOLLOWUP_MODEL.into(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: build_astra_custom_instructions("", true),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: None,
+            enable_session_cache: true,
+            tool_outputs: vec![],
+            parts: vec![
+                MultimodalPart::ImageJpeg {
+                    bytes: jpg_bytes,
+                    detail: "high".into(),
+                },
+                MultimodalPart::Text(format!(
+                    "用户指令（当前目标）：{intent}\n[本任务最近已执行步骤] 打开应用 Safari\n请继续用 screen_draw 标出下一步位置并简短口头说明。"
+                )),
+            ],
+            max_output_tokens: Some(512),
+        };
+        let t2 = Instant::now();
+        let comp2 = ws
+            .stream_turn_steerable(req2, None, opts, None)
+            .await
+            .expect("Eco Step 2 Terra handoff failed");
+        let s2_usd = estimate_openai_step_micro_usd(
+            ECO_FOLLOWUP_MODEL,
+            comp2.service_tier.as_deref(),
+            false,
+            &comp2.usage,
+        ) as f64
+            / 1e6;
+        eprintln!(
+            "[LIVE-ECO] STEP2 model={ECO_FOLLOWUP_MODEL} tier={:?} ttft={:.0}ms total={}ms in={} out={} usd=${s2_usd:.4} calls={:?}",
+            comp2.service_tier,
+            comp2.ttft_ms,
+            t2.elapsed().as_millis(),
+            comp2.usage.input_tokens,
+            comp2.usage.output_tokens,
+            comp2.tool_calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            !comp2.tool_calls.is_empty(),
+            "Eco Step 2 Terra handoff must emit a tool call"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live OpenAI GPT-6.3 Astra multi-turn + screen_draw E2E (requires Keychain or OPENAI_API_KEY)"]
+    async fn live_astra_multiturn_and_screen_draw_e2e() {
+        let (key, source) = resolve_openai_api_key(None);
+        assert!(!key.is_empty(), "OpenAI key missing ({source:?})");
+        let wav_path = std::env::var("DOUDIVE_AB_WAV").unwrap_or_else(|_| {
+            "/Users/xiaoli/.gemini/antigravity/brain/5a924b98-e11e-4e98-bbb3-44071249d59c/scratch/hard_16k.wav".into()
+        });
+        let jpg_path = std::env::var("DOUDIVE_AB_JPG").unwrap_or_else(|_| {
+            "/Users/xiaoli/.gemini/antigravity/brain/5a924b98-e11e-4e98-bbb3-44071249d59c/scratch/test_desktop.jpg".into()
+        });
+        let wav_bytes = std::fs::read(&wav_path).expect("read test wav");
+        let jpg_bytes = std::fs::read(&jpg_path).expect("read test jpg");
+
+        let mut settings = Settings::default();
+        settings.live_backend = doudive_config::LiveBackendKind::OpenAi;
+        settings.openai_model = "gpt-6.3-astra".into();
+        settings.model_speed = ModelSpeed::Fastest;
+        settings.astra_cost_mode = doudive_config::AstraCostMode::Full;
+        settings.ab_fast_tier = true;
+        settings.ab_voice_reply = true;
+        assert!(settings.use_openai_native_audio());
+        assert!(settings.effective_openai_priority_tier());
+        assert!(settings.effective_voice_reply());
+
+        // === TURN 1: Raw 16kHz WAV + desktop screenshot over persistent Responses WS ===
+        let mut ws = OpenAiResponsesWs::connect(&key, &settings.openai_base_url)
+            .await
+            .expect("connect warm Responses WS for Astra");
+        let opts = build_flagship_inference_options(
+            &settings,
+            crate::task_ledger::TurnCapability::ExecuteAuthorized,
+            None,
+        );
+        let req1 = ResponsesTurnRequest {
+            model: settings.openai_model.clone(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: build_astra_custom_instructions("", false),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: None,
+            enable_session_cache: true,
+            tool_outputs: vec![],
+            parts: vec![
+                MultimodalPart::ImageJpeg {
+                    bytes: jpg_bytes.clone(),
+                    detail: "high".into(),
+                },
+                MultimodalPart::AudioWav {
+                    bytes: wav_bytes.clone(),
+                },
+                MultimodalPart::Text(
+                    "[原声语音指令] 请直接听取本轮附带的用户语音，结合当前桌面截图立即执行对应操作（严格遵守其中的否定词如「先别点/不要发」）；若语音是提问或指路优先使用 screen_draw。".into(),
+                ),
+            ],
+            max_output_tokens: Some(640),
+        };
+        let t1 = Instant::now();
+        let (ev_tx1, mut ev_rx1) = mpsc::unbounded_channel();
+        let comp1 = ws
+            .stream_turn_steerable(req1, Some(ev_tx1), opts, None)
+            .await
+            .expect("Astra Turn 1 failed");
+        let t1_ms = t1.elapsed().as_millis();
+        let mut t1_tools = Vec::new();
+        while let Ok(ev) = ev_rx1.try_recv() {
+            if let StreamEvent::ToolCallReady(inv) = ev {
+                t1_tools.push(format!("{}:{:?}", inv.name, inv.action));
+            }
+        }
+        eprintln!(
+            "[LIVE-ASTRA] TURN_1 tier={:?} resp_id={:?} ttft_ms={:.0} total_ms={t1_ms} in_tok={} cached_tok={} out_tok={} tools={t1_tools:?}",
+            comp1.service_tier,
+            comp1.response_id,
+            comp1.ttft_ms,
+            comp1.usage.input_tokens,
+            comp1.usage.cached_tokens,
+            comp1.usage.output_tokens
+        );
+        assert!(
+            !t1_tools.is_empty(),
+            "Astra Turn 1 must emit a tool call, got text={:?}",
+            comp1.full_text
+        );
+        assert!(
+            comp1.response_id.is_some(),
+            "Astra Turn 1 must return response_id for multi-turn chaining"
+        );
+
+        // === TURN 2: Cross-turn follow-up on the SAME persistent WS via `previous_response_id` ===
+        let chain_outputs = build_chain_outputs(&comp1.tool_calls, Vec::new());
+        let req2 = ResponsesTurnRequest {
+            model: settings.openai_model.clone(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: build_astra_custom_instructions("", false),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: comp1.response_id.clone(),
+            enable_session_cache: true,
+            tool_outputs: chain_outputs,
+            parts: vec![
+                MultimodalPart::ImageJpeg {
+                    bytes: jpg_bytes,
+                    detail: "high".into(),
+                },
+                MultimodalPart::Text(
+                    "[新一轮用户指令] 结合我刚才语音里提到的内容，用 screen_draw 在屏幕留白处画一张液态玻璃浮板或大字说明刚才的意图，并用弧线指一下画面上关键按钮，同时在 spoken 里用一句自然口语回应我。".into(),
+                ),
+            ],
+            max_output_tokens: Some(768),
+        };
+        let t2 = Instant::now();
+        let (ev_tx2, mut ev_rx2) = mpsc::unbounded_channel();
+        let comp2 = ws
+            .stream_turn_steerable(req2, Some(ev_tx2), opts, None)
+            .await
+            .expect("Astra Turn 2 multi-turn chain failed");
+        let t2_ms = t2.elapsed().as_millis();
+        let mut saw_screen_draw = false;
+        let mut t2_tools = Vec::new();
+        while let Ok(ev) = ev_rx2.try_recv() {
+            if let StreamEvent::ToolCallReady(inv) = ev {
+                t2_tools.push(inv.name.clone());
+                if let AgentAction::ScreenDraw { payload_json } = &inv.action {
+                    saw_screen_draw = true;
+                    let hub = FrameHub::new();
+                    put_test_frame(&hub, 230);
+                    let out = crate::skydive_canvas::apply_screen_draw(
+                        &hub,
+                        payload_json,
+                        None,
+                        None,
+                    )
+                    .expect("screen_draw payload from Astra must parse & resolve cleanly");
+                    eprintln!(
+                        "[LIVE-ASTRA] TURN_2 screen_draw elements={} spoken={:?} summary={:?}",
+                        out.rendered_count, out.spoken, out.memory_summary
+                    );
+                    assert!(out.rendered_count >= 1, "screen_draw must render >=1 element");
+                    assert!(
+                        out.spoken.as_deref().is_some_and(|s| !s.is_empty()),
+                        "screen_draw should include parallel spoken voice summary"
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "[LIVE-ASTRA] TURN_2(chained_ws) tier={:?} ttft_ms={:.0} total_ms={t2_ms} in_tok={} cached_tok={} out_tok={} tools={t2_tools:?}",
+            comp2.service_tier,
+            comp2.ttft_ms,
+            comp2.usage.input_tokens,
+            comp2.usage.cached_tokens,
+            comp2.usage.output_tokens
+        );
+        assert!(
+            saw_screen_draw,
+            "Astra Turn 2 must emit screen_draw tool call, got tools={t2_tools:?} text={:?}",
+            comp2.full_text
+        );
     }
 }

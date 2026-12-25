@@ -207,13 +207,13 @@
     NSAlert *sheet=[NSAlert new];
     sheet.messageText = backend == 1 ? @"自定义 OpenAI 模型" : (backend == 2 ? @"自定义 Gemini Live 模型" : @"自定义接入点");
     sheet.informativeText = backend == 1
-        ? @"输入执行模型 ID，例如 gpt-6.1-terra。GPT-Live 1.2 在「语音模型」中单独选择。"
+        ? @"输入 OpenAI A/B 测试模型 ID，推荐使用 gpt-6.3-astra（原声单跳）或 gpt-6.1-terra（Whisper + Terra Fast）。"
         : (backend == 2
             ? @"请输入 Gemini Live API 模型 ID（例如 gemini-4-live）。"
             : @"请输入方舟的模型 ID 或推理接入点 ID。使用自定义模型时，自动推理调整与复核会暂停。");
     NSTextField *entry=[NSTextField textFieldWithString:self.currentModelId ?: @""];
     entry.frame=NSMakeRect(0,0,345,26);
-    entry.placeholderString = backend == 1 ? @"例如 gpt-realtime-2.1 或 gpt-6.1-terra" : (backend == 2 ? @"例如 gemini-4-live" : @"模型 ID 或 ep-…");
+    entry.placeholderString = backend == 1 ? @"例如 gpt-6.3-astra 或 gpt-6.1-terra" : (backend == 2 ? @"例如 gemini-4-live" : @"模型 ID 或 ep-…");
     [entry setAccessibilityLabel:@"自定义模型 ID"];
     sheet.accessoryView=entry;
     [sheet addButtonWithTitle:@"使用"];
@@ -260,11 +260,14 @@
     [self.recoveryCheck setAccessibilityLabel:@"按需增加推理与复核"];
     [self.recoveryRow addSubview:self.recoveryCheck];
     self.openAiVoiceRow = DDPanel(model, NSMakeRect(0,163,572,53), nil, 0);
-    DDText(self.openAiVoiceRow,@"语音模型",NSMakeRect(20,7,270,21),13,NSFontWeightMedium,nil);
-    self.openAiVoiceHelp=DDText(self.openAiVoiceRow,@"",NSMakeRect(20,28,275,18),11.5,NSFontWeightRegular,DDMuted());
-    self.openAiVoicePicker=[self picker:@[@"实时转写 · 按需截图", @"GPT-Live 1.2 · 语音", @"GPT-Live 1.2 · 语音和连续屏幕"]
-        label:@"OpenAI 语音模型与共享范围" in:self.openAiVoiceRow y:12];
-    self.openAiVoicePicker.toolTip=@"开麦后才连接 Live，按时长计费，默认起收 15 秒。连续屏幕会持续上传所选显示器，关麦即停止。执行模型另计。";
+    DDText(self.openAiVoiceRow,@"Fast 低延迟加速 (Priority)",NSMakeRect(20,7,476,21),13,NSFontWeightMedium,nil);
+    self.openAiVoiceHelp=DDText(self.openAiVoiceRow,@"开启 service_tier=priority（A/B 路线默认开启）",NSMakeRect(20,28,476,18),11.5,NSFontWeightRegular,DDMuted());
+    self.abFastTierModelCheck=[[DDToggle alloc] initWithFrame:NSMakeRect(512,14,40,26)];
+    self.abFastTierModelCheck.target=self;
+    self.abFastTierModelCheck.action=@selector(onSettingsChanged:);
+    self.abFastTierModelCheck.state=NSControlStateValueOn;
+    [self.abFastTierModelCheck setAccessibilityLabel:@"Fast 低延迟加速"];
+    [self.openAiVoiceRow addSubview:self.abFastTierModelCheck];
     DDPane *key=DDCard(page,330,116);
     self.providerKeyTitle=DDText(key,@"方舟连接",NSMakeRect(20,11,240,22),13,NSFontWeightMedium,nil);
     self.arkKeyLabel=DDText(key,@"未配置",NSMakeRect(260,11,292,22),12,NSFontWeightMedium,DDMuted());
@@ -300,17 +303,20 @@
     self.seedFallback=fallback;
     DDPane *openAi=DDCard(page,104,168);
     self.openAiInput=openAi;
-    self.openAiLiveCheck=[self toggle:@"用 GPT-Live 1.2 接收语音" detail:@"开麦时连接，默认起收 15 秒。执行模型另计，关闭后使用实时转写。" in:openAi y:0 rowHeight:56];
+    DDText(openAi,@"GPT-6.3 Astra 档位模式",NSMakeRect(20,8,270,21),13,NSFontWeightSemibold,nil);
+    DDText(openAi,@"极简版省 ~80%，满血版支持自由开关 Fast",NSMakeRect(20,29,276,18),11.5,NSFontWeightRegular,DDMuted());
+    self.costModeVoiceSeg=[self segments:@[@"极简省钱版",@"满血旗舰版"] label:@"GPT-6.3 Astra 档位模式" in:openAi frame:NSMakeRect(304,13,248,30)];
     DDDivider(openAi,56);
-    self.openAiVideoCheck=[self toggle:@"连续共享当前屏幕给 Live" detail:@"开麦期间持续发送当前显示器画面。关闭后只在执行时按需截图。" in:openAi y:56 rowHeight:56];
+    self.abFastTierVoiceCheck=[self toggle:@"Fast 低延迟加速 (Priority · 2×费用)" detail:@"仅满血版可用；关闭即降为 6.3 Standard（直省 50%），极简版自动关闭" in:openAi y:56 rowHeight:56];
+    self.abFastTierVoiceCheck.state=NSControlStateValueOff;
     DDDivider(openAi,112);
-    self.openAiSteerCheck=[self toggle:@"执行中接收更正" detail:@"开口即暂停旧操作。支持时在当前请求中更正，否则立即重新请求。" in:openAi y:112 rowHeight:56];
+    self.openAiSteerCheck=[self toggle:@"执行中接收更正" detail:@"在 Responses WS 上支持中途纠偏，无需等待本轮结束" in:openAi y:112 rowHeight:56];
     self.openAiFallback=DDCard(page,280,62);
-    self.openAiMicCheck=[self toggle:@"允许使用语音输入" detail:@"通过悬浮条上的麦克风开关收音。切换语音模式后需重新开麦。" in:self.openAiFallback y:0 rowHeight:62];
+    self.openAiMicCheck=[self toggle:@"允许使用语音输入" detail:@"通过悬浮条上的麦克风开关收音。450ms 自然停顿，不切断长句。" in:self.openAiFallback y:0 rowHeight:62];
     self.speechStatus=DDWrap(page,@"",NSMakeRect(32,348,572,20),11.5);
     DDPane *quiet=DDCard(page,374,174);
-    self.voiceReplyCheck=[self toggle:@"语音播报回答" detail:@"问答与指引时用自然语音朗读摘要，开口说话即自动打断" in:quiet y:0 rowHeight:58];
-    self.voiceReplyCheck.toolTip=@"开启后，Doudive 在弹出文字回答时会同步语音播报。你一开口或点击停止，播报会立即静音。";
+    self.voiceReplyCheck=[self toggle:@"并行语音播报回答" detail:@"屏幕大字或液态玻璃浮板展示时，同步用简短自然语音回应；开口说话即打断" in:quiet y:0 rowHeight:58];
+    self.voiceReplyCheck.toolTip=@"默认开启。回答问题、屏幕指路或确认选项时，会在桌面显示大字/玻璃浮板并同步播报简短自然语音。你一开口说话播报会立即静音。";
     DDDivider(quiet,58);
     self.wakeCheck=[self toggle:@"只响应「豆豆」开头的语音" detail:@"适合多人环境。仅限实时语音，停止操作无需唤醒。" in:quiet y:58 rowHeight:58];
     self.wakeCheck.toolTip=@"例如「豆豆，点一下搜索框」。仅校验称呼，不识别声纹。";
@@ -620,7 +626,7 @@
     self.logView=log;scroll.documentView=log;[card addSubview:scroll];
     self.emptyLogLabel=DDText(card,@"暂无运行记录",NSMakeRect(0,28,572,238),13,NSFontWeightRegular,DDMuted());
     self.emptyLogLabel.alignment=NSTextAlignmentCenter;
-    [self button:@"清除屏幕标注" in:page frame:NSMakeRect(32,506,120,30) action:@selector(onClearAnnotationsClicked:)];
+    [self button:@"清除屏幕画布" in:page frame:NSMakeRect(32,506,120,30) action:@selector(onClearAnnotationsClicked:)];
     [self button:@"清除会话记忆" in:page frame:NSMakeRect(160,506,120,30) action:@selector(onClearMemoryClicked:)];
     self.reportMeter=DDText(page,@"",NSMakeRect(288,506,180,30),12,NSFontWeightMedium,DDMuted());
     self.reportMeter.alignment=NSTextAlignmentRight;
@@ -668,16 +674,28 @@
     NSString *idText=self.currentModelId ?: self.modelPopup.selectedItem.representedObject;
     BOOL primary=backend==0 && [idText isEqual:self.defaultModelId];
     BOOL oaiRealtime = backend == 1 && [idText.lowercaseString containsString:@"realtime"];
-    BOOL live = backend == 1 && !oaiRealtime && self.enableOpenAiLive;
-    BOOL video = live && self.enableOpenAiLiveVideo;
-    self.modelHelp.stringValue=custom?idText:(oaiRealtime?@"一体式语音与执行，切至 Terra 可用 Live":(backend==1?@"负责工具调用、屏幕定位和结果核验":(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步"))));
+    BOOL isEco = ![self.astraCostMode isEqualToString:@"full"];
+    BOOL effectiveFast = !isEco && self.abFastTier;
+    self.modelHelp.stringValue=custom?idText:(backend==1?(isEco?@"极简省钱版 · 6.3 Std 听原声 + 第 2 步起自动接力 Terra Std（省 75%–85%）":(effectiveFast?@"满血旗舰版 (Fast) · 全程 6.3 Astra Priority 极速通道（2×费用）":@"满血旗舰版 (Standard) · 全程 6.3 Astra Standard（已关 Fast，直省 50%）")):(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步")));
     self.recoveryRow.hidden = backend == 1;
     self.openAiVoiceRow.hidden = backend != 1;
-    self.openAiVoicePicker.enabled = !oaiRealtime;
-    [self.openAiVoicePicker.itemArray.firstObject setTitle:oaiRealtime ? @"随执行模型使用 Realtime" : @"实时转写 · 按需截图"];
-    [self.openAiVoicePicker selectItemAtIndex:video ? 2 : (live ? 1 : 0)];
-    self.openAiVoiceHelp.stringValue = oaiRealtime ? @"选择 Terra 或 Sol 后可用 GPT-Live 1.2" : @"Live 开麦计费，默认起收 15 秒";
-    if (live) self.modelMenu.title=[NSString stringWithFormat:@"GPT-Live 1.2  ＋  %@…",name];
+    self.abFastTierModelCheck.state = effectiveFast ? NSControlStateValueOn : NSControlStateValueOff;
+    self.abFastTierModelCheck.enabled = !isEco && !oaiRealtime;
+    self.openAiVoiceHelp.stringValue = isEco
+        ? @"极简版已自动关闭 Fast（6.3 Standard 听声 + Terra Standard 接力）"
+        : (effectiveFast
+            ? @"满血版 · 已开启 Fast (Priority · 2×单价)，关闭可直省 50%"
+            : @"满血版 · 当前为 Standard 标准档（已关 Fast，直省 50%）");
+    self.ecoModeMenuItem.state = (backend == 1 && isEco) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.fullModeMenuItem.state = (backend == 1 && !isEco) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.fastTierMenuItem.state = effectiveFast ? NSControlStateValueOn : NSControlStateValueOff;
+    self.fastTierMenuItem.enabled = (backend == 1 && !isEco && !oaiRealtime);
+    self.voiceReplyMenuItem.state = self.abVoiceReply ? NSControlStateValueOn : NSControlStateValueOff;
+    if (backend == 1) {
+        self.modelMenu.title = isEco
+            ? @"档位 · 极简省钱版 (6.3 Std + Terra)…"
+            : (effectiveFast ? @"档位 · 满血旗舰版 (6.3 Fast)…" : @"档位 · 满血旗舰版 (6.3 Standard)…");
+    }
     self.bar.menu=[self.statusItem.menu copy];
     self.modelHelp.toolTip=idText;self.modelPopup.toolTip=idText;
     BOOL enabled=primary && self.supportsRecovery && i==0 && self.modelSpeedSeg.selectedSegment==0;
@@ -688,15 +706,15 @@
     for (NSDictionary *p in self.modelPresets) {
         if ([idText isEqual:p[@"id"]]) { audio=[p[@"supports_audio"] boolValue]; break; }
     }
-    self.modelStatus.stringValue = oaiRealtime
-        ? @"由 Realtime 同时处理语音与操作。使用 Live 时，请先切换执行模型。"
-        : (backend == 1
-            ? (video ? @"开麦时将持续向 Live 发送语音和当前屏幕。关麦即停止共享，执行任务可继续。"
-               : live ? @"开麦时向 Live 发送语音。执行模型按需获取截图，未开启连续屏幕共享。"
-               : @"当前仅实时转写。在下方「语音模型」中选择 GPT-Live 1.2 可开启实时感知。")
-            : (backend == 2
-                ? @"使用 Gemini 4 Live 全双工 WebSocket 持续推送桌面视频流并异步调用键鼠。"
-                : (audio?@"处理画面和文字，也能直接接收分段语音。":@"处理画面和文字。分段语音由备用模型接收。")));
+    self.modelStatus.stringValue = backend == 1
+        ? (isEco
+            ? @"极简省钱版：首步用 6.3 Standard（关 Fast、锁 low）听原声，多步视觉自动接力 Terra Standard（$1/$5），费用直降 75%–85%，完整保留大字/浮板/语音。"
+            : (effectiveFast
+                ? @"满血旗舰版 (Fast)：全程 6.3 Astra Priority 极速通道（2×费用），保留完整跨轮多轮链与自适应思考，最接近原生 Skydive。"
+                : @"满血旗舰版 (Standard)：全程 6.3 Astra Standard（已关闭 Fast，比 Fast 直省 50%），保留完整跨轮多轮链与自适应思考。"))
+        : (backend == 2
+            ? @"使用 Gemini 4 Live 全双工 WebSocket 持续推送桌面视频流并异步调用键鼠。"
+            : (audio?@"处理画面和文字，也能直接接收分段语音。":@"处理画面和文字。分段语音由备用模型接收。"));
     self.modelHelp.lineBreakMode=NSLineBreakByTruncatingMiddle;
     BOOL muted=self.captureModeSeg.selectedSegment==2;
     BOOL real=self.realtimeCheck.state==NSControlStateValueOn && self.haveVoice;
@@ -722,11 +740,10 @@
     }
     self.seedInput.hidden = self.seedFallback.hidden = isOpenAi;
     self.openAiInput.hidden = self.openAiFallback.hidden = !isOpenAi;
-    self.openAiLiveCheck.state = live;
-    self.openAiVideoCheck.state = video;
+    self.costModeVoiceSeg.selectedSegment = isEco ? 0 : 1;
+    self.abFastTierVoiceCheck.state = effectiveFast ? NSControlStateValueOn : NSControlStateValueOff;
+    self.abFastTierVoiceCheck.enabled = !isEco && !oaiRealtime;
     self.openAiSteerCheck.state = !oaiRealtime && self.enableOpenAiSteer;
-    self.openAiLiveCheck.enabled = !oaiRealtime && !muted;
-    self.openAiVideoCheck.enabled = live && !muted;
     self.openAiSteerCheck.enabled = !oaiRealtime;
     self.openAiMicCheck.state = !muted;
     if (isOpenAi && muted) self.modelStatus.stringValue=@"语音已关闭。在「语音与画面」中打开语音输入后，可使用麦克风。";

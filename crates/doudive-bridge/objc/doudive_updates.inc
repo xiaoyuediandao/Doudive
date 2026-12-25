@@ -63,16 +63,21 @@
     [menu addItem:NSMenuItem.separatorItem];
 }
 
-#ifdef DOUDIVE_SPARKLE
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(onToggleFastTierMenu:)) {
+        return [self.astraCostMode isEqualToString:@"full"];
+    }
+#ifdef DOUDIVE_SPARKLE
     if (item.action == @selector(toggleUpdates:)) {
         SPUUpdater *updater = self.updates.updater;
         item.state = updater.automaticallyChecksForUpdates && updater.automaticallyDownloadsUpdates
             ? NSControlStateValueOn : NSControlStateValueOff;
     }
+#endif
     return YES;
 }
 
+#ifdef DOUDIVE_SPARKLE
 - (void)toggleUpdates:(NSMenuItem *)item {
     SPUUpdater *updater = self.updates.updater;
     BOOL enable = item.state != NSControlStateValueOn;

@@ -97,6 +97,78 @@ pub fn form_schema() -> Value {
     })
 }
 
+/// Skydive-style native desktop visual canvas tool (`screen_draw`).
+pub fn screen_draw_tool_schema() -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert("id".into(), json!({ "type": "string" }));
+    props.insert(
+        "kind".into(),
+        json!({ "type": "string", "enum": ["label", "platter", "arc", "arrow", "line", "polyline", "circle", "rect", "spotlight"] }),
+    );
+    props.insert("text".into(), json!({ "type": "string" }));
+    props.insert(
+        "style".into(),
+        json!({ "type": "string", "enum": ["hero", "largetitle", "title1", "title2", "headline", "body", "caption"] }),
+    );
+    props.insert("size".into(), json!({ "type": "number" }));
+    props.insert("emphasized".into(), json!({ "type": "boolean" }));
+    props.insert(
+        "align".into(),
+        json!({ "type": "string", "enum": ["left", "center", "right"] }),
+    );
+    props.insert("max_width".into(), json!({ "type": "number" }));
+    props.insert("title".into(), json!({ "type": "string" }));
+    props.insert(
+        "title_style".into(),
+        json!({ "type": "string", "enum": ["hero", "largetitle", "title1", "title2", "headline"] }),
+    );
+    props.insert("subtitle".into(), json!({ "type": "string" }));
+    props.insert("body".into(), json!({ "type": "string" }));
+    props.insert(
+        "items".into(),
+        json!({ "type": "array", "items": { "type": "string" } }),
+    );
+    props.insert("tint".into(), json!({ "type": "string" }));
+    props.insert("color".into(), json!({ "type": "string" }));
+    props.insert("fill".into(), json!({ "type": "string" }));
+    props.insert("width".into(), json!({ "type": "number" }));
+    props.insert("radius".into(), json!({ "type": "number" }));
+    for coord in [
+        "x", "y", "x1", "y1", "x2", "y2", "near_x", "near_y", "from_x", "from_y", "to_x", "to_y",
+        "bend",
+    ] {
+        props.insert(coord.into(), json!({ "type": "number" }));
+    }
+    props.insert("arrow".into(), json!({ "type": "boolean" }));
+    props.insert(
+        "points".into(),
+        json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" } } }),
+    );
+
+    json!({
+        "type": "function",
+        "name": "screen_draw",
+        "description": "【首选视觉回复与标注画布（Skydive 风格）】直接在屏幕留白处打出大号醒目文字、铺液态毛玻璃浮板、画弯弧箭头/圆圈/聚光灯，并可同步用 `spoken` 简短自然语音播报——全面替代笨重的 Markdown 弹窗！单次调用可组合多个元素：\n- `label`：在屏幕空位打大字（style 支持 hero 56pt / largetitle 40pt / title1 28pt / title2 21pt / headline 17pt / body 15pt，支持 `[[sf:图标名]]` 如 `[[sf:checkmark.circle.fill]]` 与 `**加粗**`；**省略 x/y 即由系统自动寻找整屏最干净留白并自动适配背景明暗**；可传 near_x/near_y 靠近目标）。\n- `platter`：原生 macOS 液态毛玻璃浮板（title + 可选 subtitle / body / items 数组 + 可选 tint 色调；**省略 x1/y1/x2/y2 自动找最宽敞留白放置**，鼠标悬停浮现 × 关闭，可拖拽挪位）。\n- `arc` / `arrow` / `line` / `polyline` / `circle` / `rect` / `spotlight`：弯弧指示箭头、圆圈高亮、手绘折线与聚光灯（坐标 0–1000）。\n支持 `id` 就地更新、`remove_ids` 定向移除、`clear` 清空旧画布、`attach_window`（默认 true，跟随目标窗口移动并在切应用时自动隐藏）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "clear": { "type": "boolean" },
+                "remove_ids": { "type": "array", "items": { "type": "string" } },
+                "attach_window": { "type": "boolean" },
+                "spoken": { "type": "string" },
+                "elements": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": Value::Object(props),
+                        "required": ["kind"]
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Unified Responses API function tool schema for Skydive dual-mode operation.
 pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
     let mut tools = vec![
@@ -330,6 +402,8 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
                 "required": ["ms"]
             }
         }),
+        // --- Skydive Native Visual Canvas (Giant Open-Space Typography + Liquid Glass Platters + Vector Ink) ---
+        screen_draw_tool_schema(),
         // --- Teaching / Visual Overlay Annotations ---
         json!({
             "type": "function",
@@ -579,7 +653,10 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         tools.retain(|tool| {
             let name = tool["name"].as_str().unwrap_or_default();
             !name.starts_with("annotate_")
-                && !matches!(name, "set_overlay_theme" | "clear_annotations")
+                && !matches!(
+                    name,
+                    "screen_draw" | "set_overlay_theme" | "clear_annotations"
+                )
         });
     }
     if mode != OperatingMode::Background {
@@ -592,7 +669,8 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
             name.starts_with("annotate_")
                 || matches!(
                     name,
-                    "set_overlay_theme"
+                    "screen_draw"
+                        | "set_overlay_theme"
                         | "clear_annotations"
                         | "present_brief"
                         | "ask_user"
@@ -646,6 +724,26 @@ pub(crate) fn scoped_system_prompt(mode: OperatingMode, custom: &str, program: b
 网页与结果：WEB_PAGE bounds 为网页内区域，站内搜索在页内（未要求勿点浏览器地址栏或 cmd l）。查资料须真开页面核实原文，禁编造。遇遮挡弹窗才处理；目标预览/回执/结果页须停留核实后 done。
 回答与结束：用户提问、要求解释/总结/对比或列修改建议时，优先使用 `present_brief` 在原位留白处展示结构化简报或带编号清单，再用 `done(summary=\"\")` 收尾（绝不擅自点击或修改文件）；遇到同名文件歧义、缺信息或受阻时调用 `ask_user` 暂停等待用户回复，不要把问题塞进 `done`；纯操作任务在核实最终界面和回执后再 `done(summary=\"\")`。
 屏幕标注与分步领航：当用户让你指出位置（「XX 在哪」「指给我看」「标出关键按钮」「讲讲这几个位置」）时，首选 `annotate_callout`（自动避让 Tips 气泡 + 动态指示箭头，可设 `step_number=1,2,3` 一次标出多个关键点，绝不画巨框套住整块面板）；当用户让你「教我一步步做 / 带我操作一遍」时，用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出第 1 步并等待用户操作，每步完成后自动推进到下一步直至结束；清屏时调用 `clear_annotations`。用户偏好：{custom}")
+}
+
+/// Ultra-lightweight Eco-mode handoff tool injected only on audio-bearing turns so `gpt-6.3-astra`
+/// reliably records the spoken goal alongside its first action even under `tool_choice="required"`.
+pub fn record_intent_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "name": "record_intent",
+        "description": "极简省费接力专用：当本轮语音指令需要多步完成时，与第一步动作并行调用一次，用不超过30字完整还原用户目标与否定约束（如不要发送/别碰某按钮），供第2步起自动切至低价视觉模型接力。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "intent": {
+                    "type": "string",
+                    "description": "用户原声指令的准确简明目标与约束（不超过30字）"
+                }
+            },
+            "required": ["intent"]
+        }
+    })
 }
 
 #[cfg(test)]

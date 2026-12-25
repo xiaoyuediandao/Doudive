@@ -410,11 +410,17 @@ pub(crate) struct Execution {
     /// The last above-threshold frame of the initiating utterance, in
     /// the same monotonic clock used by every native receipt.
     spoken_end: Option<Instant>,
+    /// Optional trusted resume prompt when native audio directly answers an `ask_user` prompt.
+    pub(crate) voice_resume_prompt: Option<String>,
     voice_plan: Mutex<Option<brain::VoicePlan>>,
     layer_history: Mutex<desktop::transition::History>,
 }
 
 impl Execution {
+    pub(crate) fn spoken_end(&self) -> Option<Instant> {
+        self.spoken_end
+    }
+
     pub(crate) fn voice_receipt(&self, kind: &'static str) {
         let Some(at) = self.spoken_end else {
             return;
@@ -499,6 +505,7 @@ impl Execution {
             voice_origin: None,
             voice_scene: None,
             spoken_end: None,
+            voice_resume_prompt: None,
             voice_plan: Mutex::default(),
             layer_history: Mutex::default(),
         }
@@ -572,8 +579,14 @@ pub struct DoudiveRuntime {
     /// Inbox of the running streaming agent loop: (loop id, sender). New utterances are
     /// appended to the live task instead of cancelling it.
     pub(crate) agent_inbox: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
+    /// Native-audio inbox for Route A (`gpt-6.3-astra` single-hop): delivers raw 16kHz WAV
+    /// utterances directly into an active flagship loop for mid-task steering/interruption.
+    pub(crate) agent_audio_inbox:
+        Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<(Vec<u8>, u64, Instant)>)>>,
     /// Short rolling memory of recent user turns, replies and actions shared across tasks.
     pub(crate) agent_memory: Mutex<std::collections::VecDeque<String>>,
+    /// Session-cumulative estimated API spend in micro-USD (`1_000_000 == $1.00`), reset on clear_session.
+    pub(crate) session_cost_micro_usd: std::sync::atomic::AtomicU64,
     /// Session-scoped task ledger & unified local write gate (strictly isolated from `memories`).
     pub task_ledger: Arc<crate::task_ledger::TaskLedger>,
     /// Persistent long-term SOP & preference store (`memories.json`).
@@ -611,6 +624,7 @@ pub struct DoudiveRuntime {
     guide_epoch: std::sync::atomic::AtomicU64,
     guide_anchor: Mutex<Option<Arc<guide::follow::Anchor>>>,
     tts_epoch: Arc<std::sync::atomic::AtomicU64>,
+    tts_active_until: Arc<Mutex<Option<Instant>>>,
     inspection: tokio::sync::Mutex<()>,
     fallback_stamp: Mutex<Option<focus::Stamp>>,
     backup: Mutex<Option<live::Backup>>,
@@ -639,24 +653,27 @@ fn model_route_summary(s: &Settings) -> String {
     {
         return format!("{} · {executor}", s.live_backend.label());
     }
-    let voice = if s.capture_strategy == CaptureStrategy::ImageOnly {
-        "语音已关".to_owned()
-    } else if s.use_openai_live() {
-        let live = doudive_ark::openai_live_session::DEFAULT_OPENAI_LIVE_MODEL;
-        let media = if s.enable_openai_live_video {
-            "语音和屏幕"
-        } else {
-            "仅语音"
-        };
-        format!("开麦后 {live}（{media}）")
+    let tier = if s.effective_openai_priority_tier() {
+        "Fast"
     } else {
-        format!(
-            "开麦后 {}",
-            doudive_ark::DEFAULT_OPENAI_LIVE_TRANSCRIBE_MODEL
-        )
+        "Standard"
     };
-    let steer = if s.enable_openai_steer { "开" } else { "关" };
-    format!("OpenAI · {voice} · 执行 {executor} · 中途纠正{steer}")
+    let voice_tag = if s.effective_voice_reply() {
+        "语音播报开"
+    } else {
+        "静默视觉"
+    };
+    if s.capture_strategy == CaptureStrategy::ImageOnly {
+        return format!("OpenAI · 语音已关 · 执行 {executor} · {tier}");
+    }
+    if s.use_openai_native_audio() {
+        format!(
+            "OpenAI · {} · {voice_tag}",
+            s.astra_cost_mode.label()
+        )
+    } else {
+        format!("OpenAI · {executor} · {tier} · {voice_tag}")
+    }
 }
 
 impl DoudiveRuntime {
@@ -679,6 +696,8 @@ impl DoudiveRuntime {
             enable_openai_steer: true,
             enable_openai_live_video: false,
             enable_openai_priority_tier: false,
+            ab_fast_tier: false,
+            ab_voice_reply: false,
             ..Default::default()
         };
 
@@ -721,7 +740,9 @@ impl DoudiveRuntime {
             warm_ears_ws: tokio::sync::Mutex::new(None),
             prewarming_openai: AtomicBool::new(false),
             agent_inbox: Mutex::new(None),
+            agent_audio_inbox: Mutex::new(None),
             agent_memory: Mutex::new(std::collections::VecDeque::new()),
+            session_cost_micro_usd: std::sync::atomic::AtomicU64::new(0),
             task_ledger: Arc::new(crate::task_ledger::TaskLedger::new()),
             memories: RwLock::new(doudive_config::MemoryStore::with_path(memory_file)),
             test_word_open_docs: Mutex::new(None),
@@ -754,6 +775,7 @@ impl DoudiveRuntime {
             guide_epoch: std::sync::atomic::AtomicU64::new(1),
             guide_anchor: Mutex::default(),
             tts_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            tts_active_until: Arc::new(Mutex::new(None)),
             inspection: tokio::sync::Mutex::new(()),
             fallback_stamp: Mutex::default(),
             backup: Mutex::default(),
@@ -783,7 +805,15 @@ impl DoudiveRuntime {
     }
 
     pub fn new(rt_handle: tokio::runtime::Handle) -> Result<Arc<Self>> {
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        // Pure Astra flagship branch: if shared config.toml was left on retired Route B
+        // (`gpt-6.1-terra`), promote in-memory to `gpt-6.3-astra` without mutating disk config.
+        if settings.live_backend == LiveBackendKind::OpenAi
+            && !doudive_config::is_openai_native_audio_model(&settings.openai_model)
+            && !doudive_config::is_openai_realtime_model(&settings.openai_model)
+        {
+            settings.openai_model = "gpt-6.3-astra".to_owned();
+        }
         let (key, source) = resolve_api_key(None);
         let (oai_key, oai_source) = resolve_openai_api_key(None);
         let (gem_key, gem_source) = resolve_gemini_api_key(None);
@@ -859,7 +889,9 @@ impl DoudiveRuntime {
             warm_ears_ws: tokio::sync::Mutex::new(None),
             prewarming_openai: AtomicBool::new(false),
             agent_inbox: Mutex::new(None),
+            agent_audio_inbox: Mutex::new(None),
             agent_memory: Mutex::new(std::collections::VecDeque::new()),
+            session_cost_micro_usd: std::sync::atomic::AtomicU64::new(0),
             task_ledger,
             memories: RwLock::new(doudive_config::MemoryStore::load()),
             test_word_open_docs: Mutex::new(None),
@@ -892,6 +924,7 @@ impl DoudiveRuntime {
             guide_epoch: std::sync::atomic::AtomicU64::new(1),
             guide_anchor: Mutex::default(),
             tts_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            tts_active_until: Arc::new(Mutex::new(None)),
             inspection: tokio::sync::Mutex::new(()),
             fallback_stamp: Mutex::default(),
             backup: Mutex::default(),
@@ -1373,7 +1406,9 @@ impl DoudiveRuntime {
                     || next.require_wake_word != settings.require_wake_word
                     || next.pause_on_other_mic != settings.pause_on_other_mic;
                 let summary = (stop_capture
-                    || next.enable_openai_steer != settings.enable_openai_steer)
+                    || next.enable_openai_steer != settings.enable_openai_steer
+                    || next.ab_fast_tier != settings.ab_fast_tier
+                    || next.enable_openai_priority_tier != settings.enable_openai_priority_tier)
                     .then(|| model_route_summary(&next));
                 *settings = next;
                 drop(settings);
@@ -1604,21 +1639,31 @@ impl DoudiveRuntime {
         self.guide_epoch.load(Ordering::Acquire)
     }
 
+    /// Returns true while our own online TTS reply is estimated to be playing through speakers,
+    /// allowing `AstraUtteranceGate` to tighten its onset threshold against self-echo while still
+    /// permitting deliberate near-field human barge-in.
+    pub(crate) fn is_tts_playing(&self) -> bool {
+        self.tts_active_until
+            .lock()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     /// Immediately silences any in-flight or active optional TTS voice reply (barge-in).
     pub(crate) fn stop_voice_reply(&self) {
         self.tts_epoch.fetch_add(1, Ordering::AcqRel);
+        *self.tts_active_until.lock() = None;
         bridge::tts_stop();
     }
 
-    /// When the user has opted into spoken replies (`enable_voice_reply`), synthesizes a crisp
-    /// natural online voice read-aloud via OpenAI TTS and plays it asynchronously without blocking.
+    /// When spoken replies are enabled (`effective_voice_reply`), synthesizes a crisp natural
+    /// online voice read-aloud via OpenAI TTS and plays it asynchronously without blocking.
     /// Any speech barge-in or Stop action invalidates the monotonic epoch and silences playback.
     pub(crate) fn speak_reply_if_enabled(&self, text: &str) {
         if self.has_fixture() || cfg!(test) {
             return;
         }
         let s = self.settings.read().clone();
-        if !s.enable_voice_reply || text.trim().is_empty() {
+        if !s.effective_voice_reply() || text.trim().is_empty() {
             return;
         }
         let key = self.openai_key.read().0.clone();
@@ -1627,12 +1672,16 @@ impl DoudiveRuntime {
         }
         let epoch = self.tts_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let tts_epoch = Arc::clone(&self.tts_epoch);
+        let tts_active_until = Arc::clone(&self.tts_active_until);
         let base_url = s.openai_base_url;
         let reply = text.to_owned();
         self.rt_handle.spawn(async move {
             match doudive_ark::openai_tts::synthesize_speech_mp3(&key, &base_url, &reply).await {
                 Ok(bytes) => {
                     if tts_epoch.load(Ordering::Acquire) == epoch {
+                        let est_ms = ((bytes.len() as u64) / 12).clamp(1200, 14_000);
+                        *tts_active_until.lock() =
+                            Some(Instant::now() + Duration::from_millis(est_ms));
                         bridge::tts_play_bytes(&bytes);
                     }
                 }
@@ -1695,6 +1744,95 @@ impl DoudiveRuntime {
                     None,
                 ));
                 guard_speech_task(Some(link), &job.token, work).await
+            },
+            false,
+        );
+    }
+
+    /// Route A (`gpt-6.3-astra`): delivers a segmented 16kHz WAV utterance straight to the
+    /// running flagship loop (mid-task voice interruption) or starts a fresh single-hop task
+    /// with zero intermediate STT cloud hop.
+    pub(crate) fn deliver_native_audio_utterance(
+        self: &Arc<Self>,
+        source: &AtomicBool,
+        wav_bytes: Vec<u8>,
+        duration_ms: u64,
+        speech_end: Instant,
+        point: Option<Arc<crate::pointing::Point>>,
+    ) {
+        let _change = self.voice_change.lock();
+        if !source.load(Ordering::Acquire) || wav_bytes.is_empty() {
+            return;
+        }
+        self.stop_voice_reply();
+        if let Some(p) = point {
+            self.bind_utterance_point(Some(p));
+        }
+        if let Some(prev_q) = self.task_ledger.clear_pending_question_for_audio() {
+            bridge::set_held(false);
+            bridge::set_waiting(None);
+            let resume_prompt = format!(
+                "[系统接续提示：用户用原声语音回答了刚才的确认问题「{prev_q}」。请直接听取本轮附带的用户音频，结合已有上下文和当前画面继续完成任务。]"
+            );
+            bridge::append_log(&format!(
+                "[VOICE] [Astra 原声回答确认] {duration_ms}ms ({}KB) · 原问题：{prev_q}",
+                wav_bytes.len() / 1024
+            ));
+            self.start_work(
+                Origin::Typed,
+                Some(format!("原声回复（{duration_ms}ms）")),
+                move |mut job| async move {
+                    job.spoken_end = Some(speech_end);
+                    job.voice_resume_prompt = Some(resume_prompt);
+                    job.run_task(UserInputTurn::Voice {
+                        wav_bytes,
+                        mp4_clip: None,
+                        start_frame: None,
+                        duration_ms,
+                    })
+                    .await
+                },
+                false,
+            );
+            return;
+        }
+        if let Some((_, tx)) = self.agent_audio_inbox.lock().as_ref() {
+            if !tx.is_closed()
+                && !self.task_ledger.is_awaiting_answer()
+                && !self.task_ledger.is_paused()
+            {
+                if tx.send((wav_bytes.clone(), duration_ms, speech_end)).is_ok() {
+                    bridge::append_log(&format!(
+                        "[VOICE] [Astra 原声追加] {}ms ({}KB)",
+                        duration_ms,
+                        wav_bytes.len() / 1024
+                    ));
+                    return;
+                }
+            }
+        }
+        if self.stamp().paused {
+            self.active_task.lock().invalidate();
+            bridge::set_held(false);
+            bridge::set_waiting(None);
+        }
+        let label = format!("原声语音指令（{duration_ms}ms）");
+        bridge::append_log(&format!(
+            "[VOICE] [Astra 原声直达] {duration_ms}ms ({}KB) → gpt-6.3-astra",
+            wav_bytes.len() / 1024
+        ));
+        self.start_work(
+            Origin::Typed,
+            Some(label),
+            move |mut job| async move {
+                job.spoken_end = Some(speech_end);
+                job.run_task(UserInputTurn::Voice {
+                    wav_bytes,
+                    mp4_clip: None,
+                    start_frame: None,
+                    duration_ms,
+                })
+                .await
             },
             false,
         );
@@ -2657,6 +2795,7 @@ impl DoudiveRuntime {
         self.dialogue.lock().clear();
         self.nack_context.lock().take();
         self.agent_memory.lock().clear();
+        self.session_cost_micro_usd.store(0, Ordering::Release);
         if let Ok(mut warm) = self.warm_openai_rt.try_lock() {
             if let Some(w) = warm.take() {
                 w.session.transport.close();
@@ -2691,6 +2830,11 @@ impl DoudiveRuntime {
         self.conversation.lock().take();
         self.dialogue.lock().clear();
         self.nack_context.lock().take();
+        if let Ok(mut warm_ws) = self.warm_responses_ws.try_lock() {
+            if let Some(w) = warm_ws.as_mut() {
+                w.clear_chain();
+            }
+        }
         bridge::set_status(PillStatusCode::Idle, "待命");
         bridge::append_log("已停止任务与收音");
     }
@@ -3049,6 +3193,7 @@ impl DoudiveRuntime {
             voice_origin: None,
             voice_scene: None,
             spoken_end: None,
+            voice_resume_prompt: None,
             voice_plan: Mutex::default(),
             layer_history: Mutex::default(),
         };
@@ -3670,36 +3815,58 @@ impl Execution {
         //   Skydive Direct Streaming Executor (`tool_choice=required`, no premature `final=true`
         //   termination, 15-30fps motion settle, AX center snapping + `PillPassThrough`).
         if settings.live_backend == LiveBackendKind::OpenAi && self.uses_provider_executor() {
-            let (goal, trusted_resume) = match &initial {
-                UserInputTurn::Text(g) => (g.clone(), false),
-                UserInputTurn::Continuation { prompt, .. } => (prompt.clone(), true),
-                UserInputTurn::Voice { wav_bytes, .. } => {
-                    bridge::set_status(PillStatusCode::Thinking, "OpenAI 语音识别中");
-                    let client = self.ark.read().clone();
-                    let text = client.transcribe_openai_wav(wav_bytes).await?;
-                    if text.trim().is_empty() {
-                        return Ok(());
+            let (goal, initial_audio_wav, trusted_resume) = match &initial {
+                UserInputTurn::Text(g) => (g.clone(), None, false),
+                UserInputTurn::Continuation { prompt, .. } => (prompt.clone(), None, true),
+                UserInputTurn::Voice {
+                    wav_bytes,
+                    duration_ms,
+                    ..
+                } => {
+                    if settings.use_openai_native_audio() {
+                        if let Some(resume_prompt) = self.voice_resume_prompt.clone() {
+                            (resume_prompt, Some(wav_bytes.clone()), true)
+                        } else {
+                            (
+                                format!("原声语音指令（{duration_ms}ms）"),
+                                Some(wav_bytes.clone()),
+                                false,
+                            )
+                        }
+                    } else {
+                        bridge::set_status(PillStatusCode::Thinking, "OpenAI 语音识别中");
+                        let client = self.ark.read().clone();
+                        let text = client.transcribe_openai_wav(wav_bytes).await?;
+                        if text.trim().is_empty() {
+                            return Ok(());
+                        }
+                        bridge::append_log(&format!("[VOICE] {text}"));
+                        (text, None, false)
                     }
-                    bridge::append_log(&format!("[VOICE] {text}"));
-                    (text, false)
                 }
             };
             let is_rt = doudive_config::is_openai_realtime_model(&settings.openai_model);
+            let ab_route = if settings.use_openai_native_audio() {
+                "A_astra_native_audio"
+            } else {
+                "B_whisper_terra"
+            };
             bridge::append_log(&format!(
-                "[ROUTE] backend=openai model={} executor={} steer_enabled={} live_video_enabled={} trusted_resume={}",
+                "[ROUTE] backend=openai ab_route={ab_route} model={} priority_tier={} native_audio={} executor={} trusted_resume={}",
                 settings.openai_model,
+                settings.effective_openai_priority_tier(),
+                initial_audio_wav.is_some(),
                 if is_rt { "realtime" } else { "flagship_responses" },
-                settings.enable_openai_steer,
-                settings.enable_openai_live_video,
                 trusted_resume
             ));
             if is_rt {
                 return crate::openai_live_runner::run_openai_realtime_goal(self, &goal, &settings)
                     .await;
             }
-            return crate::openai_live_runner::run_openai_flagship_loop_with_resume(
+            return crate::openai_live_runner::run_openai_flagship_loop_with_audio(
                 self,
                 &goal,
+                initial_audio_wav,
                 &settings,
                 trusted_resume,
             )
@@ -9710,6 +9877,40 @@ impl Execution {
 
         // Dispatch the approved operation.
         match action {
+            AgentAction::RecordIntent { intent } => Ok((
+                format!("Intent recorded: {intent}"),
+                false,
+                false,
+                sys_one_ms,
+            )),
+            AgentAction::ScreenDraw { payload_json } => {
+                bridge::set_status(PillStatusCode::Guiding, "Guiding · 屏幕领航");
+                let front_wid = if cfg!(test) {
+                    None
+                } else {
+                    bridge::frontmost_window_id()
+                };
+                let front_bundle = if cfg!(test) {
+                    None
+                } else {
+                    bridge::frontmost_bundle_id()
+                };
+                let out = crate::skydive_canvas::apply_screen_draw(
+                    &self.frames,
+                    payload_json,
+                    front_wid,
+                    front_bundle.as_deref(),
+                )?;
+                if let Some(spoken) = &out.spoken {
+                    self.speak_reply_if_enabled(spoken);
+                }
+                Ok((
+                    format!("Screen visual rendered ({} elements).", out.rendered_count),
+                    false,
+                    false,
+                    sys_one_ms,
+                ))
+            }
             AgentAction::AnnotateCircle {
                 x,
                 y,

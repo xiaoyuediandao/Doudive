@@ -1832,6 +1832,10 @@ fn draw_overlay_action(
 ) -> Option<(String, Option<u64>)> {
     let mut ticket = None;
     let out = match action {
+        AgentAction::ScreenDraw { payload_json } => {
+            bridge::skydive_canvas_apply_json(payload_json);
+            "Screen visual rendered"
+        }
         AgentAction::AnnotateCallout {
             x,
             y,
