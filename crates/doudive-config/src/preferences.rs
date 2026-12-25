@@ -122,19 +122,29 @@ mod tests {
         assert!(astra.use_openai_native_audio());
         assert!(!astra.use_openai_live());
         // Default `astra_cost_mode` is `eco`, which forces Fast/Priority OFF to save 75-85%.
+        // Voice reply defaults to OFF (`false`) to stay calm and unobtrusive like native Skydive.
         assert!(astra.is_astra_eco_mode());
         assert!(!astra.effective_openai_priority_tier());
-        assert!(astra.effective_voice_reply());
+        assert!(!astra.effective_voice_reply());
         let astra_full = astra
-            .with_ui_patch(r#"{"astra_cost_mode":"full"}"#)
+            .with_ui_patch(r#"{"astra_cost_mode":"full","ab_voice_reply":true}"#)
             .unwrap();
         assert!(!astra_full.is_astra_eco_mode());
         assert!(astra_full.effective_openai_priority_tier());
+        assert!(astra_full.effective_voice_reply());
         let astra_std = astra_full
             .with_ui_patch(r#"{"ab_fast_tier":false,"ab_voice_reply":false}"#)
             .unwrap();
         assert!(!astra_std.effective_openai_priority_tier());
         assert!(!astra_std.effective_voice_reply());
+        let doubao = Settings::default()
+            .with_ui_patch(
+                r#"{"live_backend":"volcengine","active_model":"doubao-seed-2-2-turbo-261215"}"#,
+            )
+            .unwrap();
+        assert!(doubao.use_volcengine_native_audio());
+        assert!(doubao.use_unified_native_audio());
+        assert!(!doubao.effective_voice_reply());
         let live = settings
             .with_ui_patch(r#"{"openai_model":"gpt-live-1.2"}"#)
             .unwrap();

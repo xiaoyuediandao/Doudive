@@ -25,35 +25,35 @@ pub(crate) struct ScreenDrawOutcome {
 
 fn estimate_label_norm_size(text: &str, style: &str, explicit_size: Option<f64>) -> (f64, f64) {
     let pt = explicit_size
-        .filter(|&s| (11.0..=112.0).contains(&s))
+        .filter(|&s| (11.0..=96.0).contains(&s))
         .unwrap_or_else(|| match style.to_ascii_lowercase().as_str() {
-            "hero" => 56.0,
-            "largetitle" | "large" => 40.0,
-            "title1" | "title" => 28.0,
+            "hero" => 34.0,
+            "largetitle" | "large" => 28.0,
+            "title1" | "title" => 24.0,
             "title2" => 21.0,
-            "title3" | "headline" => 17.5,
-            "body" | "callout" => 15.0,
-            _ => 22.0,
+            "title3" | "headline" => 18.0,
+            "body" | "callout" => 16.0,
+            _ => 21.0,
         });
-    // Strip `[[sf:...]]` markup for character count estimation.
-    let visible_chars = text.chars().count().clamp(2, 180) as f64;
-    let lines = text.lines().count().max(1) as f64;
-    let max_line_chars = text
-        .lines()
+    let lines: Vec<&str> = text.lines().collect();
+    let max_line_chars = lines
+        .iter()
         .map(|l| l.chars().count())
         .max()
         .unwrap_or(8)
         .max(4) as f64;
-    let est_w_px = (max_line_chars * pt * 0.92 + 36.0).clamp(160.0, 560.0);
-    let wrapped_lines = ((visible_chars * pt * 0.92) / (est_w_px - 24.0))
-        .ceil()
-        .max(lines)
-        .clamp(1.0, 6.0);
-    let est_h_px = (wrapped_lines * pt * 1.42 + 28.0).clamp(58.0, 420.0);
+    let est_w_px = (max_line_chars * pt * 0.96 + 44.0).clamp(220.0, 860.0);
+    let mut total_lines = 0.0_f64;
+    for l in &lines {
+        let chars = l.chars().count().max(1) as f64;
+        total_lines += ((chars * pt * 0.96) / (est_w_px - 32.0)).ceil().max(1.0);
+    }
+    let para_gaps = (lines.len().saturating_sub(1) as f64) * 14.0;
+    let est_h_px = (total_lines * (pt * 1.48 + 8.0) + para_gaps + 28.0).clamp(52.0, 480.0);
     // Express relative to a typical 1440x900 display in normalized [0..1000] space.
     (
-        (est_w_px / 1440.0 * 1000.0).clamp(110.0, 440.0),
-        (est_h_px / 900.0 * 1000.0).clamp(62.0, 420.0),
+        (est_w_px / 1440.0 * 1000.0).clamp(160.0, 660.0),
+        (est_h_px / 900.0 * 1000.0).clamp(60.0, 500.0),
     )
 }
 
@@ -225,7 +225,7 @@ pub(crate) fn apply_screen_draw(
                     let style = el
                         .get("style")
                         .and_then(Value::as_str)
-                        .unwrap_or("largetitle");
+                        .unwrap_or("title2");
                     let size = el.get("size").and_then(Value::as_f64);
                     let emphasized = el.get("emphasized").and_then(Value::as_bool).unwrap_or(false);
                     let align = el.get("align").and_then(Value::as_str).unwrap_or("left");
@@ -255,7 +255,7 @@ pub(crate) fn apply_screen_draw(
                     let max_width = el
                         .get("max_width")
                         .and_then(Value::as_f64)
-                        .unwrap_or_else(|| ((rect_norm[2] - rect_norm[0]) / 1000.0 * geom.logical_width).clamp(240.0, 620.0));
+                        .unwrap_or_else(|| ((rect_norm[2] - rect_norm[0]) / 1000.0 * geom.logical_width).clamp(260.0, 880.0));
                     let mut obj = json!({
                         "kind": "label",
                         "x": lx,
@@ -571,22 +571,31 @@ pub(crate) fn present_skydive_reply(
         .filter(|l| !l.is_empty())
         .collect();
 
-    let payload = if lines.len() == 1 && lines[0].chars().count() <= 26 {
-        // Short verdict: Skydive giant open-space display typography!
-        let style = if lines[0].chars().count() <= 14 {
-            "hero"
-        } else {
+    let payload = if lines.len() <= 6 && lines.iter().map(|l| l.chars().count()).sum::<usize>() <= 220 {
+        // Pure native Skydive aesthetic (matching user's reference screenshot):
+        // Clean, airy SF Pro / PingFang SC bare typography floating directly in desktop open space
+        // with generous paragraph breaks and a subtle trailing ● status dot — zero clunky boxes!
+        let style = if lines.len() == 1 && lines[0].chars().count() <= 18 {
             "largetitle"
+        } else {
+            "title2"
         };
+        let mut display_lines = lines;
+        if let Some(last) = display_lines.last_mut() {
+            if !last.ends_with('●') {
+                last.push_str(" ●");
+            }
+        }
         json!({
             "clear": true,
             "attach_window": false,
             "elements": [{
-                "id": "reply_hero",
+                "id": "reply_text",
                 "kind": "label",
-                "text": lines[0],
+                "text": display_lines.join("\n"),
                 "style": style,
-                "emphasized": true
+                "align": "left",
+                "emphasized": false
             }]
         })
     } else {

@@ -497,10 +497,9 @@ pub struct Settings {
     /// without mutating legacy `enable_openai_priority_tier` in shared config).
     #[serde(default = "default_true")]
     pub ab_fast_tier: bool,
-    /// Parallel natural voice reply toggle for the Astra flagship branch (defaults to `true`
-    /// so concise voice replies accompany on-screen giant text / glass platters out of the box
-    /// without mutating legacy `enable_voice_reply` in shared config).
-    #[serde(default = "default_true")]
+    /// Parallel voice reply toggle (defaults to `false` so Doudive stays quiet like native
+    /// Skydive and presents clean on-screen typography unless the user opts in to speech).
+    #[serde(default)]
     pub ab_voice_reply: bool,
     /// Cost/performance profile for GPT-6.3 Astra (`eco` = 6.3 Standard first-hop + Terra
     /// Standard handoff; `full` = end-to-end 6.3 Fast). Defaults to `eco` to protect balance.
@@ -552,7 +551,7 @@ impl Default for Settings {
             enable_openai_live_video: false,
             enable_openai_priority_tier: false,
             ab_fast_tier: true,
-            ab_voice_reply: true,
+            ab_voice_reply: false,
             astra_cost_mode: AstraCostMode::Eco,
             legacy_openai_steer_pref: None,
             custom_instructions: "在目标应用内完成操作，保留结果供检查。只在我提问时简短回答。"
@@ -667,6 +666,19 @@ impl Settings {
             && is_openai_native_audio_model(&self.openai_model)
     }
 
+    /// Returns true when the Volcengine Ark backend is configured with an audio-capable
+    /// Doubao Seed model (`doubao-seed-2-2-turbo-261215`, `doubao-seed-2-1-lite-ultra-vision`,
+    /// `doubao-seed-evolving`, etc.) that accepts native `input_audio` WAV single-hop turns.
+    pub fn use_volcengine_native_audio(&self) -> bool {
+        self.live_backend == LiveBackendKind::Volcengine && self.active_model_supports_audio()
+    }
+
+    /// Returns true when either OpenAI (`gpt-6.3-astra`) or Volcengine Ark (`doubao-seed-*`)
+    /// runs on the unified single-hop native-audio + Skydive visual typography engine.
+    pub fn use_unified_native_audio(&self) -> bool {
+        self.use_openai_native_audio() || self.use_volcengine_native_audio()
+    }
+
     pub fn is_astra_eco_mode(&self) -> bool {
         self.use_openai_native_audio() && self.astra_cost_mode == AstraCostMode::Eco
     }
@@ -679,11 +691,7 @@ impl Settings {
     }
 
     pub fn effective_voice_reply(&self) -> bool {
-        if self.live_backend == LiveBackendKind::OpenAi {
-            self.enable_voice_reply || self.ab_voice_reply
-        } else {
-            self.enable_voice_reply
-        }
+        self.enable_voice_reply || self.ab_voice_reply
     }
 
     fn load_from_path(path: &Path) -> Self {

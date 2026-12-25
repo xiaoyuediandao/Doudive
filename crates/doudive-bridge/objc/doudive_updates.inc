@@ -65,7 +65,7 @@
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(onToggleFastTierMenu:)) {
-        return [self.astraCostMode isEqualToString:@"full"];
+        return self.backendSeg.selectedSegment == 1 && [self.astraCostMode isEqualToString:@"full"];
     }
 #ifdef DOUDIVE_SPARKLE
     if (item.action == @selector(toggleUpdates:)) {

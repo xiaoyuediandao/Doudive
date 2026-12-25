@@ -315,8 +315,8 @@
     self.openAiMicCheck=[self toggle:@"允许使用语音输入" detail:@"通过悬浮条上的麦克风开关收音。450ms 自然停顿，不切断长句。" in:self.openAiFallback y:0 rowHeight:62];
     self.speechStatus=DDWrap(page,@"",NSMakeRect(32,348,572,20),11.5);
     DDPane *quiet=DDCard(page,374,174);
-    self.voiceReplyCheck=[self toggle:@"并行语音播报回答" detail:@"屏幕大字或液态玻璃浮板展示时，同步用简短自然语音回应；开口说话即打断" in:quiet y:0 rowHeight:58];
-    self.voiceReplyCheck.toolTip=@"默认开启。回答问题、屏幕指路或确认选项时，会在桌面显示大字/玻璃浮板并同步播报简短自然语音。你一开口说话播报会立即静音。";
+    self.voiceReplyCheck=[self toggle:@"语音播报回答（可选，默认关闭）" detail:@"开启后才在显示屏幕文字的同时朗读摘要；开口说话即打断" in:quiet y:0 rowHeight:58];
+    self.voiceReplyCheck.toolTip=@"默认关闭。开启后，Doudive 在桌面展示文字回答时会同步朗读摘要，开口说话立即静音。";
     DDDivider(quiet,58);
     self.wakeCheck=[self toggle:@"只响应「豆豆」开头的语音" detail:@"适合多人环境。仅限实时语音，停止操作无需唤醒。" in:quiet y:58 rowHeight:58];
     self.wakeCheck.toolTip=@"例如「豆豆，点一下搜索框」。仅校验称呼，不识别声纹。";
@@ -686,15 +686,23 @@
         : (effectiveFast
             ? @"满血版 · 已开启 Fast (Priority · 2×单价)，关闭可直省 50%"
             : @"满血版 · 当前为 Standard 标准档（已关 Fast，直省 50%）");
+    BOOL isDoubaoTurbo = (backend == 0 && [idText isEqualToString:@"doubao-seed-2-2-turbo-261215"]);
+    BOOL isDoubaoFast = (backend == 0 && [idText isEqualToString:@"doubao-seed-2-1-lite-ultra-vision-260920"]);
+    self.doubaoTurboMenuItem.state = isDoubaoTurbo ? NSControlStateValueOn : NSControlStateValueOff;
+    self.doubaoFastMenuItem.state = isDoubaoFast ? NSControlStateValueOn : NSControlStateValueOff;
     self.ecoModeMenuItem.state = (backend == 1 && isEco) ? NSControlStateValueOn : NSControlStateValueOff;
     self.fullModeMenuItem.state = (backend == 1 && !isEco) ? NSControlStateValueOn : NSControlStateValueOff;
-    self.fastTierMenuItem.state = effectiveFast ? NSControlStateValueOn : NSControlStateValueOff;
+    self.fastTierMenuItem.state = (backend == 1 && effectiveFast) ? NSControlStateValueOn : NSControlStateValueOff;
     self.fastTierMenuItem.enabled = (backend == 1 && !isEco && !oaiRealtime);
     self.voiceReplyMenuItem.state = self.abVoiceReply ? NSControlStateValueOn : NSControlStateValueOff;
-    if (backend == 1) {
+    if (backend == 0) {
+        self.modelMenu.title = isDoubaoTurbo
+            ? @"当前 · 火山豆包 2.2 Turbo (满血)…"
+            : (isDoubaoFast ? @"当前 · 火山豆包 2.1 极速…" : @"当前 · 火山方舟…");
+    } else if (backend == 1) {
         self.modelMenu.title = isEco
-            ? @"档位 · 极简省钱版 (6.3 Std + Terra)…"
-            : (effectiveFast ? @"档位 · 满血旗舰版 (6.3 Fast)…" : @"档位 · 满血旗舰版 (6.3 Standard)…");
+            ? @"当前 · OpenAI 6.3 极简省钱版…"
+            : (effectiveFast ? @"当前 · OpenAI 6.3 满血 (Fast)…" : @"当前 · OpenAI 6.3 满血 (Standard)…");
     }
     self.bar.menu=[self.statusItem.menu copy];
     self.modelHelp.toolTip=idText;self.modelPopup.toolTip=idText;

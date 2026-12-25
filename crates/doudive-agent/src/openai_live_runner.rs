@@ -90,6 +90,50 @@ fn estimate_openai_step_micro_usd(
     micro.round().max(0.0) as u64
 }
 
+/// Estimates Volcengine Ark Doubao step spend in micro-CNY (`1_000_000 == ¥1.00`).
+/// Official Ark pricing for `doubao-seed-2-2-turbo-261215`:
+/// non-audio input ¥3/1M, cached ¥0.15/1M, audio input ¥45/1M, output ¥15/1M.
+fn estimate_volcengine_step_micro_cny(
+    model: &str,
+    usage: &doudive_ark::types::TokenUsage,
+) -> u64 {
+    let ml = model.to_ascii_lowercase();
+    let (in_rate, cached_rate, audio_rate, out_rate) = if ml.contains("evolving") {
+        (5.0_f64, 0.25_f64, 45.0_f64, 25.0_f64)
+    } else if ml.contains("2-2-turbo") {
+        (3.0_f64, 0.15_f64, 45.0_f64, 15.0_f64)
+    } else {
+        (1.5_f64, 0.08_f64, 30.0_f64, 8.0_f64)
+    };
+    let audio = usage.audio_tokens as f64;
+    let non_audio_in = usage.input_tokens.saturating_sub(usage.audio_tokens);
+    let cached = usage.cached_tokens.min(non_audio_in) as f64;
+    let uncached = non_audio_in.saturating_sub(usage.cached_tokens) as f64;
+    let out = usage.output_tokens as f64;
+    // ¥/1M tokens == micro-CNY per single token.
+    let micro = uncached * in_rate + cached * cached_rate + audio * audio_rate + out * out_rate;
+    micro.round().max(0.0) as u64
+}
+
+/// Reusable cross-turn stateful chain for Volcengine Ark Responses API (`store: true`, HTTP/2 SSE).
+pub(crate) struct ArkWarmChain {
+    base_url: String,
+    model: String,
+    response_id: String,
+    pending_outputs: Vec<(String, String)>,
+    input_tokens: u64,
+    last_used: Instant,
+}
+
+impl ArkWarmChain {
+    fn fresh(&self, base_url: &str, model: &str) -> bool {
+        self.base_url == base_url
+            && self.model == model
+            && self.last_used.elapsed() < WARM_SESSION_TTL
+            && self.input_tokens < CROSS_TURN_MAX_CHAIN_INPUT_TOKENS
+    }
+}
+
 /// Extracts the single-line `[意图] ...` handoff summary emitted by `gpt-6.3-astra` during Step 1
 /// in Eco mode so Steps 2..N can hand off cleanly to `gpt-6.1-terra` Standard with zero extra turns.
 fn extract_eco_handoff_intent(full_text: &str) -> Option<String> {
@@ -247,11 +291,12 @@ fn build_astra_custom_instructions(user_custom: &str, eco_mode: bool) -> String 
        - 【行动优先，一做到底】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台；复杂任务先观察每一步结果再行动，同一方法两次无进展立刻换路径或 `gui_zoom` 看细节。\n\
        - 【尊重边界与否定词】严格听清语音里的否定词（「先别点」「别发」「只帮我看看」「等我确认」），遇到同名歧义、关键选择缺失或必须本人登录/支付时，用 `ask_user` 问清楚（不要塞进 `done`）。\n\
        - 【过滤杂音】若原声只是咳嗽、键盘声、环境噪音或旁人无关闲聊，静默调用 `done(summary=\"\")`，不画屏不出声。\n\
-    2. 【Skydive 原生视觉展示 + 简短自然语音并行（核心体验）】\n\
-       - 当你要回答问题、解释画面、给结论、列步骤/对比、或在屏幕上指路标注时，**首选 `screen_draw` 工具**直接在桌面留白处画出原生视觉，并填写 `spoken` 字段同步用 1–2 句自然口语简短回应（像同事边指屏幕边说，切忌念长篇清单或弹出老旧 Markdown 框）：\n\
-         · **短结论 / 一句话回答 / 数值 / 确认**：用 `type=\"label\"`（`style=\"hero\"` 或 `\"largetitle\"`，省略 `x/y` 自动寻找最干净的桌面留白并自适应亮暗字色），屏幕大字一目了然。\n\
-         · **结构化回答 / 要点清单 / 对比总结**：用 `type=\"platter\"` 液态玻璃浮板（`title` + `body`/`items`，支持 `**加粗**` 和 `[[sf:checkmark.circle.fill]]` 等 SF Symbols，省略 `x/y` 自动放留白处，可配柔和 `tint`: blue/green/orange/purple/neutral）。\n\
-         · **指路 / 标出按钮 / 教学**：把 `label` 或 `platter` 与 `arc`（优雅弧线箭头，只需给 `to_x, to_y` 自动从卡片边缘引出）/ `circle` / `rect` 组合绘制；多步引导可带 `id` 就地更新，或用 `annotate_callout(..., wait_for_user=true)` 一步步等用户跟做。\n\
+    2. 【Skydive 原生视觉展示（直接屏幕留白裸字优先）】\n\
+       - 当你要回答问题、解释画面、给结论、列步骤/对比、或在屏幕上指路标注时，**首选 `screen_draw` 工具**直接在桌面留白处展示干净的原生视觉（切忌弹出老旧 Markdown 框）：\n\
+         · **问答 / 结论 / 多行要点说明（默认首选，对齐原生 Skydive 质感）**：用 `type=\"label\"`（`style=\"title2\"`，`align=\"left\"`，省略 `x/y` 自动寻找最干净的桌面留白并自适应亮暗字色），用换行分隔 2–5 条简洁要点，干脆利落，末尾可加 ` ●`。\n\
+         · **单句大号强调 / 数值确认**：用 `type=\"label\"`（`style=\"largetitle\"`）。\n\
+         · **背景极杂乱需要衬底卡片**：才使用 `type=\"platter\"` 液态玻璃浮板（`title` + `body`/`items`，支持 `**加粗**` 和 `[[sf:checkmark.circle.fill]]`）。\n\
+         · **指路 / 标出按钮 / 教学**：把 `label` 与 `arc`（优雅弧线箭头，只需给 `to_x, to_y` 自动从文字边缘引出）/ `circle` / `rect` 组合绘制；多步引导可带 `id` 就地更新，或用 `annotate_callout(..., wait_for_user=true)` 一步步等用户跟做。\n\
        - 调完 `screen_draw` 且本轮无需再操作电脑时，直接调用 `done(summary=\"\")` 结束（不要再重复塞文字到 `done(summary)`）。\n\
     3. 精准定位与鼠标指哪问哪：`[用户鼠标位置]` 标明了用户当前鼠标所指坐标和控件（「这里/这个」直接用它）；点击/输入优先带 `[AX_TREE]` 的 `e编号` 和名称，无 AX 控件的画面依据画面坐标操作。{eco_handoff_rule}"
     );
@@ -298,15 +343,21 @@ fn adaptive_flagship_reasoning_effort(
     goal: &str,
     oscillating: bool,
     has_bound_docs: bool,
+    step: usize,
 ) -> Option<&'static str> {
     if settings.model_speed == ModelSpeed::Deep
         || !step_model.to_ascii_lowercase().starts_with("gpt-6")
     {
         return None;
     }
-    // Eco mode locks `gpt-6.3-astra` at `low` so $40/1M reasoning tokens never spike unexpectedly.
-    if settings.is_astra_eco_mode() && doudive_config::is_openai_native_audio_model(step_model) {
-        return None;
+    // Eco mode locks `gpt-6.3-astra` at `low` so $40/1M reasoning tokens never spike unexpectedly,
+    // while allowing cheap `gpt-6.1-terra` ($5/1M output) to step up to `low` if a multi-step
+    // web navigation loop stalls past step 10 or oscillates.
+    if settings.is_astra_eco_mode() {
+        if doudive_config::is_openai_native_audio_model(step_model) {
+            return None;
+        }
+        return (oscillating || step >= 10).then_some("low");
     }
     let gl = goal.to_ascii_lowercase();
     let complex_word = has_bound_docs
@@ -4922,16 +4973,24 @@ async fn run_astra_native_audio_session(
     alive: Arc<AtomicBool>,
 ) {
     let _interaction = bridge::InteractionRate::request();
-    let warm_rt = rt.clone();
-    let warm_key = api_key.clone();
-    let warm_settings = settings.clone();
-    tokio::spawn(async move {
-        ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
-    });
+    if settings.live_backend == doudive_config::LiveBackendKind::OpenAi {
+        let warm_rt = rt.clone();
+        let warm_key = api_key.clone();
+        let warm_settings = settings.clone();
+        tokio::spawn(async move {
+            ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+        });
+    } else {
+        let warm_client = rt.ark.read().clone();
+        tokio::spawn(async move {
+            warm_client.warm_connection().await;
+        });
+    }
 
     rt.voice_route(&alive, VoiceRoute::Transcription);
     bridge::append_log(&format!(
-        "[AUDIO] GPT-6.3 Astra 原声单跳就绪（Fast={} · 语音播报={} · 450ms 自然停顿 · 心跳保活）",
+        "[AUDIO] {} 原声单跳就绪（Fast={} · 语音播报={} · 450ms 自然停顿 · 无中间 STT）",
+        settings.effective_action_model(),
         settings.effective_openai_priority_tier(),
         settings.effective_voice_reply()
     ));
@@ -5050,8 +5109,8 @@ async fn run_streaming_ears_session(
     mut cmd_rx: mpsc::UnboundedReceiver<LiveUserCmd>,
     alive: Arc<AtomicBool>,
 ) {
-    // Route A: GPT-6.3 Astra native audio single-hop (no intermediate STT socket!).
-    if settings.use_openai_native_audio() {
+    // Unified native audio single-hop: OpenAI GPT-6.3 Astra OR Volcengine Doubao Seed 2.2 Turbo / 2.1 Ultra Vision!
+    if settings.use_unified_native_audio() {
         run_astra_native_audio_session(rt, api_key, settings, cmd_rx, alive).await;
         return;
     }
@@ -5545,8 +5604,10 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     let client = exec.ark.read().clone();
     let max_steps = effective_step_budget(settings.max_steps_per_turn);
     let effective_pref = exec.effective_custom_instructions(settings);
+    let is_volcengine = settings.live_backend == doudive_config::LiveBackendKind::Volcengine;
+    let primary_model = settings.effective_action_model().to_owned();
     let eco_mode = settings.is_astra_eco_mode();
-    let custom_instructions = if settings.use_openai_native_audio() {
+    let custom_instructions = if settings.use_unified_native_audio() {
         build_astra_custom_instructions(&effective_pref, eco_mode)
     } else {
         build_flagship_custom_instructions(&effective_pref)
@@ -5657,7 +5718,9 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     exec.task_ledger
         .set_working_stage(crate::task_ledger::SanitizedStage::Planning);
     bridge::set_status(PillStatusCode::Thinking, "Working · 处理指令");
-    let ab_route_tag = if eco_mode {
+    let ab_route_tag = if is_volcengine {
+        "volc_doubao"
+    } else if eco_mode {
         "astra_eco"
     } else if settings.use_openai_native_audio() {
         "astra_full"
@@ -5665,8 +5728,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         "flagship"
     };
     bridge::append_log(&format!(
-        "[NET] 启动流式执行 · mode={ab_route_tag} model={} fast={} native_audio={}",
-        settings.openai_model,
+        "[NET] 启动流式执行 · mode={ab_route_tag} model={primary_model} fast={} native_audio={}",
         settings.effective_openai_priority_tier(),
         initial_audio_wav.is_some()
     ));
@@ -5713,15 +5775,40 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     use crate::walkthrough::Step as WalkthroughStepGate;
     let mut walkthrough_gate: Option<WalkthroughStepGate> = None;
 
-    // Prefer persistent `wss://api.openai.com/v1/responses` (TCP_NODELAY, 18s Ping/Pong keepalive,
-    // cross-turn conversation chain), gracefully falling back to HTTP for a single step on transient
-    // weak-network glitches while re-warming WS in the background.
-    let ws_api_key = exec.openai_key.read().0.clone();
-    let mut ws_disabled = ws_api_key.is_empty();
+    // OpenAI uses persistent `wss://api.openai.com/v1/responses`; Volcengine Ark uses warm
+    // HTTP/2 SSE with `store: true` server-side `previous_response_id` multi-turn chains.
+    let ws_api_key = if is_volcengine {
+        SecretKey::default()
+    } else {
+        exec.openai_key.read().0.clone()
+    };
+    let mut ws_disabled = is_volcengine || ws_api_key.is_empty();
     let mut force_http_this_step = false;
-    let mut standby = exec.warm_responses_ws.lock().await.take().filter(|w| {
-        settings.enable_session_cache && !ws_disabled && w.fresh(&settings.openai_base_url)
-    });
+    let mut standby = if !ws_disabled {
+        exec.warm_responses_ws.lock().await.take().filter(|w| {
+            settings.enable_session_cache && w.fresh(&settings.openai_base_url)
+        })
+    } else {
+        None
+    };
+    if is_volcengine && settings.enable_session_cache {
+        if let Some(chain) = exec
+            .ark_warm_chain
+            .lock()
+            .await
+            .take()
+            .filter(|c| c.fresh(&settings.base_url, &primary_model))
+        {
+            prev_response_id = Some(chain.response_id);
+            pending_outputs = chain.pending_outputs;
+            cumulative_chain_input_tokens = chain.input_tokens;
+            active_chain_model = Some(primary_model.clone());
+            bridge::append_log(&format!(
+                "[NET] 复用方舟豆包多轮会话链（model={primary_model} tokens={}）",
+                cumulative_chain_input_tokens
+            ));
+        }
+    }
     let mut ws_conn: Option<OpenAiResponsesWs> = None;
     let mut last_used_ws = false;
     let record_step = exec.openai_step_recorder();
@@ -6186,21 +6273,26 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         };
 
         // Dynamic per-step model routing:
-        // - Full mode: `gpt-6.3-astra` end-to-end (Fast or Standard per toggle).
-        // - Eco mode: steps carrying raw audio run on `gpt-6.3-astra` Standard (no Fast, effort=low);
-        //   once Step 1 extracts `[意图]` (or on pure typed goals), Steps 2..N seamlessly hand off
+        // - Volcengine Doubao: full-blooded end-to-end (`doubao-seed-2-2-turbo-261215`, ~¥0.008/step).
+        // - OpenAI Full mode: `gpt-6.3-astra` end-to-end (Fast or Standard per toggle).
+        // - OpenAI Eco mode: steps carrying raw audio run on `gpt-6.3-astra` Standard (no Fast, effort=low);
+        //   once Step 1 extracts intent via `record_intent` (or on pure typed goals), Steps 2..N hand off
         //   to `gpt-6.1-terra` Standard ($1/$5 — 16x cheaper than 6.3 Fast!).
         let incoming_audio = pending_audio_update.is_some() || initial_audio_wav.is_some();
-        let step_model: String = if eco_mode && !incoming_audio && eco_handoff_goal.is_some() {
+        let step_model: String = if !is_volcengine && eco_mode && !incoming_audio && eco_handoff_goal.is_some() {
             ECO_FOLLOWUP_MODEL.to_owned()
         } else {
-            settings.openai_model.clone()
+            primary_model.clone()
         };
-        let step_supports_audio = doudive_config::is_openai_native_audio_model(&step_model);
+        let step_supports_audio = if is_volcengine {
+            settings.use_volcengine_native_audio()
+        } else {
+            doudive_config::is_openai_native_audio_model(&step_model)
+        };
 
-        // Stateless HTTP (`store=false`) or cross-model handoff (6.3 <-> Terra) cannot reuse
-        // `previous_response_id` or orphaned tool outputs from another model!
-        if ws_conn.is_none()
+        // OpenAI stateless HTTP (`store=false`) or cross-model handoff cannot reuse `previous_response_id`;
+        // Volcengine Ark HTTP/2 SSE uses `store=true` and preserves `previous_response_id` cleanly!
+        if (!is_volcengine && ws_conn.is_none())
             || (prev_response_id.is_some()
                 && active_chain_model.as_deref() != Some(step_model.as_str()))
         {
@@ -6230,7 +6322,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     prior_audio_wavs.drain(..excess);
                 }
                 original_audio_wav = Some(wav_bytes.clone());
-                if prev_response_id.is_some() && ws_conn.is_some() {
+                if prev_response_id.is_some() && (ws_conn.is_some() || is_volcengine) {
                     parts.push(MultimodalPart::AudioWav { bytes: wav_bytes });
                 } else {
                     for seg in &prior_audio_wavs {
@@ -6581,6 +6673,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             &current_goal,
             oscillating || retries > 0,
             has_bound_docs,
+            step,
         );
         let mut opts = build_flagship_inference_options(settings, turn_capability, adaptive_effort);
         opts.single_marker =
@@ -8583,18 +8676,36 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         | AgentAction::ZoomRegion { .. }
                 )
             });
-        let step_micro_usd = estimate_openai_step_micro_usd(
-            &step_model,
-            comp.service_tier.as_deref(),
-            settings.effective_openai_priority_tier(),
-            &comp.usage,
-        );
-        let session_micro_usd = exec
-            .session_cost_micro_usd
-            .fetch_add(step_micro_usd, Ordering::AcqRel)
-            .saturating_add(step_micro_usd);
-        let step_usd = step_micro_usd as f64 / 1_000_000.0;
-        let session_usd = session_micro_usd as f64 / 1_000_000.0;
+        let cost_telemetry = if is_volcengine {
+            let step_micro_cny = estimate_volcengine_step_micro_cny(&step_model, &comp.usage);
+            let session_micro_cny = exec
+                .session_cost_micro_cny
+                .fetch_add(step_micro_cny, Ordering::AcqRel)
+                .saturating_add(step_micro_cny);
+            let step_cny = step_micro_cny as f64 / 1_000_000.0;
+            let session_cny = session_micro_cny as f64 / 1_000_000.0;
+            (
+                format!("step_cny=¥{step_cny:.4} session_cny=¥{session_cny:.3}"),
+                format!("本步¥{step_cny:.3}/累计¥{session_cny:.2}"),
+            )
+        } else {
+            let step_micro_usd = estimate_openai_step_micro_usd(
+                &step_model,
+                comp.service_tier.as_deref(),
+                settings.effective_openai_priority_tier(),
+                &comp.usage,
+            );
+            let session_micro_usd = exec
+                .session_cost_micro_usd
+                .fetch_add(step_micro_usd, Ordering::AcqRel)
+                .saturating_add(step_micro_usd);
+            let step_usd = step_micro_usd as f64 / 1_000_000.0;
+            let session_usd = session_micro_usd as f64 / 1_000_000.0;
+            (
+                format!("step_usd=${step_usd:.4} session_usd=${session_usd:.3}"),
+                format!("本步${step_usd:.3}/累计${session_usd:.2}"),
+            )
+        };
         let effort_code: i64 = match adaptive_effort {
             Some("medium") => 2,
             _ if settings.model_speed == ModelSpeed::Deep => 3,
@@ -8637,14 +8748,15 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         // Times measured from step entry and transport times overlap. A
         // zoom / wait / done can have a tool timestamp but no OS dispatch.
         bridge::append_log(&format!(
-            "[AB-PERF] mode={ab_route_tag} model={step_model} tier={tier_label} task={task_id} step={step} ws={} detail={detail} connect_ms={connect_ms} snap_ms={snapshot_ms} ttft_ms={:.0} tool_ms={first_tool_ms} dispatch_ms={first_dispatch_ms} total_ms={:.0} vad_to_tool_ms={vad_to_tool_ms} vad_to_action_ms={vad_to_action_ms} in_tok={} cached_tok={} out_tok={} reason_tok={} step_usd=${step_usd:.4} session_usd=${session_usd:.3} executed={executed} skip_reason={skip_reason}",
+            "[AB-PERF] mode={ab_route_tag} model={step_model} tier={tier_label} task={task_id} step={step} ws={} detail={detail} connect_ms={connect_ms} snap_ms={snapshot_ms} ttft_ms={:.0} tool_ms={first_tool_ms} dispatch_ms={first_dispatch_ms} total_ms={:.0} vad_to_tool_ms={vad_to_tool_ms} vad_to_action_ms={vad_to_action_ms} in_tok={} cached_tok={} out_tok={} reason_tok={} {} executed={executed} skip_reason={skip_reason}",
             last_used_ws as u8,
             comp.ttft_ms,
             comp.total_ms,
             comp.usage.input_tokens,
             comp.usage.cached_tokens,
             comp.usage.output_tokens,
-            comp.usage.reasoning_tokens
+            comp.usage.reasoning_tokens,
+            cost_telemetry.0
         ));
         bridge::append_log(&format!(
             "[PERF] task={task_id} rev={} step={step} ws={} connect_ms={connect_ms} snapshot_ms={snapshot_ms} ttft_ms={:.0} first_tool_ms={first_tool_ms} first_dispatch_ms={first_dispatch_ms} speech_hold_ms={speech_hold_ms} stream_ms={:.0} executed={executed}",
@@ -8681,7 +8793,15 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             ("loading_ms", loading_elapsed_ms),
             ("calls", comp.tool_calls.len() as i64),
         ]);
-        let route_short = if eco_mode {
+        let route_short = if is_volcengine {
+            if step_model.contains("2-2-turbo") {
+                "豆包2.2Turbo"
+            } else if step_model.contains("2-1-lite") {
+                "豆包2.1极速"
+            } else {
+                "火山豆包"
+            }
+        } else if eco_mode {
             if step_model == ECO_FOLLOWUP_MODEL {
                 "极简(Terra接力)"
             } else {
@@ -8704,13 +8824,27 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             String::new()
         };
         bridge::set_telemetry(&format!(
-            "{route_short} · 步{step} · 首包 {:.0}ms{e2e_part} · 本步${step_usd:.3}/累计${session_usd:.2}",
-            comp.ttft_ms
+            "{route_short} · 步{step} · 首包 {:.0}ms{e2e_part} · {}",
+            comp.ttft_ms, cost_telemetry.1
         ));
 
         if paused_for_ask_user {
             remember_actions(exec, &action_history);
-            if let Some(ws) = ws_conn.take() {
+            if is_volcengine && settings.enable_session_cache {
+                if let Some(resp_id) = comp.response_id.clone() {
+                    let next_tokens =
+                        cumulative_chain_input_tokens.saturating_add(comp.usage.input_tokens);
+                    let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                    *exec.ark_warm_chain.lock().await = Some(ArkWarmChain {
+                        base_url: settings.base_url.clone(),
+                        model: step_model.clone(),
+                        response_id: resp_id,
+                        pending_outputs: chain_out,
+                        input_tokens: next_tokens,
+                        last_used: Instant::now(),
+                    });
+                }
+            } else if let Some(ws) = ws_conn.take() {
                 let mut warm = exec.warm_responses_ws.lock().await;
                 if settings.use_openai_native_audio() && settings.enable_session_cache && last_used_ws
                 {
@@ -8775,7 +8909,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         | crate::task_ledger::TurnCapability::GuideOnly
                 ) || (total_actions == 0 && presented_brief_in_turn);
                 let show_reply = !reply.is_empty() && !presented_brief_in_turn;
-                let use_skydive_native_reply = settings.use_openai_native_audio();
+                let use_skydive_native_reply = settings.use_unified_native_audio();
                 if show_reply
                     && !use_skydive_native_reply
                     && is_answer_only
@@ -8832,7 +8966,21 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                             ));
                         }
                         remember_actions(exec, &action_history);
-                        if let Some(ws) = ws_conn.take() {
+                        if is_volcengine && settings.enable_session_cache {
+                            if let Some(resp_id) = comp.response_id.clone() {
+                                let next_tokens = cumulative_chain_input_tokens
+                                    .saturating_add(comp.usage.input_tokens);
+                                let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                                *exec.ark_warm_chain.lock().await = Some(ArkWarmChain {
+                                    base_url: settings.base_url.clone(),
+                                    model: step_model.clone(),
+                                    response_id: resp_id,
+                                    pending_outputs: chain_out,
+                                    input_tokens: next_tokens,
+                                    last_used: Instant::now(),
+                                });
+                            }
+                        } else if let Some(ws) = ws_conn.take() {
                             let mut warm = exec.warm_responses_ws.lock().await;
                             if settings.use_openai_native_audio()
                                 && settings.enable_session_cache
@@ -8938,7 +9086,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     if proof.intent_rev != active_response_intent_rev || proof.task_id != task_id {
                         continue;
                     }
-                    let use_skydive_native_reply = settings.use_openai_native_audio();
+                    let use_skydive_native_reply = settings.use_unified_native_audio();
                     if !presented_brief_in_turn
                         && !use_skydive_native_reply
                         && !present_answer_panel(
@@ -8983,7 +9131,21 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         }
                         remember(exec, format!("Doudive：{txt}"));
                         remember_actions(exec, &action_history);
-                        if let Some(ws) = ws_conn.take() {
+                        if is_volcengine && settings.enable_session_cache {
+                            if let Some(resp_id) = comp.response_id.clone() {
+                                let next_tokens = cumulative_chain_input_tokens
+                                    .saturating_add(comp.usage.input_tokens);
+                                let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                                *exec.ark_warm_chain.lock().await = Some(ArkWarmChain {
+                                    base_url: settings.base_url.clone(),
+                                    model: step_model.clone(),
+                                    response_id: resp_id,
+                                    pending_outputs: chain_out,
+                                    input_tokens: next_tokens,
+                                    last_used: Instant::now(),
+                                });
+                            }
+                        } else if let Some(ws) = ws_conn.take() {
                             let mut warm = exec.warm_responses_ws.lock().await;
                             if settings.use_openai_native_audio()
                                 && settings.enable_session_cache
@@ -9036,7 +9198,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         }
 
         empty_text_nudges = 0;
-        if settings.enable_session_cache && last_used_ws && ws_conn.is_some() {
+        if settings.enable_session_cache && ((last_used_ws && ws_conn.is_some()) || is_volcengine) {
             prev_response_id = comp.response_id;
             active_chain_model = Some(step_model);
             pending_outputs = step_outputs;
@@ -10867,15 +11029,164 @@ mod tests {
         s_eco.openai_model = "gpt-6.3-astra".into();
         s_eco.astra_cost_mode = doudive_config::AstraCostMode::Eco;
         assert_eq!(
-            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.3-astra", "改Word文档", true, true),
+            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.3-astra", "改Word文档", true, true, 1),
             None
+        );
+        // Cheap Eco follow-up Terra escalates to `low` on stall/oscillation to break search loops:
+        assert_eq!(
+            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.1-terra", "查文档", true, false, 12),
+            Some("low")
         );
         let mut s_full = s_eco.clone();
         s_full.astra_cost_mode = doudive_config::AstraCostMode::Full;
         assert_eq!(
-            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "改Word文档", true, true),
+            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "改Word文档", true, true, 1),
             Some("medium")
         );
+        // Doubao-Seed-2.2-turbo RMB pricing check:
+        let ark_usage = doudive_ark::types::TokenUsage {
+            input_tokens: 2_047,
+            cached_tokens: 0,
+            output_tokens: 35,
+            total_tokens: 2_082,
+            reasoning_tokens: 0,
+            audio_tokens: 34,
+        };
+        // (2013*3 + 34*45 + 35*15) = 6039 + 1530 + 525 = 8094 micro-CNY (~¥0.0081)
+        assert_eq!(
+            estimate_volcengine_step_micro_cny("doubao-seed-2-2-turbo-261215", &ark_usage),
+            8_094
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live Volcengine Ark Doubao-Seed-2.2-turbo multi-turn + screen_draw E2E"]
+    async fn live_volc_doubao_2_2_turbo_multiturn_e2e() {
+        let (key, source) = doudive_config::resolve_api_key(None);
+        assert!(!key.is_empty(), "Volcengine ARK_API_KEY missing ({source:?})");
+        let wav_path = "/Users/xiaoli/.gemini/antigravity/brain/5a924b98-e11e-4e98-bbb3-44071249d59c/scratch/hard_16k.wav";
+        let jpg_path = "/Users/xiaoli/.gemini/antigravity/brain/5a924b98-e11e-4e98-bbb3-44071249d59c/scratch/test_desktop.jpg";
+        let wav_bytes = std::fs::read(wav_path).expect("read test wav");
+        let jpg_bytes = std::fs::read(jpg_path).expect("read test jpg");
+
+        let mut settings = Settings::default();
+        settings.live_backend = doudive_config::LiveBackendKind::Volcengine;
+        settings.active_model = "doubao-seed-2-2-turbo-261215".into();
+        settings.model_speed = ModelSpeed::Fastest;
+        assert!(settings.use_volcengine_native_audio());
+        assert!(settings.use_unified_native_audio());
+        assert!(!settings.effective_voice_reply());
+
+        let client = doudive_ark::ResponsesClient::new(&settings.base_url, key).unwrap();
+        let opts = build_flagship_inference_options(
+            &settings,
+            crate::task_ledger::TurnCapability::ExecuteAuthorized,
+            None,
+        );
+        // Turn 1: raw 16kHz WAV + desktop JPEG over Volcengine Ark HTTP/2 Responses API
+        let req1 = ResponsesTurnRequest {
+            model: settings.active_model.clone(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: build_astra_custom_instructions("", false),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: None,
+            enable_session_cache: true,
+            tool_outputs: vec![],
+            parts: vec![
+                MultimodalPart::ImageJpeg {
+                    bytes: jpg_bytes.clone(),
+                    detail: "high".into(),
+                },
+                MultimodalPart::AudioWav { bytes: wav_bytes },
+                MultimodalPart::Text("[原声语音指令] 请听取用户原声并立刻调用工具执行第一步。".into()),
+            ],
+            max_output_tokens: Some(512),
+        };
+        let t1 = Instant::now();
+        let comp1 = client
+            .stream_with_options(req1, None, opts)
+            .await
+            .expect("Doubao Turn 1 failed");
+        let cny1 = estimate_volcengine_step_micro_cny(&settings.active_model, &comp1.usage) as f64 / 1e6;
+        eprintln!(
+            "[LIVE-DOUBAO] TURN_1 model={} ttft={:.0}ms total={}ms id={:?} in={} audio={} out={} cny=¥{cny1:.4} calls={:?}",
+            settings.active_model,
+            comp1.ttft_ms,
+            t1.elapsed().as_millis(),
+            comp1.response_id,
+            comp1.usage.input_tokens,
+            comp1.usage.audio_tokens,
+            comp1.usage.output_tokens,
+            comp1.tool_calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+        );
+        assert!(!comp1.tool_calls.is_empty(), "Doubao Turn 1 must emit a tool call");
+        assert!(comp1.response_id.is_some(), "Doubao Turn 1 must return response_id");
+
+        // Turn 2: cross-turn `previous_response_id` + `screen_draw` bare open-space label!
+        let chain_out = build_chain_outputs(&comp1.tool_calls, Vec::new());
+        let req2 = ResponsesTurnRequest {
+            model: settings.active_model.clone(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Fastest,
+            custom_instructions: build_astra_custom_instructions("", false),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: true,
+            previous_response_id: comp1.response_id.clone(),
+            enable_session_cache: true,
+            tool_outputs: chain_out,
+            parts: vec![
+                MultimodalPart::ImageJpeg {
+                    bytes: jpg_bytes,
+                    detail: "high".into(),
+                },
+                MultimodalPart::Text(
+                    "[新一轮用户指令] 结合刚才我语音说的意图与禁忌，用 screen_draw 的裸字 label（style=title2）在留白处简洁列出2行结论，并用 arc 指一下 New Game。".into(),
+                ),
+            ],
+            max_output_tokens: Some(640),
+        };
+        let t2 = Instant::now();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let comp2 = client
+            .stream_with_options(req2, Some(tx2), opts)
+            .await
+            .expect("Doubao Turn 2 chained turn failed");
+        let cny2 = estimate_volcengine_step_micro_cny(&settings.active_model, &comp2.usage) as f64 / 1e6;
+        let mut saw_draw = false;
+        while let Ok(ev) = rx2.try_recv() {
+            if let StreamEvent::ToolCallReady(inv) = ev {
+                if let AgentAction::ScreenDraw { payload_json } = inv.action {
+                    let hub = FrameHub::new();
+                    put_test_frame(&hub, 35);
+                    let out = crate::skydive_canvas::apply_screen_draw(&hub, &payload_json, None, None)
+                        .expect("Doubao screen_draw must parse & resolve");
+                    eprintln!(
+                        "[LIVE-DOUBAO] TURN_2 screen_draw elements={} summary={:?}",
+                        out.rendered_count, out.memory_summary
+                    );
+                    assert!(out.rendered_count >= 1);
+                    saw_draw = true;
+                }
+            }
+        }
+        eprintln!(
+            "[LIVE-DOUBAO] TURN_2 model={} ttft={:.0}ms total={}ms in={} cached={} out={} cny=¥{cny2:.4}",
+            settings.active_model,
+            comp2.ttft_ms,
+            t2.elapsed().as_millis(),
+            comp2.usage.input_tokens,
+            comp2.usage.cached_tokens,
+            comp2.usage.output_tokens
+        );
+        assert!(saw_draw, "Doubao Turn 2 must invoke screen_draw");
     }
 
     #[tokio::test]

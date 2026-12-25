@@ -44,43 +44,35 @@ static NSColor *DDSkydiveColor(NSString *hex, NSColor *fallback) {
 }
 
 static NSFont *DDSkydiveFont(NSString *style, double explicitSize, BOOL emphasized) {
-    CGFloat pt = 22.0;
-    NSFontWeight weight = NSFontWeightSemibold;
+    CGFloat pt = 21.0;
+    NSFontWeight weight = NSFontWeightMedium;
     NSString *s = [style isKindOfClass:NSString.class] ? style.lowercaseString : @"title2";
     if ([s isEqualToString:@"hero"]) {
-        pt = 56.0; weight = NSFontWeightHeavy;
+        pt = 34.0; weight = NSFontWeightSemibold;
     } else if ([s isEqualToString:@"largetitle"] || [s isEqualToString:@"large"]) {
-        pt = 40.0; weight = NSFontWeightBold;
+        pt = 28.0; weight = NSFontWeightSemibold;
     } else if ([s isEqualToString:@"title1"] || [s isEqualToString:@"title"]) {
-        pt = 28.0; weight = NSFontWeightBold;
+        pt = 24.0; weight = NSFontWeightSemibold;
     } else if ([s isEqualToString:@"title2"]) {
-        pt = 21.0; weight = NSFontWeightSemibold;
+        pt = 21.0; weight = NSFontWeightMedium;
     } else if ([s isEqualToString:@"title3"] || [s isEqualToString:@"headline"]) {
-        pt = 17.5; weight = NSFontWeightSemibold;
+        pt = 18.0; weight = NSFontWeightMedium;
     } else if ([s isEqualToString:@"body"] || [s isEqualToString:@"callout"]) {
-        pt = 15.0; weight = NSFontWeightMedium;
+        pt = 16.0; weight = NSFontWeightRegular;
     } else if ([s isEqualToString:@"subheadline"]) {
-        pt = 14.0; weight = NSFontWeightRegular;
+        pt = 14.5; weight = NSFontWeightRegular;
     } else if ([s isEqualToString:@"caption"] || [s isEqualToString:@"caption1"] || [s isEqualToString:@"footnote"]) {
-        pt = 12.5; weight = NSFontWeightRegular;
+        pt = 13.0; weight = NSFontWeightRegular;
     }
-    if (explicitSize >= 11.0 && explicitSize <= 112.0) {
+    if (explicitSize >= 11.0 && explicitSize <= 96.0) {
         pt = (CGFloat)explicitSize;
     }
     if (emphasized) {
-        if (weight < NSFontWeightBold) weight = NSFontWeightBold;
-        else weight = NSFontWeightHeavy;
+        if (weight < NSFontWeightSemibold) weight = NSFontWeightSemibold;
+        else weight = NSFontWeightBold;
     }
-    NSFont *base = [NSFont systemFontOfSize:pt weight:weight];
-    // Rounded display face for Hero/LargeTitle gives Skydive's approachable editorial feel.
-    if (pt >= 26.0) {
-        NSFontDescriptor *desc = [base.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
-        if (desc) {
-            NSFont *rounded = [NSFont fontWithDescriptor:desc size:pt];
-            if (rounded) return rounded;
-        }
-    }
-    return base;
+    // Pure, razor-sharp Apple system SF Pro / PingFang SC (zero cartoonish rounded distortion).
+    return [NSFont systemFontOfSize:pt weight:weight];
 }
 
 // Parses inline `[[sf:symbol.name]]` SF Symbols and `**bold**` segments into an NSAttributedString.
@@ -102,9 +94,10 @@ static NSAttributedString *DDSkydiveRichText(NSString *raw,
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
     para.alignment = align;
     para.lineSpacing = lineSpacing;
+    para.paragraphSpacing = (withContrastHalo && font.pointSize >= 17.0) ? 14.0 : 6.0;
     para.lineBreakMode = NSLineBreakByWordWrapping;
 
-    CGFloat kern = font.pointSize >= 44.0 ? -1.1 : (font.pointSize >= 28.0 ? -0.5 : 0.0);
+    CGFloat kern = font.pointSize >= 32.0 ? -0.45 : (font.pointSize >= 20.0 ? -0.15 : 0.0);
     NSMutableDictionary *baseAttrs = [@{
         NSFontAttributeName: font,
         NSForegroundColorAttributeName: color,
@@ -112,21 +105,18 @@ static NSAttributedString *DDSkydiveRichText(NSString *raw,
         NSKernAttributeName: @(kern),
     } mutableCopy];
     if (withContrastHalo) {
+        // Pure Skydive aesthetic: ZERO NSStrokeWidth outline border! Only a whisper-soft drop shadow
+        // for crisp legibility directly over dark or light desktop open space.
         NSShadow *shadow = [[NSShadow alloc] init];
-        shadow.shadowOffset = CGSizeMake(0, darkBg ? -2.0 : -1.0);
-        shadow.shadowBlurRadius = font.pointSize >= 32.0 ? 16.0 : 10.0;
+        shadow.shadowOffset = darkBg ? CGSizeMake(0, -1.5) : CGSizeMake(0, 0);
+        shadow.shadowBlurRadius = font.pointSize >= 28.0 ? 14.0 : 9.0;
         shadow.shadowColor = darkBg
-            ? [[NSColor blackColor] colorWithAlphaComponent:0.72]
-            : [[NSColor whiteColor] colorWithAlphaComponent:0.92];
+            ? [[NSColor blackColor] colorWithAlphaComponent:0.45]
+            : [[NSColor whiteColor] colorWithAlphaComponent:0.88];
         baseAttrs[NSShadowAttributeName] = shadow;
-        // Negative strokeWidth draws both fill + crisp outline halo around glyphs!
-        baseAttrs[NSStrokeWidthAttributeName] = @(font.pointSize >= 28.0 ? -1.8 : -2.2);
-        baseAttrs[NSStrokeColorAttributeName] = darkBg
-            ? [[NSColor blackColor] colorWithAlphaComponent:0.46]
-            : [[NSColor whiteColor] colorWithAlphaComponent:0.86];
     }
 
-    NSFont *boldFont = [NSFont systemFontOfSize:font.pointSize weight:NSFontWeightHeavy];
+    NSFont *boldFont = [NSFont systemFontOfSize:font.pointSize weight:NSFontWeightSemibold];
     NSMutableDictionary *boldAttrs = [baseAttrs mutableCopy];
     boldAttrs[NSFontAttributeName] = boldFont;
 
@@ -660,22 +650,22 @@ static void DDSkydiveEnsureTracking(void) {
 
 static void DDSkydiveApplySpringAnimation(CALayer *layer, CFTimeInterval delay) {
     if (DDReducedMotion()) return;
-    CASpringAnimation *scale = [CASpringAnimation animationWithKeyPath:@"transform.scale"];
-    scale.fromValue = @(0.92);
-    scale.toValue = @(1.0);
-    scale.damping = 18.0;
-    scale.stiffness = 260.0;
-    scale.mass = 0.85;
-    scale.duration = scale.settlingDuration;
+    // Calm Apple/Skydive editorial entrance: crisp fade + subtle 6pt rise (no toy bounce).
+    CABasicAnimation *rise = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+    rise.fromValue = @(6.0);
+    rise.toValue = @(0.0);
+    rise.duration = 0.22;
+    rise.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
 
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     fade.fromValue = @(0.0);
     fade.toValue = @(1.0);
-    fade.duration = 0.16;
+    fade.duration = 0.20;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
 
     CAAnimationGroup *grp = [CAAnimationGroup animation];
-    grp.animations = @[scale, fade];
-    grp.duration = MAX(scale.settlingDuration, 0.24);
+    grp.animations = @[rise, fade];
+    grp.duration = 0.22;
     if (delay > 0.0) {
         grp.beginTime = CACurrentMediaTime() + delay;
         grp.fillMode = kCAFillModeBackwards;
@@ -1031,7 +1021,7 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 NSString *text = [el[@"text"] isKindOfClass:NSString.class] ? el[@"text"] : @"";
                 if (!text.length) continue;
                 BOOL darkBg = el[@"dark_bg"] ? [el[@"dark_bg"] boolValue] : YES;
-                NSString *style = [el[@"style"] isKindOfClass:NSString.class] ? el[@"style"] : @"largetitle";
+                NSString *style = [el[@"style"] isKindOfClass:NSString.class] ? el[@"style"] : @"title2";
                 double size = [el[@"size"] doubleValue];
                 BOOL emphasized = [el[@"emphasized"] boolValue];
                 NSString *alignStr = [el[@"align"] isKindOfClass:NSString.class] ? [el[@"align"] lowercaseString] : @"left";
@@ -1039,16 +1029,16 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                     : ([alignStr isEqualToString:@"right"] ? NSTextAlignmentRight : NSTextAlignmentLeft);
                 NSFont *font = DDSkydiveFont(style, size, emphasized);
                 NSColor *defaultInk = darkBg
-                    ? NSColor.whiteColor
-                    : [NSColor colorWithSRGBRed:0.07 green:0.09 blue:0.13 alpha:1.0];
+                    ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.98]
+                    : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.96];
                 NSColor *ink = el[@"color"] ? DDSkydiveColor(el[@"color"], defaultInk) : defaultInk;
-                NSAttributedString *attr = DDSkydiveRichText(text, font, ink, align, 4.0, YES, darkBg);
+                NSAttributedString *attr = DDSkydiveRichText(text, font, ink, align, 9.0, YES, darkBg);
 
-                CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? (CGFloat)[el[@"max_width"] doubleValue] : 540.0;
-                NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 20.0, 480.0)
+                CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? (CGFloat)[el[@"max_width"] doubleValue] : 820.0;
+                NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 24.0, 560.0)
                                                      options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 28.0);
-                CGFloat vh = MAX(ceil(font.pointSize * 1.35) + 18.0, ceil(NSHeight(measured)) + 22.0);
+                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 32.0);
+                CGFloat vh = MAX(ceil(font.pointSize * 1.45) + 20.0, ceil(NSHeight(measured)) + 26.0);
                 CGFloat sx = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat sy = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
                 if (align == NSTextAlignmentCenter) sx -= vw * 0.5;

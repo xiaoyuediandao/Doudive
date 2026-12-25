@@ -221,6 +221,8 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic,strong) DDPermissionIntro *intro;
 @property (nonatomic) BOOL initialPermissionsReceived;
 @property (nonatomic,strong) NSMenuItem *modeMenu;
+@property (nonatomic,strong) NSMenuItem *doubaoTurboMenuItem;
+@property (nonatomic,strong) NSMenuItem *doubaoFastMenuItem;
 @property (nonatomic,strong) NSMenuItem *ecoModeMenuItem;
 @property (nonatomic,strong) NSMenuItem *fullModeMenuItem;
 @property (nonatomic,strong) NSMenuItem *fastTierMenuItem;
@@ -478,7 +480,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
     (void)notification;
     self.abFastTier = YES;
     self.legacyEnablePriorityTier = NO;
-    self.abVoiceReply = YES;
+    self.abVoiceReply = NO;
     self.legacyEnableVoiceReply = NO;
     self.astraCostMode = @"eco";
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -687,13 +689,17 @@ static NSRunningApplication *DDVisibleOwner(void) {
     add(@"切换模式",@"cursorarrow.click",@selector(onCycleModeClicked:),@"");
     self.modeMenu=menu.itemArray.lastObject;
     [menu addItem:NSMenuItem.separatorItem];
-    add(@"极简省钱版 · 6.3 听声 + Terra 接力 (省80%)",@"leaf",@selector(onSelectEcoMode:),@"");
+    add(@"火山豆包 · Seed 2.2 Turbo (四模态满血 · 推荐)",@"flame",@selector(onSelectDoubaoTurbo:),@"");
+    self.doubaoTurboMenuItem=menu.itemArray.lastObject;
+    add(@"火山豆包 · Seed 2.1 Ultra Vision (极速 1.1s)",@"hare",@selector(onSelectDoubaoFast:),@"");
+    self.doubaoFastMenuItem=menu.itemArray.lastObject;
+    add(@"OpenAI · 6.3 极简省钱版 (6.3 听声 + Terra)",@"leaf",@selector(onSelectEcoMode:),@"");
     self.ecoModeMenuItem=menu.itemArray.lastObject;
-    add(@"满血旗舰版 · 全程 6.3 Astra",@"sparkles",@selector(onSelectFullMode:),@"");
+    add(@"OpenAI · 6.3 满血旗舰版 (全程 6.3 Astra)",@"sparkles",@selector(onSelectFullMode:),@"");
     self.fullModeMenuItem=menu.itemArray.lastObject;
-    add(@"Fast 低延迟加速 (2×费用 · 仅满血版)",@"bolt",@selector(onToggleFastTierMenu:),@"");
+    add(@"Fast 低延迟加速 (2×费用 · 仅 OpenAI 满血版)",@"bolt",@selector(onToggleFastTierMenu:),@"");
     self.fastTierMenuItem=menu.itemArray.lastObject;
-    add(@"语音播报回答 (并行)",@"speaker.wave.2",@selector(onToggleVoiceReplyMenu:),@"");
+    add(@"语音播报回答 (默认关闭)",@"speaker.wave.2",@selector(onToggleVoiceReplyMenu:),@"");
     self.voiceReplyMenuItem=menu.itemArray.lastObject;
     add(@"模型与连接…",@"cpu",@selector(showModelPage:),@"");
     self.modelMenu=menu.itemArray.lastObject;
@@ -1160,10 +1166,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
 }
 - (void)onClearMemoryClicked:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_clear_memory) c.on_clear_memory(); }
 - (void)onClearAnnotationsClicked:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_clear_annotations) c.on_clear_annotations(); }
-- (void)onSelectEcoMode:(id)sender {
-    (void)sender;
-    self.astraCostMode = @"eco";
-    NSDictionary *patch = @{ @"astra_cost_mode": @"eco" };
+- (void)sendSettingsPatch:(NSDictionary *)patch {
     NSData *json = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
     if (json) {
         NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
@@ -1171,22 +1174,44 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
         if (cbs.on_settings_json) cbs.on_settings_json(str.UTF8String);
     }
     [self updateSettingsLabels];
+}
+- (void)onSelectDoubaoTurbo:(id)sender {
+    (void)sender;
+    self.backendSeg.selectedSegment = 0;
+    self.arkModelId = @"doubao-seed-2-2-turbo-261215";
+    self.currentModelId = self.arkModelId;
+    [self rebuildModelPopupForBackend:0];
+    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-2-2-turbo-261215" }];
+}
+- (void)onSelectDoubaoFast:(id)sender {
+    (void)sender;
+    self.backendSeg.selectedSegment = 0;
+    self.arkModelId = @"doubao-seed-2-1-lite-ultra-vision-260920";
+    self.currentModelId = self.arkModelId;
+    [self rebuildModelPopupForBackend:0];
+    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-2-1-lite-ultra-vision-260920" }];
+}
+- (void)onSelectEcoMode:(id)sender {
+    (void)sender;
+    self.backendSeg.selectedSegment = 1;
+    self.openaiModelId = @"gpt-6.3-astra";
+    self.currentModelId = self.openaiModelId;
+    self.astraCostMode = @"eco";
+    [self rebuildModelPopupForBackend:1];
+    [self sendSettingsPatch:@{ @"live_backend": @"openai", @"openai_model": @"gpt-6.3-astra", @"astra_cost_mode": @"eco" }];
 }
 - (void)onSelectFullMode:(id)sender {
     (void)sender;
+    self.backendSeg.selectedSegment = 1;
+    self.openaiModelId = @"gpt-6.3-astra";
+    self.currentModelId = self.openaiModelId;
     self.astraCostMode = @"full";
-    NSDictionary *patch = @{ @"astra_cost_mode": @"full" };
-    NSData *json = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
-    if (json) {
-        NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-        DoudiveCallbacks cbs = doudive_get_callbacks();
-        if (cbs.on_settings_json) cbs.on_settings_json(str.UTF8String);
-    }
-    [self updateSettingsLabels];
+    [self rebuildModelPopupForBackend:1];
+    [self sendSettingsPatch:@{ @"live_backend": @"openai", @"openai_model": @"gpt-6.3-astra", @"astra_cost_mode": @"full" }];
 }
 - (void)onToggleFastTierMenu:(id)sender {
     (void)sender;
-    if (![self.astraCostMode isEqualToString:@"full"]) return;
+    if (self.backendSeg.selectedSegment != 1 || ![self.astraCostMode isEqualToString:@"full"]) return;
     self.abFastTier = !self.abFastTier;
     if (!self.abFastTier) {
         self.legacyEnablePriorityTier = NO;
@@ -1194,13 +1219,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     NSDictionary *patch = self.abFastTier
         ? @{ @"ab_fast_tier": @YES }
         : @{ @"ab_fast_tier": @NO, @"enable_openai_priority_tier": @NO };
-    NSData *json = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
-    if (json) {
-        NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-        DoudiveCallbacks cbs = doudive_get_callbacks();
-        if (cbs.on_settings_json) cbs.on_settings_json(str.UTF8String);
-    }
-    [self updateSettingsLabels];
+    [self sendSettingsPatch:patch];
 }
 - (void)onToggleVoiceReplyMenu:(id)sender {
     (void)sender;
@@ -1212,13 +1231,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     NSDictionary *patch = self.abVoiceReply
         ? @{ @"ab_voice_reply": @YES }
         : @{ @"ab_voice_reply": @NO, @"enable_voice_reply": @NO };
-    NSData *json = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
-    if (json) {
-        NSString *str = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-        DoudiveCallbacks cbs = doudive_get_callbacks();
-        if (cbs.on_settings_json) cbs.on_settings_json(str.UTF8String);
-    }
-    [self updateSettingsLabels];
+    [self sendSettingsPatch:patch];
 }
 - (void)onTestConnClicked:(id)sender {
     (void)sender;
@@ -3082,7 +3095,7 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
         NSString *costMode = [d[@"astra_cost_mode"] isKindOfClass:NSString.class] ? d[@"astra_cost_mode"] : @"eco";
         gUI.astraCostMode = [costMode isEqualToString:@"full"] ? @"full" : @"eco";
         gUI.legacyEnableVoiceReply = d[@"enable_voice_reply"] ? [d[@"enable_voice_reply"] boolValue] : NO;
-        BOOL abVoice = d[@"ab_voice_reply"] ? [d[@"ab_voice_reply"] boolValue] : YES;
+        BOOL abVoice = d[@"ab_voice_reply"] ? [d[@"ab_voice_reply"] boolValue] : NO;
         gUI.abVoiceReply = abVoice || gUI.legacyEnableVoiceReply;
         if ([d[@"memories"] isKindOfClass:NSArray.class]) {
             gUI.memoryEntries = d[@"memories"];

@@ -574,6 +574,8 @@ pub struct DoudiveRuntime {
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmOpenAiRealtime>>,
     pub(crate) warm_responses_ws:
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmResponsesWs>>,
+    pub(crate) ark_warm_chain:
+        tokio::sync::Mutex<Option<crate::openai_live_runner::ArkWarmChain>>,
     pub(crate) warm_ears_ws: tokio::sync::Mutex<Option<crate::openai_live_runner::WarmEarsWs>>,
     pub(crate) prewarming_openai: AtomicBool,
     /// Inbox of the running streaming agent loop: (loop id, sender). New utterances are
@@ -587,6 +589,8 @@ pub struct DoudiveRuntime {
     pub(crate) agent_memory: Mutex<std::collections::VecDeque<String>>,
     /// Session-cumulative estimated API spend in micro-USD (`1_000_000 == $1.00`), reset on clear_session.
     pub(crate) session_cost_micro_usd: std::sync::atomic::AtomicU64,
+    /// Session-cumulative estimated Volcengine Ark spend in micro-CNY (`1_000_000 == ¥1.00`).
+    pub(crate) session_cost_micro_cny: std::sync::atomic::AtomicU64,
     /// Session-scoped task ledger & unified local write gate (strictly isolated from `memories`).
     pub task_ledger: Arc<crate::task_ledger::TaskLedger>,
     /// Persistent long-term SOP & preference store (`memories.json`).
@@ -648,6 +652,17 @@ pub struct DoudiveRuntime {
 
 fn model_route_summary(s: &Settings) -> String {
     let executor = s.effective_action_model();
+    let voice_tag = if s.effective_voice_reply() {
+        "语音播报开"
+    } else {
+        "静默视觉"
+    };
+    if s.live_backend == LiveBackendKind::Volcengine {
+        if s.use_volcengine_native_audio() {
+            return format!("火山豆包 · {executor} (原声单跳满血) · {voice_tag}");
+        }
+        return format!("{} · {executor} · {voice_tag}", s.live_backend.label());
+    }
     if s.live_backend != LiveBackendKind::OpenAi
         || doudive_config::is_openai_realtime_model(executor)
     {
@@ -657,11 +672,6 @@ fn model_route_summary(s: &Settings) -> String {
         "Fast"
     } else {
         "Standard"
-    };
-    let voice_tag = if s.effective_voice_reply() {
-        "语音播报开"
-    } else {
-        "静默视觉"
     };
     if s.capture_strategy == CaptureStrategy::ImageOnly {
         return format!("OpenAI · 语音已关 · 执行 {executor} · {tier}");
@@ -737,12 +747,14 @@ impl DoudiveRuntime {
             live_ax: Arc::new(AxEngine::new()),
             warm_openai_rt: tokio::sync::Mutex::new(None),
             warm_responses_ws: tokio::sync::Mutex::new(None),
+            ark_warm_chain: tokio::sync::Mutex::new(None),
             warm_ears_ws: tokio::sync::Mutex::new(None),
             prewarming_openai: AtomicBool::new(false),
             agent_inbox: Mutex::new(None),
             agent_audio_inbox: Mutex::new(None),
             agent_memory: Mutex::new(std::collections::VecDeque::new()),
             session_cost_micro_usd: std::sync::atomic::AtomicU64::new(0),
+            session_cost_micro_cny: std::sync::atomic::AtomicU64::new(0),
             task_ledger: Arc::new(crate::task_ledger::TaskLedger::new()),
             memories: RwLock::new(doudive_config::MemoryStore::with_path(memory_file)),
             test_word_open_docs: Mutex::new(None),
@@ -886,12 +898,14 @@ impl DoudiveRuntime {
             live_ax: Arc::new(AxEngine::new().with_native_container(bridge::native_container)),
             warm_openai_rt: tokio::sync::Mutex::new(None),
             warm_responses_ws: tokio::sync::Mutex::new(None),
+            ark_warm_chain: tokio::sync::Mutex::new(None),
             warm_ears_ws: tokio::sync::Mutex::new(None),
             prewarming_openai: AtomicBool::new(false),
             agent_inbox: Mutex::new(None),
             agent_audio_inbox: Mutex::new(None),
             agent_memory: Mutex::new(std::collections::VecDeque::new()),
             session_cost_micro_usd: std::sync::atomic::AtomicU64::new(0),
+            session_cost_micro_cny: std::sync::atomic::AtomicU64::new(0),
             task_ledger,
             memories: RwLock::new(doudive_config::MemoryStore::load()),
             test_word_open_docs: Mutex::new(None),
@@ -1817,8 +1831,9 @@ impl DoudiveRuntime {
             bridge::set_waiting(None);
         }
         let label = format!("原声语音指令（{duration_ms}ms）");
+        let target_model = self.settings.read().effective_action_model().to_owned();
         bridge::append_log(&format!(
-            "[VOICE] [Astra 原声直达] {duration_ms}ms ({}KB) → gpt-6.3-astra",
+            "[VOICE] [原声直达] {duration_ms}ms ({}KB) → {target_model}",
             wav_bytes.len() / 1024
         ));
         self.start_work(
@@ -2493,6 +2508,8 @@ impl DoudiveRuntime {
         let is_openai_realtime =
             is_openai && doudive_config::is_openai_realtime_model(&s.openai_model);
         let has_openai = !self.openai_key.read().0.is_empty();
+        let is_volc_native = s.use_volcengine_native_audio() && !self.has_fixture();
+        let has_ark = !self.api_key.read().0.is_empty();
         let error = if diagnose.is_some() && self.is_task_running() {
             Some("请在当前任务结束后开始语音诊断")
         } else if !p.screen_recording {
@@ -2553,6 +2570,14 @@ impl DoudiveRuntime {
             }
             let ears =
                 crate::openai_live_runner::OpenAiEarsHandle::start(Arc::clone(self), oai_key, s);
+            *self.openai_live.lock() =
+                Some(crate::openai_live_runner::OpenAiVoiceSession::StreamingEars(ears));
+        } else if is_volc_native && has_ark {
+            // Volcengine Doubao native-audio single-hop: local calibrated 450ms/320ms VAD
+            // streams 16kHz WAV directly into Doubao-Seed-2.2-turbo (zero Seed-Realtime delay!).
+            let ark_key = self.api_key.read().0.clone();
+            let ears =
+                crate::openai_live_runner::OpenAiEarsHandle::start(Arc::clone(self), ark_key, s);
             *self.openai_live.lock() =
                 Some(crate::openai_live_runner::OpenAiVoiceSession::StreamingEars(ears));
         } else if s.prefer_realtime && !self.realtime_key.read().0.is_empty() {
@@ -2796,6 +2821,7 @@ impl DoudiveRuntime {
         self.nack_context.lock().take();
         self.agent_memory.lock().clear();
         self.session_cost_micro_usd.store(0, Ordering::Release);
+        self.session_cost_micro_cny.store(0, Ordering::Release);
         if let Ok(mut warm) = self.warm_openai_rt.try_lock() {
             if let Some(w) = warm.take() {
                 w.session.transport.close();
@@ -2803,6 +2829,9 @@ impl DoudiveRuntime {
         }
         if let Ok(mut warm_ws) = self.warm_responses_ws.try_lock() {
             warm_ws.take();
+        }
+        if let Ok(mut ark_chain) = self.ark_warm_chain.try_lock() {
+            ark_chain.take();
         }
         if let Ok(mut warm_ears) = self.warm_ears_ws.try_lock() {
             if let Some(w) = warm_ears.take() {
@@ -2834,6 +2863,9 @@ impl DoudiveRuntime {
             if let Some(w) = warm_ws.as_mut() {
                 w.clear_chain();
             }
+        }
+        if let Ok(mut ark_chain) = self.ark_warm_chain.try_lock() {
+            ark_chain.take();
         }
         bridge::set_status(PillStatusCode::Idle, "待命");
         bridge::append_log("已停止任务与收音");
@@ -3809,12 +3841,16 @@ impl Execution {
                 ensure!(!self.api_key.read().0.is_empty(), "请先配置方舟密钥");
             }
         }
-        // OpenAI unified thin-executor routing (zero legacy 54k-line turn-based gate overhead):
-        // - Realtime models (`gpt-realtime-2.1*`) run natively on warm full-duplex WebSocket.
-        // - Flagship Responses models (`gpt-6.1-terra`, `gpt-6.2-sol`, etc.) run on the Thin
-        //   Skydive Direct Streaming Executor (`tool_choice=required`, no premature `final=true`
-        //   termination, 15-30fps motion settle, AX center snapping + `PillPassThrough`).
-        if settings.live_backend == LiveBackendKind::OpenAi && self.uses_provider_executor() {
+        // Unified flagship streaming executor routing:
+        // - OpenAI flagship (`gpt-6.3-astra` / `gpt-6.1-terra`) over persistent Responses WS.
+        // - Volcengine Ark native-audio Doubao (`doubao-seed-2-2-turbo-261215`,
+        //   `doubao-seed-2-1-lite-ultra-vision-260920`, `doubao-seed-evolving`) over warm HTTP/2
+        //   SSE with `store=true` cross-turn `previous_response_id` chains and Skydive canvas.
+        let use_unified_flagship = (settings.live_backend == LiveBackendKind::OpenAi
+            && self.uses_provider_executor())
+            || (!self.has_fixture() && !cfg!(test) && settings.use_volcengine_native_audio());
+        if use_unified_flagship {
+            let is_volc = settings.live_backend == LiveBackendKind::Volcengine;
             let (goal, initial_audio_wav, trusted_resume) = match &initial {
                 UserInputTurn::Text(g) => (g.clone(), None, false),
                 UserInputTurn::Continuation { prompt, .. } => (prompt.clone(), None, true),
@@ -3823,7 +3859,7 @@ impl Execution {
                     duration_ms,
                     ..
                 } => {
-                    if settings.use_openai_native_audio() {
+                    if settings.use_unified_native_audio() {
                         if let Some(resume_prompt) = self.voice_resume_prompt.clone() {
                             (resume_prompt, Some(wav_bytes.clone()), true)
                         } else {
@@ -3845,15 +3881,19 @@ impl Execution {
                     }
                 }
             };
-            let is_rt = doudive_config::is_openai_realtime_model(&settings.openai_model);
-            let ab_route = if settings.use_openai_native_audio() {
-                "A_astra_native_audio"
+            let is_rt =
+                !is_volc && doudive_config::is_openai_realtime_model(&settings.openai_model);
+            let route_tag = if is_volc {
+                "volc_doubao_native_audio"
+            } else if settings.use_openai_native_audio() {
+                "openai_astra_native_audio"
             } else {
-                "B_whisper_terra"
+                "openai_flagship"
             };
             bridge::append_log(&format!(
-                "[ROUTE] backend=openai ab_route={ab_route} model={} priority_tier={} native_audio={} executor={} trusted_resume={}",
-                settings.openai_model,
+                "[ROUTE] backend={} route={route_tag} model={} priority_tier={} native_audio={} executor={} trusted_resume={}",
+                if is_volc { "volcengine" } else { "openai" },
+                settings.effective_action_model(),
                 settings.effective_openai_priority_tier(),
                 initial_audio_wav.is_some(),
                 if is_rt { "realtime" } else { "flagship_responses" },
