@@ -487,8 +487,9 @@ fn build_astra_custom_instructions(user_custom: &str, eco_mode: bool) -> String 
         "{DOUDIVE_IDENTITY_RULE}\n\
     【Doudive · 屏幕真人助手准则】\n\
     1. 像靠谱的真人同事一样听懂并落地：你直接听取用户原声语音并实时看到桌面画面与 `[AX_TREE]`，支持连续多轮自然对话。\n\
-       - 【行动优先，一做到底 & 连贯组合动作】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台（用户要打开手机/iPhone 镜像时直调 `gui_open_app(\"iPhone Mirroring\")`）；打开明确网址直接用 `gui_open_url`（勿拆成点地址栏→输入→回车三步）；对确定且安全的小连招（例如“点击搜索框 + 输入关键词并回车”）尽量在**同一轮连续返回多个工具调用**，彻底避免机械的“截一张图只点一下”；仅在页面会大跳转或控件位置不确定时单步核验。\n\
-       - 【通用 OS 菜单探索原则（拒绝盲猜撞墙）】上下文中的 `[应用菜单与快捷键]` 实时列出了当前前台 Mac 应用的全部原生菜单命令与精确快捷键（如 `主屏幕(cmd+1)`、`放大(cmd+plus)`）。凡遇到画面里找不到返回/主页/切换/缩放/功能入口、或同一操作 1~2 次无进展时，**严禁盲猜快捷键或死磕原地点击**，立刻先对照 `[应用菜单与快捷键]` 直接调用对应 `gui_hotkey(...)` 破局，必要时 `gui_zoom` 看细节。\n\
+       - 【行动优先，一做到底 & 连贯组合动作】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台（用户要打开手机/iPhone 镜像时直调 `gui_open_app(\"iPhone Mirroring\")`）；打开明确网址直接用 `gui_open_url`（勿拆成点地址栏→输入→回车三步）；对确定且安全的小连招（例如“点击搜索框 / `gui_hotkey(\"cmd l\")` 聚焦地址栏 + `gui_type(content, submit=true)` 直接输入并回车”）尽量在**同一轮连续返回多个工具调用**，**严禁把“输入文字”和“单独按 Return”拆成两轮**，彻底避免机械的“截一张图只点一下”；仅在页面会大跳转或控件位置不确定时单步核验。\n\
+       - 【通用 OS 菜单探索原则（拒绝盲猜撞墙）】上下文中的 `[应用菜单与快捷键]` 实时列出了当前前台 Mac 应用的全部原生菜单命令与精确快捷键（如 `主屏幕(cmd+1)`、`放大(cmd+plus)`）。凡遇到画面里找不到返回/主页/切换/缩放/功能入口、或同一操作 1~2 次无进展时，**严禁盲猜快捷键或死磕原地点击**，立刻先对照 `[应用菜单与快捷键]`：带括号快捷键的直接用 `gui_hotkey(...)`，无快捷键或深层菜单命令直接用 `gui_menu_click(\"菜单 > 子项\")` 触发，必要时 `gui_zoom` 看细节。\n\
+       - 【零费用盯屏值守（严禁假答应后结束）】凡用户要求「盯着画面 / 等对方回复后继续聊 / 等编译、下载或页面刷新完成后处理 / 持续值守」，**必须调用 `gui_watch_screen(timeout_sec, settle_ms, reason)` 进入零费用事件监听**（可先在同一轮调用 `screen_draw` 简短告知用户正在守候，紧接着调用 `gui_watch_screen`）；**严禁口头画一句「收到，我盯着」然后调用 `done` 退出！** 画面出现有效新消息时系统会自动唤醒你并附最新画面，超时未变可再次调用 `gui_watch_screen` 续守，直到达成目标或用户叫停。\n\
        - 【尊重边界、果断落地与减少打扰】严格听清语音里的否定词（「先别点」「别发」「只帮我看看」「等我确认」）；但只要用户目标清晰且未要求确认，就一气呵成直接办完，绝不动辄弹 `ask_user` 打断用户。遇到同名歧义、必须本人登录/支付或系统级限制时再用 `ask_user` 说明。若工具提示 iPhone 镜像剪贴板粘贴未生效，优先轻点/长按当前输入框尝试点击 iOS 原生「粘贴」气泡；若仍被 iOS 跨设备粘贴权限拦截且电脑端有同名应用，优先建议或切电脑端完成，或一次性提醒用户开启 iPhone「从其他 App 粘贴 → 允许」。\n\
        - 【过滤杂音】若原声只是咳嗽、键盘声、环境噪音或旁人无关闲聊，静默调用 `done(summary=\"\")`，不画屏不出声。\n\
     2. 【统一液态玻璃视觉展示（Apple Liquid Glass Platter 优先）】\n\
@@ -537,15 +538,15 @@ fn build_flagship_inference_options(
 }
 
 /// Zero-OCR-regression adaptive vision detail policy for OpenAI `gpt-6.3-astra` & `gpt-6.2-sol`:
-/// - Controlled probes show `1280p detail="low"` hits `1.1px` grounding (-78% vision tokens,
-///   -250..400ms TTFT) but misreads tiny 10px web digits, whereas single-image `1280p detail="high"`
-///   achieves 100% small-text OCR + `1.1px` grounding without needing `focus_crop`.
-/// - Always keep `detail="high"` on Step 1, zero-AX screens, manual zoom, oscillation recovery,
-///   read-only/article turns, and steps right after a page/window navigation or scroll; switch to
-///   fast `detail="low"` on same-window AX-backed continuation steps (`Wait`, `KeySequence`,
-///   `TypeText`, `Hotkey`, `FocusInput`, or Eco same-page clicks).
+/// - Single-image `1440p/q82` with `detail="high"` keeps full visual grounding precision across
+///   dense web UIs, modals, and zero-AX screens; only drop to fast `detail="low"` on same-window
+///   AX-backed non-visual continuations (`Wait`, `KeySequence`, `KeyHold`, `TypeText`, `Hotkey`,
+///   `ZoomRegion`).
+/// - Both Full (`6.3-astra`) and Eco (`6.2-sol`) stay at `detail="high"` after same-page clicks
+///   so newly revealed dropdowns, popovers, and dense SaaS controls never lose spatial resolution.
+#[allow(clippy::too_many_arguments)]
 fn openai_vision_detail(
-    eco_mode: bool,
+    _eco_mode: bool,
     step: usize,
     is_zero_ax_visual: bool,
     has_manual_zoom: bool,
@@ -563,7 +564,7 @@ fn openai_vision_detail(
     {
         return "high";
     }
-    if last_step_same_page_continuation || eco_mode {
+    if last_step_same_page_continuation {
         "low"
     } else {
         "high"
@@ -2219,6 +2220,339 @@ pub(crate) fn realtime_tools_schema(
     )
 }
 
+/// Action-graded post-step settle profile `(min_wait_ms, quiet_ms, max_wait_ms)` so fast
+/// in-place typing/hotkeys never waste time waiting while app switches, URL loads, native menu
+/// triggers, and iPhone Mirroring slide transitions always settle before the next frame capture.
+#[inline]
+fn settle_profile_for_step(
+    is_mirror_front: bool,
+    is_canvas_or_zero_ax: bool,
+    had_navigation: bool,
+    had_click_or_submit: bool,
+) -> (u64, u64, u64) {
+    if is_mirror_front {
+        (120, 160, 850)
+    } else if is_canvas_or_zero_ax {
+        if had_navigation {
+            (80, 130, 650)
+        } else {
+            (60, 110, 560)
+        }
+    } else if had_navigation {
+        (60, 90, 450)
+    } else if had_click_or_submit {
+        (24, 50, 220)
+    } else {
+        (16, 32, 100)
+    }
+}
+
+/// Filters noisy volatile text (clocks, timestamps, percentages, pure numbers) out of
+/// `ScreenReceipt` diffs so every token in the receipt carries real UI state transition signal.
+fn is_volatile_receipt_text(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return true;
+    }
+    let mut has_non_volatile = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit()
+            || matches!(
+                ch,
+                ':' | '/' | '-' | '.' | ',' | '%' | ' ' | 's' | 'S' | 'm' | 'M' | 'h' | 'H' | '秒' | '分' | '时'
+            )
+        {
+            continue;
+        }
+        has_non_volatile = true;
+        break;
+    }
+    !has_non_volatile
+}
+
+fn receipt_element_tag(el: &doudive_macos_sys::ReadableElement) -> Option<String> {
+    let title = el.title.trim();
+    if title.is_empty() || is_volatile_receipt_text(title) {
+        return None;
+    }
+    Some(clip(title, 26))
+}
+
+/// Pure in-memory `ScreenReceipt` comparing Step `N-1` vs Step `N` (zero threads, zero OS calls,
+/// <0.2ms) so models immediately see whether their previous action switched windows/pages, opened
+/// new controls/messages, changed values, or produced zero visible effect.
+fn build_screen_receipt(
+    prev_ax: Option<&doudive_macos_sys::AxSnapshot>,
+    curr_ax: Option<&doudive_macos_sys::AxSnapshot>,
+    prev_luma: &[u8],
+    curr_luma: &[u8],
+) -> Option<String> {
+    if prev_ax.is_none() && prev_luma.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<String> = Vec::new();
+    let mut had_meaningful_change = false;
+
+    if let (Some(prev), Some(curr)) = (prev_ax, curr_ax) {
+        if !prev.app_name.is_empty()
+            && !curr.app_name.is_empty()
+            && !prev.app_name.eq_ignore_ascii_case(&curr.app_name)
+        {
+            segments.push(format!("应用切换: {} → {}", prev.app_name, curr.app_name));
+            had_meaningful_change = true;
+        } else {
+            let prev_web = prev
+                .web
+                .as_ref()
+                .map(|w| w.title.trim())
+                .filter(|t| !t.is_empty());
+            let curr_web = curr
+                .web
+                .as_ref()
+                .map(|w| w.title.trim())
+                .filter(|t| !t.is_empty());
+            if prev_web != curr_web {
+                if let (Some(a), Some(b)) = (prev_web, curr_web) {
+                    segments.push(format!("页面切换: {} → {}", clip(a, 24), clip(b, 24)));
+                    had_meaningful_change = true;
+                }
+            }
+        }
+
+        if prev.elements.len() > 2 && curr.elements.len() > 2 {
+            use std::collections::{HashMap, HashSet};
+            let mut prev_keys: HashSet<(String, String)> = HashSet::new();
+            let mut prev_states: HashMap<(String, String), (String, Option<bool>)> = HashMap::new();
+            for el in &prev.elements {
+                if let Some(tag) = receipt_element_tag(el) {
+                    let key = (el.role.clone(), tag);
+                    prev_keys.insert(key.clone());
+                    if el.role != "AXSecureTextField" {
+                        prev_states
+                            .entry(key)
+                            .or_insert_with(|| (clip(el.value.trim(), 18), el.checked));
+                    }
+                }
+            }
+
+            let mut curr_keys: HashSet<(String, String)> = HashSet::new();
+            let mut appeared: Vec<String> = Vec::new();
+            let mut changed: Vec<String> = Vec::new();
+            let mut seen_appeared: HashSet<String> = HashSet::new();
+            let mut seen_changed: HashSet<String> = HashSet::new();
+
+            for el in &curr.elements {
+                let Some(tag) = receipt_element_tag(el) else {
+                    continue;
+                };
+                let key = (el.role.clone(), tag.clone());
+                curr_keys.insert(key.clone());
+                if !prev_keys.contains(&key) {
+                    if appeared.len() < 6 && seen_appeared.insert(tag.clone()) {
+                        let interactive = !matches!(
+                            el.role.as_str(),
+                            "AXStaticText" | "AXHeading" | "AXGroup" | "AXImage"
+                        );
+                        if interactive && !el.id.is_empty() {
+                            appeared.push(format!("{} {}", el.id, tag));
+                        } else {
+                            appeared.push(tag);
+                        }
+                    }
+                } else if el.role != "AXSecureTextField" && changed.len() < 3 {
+                    if let Some((old_val, old_chk)) = prev_states.get(&key) {
+                        let new_val = clip(el.value.trim(), 18);
+                        if el.checked != *old_chk {
+                            if let Some(chk) = el.checked {
+                                if seen_changed.insert(tag.clone()) {
+                                    changed.push(format!(
+                                        "{} {}",
+                                        tag,
+                                        if chk { "已选" } else { "未选" }
+                                    ));
+                                }
+                            }
+                        } else if new_val != *old_val
+                            && !(is_volatile_receipt_text(old_val)
+                                && is_volatile_receipt_text(&new_val))
+                            && seen_changed.insert(tag.clone())
+                        {
+                            let shown = if new_val.is_empty() {
+                                "已清空".to_owned()
+                            } else {
+                                format!("「{new_val}」")
+                            };
+                            changed.push(format!("{tag}→{shown}"));
+                        }
+                    }
+                }
+            }
+
+            let mut gone: Vec<String> = Vec::new();
+            let mut seen_gone: HashSet<String> = HashSet::new();
+            for el in &prev.elements {
+                let Some(tag) = receipt_element_tag(el) else {
+                    continue;
+                };
+                let key = (el.role.clone(), tag.clone());
+                if !curr_keys.contains(&key) && gone.len() < 4 && seen_gone.insert(tag.clone()) {
+                    gone.push(tag);
+                }
+            }
+
+            if !appeared.is_empty() {
+                segments.push(format!("新增: {}", appeared.join("、")));
+                had_meaningful_change = true;
+            }
+            if !changed.is_empty() {
+                segments.push(format!("状态更新: {}", changed.join("、")));
+                had_meaningful_change = true;
+            }
+            if !gone.is_empty() {
+                segments.push(format!("消失: {}", gone.join("、")));
+                had_meaningful_change = true;
+            }
+        }
+    }
+
+    if !had_meaningful_change {
+        if let Some(region) = doudive_vision::watch_content_change(prev_luma, curr_luma) {
+            segments.push(format!("检测到{region}"));
+        } else if !prev_luma.is_empty() && !curr_luma.is_empty() {
+            segments.push(
+                "画面与控件无明显变化（若上步操作预期应有响应，请核对焦点、坐标或改用原生菜单快捷键）"
+                    .to_owned(),
+            );
+        }
+    }
+
+    if segments.is_empty() {
+        None
+    } else {
+        Some(format!("[上步画面变更回执] {}", segments.join("；")))
+    }
+}
+
+#[derive(Debug)]
+enum WatchScreenOutcome {
+    Triggered {
+        region: &'static str,
+        elapsed_ms: u64,
+        coalesced_ms: u64,
+    },
+    TimedOut {
+        elapsed_secs: u64,
+    },
+    VoiceInterrupt((Vec<u8>, u64, Instant)),
+    TextInterrupt(String),
+    Cancelled,
+    CaptureStopped,
+}
+
+/// Zero-token event-driven screen watcher powered by `FrameHub::newer_than` +
+/// `doudive_vision::watch_content_change`:
+/// - Consumes 0 API tokens & near-0 CPU while idle (wakes only on new ScreenCaptureKit frames).
+/// - Ignores top 4% menu bar/clock ticks & blinking 2px text carets.
+/// - Coalesces consecutive burst updates (e.g. someone sending 2 chat lines in a row) for
+///   `settle_ms` (capped at `min(settle_ms * 2, 4000ms)`) before waking the model.
+/// - Immediately yields on voice audio (`audio_inbox`), text (`inbox`), pause/cancel (`changes`),
+///   or hard stop (`token`).
+#[allow(clippy::too_many_arguments)]
+async fn watch_screen_until_change(
+    frames: &FrameHub,
+    token: &AtomicBool,
+    changes: &mut tokio::sync::watch::Receiver<()>,
+    is_stopped: impl Fn() -> bool,
+    audio_inbox: &mut mpsc::UnboundedReceiver<(Vec<u8>, u64, Instant)>,
+    audio_inbox_open: &mut bool,
+    inbox: &mut mpsc::UnboundedReceiver<String>,
+    inbox_open: &mut bool,
+    baseline_sig: &[u8],
+    start_seq: u64,
+    timeout_sec: u64,
+    settle_ms: u64,
+) -> WatchScreenOutcome {
+    let watch_start = Instant::now();
+    let watch_deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec);
+    let max_coalesce = Duration::from_millis((settle_ms.saturating_mul(2)).min(4_000));
+    let mut last_seq = start_seq;
+    let mut first_change_region: Option<&'static str> = None;
+    let mut first_change_at: Option<tokio::time::Instant> = None;
+    let mut settle_deadline: Option<tokio::time::Instant> = None;
+    let mut prev_changed_sig = baseline_sig.to_vec();
+
+    loop {
+        if token.load(Ordering::Acquire) || is_stopped() {
+            return WatchScreenOutcome::Cancelled;
+        }
+        tokio::select! {
+            biased;
+            _ = changes.changed() => {
+                if token.load(Ordering::Acquire) || is_stopped() {
+                    return WatchScreenOutcome::Cancelled;
+                }
+            }
+            a = audio_inbox.recv(), if *audio_inbox_open => {
+                match a {
+                    Some(pkt) => return WatchScreenOutcome::VoiceInterrupt(pkt),
+                    None => *audio_inbox_open = false,
+                }
+            }
+            m = inbox.recv(), if *inbox_open => {
+                match m {
+                    Some(txt) => return WatchScreenOutcome::TextInterrupt(txt),
+                    None => *inbox_open = false,
+                }
+            }
+            _ = async {
+                if let Some(sd) = settle_deadline {
+                    tokio::time::sleep_until(sd).await;
+                }
+            }, if settle_deadline.is_some() => {
+                let region = first_change_region.unwrap_or("画面内容变化");
+                let coalesced_ms = first_change_at
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(settle_ms);
+                return WatchScreenOutcome::Triggered {
+                    region,
+                    elapsed_ms: watch_start.elapsed().as_millis() as u64,
+                    coalesced_ms,
+                };
+            }
+            _ = tokio::time::sleep_until(watch_deadline) => {
+                return WatchScreenOutcome::TimedOut {
+                    elapsed_secs: watch_start.elapsed().as_secs().max(1),
+                };
+            }
+            frame_opt = frames.newer_than(last_seq) => {
+                let Some(frame) = frame_opt else {
+                    return WatchScreenOutcome::CaptureStopped;
+                };
+                last_seq = frame.seq;
+                if first_change_region.is_none() {
+                    if let Some(region) = doudive_vision::watch_content_change(baseline_sig, &frame.luma_sig) {
+                        first_change_region = Some(region);
+                        let now_t = tokio::time::Instant::now();
+                        first_change_at = Some(now_t);
+                        prev_changed_sig = frame.luma_sig.clone();
+                        settle_deadline = Some(now_t + Duration::from_millis(settle_ms));
+                        bridge::append_log(&format!(
+                            "[WATCH] 检测到{region}，合并等待 {settle_ms}ms 后唤醒模型..."
+                        ));
+                    }
+                } else if doudive_vision::watch_content_change(&prev_changed_sig, &frame.luma_sig).is_some() {
+                    prev_changed_sig = frame.luma_sig.clone();
+                    if let Some(first_at) = first_change_at {
+                        let extended = (tokio::time::Instant::now() + Duration::from_millis(settle_ms))
+                            .min(first_at + max_coalesce);
+                        settle_deadline = Some(extended);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn content_fingerprint(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.as_bytes() {
@@ -2409,32 +2743,48 @@ async fn capture_live_desktop_snapshot(
 /// Empirically verified on `doubao-seed-2-1-lite` (`ep-fast`):
 /// - Attaching a 2nd cropped `focus_crop` image poisons single-image `[0..1000]` grounding by up
 ///   to 101px (the model outputs crop-local ratios instead of global desktop coordinates).
-/// - Zero-AX / `iPhone Mirroring` windows achieve 1.4px average error (0.0px on 14px icons) using
-///   ONE crisp `1440px / q82` whole-desktop image with `detail="high"` (~1,860 tok — fewer tokens
-///   and 150ms faster than `1080p low + focus_crop`).
-/// - Normal AX-backed desktop windows stay at `1080px / q76` + `detail="low"` (1.9px + AX snap).
+/// - Volcengine Doubao-Seed-2.x `detail="high"` allows up to `1280` image tokens (`~2.25M px` at
+///   `width*height/1764`). Sending `1600px / q82` (`1600×1034 ≈ 1.65M px ≈ 938 tokens < 1280`)
+///   avoids ALL server-side downscaling while giving 2.2× sharper spatial grounding than `1080p/low`
+///   (`~427 tok`) on Step 1, clicks, guides, annotations, zero-AX / iPhone Mirroring, and page loads.
+/// - Only drop to `1080px / q76` + `detail="low"` in `Fastest` mode on Step 2+ same-page non-visual
+///   continuations (`Wait`, `TypeText`, `KeySequence`, `KeyHold`, `Hotkey`, `ZoomRegion`) over an
+///   AX-backed desktop window.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn volcengine_vision_profile_and_detail(
     speed: ModelSpeed,
+    step: usize,
     is_zero_ax_visual: bool,
     has_manual_zoom: bool,
     oscillating: bool,
+    is_read_only_or_article: bool,
+    prev_step_changed_view: bool,
+    last_step_same_page_continuation: bool,
 ) -> (AdaptiveJpegProfile, &'static str) {
-    if is_zero_ax_visual || has_manual_zoom || oscillating || speed != ModelSpeed::Fastest {
-        (
-            AdaptiveJpegProfile {
-                max_width: 1440,
-                quality: 82,
-            },
-            "high",
-        )
-    } else {
+    if speed == ModelSpeed::Fastest
+        && step > 1
+        && !is_zero_ax_visual
+        && !has_manual_zoom
+        && !oscillating
+        && !is_read_only_or_article
+        && !prev_step_changed_view
+        && last_step_same_page_continuation
+    {
         (
             AdaptiveJpegProfile {
                 max_width: 1080,
                 quality: 76,
             },
             "low",
+        )
+    } else {
+        (
+            AdaptiveJpegProfile {
+                max_width: 1600,
+                quality: 82,
+            },
+            "high",
         )
     }
 }
@@ -2537,11 +2887,16 @@ async fn capture_live_desktop_snapshot_with_profile(
                 win_rect,
             };
         };
-        let snap =
-            ax_engine.capture_frontmost_bounded(Some(pid), Some(&app), geom, 64, LIVE_AX_BUDGET_MS);
+        let snap = ax_engine.capture_frontmost_bounded(
+            Some(pid),
+            Some(&app),
+            geom,
+            128,
+            LIVE_AX_BUDGET_MS,
+        );
         let menu_line = ax_engine.menu_shortcuts_summary(pid);
         let mouse_line = format_mouse_context(geom, mouse_pos, Some(&snap));
-        let mut text = snap.to_prompt_text(48);
+        let mut text = snap.to_prompt_text(72);
         if text.chars().count() > MAX_AX_CONTEXT_CHARS {
             text = text.chars().take(MAX_AX_CONTEXT_CHARS).collect();
         }
@@ -2572,13 +2927,13 @@ async fn capture_live_desktop_snapshot_with_profile(
     let is_zero_ax_visual = front_bundle.as_deref() == Some("com.apple.ScreenContinuity")
         || ax_snap.as_ref().is_none_or(|s| s.elements.len() <= 2);
 
-    // When `focus_crop` is disabled (Volcengine Ark single-image grounding) and a zero-AX /
-    // iPhone Mirroring window is frontmost, upgrade the single whole-desktop JPEG to 1440px/q82
-    // so tiny icons stay razor-sharp without multi-image coordinate confusion (~4ms from cached frame).
-    if !include_focus_crop && is_zero_ax_visual && profile.max_width < 1440 {
+    // When `focus_crop` is disabled (single-image grounding) and a zero-AX / iPhone Mirroring
+    // window is frontmost, upgrade the single whole-desktop JPEG to 1600px/q82 so tiny icons
+    // stay razor-sharp without multi-image coordinate confusion (~4ms from cached frame).
+    if !include_focus_crop && is_zero_ax_visual && profile.max_width < 1600 {
         let frame_hi = frame.clone();
         if let Ok(Ok(hi_jpeg)) =
-            tokio::task::spawn_blocking(move || frame_hi.jpeg(1440, 82)).await
+            tokio::task::spawn_blocking(move || frame_hi.jpeg(1600, 82)).await
         {
             jpeg = hi_jpeg;
         }
@@ -2762,6 +3117,13 @@ impl WarmResponsesWs {
         );
         let should_prewarm = settings.use_openai_native_audio()
             && base_url.trim_end_matches('/') == doudive_config::DEFAULT_OPENAI_BASE_URL;
+        let prewarm_extra_tools = if settings.is_astra_eco_mode()
+            && doudive_config::is_openai_native_audio_model(&model)
+        {
+            vec![doudive_ark::tools::record_intent_tool_schema()]
+        } else {
+            Vec::new()
+        };
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         let url_bg = base_url.clone();
         let model_bg = model.clone();
@@ -2773,13 +3135,28 @@ impl WarmResponsesWs {
                     let mut ws = OpenAiResponsesWs::connect(&key, &url_bg).await?;
                     let prewarm_id = if should_prewarm {
                         match tokio::time::timeout(
-                            Duration::from_millis(1800),
-                            ws.prewarm(&model_bg, mode, &custom_instructions, speed, opts),
+                            Duration::from_millis(6000),
+                            ws.prewarm_with_tools(
+                                &model_bg,
+                                mode,
+                                &custom_instructions,
+                                prewarm_extra_tools,
+                                speed,
+                                opts,
+                            ),
                         )
                         .await
                         {
                             Ok(Ok(id)) if !id.is_empty() => Some(id),
-                            _ => None,
+                            // Never hand back a socket that still has an unread in-flight
+                            // `response.completed` from a timed-out/failed prewarm frame.
+                            Ok(Err(e)) => return Err(e),
+                            Err(_) => {
+                                anyhow::bail!("OpenAI Responses WS background prewarm timed out")
+                            }
+                            Ok(Ok(_)) => {
+                                anyhow::bail!("OpenAI Responses WS background prewarm returned empty id")
+                            }
                         }
                     } else {
                         None
@@ -2879,8 +3256,9 @@ pub(crate) fn begin_flagship_input(rt: &DoudiveRuntime) {
     }
     let key = rt.openai_key.read().0.clone();
     if !key.is_empty() {
+        let effective_pref = rt.effective_custom_instructions(&settings);
         let custom = build_astra_custom_instructions(
-            &settings.custom_instructions,
+            &effective_pref,
             settings.is_astra_eco_mode(),
         );
         *slot = Some(WarmResponsesWs::opening_prewarmed(
@@ -2922,8 +3300,9 @@ async fn ensure_warm_responses_ws(
     {
         return;
     }
+    let effective_pref = rt.effective_custom_instructions(settings);
     let custom = build_astra_custom_instructions(
-        &settings.custom_instructions,
+        &effective_pref,
         settings.is_astra_eco_mode(),
     );
     *guard = Some(WarmResponsesWs::opening_prewarmed(
@@ -5220,23 +5599,21 @@ pub(crate) async fn run_live_video_session_for_test(
     .await
 }
 
-/// Local calibrated utterance segmenter for Route A (`gpt-6.3-astra` native audio).
-/// Uses sustained onset debouncing (60ms) to reject keyboard clicks and ambient hum without
-/// ever freezing running tasks or triggering 12s deadlocks.
+/// Neural streaming utterance segmenter for Route A (`gpt-6.3-astra` / Doubao native audio).
+/// Delegates directly to `doudive_audio::AudioPipeline::realtime()` (`earshot 2.0.0` 16ms neural
+/// speech classifier + 76–444Hz pitch autocorrelation noise filter + `NoiseWindow` + 380ms
+/// pre-roll) so short barge-in commands ("停！/别玩了") trigger cleanly while keyboard clicks,
+/// mouse clicks, and steady fan noise are rejected without hand-tuning raw RMS thresholds.
 struct AstraUtteranceGate {
-    noise_floor: f32,
-    preroll: VecDeque<f32>,
-    in_speech: bool,
-    onset_samples: usize,
-    voiced_samples: usize,
-    silence_samples: usize,
-    pcm16: Vec<i16>,
+    pipeline: doudive_audio::AudioPipeline,
     last_voice: Option<Instant>,
     last_active_utterance: Option<Instant>,
+    last_discard_log: Option<Instant>,
 }
 
 enum AstraGateEvent {
     SpeechOnset,
+    SpeechDiscarded,
     Utterance {
         pcm16: Vec<i16>,
         duration_ms: u64,
@@ -5245,41 +5622,19 @@ enum AstraGateEvent {
 }
 
 impl AstraUtteranceGate {
-    const CHUNK: usize = 320; // 20ms @ 16kHz
-    const PREROLL_SAMPLES: usize = 16_000 * 240 / 1000;
-    const ONSET_MIN_SAMPLES: usize = 16_000 * 60 / 1000;
-    /// During an active task, require 220ms of sustained near-field speech above a raised
-    /// threshold (and 480ms total voiced duration + 1.2s barge-in cooldown) so room noise,
-    /// keyboard/mouse clicks, sighs, or brief background voices never cause `abandon_stream`
-    /// storms that thrash the context chain and desync clicks.
-    const ACTIVE_ONSET_MIN_SAMPLES: usize = 16_000 * 220 / 1000;
-    const MIN_VOICED_SAMPLES: usize = 16_000 * 180 / 1000;
-    const ACTIVE_MIN_VOICED_SAMPLES: usize = 16_000 * 480 / 1000;
-    const ACTIVE_BARGE_IN_COOLDOWN: Duration = Duration::from_millis(1200);
-    /// Dynamic conversational pause window when idle: short commands (< 1.6s) fire briskly
-    /// after 320ms silence while longer multi-clause sentences get 440ms so they aren't chopped.
-    const IDLE_SHORT_ENDPOINT_SILENCE_SAMPLES: usize = 16_000 * 320 / 1000;
-    const IDLE_LONG_ENDPOINT_SILENCE_SAMPLES: usize = 16_000 * 440 / 1000;
-    const SHORT_UTTERANCE_VOICED_SAMPLES: usize = 16_000 * 1600 / 1000;
-    const ACTIVE_ENDPOINT_SILENCE_SAMPLES: usize = 16_000 * 340 / 1000;
-    const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 20;
+    /// Strict 20ms packet size required by `doudive_audio::room::Room` periodicity analysis.
+    const CHUNK: usize = 320;
+    const ACTIVE_BARGE_IN_COOLDOWN: Duration = Duration::from_millis(350);
+    const IDLE_ENDPOINT_QUIET_MS: usize = 460;
+    const ACTIVE_ENDPOINT_QUIET_MS: usize = 340;
 
     fn new() -> Self {
         Self {
-            noise_floor: 0.0025,
-            preroll: VecDeque::with_capacity(Self::PREROLL_SAMPLES + Self::CHUNK),
-            in_speech: false,
-            onset_samples: 0,
-            voiced_samples: 0,
-            silence_samples: 0,
-            pcm16: Vec::new(),
+            pipeline: doudive_audio::AudioPipeline::neural_utterance(),
             last_voice: None,
             last_active_utterance: None,
+            last_discard_log: None,
         }
-    }
-
-    fn f32_to_i16(s: f32) -> i16 {
-        (s.clamp(-1.0, 1.0) * 32767.0) as i16
     }
 
     fn push(
@@ -5289,103 +5644,62 @@ impl AstraUtteranceGate {
         tts_playing: bool,
     ) -> Vec<AstraGateEvent> {
         let mut events = Vec::new();
-        let onset_min = if task_active {
-            Self::ACTIVE_ONSET_MIN_SAMPLES
+        let min_quiet_ms = if task_active {
+            Self::ACTIVE_ENDPOINT_QUIET_MS
         } else {
-            Self::ONSET_MIN_SAMPLES
-        };
-        let min_voiced = if task_active {
-            Self::ACTIVE_MIN_VOICED_SAMPLES
-        } else {
-            Self::MIN_VOICED_SAMPLES
+            Self::IDLE_ENDPOINT_QUIET_MS
         };
         for chunk in samples.chunks(Self::CHUNK) {
             if chunk.is_empty() {
                 continue;
             }
-            let rms = NearFieldGate::rms(chunk);
-            if !self.in_speech {
-                self.preroll.extend(chunk.iter().copied());
-                while self.preroll.len() > Self::PREROLL_SAMPLES {
-                    self.preroll.pop_front();
-                }
-                let in_barge_cooldown = task_active
-                    && self
-                        .last_active_utterance
-                        .is_some_and(|t| t.elapsed() < Self::ACTIVE_BARGE_IN_COOLDOWN);
-                let onset_th = if tts_playing {
-                    (self.noise_floor * 5.4).clamp(0.042, 0.095)
-                } else if task_active {
-                    (self.noise_floor * 5.2).clamp(0.038, 0.095)
-                } else {
-                    (self.noise_floor * 3.2).clamp(0.012, 0.065)
-                };
-                if !in_barge_cooldown && rms >= onset_th {
-                    self.onset_samples = self.onset_samples.saturating_add(chunk.len());
-                    if self.onset_samples >= onset_min {
-                        self.in_speech = true;
-                        self.voiced_samples = self.onset_samples;
-                        self.onset_samples = 0;
-                        self.silence_samples = 0;
+            // Only toggle strict barge-in mode while NOT mid-utterance so a task ending or
+            // starting mid-sentence never shifts the sustain threshold or wipes pre-roll.
+            if !self.pipeline.is_in_speech() {
+                self.pipeline.set_barge_in_strict(task_active || tts_playing);
+            }
+            if let Some(ev) = self
+                .pipeline
+                .push_streaming(chunk, false, false, false, min_quiet_ms)
+            {
+                match ev {
+                    doudive_audio::VadEvent::SpeechStarted => {
                         self.last_voice = Some(Instant::now());
-                        self.pcm16.clear();
-                        self.pcm16.reserve(self.preroll.len() + 16_000);
-                        for s in self.preroll.drain(..) {
-                            self.pcm16.push(Self::f32_to_i16(s));
-                        }
                         events.push(AstraGateEvent::SpeechOnset);
                     }
-                } else {
-                    self.onset_samples = 0;
-                    if !tts_playing && !in_barge_cooldown {
-                        self.noise_floor =
-                            (self.noise_floor * 0.93 + rms * 0.07).clamp(0.0008, 0.020);
-                    }
-                }
-            } else {
-                for &s in chunk {
-                    self.pcm16.push(Self::f32_to_i16(s));
-                }
-                let sustain_th = if task_active {
-                    (self.noise_floor * 3.0).clamp(0.016, 0.065)
-                } else {
-                    (self.noise_floor * 1.9).clamp(0.0055, 0.045)
-                };
-                if rms >= sustain_th {
-                    self.voiced_samples = self.voiced_samples.saturating_add(chunk.len());
-                    self.silence_samples = 0;
-                    self.last_voice = Some(Instant::now());
-                } else {
-                    self.silence_samples = self.silence_samples.saturating_add(chunk.len());
-                }
-                let endpoint_silence = if task_active {
-                    Self::ACTIVE_ENDPOINT_SILENCE_SAMPLES
-                } else if self.voiced_samples < Self::SHORT_UTTERANCE_VOICED_SAMPLES {
-                    Self::IDLE_SHORT_ENDPOINT_SILENCE_SAMPLES
-                } else {
-                    Self::IDLE_LONG_ENDPOINT_SILENCE_SAMPLES
-                };
-                if self.silence_samples >= endpoint_silence
-                    || self.pcm16.len() >= Self::MAX_UTTERANCE_SAMPLES
-                {
-                    let pcm16 = std::mem::take(&mut self.pcm16);
-                    let voiced = self.voiced_samples;
-                    let speech_end = self.last_voice.take().unwrap_or_else(Instant::now);
-                    self.in_speech = false;
-                    self.voiced_samples = 0;
-                    self.silence_samples = 0;
-                    if voiced >= min_voiced {
-                        if task_active {
-                            self.last_active_utterance = Some(Instant::now());
+                    doudive_audio::VadEvent::SpeechEnded {
+                        pcm16, duration_ms, ..
+                    } => {
+                        let in_barge_cooldown = task_active
+                            && self
+                                .last_active_utterance
+                                .is_some_and(|t| t.elapsed() < Self::ACTIVE_BARGE_IN_COOLDOWN);
+                        if !in_barge_cooldown {
+                            if task_active {
+                                self.last_active_utterance = Some(Instant::now());
+                            }
+                            let speech_end =
+                                self.last_voice.take().unwrap_or_else(Instant::now);
+                            events.push(AstraGateEvent::Utterance {
+                                pcm16,
+                                duration_ms,
+                                speech_end,
+                            });
                         }
-                        let duration_ms = (pcm16.len() as u64 * 1000) / 16_000;
-                        events.push(AstraGateEvent::Utterance {
-                            pcm16,
-                            duration_ms,
-                            speech_end,
-                        });
+                    }
+                    doudive_audio::VadEvent::Discarded => {
+                        let should_log = self
+                            .last_discard_log
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                        if should_log {
+                            self.last_discard_log = Some(Instant::now());
+                            bridge::append_log("[AUDIO] 神经 VAD 已过滤短噪音/非人声段");
+                        }
+                        events.push(AstraGateEvent::SpeechDiscarded);
                     }
                 }
+            } else if self.pipeline.is_in_speech() && self.pipeline.last_block_voiced() {
+                self.last_voice = Some(Instant::now());
             }
         }
         events
@@ -5518,7 +5832,7 @@ async fn run_astra_native_audio_session(
 
     rt.voice_route(&alive, VoiceRoute::Transcription);
     bridge::append_log(&format!(
-        "[AUDIO] {} 原声单跳就绪（Fast={} · 语音播报={} · 450ms 自然停顿 · 无中间 STT）",
+        "[AUDIO] {} 原声单跳就绪（Fast={} · 语音播报={} · earshot 2.0 神经 VAD · 460ms 自然换气保护 · 无中间 STT）",
         settings.effective_action_model(),
         settings.effective_openai_priority_tier(),
         settings.effective_voice_reply()
@@ -5535,13 +5849,34 @@ async fn run_astra_native_audio_session(
                 for ev in gate.push(&samples, task_active, tts_playing) {
                     match ev {
                         AstraGateEvent::SpeechOnset => {
+                            rt.user_speaking.store(true, Ordering::Release);
                             rt.stop_voice_reply();
+                            if task_active && rt.abort_interruptible_action_for_speech() {
+                                bridge::append_log(
+                                    "[VOICE] 检测到人声开口，已秒断当前连发/等待动作",
+                                );
+                            }
                             if settings.live_backend == doudive_config::LiveBackendKind::OpenAi {
                                 begin_flagship_input(&rt);
                             } else {
                                 let warm_client = rt.ark.read().clone();
                                 tokio::spawn(async move {
                                     warm_client.warm_connection().await;
+                                });
+                            }
+                            // Pre-encode the latest captured frame into `RawFrame`'s in-memory
+                            // JPEG cache while the user speaks (all models: OpenAI 1440/q82,
+                            // Volcengine 1600/q82) so unchanged screens take ~0ms at speech-end.
+                            if let Some(frame_pre) = rt.frames.latest() {
+                                let pre_width = if settings.live_backend
+                                    == doudive_config::LiveBackendKind::OpenAi
+                                {
+                                    1440
+                                } else {
+                                    1600
+                                };
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = frame_pre.jpeg(pre_width, 82);
                                 });
                             }
                             point = crate::pointing::Point::capture(&rt);
@@ -5551,6 +5886,9 @@ async fn run_astra_native_audio_session(
                                     "Listening · 聆听中",
                                 );
                             }
+                        }
+                        AstraGateEvent::SpeechDiscarded => {
+                            rt.user_speaking.store(false, Ordering::Release);
                         }
                         AstraGateEvent::Utterance {
                             pcm16,
@@ -5569,6 +5907,7 @@ async fn run_astra_native_audio_session(
                                 speech_end,
                                 point.take(),
                             );
+                            rt.user_speaking.store(false, Ordering::Release);
                         }
                     }
                 }
@@ -5578,6 +5917,7 @@ async fn run_astra_native_audio_session(
         }
     }
 
+    rt.user_speaking.store(false, Ordering::Release);
     rt.prewarm_openai_connections();
 }
 
@@ -6188,15 +6528,35 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     };
     let (audio_inbox_tx, mut audio_inbox) =
         mpsc::unbounded_channel::<(Vec<u8>, u64, Instant)>();
-    *exec.agent_audio_inbox.lock() = Some((loop_id, audio_inbox_tx));
-    let _audio_guard = AudioInboxGuard {
-        slot: &exec.agent_audio_inbox,
-        id: loop_id,
-    };
     let mut audio_inbox_open = true;
     let mut original_audio_wav: Option<Vec<u8>> = initial_audio_wav.clone();
     let mut prior_audio_wavs: Vec<Vec<u8>> = initial_audio_wav.iter().cloned().collect();
     let mut pending_audio_update: Option<(Vec<u8>, u64, Instant)> = None;
+    {
+        // Strict lock order matching `deliver_native_audio_utterance`:
+        // `agent_audio_inbox` -> `starting_native_audio_at` -> `pending_startup_audio`.
+        let mut inbox_slot = exec.agent_audio_inbox.lock();
+        *inbox_slot = Some((loop_id, audio_inbox_tx));
+        *exec.starting_native_audio_at.lock() = None;
+        let mut startup_q = exec.pending_startup_audio.lock();
+        while let Some((wav, dur_ms, _speech_end, queued_at)) = startup_q.pop_front() {
+            if queued_at.elapsed() < Duration::from_secs(6) {
+                prior_audio_wavs.push(wav.clone());
+                if prior_audio_wavs.len() > 2 {
+                    let excess = prior_audio_wavs.len() - 2;
+                    prior_audio_wavs.drain(..excess);
+                }
+                original_audio_wav = Some(wav);
+                bridge::append_log(&format!(
+                    "[VOICE] [Astra 合并启动期续说] {dur_ms}ms（已合入首步双段音频）"
+                ));
+            }
+        }
+    }
+    let _audio_guard = AudioInboxGuard {
+        slot: &exec.agent_audio_inbox,
+        id: loop_id,
+    };
     let is_voice_turn = exec.spoken_end().is_some() || initial_audio_wav.is_some();
 
     if !trusted_resume {
@@ -6395,7 +6755,17 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
 
     let task_id = exec.task_ledger.current_ids().0;
     let mut changes = exec.task_ledger.watch_execution();
-    for step in 1..=max_steps {
+    let mut prev_step_ax_snap: Option<Arc<doudive_macos_sys::AxSnapshot>> = None;
+    let mut prev_step_luma_sig: Vec<u8> = Vec::new();
+    let mut step: usize = 0;
+    let mut effective_steps: usize = 0;
+    let mut watch_cycles: usize = 0;
+    let mut total_watch_secs: u64 = 0;
+    const MAX_WATCH_CYCLES: usize = 20;
+    const MAX_TOTAL_WATCH_SECS: u64 = 3600;
+    while effective_steps < max_steps {
+        step += 1;
+        effective_steps += 1;
         if !exec
             .task_ledger
             .wait_for_execution(task_id, &mut changes)
@@ -6525,15 +6895,15 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 let s = if document_only {
                     article_snap
                 } else {
-                    // Single-image `1280p/q80` (`include_focus_crop=false`; zero-AX / iPhone
-                    // Mirroring auto-upgrades to `1440p/q82`), saving ~1,050 tokens & ~300ms
-                    // at identical 1.1px precision and 100% small-text OCR.
+                    // Single-image `1440p/q82` (`include_focus_crop=false`; zero-AX / iPhone
+                    // Mirroring auto-upgrades to `1600p/q82`) for crisp grounding on wide Retina
+                    // screens without multi-image crop coordinate confusion.
                     capture_live_desktop_snapshot_with_profile(
                         &exec.frames,
                         &exec.live_ax,
                         AdaptiveJpegProfile {
-                            max_width: 1280,
-                            quality: 80,
+                            max_width: 1440,
+                            quality: 82,
                         },
                         settings.enable_ax_tree,
                         false,
@@ -6626,15 +6996,25 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 let is_mirror_front = !cfg!(test)
                     && bridge::frontmost_bundle_id().as_deref()
                         == Some("com.apple.ScreenContinuity");
+                let is_ro_cap = matches!(
+                    exec.task_ledger.current_capability(),
+                    crate::task_ledger::TurnCapability::ReadOnlyPage
+                        | crate::task_ledger::TurnCapability::InspectOnly
+                        | crate::task_ledger::TurnCapability::GuideOnly
+                );
                 let (profile, _) = volcengine_vision_profile_and_detail(
                     settings.model_speed,
+                    step,
                     is_mirror_front,
                     pending_zoom_crop.is_some(),
                     is_action_oscillating(&recent_osc_keys) || click_history.revisited(),
+                    is_ro_cap,
+                    last_step_navigated_view,
+                    last_step_same_page_continuation,
                 );
                 // Volcengine Ark models use single-image `[0..1000]` grounding (`include_focus_crop=false`):
-                // 1080p/q76 on AX-backed desktop windows, auto-upgraded to 1440p/q82 on zero-AX /
-                // iPhone Mirroring windows so tiny controls hit ~1.4px accuracy with zero crop offset.
+                // `1600p/q82` + `detail="high"` (~938 tok < 1280 high-tier cap) on all visual
+                // grounding turns, dropping to `1080p/q76` + `low` only on same-page continuations.
                 capture_live_desktop_snapshot_with_profile(
                     &exec.frames,
                     &exec.live_ax,
@@ -6644,16 +7024,14 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 )
                 .await
             } else if !is_volcengine {
-                // Single-image `1280p/q80` (`include_focus_crop=false`; zero-AX / iPhone
-                // Mirroring auto-upgrades to `1440p/q82`) for OpenAI `6.3-astra` & `6.2-sol`:
-                // saves ~1,050 redundant `focus_crop` tokens & ~300ms with identical 1.1px
-                // precision and 100% small-text OCR.
+                // Single-image `1440p/q82` (`include_focus_crop=false`; zero-AX / iPhone
+                // Mirroring auto-upgrades to `1600p/q82`) for OpenAI `6.3-astra` & `6.2-sol`.
                 capture_live_desktop_snapshot_with_profile(
                     &exec.frames,
                     &exec.live_ax,
                     AdaptiveJpegProfile {
-                        max_width: 1280,
-                        quality: 80,
+                        max_width: 1440,
+                        quality: 82,
                     },
                     settings.enable_ax_tree,
                     false,
@@ -6860,9 +7238,13 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         let detail = if is_volcengine {
             volcengine_vision_profile_and_detail(
                 settings.model_speed,
+                step,
                 is_zero_ax_visual,
                 has_manual_zoom,
                 oscillating,
+                is_read_only_or_article,
+                prev_step_changed_view,
+                last_step_same_page_continuation,
             )
             .1
         } else {
@@ -7037,7 +7419,26 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 step_audio_interrupt_ms = Some(dur_ms);
                 step_has_native_audio = true;
             } else if let Some(wav_bytes) = initial_audio_wav.take() {
-                parts.push(MultimodalPart::AudioWav { bytes: wav_bytes });
+                // Also fold any rapid follow-up clause that arrived during Step 1 snapshot capture
+                // so split sentences are heard in full on the very first model turn.
+                while let Ok((extra_wav, extra_ms, _)) = audio_inbox.try_recv() {
+                    prior_audio_wavs.push(extra_wav.clone());
+                    if prior_audio_wavs.len() > 2 {
+                        let excess = prior_audio_wavs.len() - 2;
+                        prior_audio_wavs.drain(..excess);
+                    }
+                    original_audio_wav = Some(extra_wav);
+                    bridge::append_log(&format!(
+                        "[VOICE] [Astra 首步合并续说] {extra_ms}ms"
+                    ));
+                }
+                if prior_audio_wavs.len() > 1 {
+                    for seg in &prior_audio_wavs {
+                        parts.push(MultimodalPart::AudioWav { bytes: seg.clone() });
+                    }
+                } else {
+                    parts.push(MultimodalPart::AudioWav { bytes: wav_bytes });
+                }
                 step_has_native_audio = true;
             } else if prev_response_id.is_none() {
                 if !prior_audio_wavs.is_empty() {
@@ -7080,7 +7481,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         let mut prompt = String::new();
         if let Some(dur_ms) = step_audio_interrupt_ms {
             prompt.push_str(&format!(
-                "[用户刚刚说出新的补充/更正原声指令（{dur_ms}ms），请直接听取附带音频并立即服从最新要求；若用户要求停止/取消/别动，立即调用 done(summary=\"\")；若仅为环境噪音或无关杂音，忽略音频并继续当前画面任务。]\n"
+                "[用户刚刚主动说出新的语音指令（{dur_ms}ms），请认真听取附带音频并立即优先回应/执行最新要求：若用户在提问、打招呼、叫停或改变指令，请直接用 screen_draw 回应、执行新动作或调用 done(summary=\"\") 停止，切勿忽略用户语音机械重复上一步（尤其是 gui_watch_screen）；仅当音频明确不含任何人类说话、纯属咳嗽或背景杂音时才继续原任务。]\n"
             ));
         }
         if step > 1 {
@@ -7143,6 +7544,28 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             prompt.push_str(&format!(
                 "[第 {step} 步最新画面] 请依据最新画面和控件继续完成用户目标；未完全达成前勿调用 done。\n"
             ));
+        }
+        if step > 1 && !document_only {
+            if exec
+                .task_ledger
+                .verify_egress(
+                    crate::task_ledger::EgressKind::AxContext,
+                    &egress_surface,
+                    Some(egress_epoch_now),
+                )
+                .is_ok()
+            {
+                let curr_luma = snap.as_ref().map(|s| s.luma_sig.as_slice()).unwrap_or(&[]);
+                if let Some(receipt) = build_screen_receipt(
+                    prev_step_ax_snap.as_deref(),
+                    ax_now_ref,
+                    &prev_step_luma_sig,
+                    curr_luma,
+                ) {
+                    prompt.push_str(&receipt);
+                    prompt.push('\n');
+                }
+            }
         }
         let scroll_note = scroll_state.note();
         if !scroll_note.is_empty() {
@@ -7566,6 +7989,11 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             .map(|s| s.luma_sig.clone())
             .unwrap_or_default();
         let mut executed: usize = 0;
+        let mut step_had_watch = false;
+        let mut watch_interrupted_this_step = false;
+        let mut step_had_navigation = false;
+        let mut step_had_click_or_submit = false;
+        let mut watch_baseline_sig_override: Option<Vec<u8>> = None;
         let mut skip_reason: &'static str = "none";
         let mut settled_open_pixels = None;
         let mut refresh_after_wait = false;
@@ -7644,7 +8072,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 }
                 // Route A mid-task native audio interruption: immediately cancel stale stream
                 // and re-plan with the new raw WAV + fresh screen on the next step.
-                a = audio_inbox.recv(), if audio_inbox_open => {
+                a = audio_inbox.recv(), if audio_inbox_open && !watch_interrupted_this_step => {
                     match a {
                         Some((wav_bytes, dur_ms, speech_end)) => {
                             if let Some(preview) = active_screen_draw_preview.take() {
@@ -7691,7 +8119,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     continue;
                 }
                 // Give queued corrections priority over a simultaneously ready tool.
-                m = inbox.recv(), if inbox_open => {
+                m = inbox.recv(), if inbox_open && !watch_interrupted_this_step => {
                     match m {
                         Some(raw_m) => {
                             let (already_amended, m) = match raw_m.strip_prefix(crate::orchestrator::AMENDED_INBOX_PREFIX) {
@@ -8061,7 +8489,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     }
                     if !superseded_by_steer {
                         bridge::append_log(&format!(
-                            "[WARN] 工具参数无效，已要求模型修正: {issue}"
+                            "[WARN] 工具参数无效，已要求模型修正: {issue} ({issue:?})"
                         ));
                         step_outputs.push((
                             call_id,
@@ -8776,6 +9204,230 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 step_outputs.push((inv.call_id, "ERROR: Unable to capture zoom crop.".into()));
                 continue;
             }
+            if let AgentAction::WatchScreen {
+                timeout_sec,
+                settle_ms,
+                reason,
+            } = &inv.action
+            {
+                skip_reason = "watch";
+                // Always truncate any trailing tool calls (especially an accidental `done()`)
+                // bundled after `gui_watch_screen`, and cancel any earlier `done` proposal.
+                truncate_batch_after_wait = true;
+                finished_proof = None;
+                if watch_cycles >= MAX_WATCH_CYCLES || total_watch_secs >= MAX_TOTAL_WATCH_SECS {
+                    step_outputs.push((
+                        inv.call_id,
+                        format!(
+                            "WATCH_LIMIT_REACHED: 已累计值守 {watch_cycles} 轮 / {total_watch_secs}s 上限。请用 screen_draw 向用户汇报当前情况后调用 done 结束。"
+                        ),
+                    ));
+                    continue;
+                }
+                let timeout_sec = (*timeout_sec).clamp(15, 600);
+                let settle_ms = (*settle_ms).clamp(300, 3000);
+                // If earlier actions in this same batch mutated the UI (e.g. just sent a chat
+                // message before watching for a reply), let OUR OWN UI update settle first so our
+                // own outgoing bubble never false-triggers the watcher!
+                if executed > 0 && !before_sig.is_empty() {
+                    let is_mirror_front = bridge::frontmost_bundle_id().as_deref()
+                        == Some("com.apple.ScreenContinuity");
+                    let is_canvas = is_mirror_front
+                        || ax_snap_for_step
+                            .as_ref()
+                            .is_none_or(|s| s.elements.len() <= 2);
+                    let (min_ms, quiet_ms, max_ms) = settle_profile_for_step(
+                        is_mirror_front,
+                        is_canvas,
+                        step_had_navigation,
+                        step_had_click_or_submit,
+                    );
+                    let _ = exec
+                        .frames
+                        .wait_for_settle(
+                            &before_sig,
+                            min_ms.max(80),
+                            quiet_ms.max(160),
+                            max_ms.max(450),
+                        )
+                        .await;
+                }
+                exec.task_ledger
+                    .set_working_stage(crate::task_ledger::SanitizedStage::Watching);
+                bridge::set_status(PillStatusCode::Thinking, "Watching · 盯屏守候中");
+                bridge::append_log(&format!(
+                    "[WATCH] 第 {step} 步进入零费用盯屏守候（timeout={timeout_sec}s, settle={settle_ms}ms, 第 {}/{MAX_WATCH_CYCLES} 轮）· {reason}",
+                    watch_cycles + 1
+                ));
+                let baseline_frame = exec.frames.latest();
+                let baseline_sig = baseline_frame
+                    .as_ref()
+                    .map(|f| f.luma_sig.clone())
+                    .unwrap_or_default();
+                let start_seq = baseline_frame.as_ref().map(|f| f.seq).unwrap_or(0);
+                watch_baseline_sig_override = Some(baseline_sig.clone());
+
+                // Passive screen watching is NOT mutating OS input: temporarily disarm
+                // `Human Wins` mouse/keyboard takeover (while keeping Double-Esc & Stop active)
+                // so the user moving the mouse, typing, or taking a screenshot while Doudive
+                // passively watches never freezes the app into `⏸ 已暂停`.
+                struct WatchInterruptSuspend<'a> {
+                    interrupt: &'a doudive_macos_sys::HumanInterruptMonitor,
+                    token: &'a Arc<AtomicBool>,
+                    ledger: &'a crate::task_ledger::TaskLedger,
+                    restore_mutating: bool,
+                }
+                impl Drop for WatchInterruptSuspend<'_> {
+                    fn drop(&mut self) {
+                        if !self.token.load(Ordering::Acquire)
+                            && !self.ledger.is_hard_stopped()
+                            && !self.ledger.is_paused()
+                        {
+                            self.interrupt
+                                .observe_execution(self.token, self.restore_mutating);
+                            self.ledger
+                                .sync_takeover_epoch(self.interrupt.takeover_epoch());
+                        }
+                    }
+                }
+                let watch_restore_mutating =
+                    turn_capability.allows_os_mutation() || article.is_some();
+                exec.interrupt.observe_execution(&exec.token, false);
+                let watch_interrupt_guard = WatchInterruptSuspend {
+                    interrupt: &exec.interrupt,
+                    token: &exec.token,
+                    ledger: &exec.task_ledger,
+                    restore_mutating: watch_restore_mutating,
+                };
+
+                let watch_t0 = Instant::now();
+                let outcome = watch_screen_until_change(
+                    &exec.frames,
+                    &exec.token,
+                    &mut changes,
+                    || exec.task_ledger.is_hard_stopped() || exec.task_ledger.is_paused(),
+                    &mut audio_inbox,
+                    &mut audio_inbox_open,
+                    &mut inbox,
+                    &mut inbox_open,
+                    &baseline_sig,
+                    start_seq,
+                    timeout_sec,
+                    settle_ms,
+                )
+                .await;
+                drop(watch_interrupt_guard);
+                let watched_secs = watch_t0.elapsed().as_secs();
+                total_watch_secs = total_watch_secs.saturating_add(watched_secs);
+                watch_cycles += 1;
+                step_had_watch = true;
+                wait_started = None;
+                wait_announced = false;
+                recent_osc_keys.clear();
+
+                match outcome {
+                    WatchScreenOutcome::Triggered {
+                        region,
+                        elapsed_ms,
+                        coalesced_ms,
+                    } => {
+                        bridge::set_status(PillStatusCode::Thinking, "Working · 核对画面");
+                        bridge::append_log(&format!(
+                            "[WATCH] 守候 {:.1}s 后唤醒（{region}，合并稳定 {coalesced_ms}ms）",
+                            elapsed_ms as f64 / 1000.0
+                        ));
+                        let desc = format!("盯屏守候 {:.1}s 检测到{region}", elapsed_ms as f64 / 1000.0);
+                        working_memory.record_step(&desc);
+                        action_history.push(desc);
+                        step_outputs.push((
+                            inv.call_id,
+                            format!(
+                                "WATCH_TRIGGERED: 守候 {:.1}s 后检测到{region}（已合并稳定 {coalesced_ms}ms）。请仔细阅读最新画面，按用户原指令处理（若只需继续等或对方仍未说完可再次调用 gui_watch_screen）。",
+                                elapsed_ms as f64 / 1000.0
+                            ),
+                        ));
+                    }
+                    WatchScreenOutcome::TimedOut { elapsed_secs } => {
+                        bridge::set_status(PillStatusCode::Thinking, "Working · 核对画面");
+                        bridge::append_log(&format!(
+                            "[WATCH] 守候 {elapsed_secs}s 画面无显著变化（第 {watch_cycles}/{MAX_WATCH_CYCLES} 轮）"
+                        ));
+                        step_outputs.push((
+                            inv.call_id,
+                            format!(
+                                "WATCH_TIMEOUT: 守候 {elapsed_secs}s 画面无显著变化（已用 {watch_cycles}/{MAX_WATCH_CYCLES} 轮）。若仍需继续盯屏值守请再次调用 gui_watch_screen；若已无需等待请用 screen_draw 告知用户并 done。"
+                            ),
+                        ));
+                    }
+                    WatchScreenOutcome::VoiceInterrupt((wav_bytes, dur_ms, speech_end)) => {
+                        bridge::set_status(PillStatusCode::Thinking, "Working · 处理新指令");
+                        bridge::append_log(&format!(
+                            "[WATCH] 盯屏守候被用户新语音打断（{dur_ms}ms），保留值守上下文并立即响应"
+                        ));
+                        let desc = format!("盯屏守候 {watched_secs}s 被用户新语音打断");
+                        working_memory.record_step(&desc);
+                        pending_audio_update = Some((wav_bytes, dur_ms, speech_end));
+                        exec.task_ledger.clear_transient_ui_failures_for_audio_pivot();
+                        exec.task_ledger
+                            .apply_native_audio_send_policy(settings.enable_system_one_probe);
+                        if !exec.interrupt.is_interrupted() {
+                            exec.task_ledger
+                                .sync_takeover_epoch(exec.interrupt.takeover_epoch());
+                        }
+                        click_history.record(None);
+                        if eco_mode {
+                            eco_handoff_goal = None;
+                            eco_sol_tried_medium = false;
+                        }
+                        finished_proof = None;
+                        saw_done_in_batch = false;
+                        watch_interrupted_this_step = true;
+                        // Keep the already-completed watch turn in the chain (NO rollback!) and
+                        // submit an explicit `WATCH_INTERRUPTED_BY_USER` tool output so the next
+                        // step hears the user's voice with full watch history instead of rewinding
+                        // before `gui_watch_screen` and looping back into watch.
+                        step_outputs.push((
+                            inv.call_id,
+                            format!(
+                                "WATCH_INTERRUPTED_BY_USER: 盯屏守候已持续 {watched_secs}s，刚被用户主动出声打断。请认真听取下一轮附带的用户新语音并直接响应（画屏回答、执行新指令或停止值守），严禁无视用户语音机械重入 gui_watch_screen。"
+                            ),
+                        ));
+                    }
+                    WatchScreenOutcome::TextInterrupt(raw_m) => {
+                        bridge::set_status(PillStatusCode::Thinking, "Working · 处理新指令");
+                        bridge::append_log(
+                            "[WATCH] 盯屏守候收到用户新消息，保留值守上下文并立即响应",
+                        );
+                        let desc = format!("盯屏守候 {watched_secs}s 收到用户新消息");
+                        working_memory.record_step(&desc);
+                        user_updates.push(raw_m);
+                        finished_proof = None;
+                        saw_done_in_batch = false;
+                        watch_interrupted_this_step = true;
+                        step_outputs.push((
+                            inv.call_id,
+                            format!(
+                                "WATCH_INTERRUPTED_BY_USER: 盯屏守候已持续 {watched_secs}s，刚收到用户新消息。请直接按下一轮用户新消息响应，严禁机械重入 gui_watch_screen。"
+                            ),
+                        ));
+                    }
+                    WatchScreenOutcome::Cancelled => {
+                        stream_task.abort();
+                        remember_actions(exec, &action_history);
+                        if exec.task_ledger.is_paused() && !exec.token.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        anyhow::bail!("INTERRUPTED_BY_USER");
+                    }
+                    WatchScreenOutcome::CaptureStopped => {
+                        step_outputs.push((
+                            inv.call_id,
+                            "WATCH_STOPPED: 屏幕采集已中断，无法继续盯屏，请告知用户。".into(),
+                        ));
+                    }
+                }
+                continue;
+            }
 
             if inv.action.is_annotation_action() {
                 exec.task_ledger
@@ -9082,6 +9734,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     confirm: Some(test_cfn),
                     final_commit: None,
                     dispatch_ctx: None,
+                    barge_abort: None,
                 }
             } else {
                 let mut g = LiveConfirmGate::for_execution(
@@ -9218,7 +9871,40 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             if inv.action.is_mutating_os_action() && first_dispatch_ms < 0 {
                 first_dispatch_ms = step_start.elapsed().as_millis() as i64;
             }
+            let is_speech_interruptible = matches!(
+                inv.action,
+                AgentAction::KeySequence { .. }
+                    | AgentAction::KeyHold { .. }
+                    | AgentAction::Wait { .. }
+                    | AgentAction::LongPress { .. }
+                    | AgentAction::Scroll { .. }
+            );
+            let action_barge_abort = is_speech_interruptible.then(|| {
+                let flag = Arc::new(AtomicBool::new(false));
+                *exec.interruptible_action_abort.lock() = Some(flag.clone());
+                flag
+            });
+            struct ActionBargeGuard<'a> {
+                slot: &'a parking_lot::Mutex<Option<Arc<AtomicBool>>>,
+                active: bool,
+            }
+            impl Drop for ActionBargeGuard<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        *self.slot.lock() = None;
+                    }
+                }
+            }
+            let _barge_guard = ActionBargeGuard {
+                slot: &exec.interruptible_action_abort,
+                active: action_barge_abort.is_some(),
+            };
+            if let Some(flag) = &action_barge_abort {
+                confirm_gate = confirm_gate.with_barge_abort(Some(flag.clone()));
+            }
+
             let intercept_fn = exec.test_action_intercept.lock().clone();
+            let mut mid_action_voice_barge = false;
             let res = if let Some(mock_dispatch) = intercept_fn {
                 match crate::live_runner::enforce_live_action_guard_with(
                     &inv.action,
@@ -9239,7 +9925,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     Err(e) => Err(e),
                 }
             } else {
-                dispatch_live_action_raw(
+                let dispatch_fut = dispatch_live_action_raw(
                     &exec.frames,
                     exec.token.clone(),
                     &inv.action,
@@ -9247,9 +9933,154 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     settings.operating_mode,
                     ax_snap_for_step.clone(),
                     confirm_gate,
-                )
-                .await
+                );
+                tokio::pin!(dispatch_fut);
+                let mut captured_audio: Option<(Vec<u8>, u64, Instant)> = None;
+                let out = loop {
+                    tokio::select! {
+                        biased;
+                        a = audio_inbox.recv(), if audio_inbox_open && captured_audio.is_none() => {
+                            match a {
+                                Some(pkt) => {
+                                    if let Some(flag) = &action_barge_abort {
+                                        flag.store(true, Ordering::Release);
+                                    }
+                                    captured_audio = Some(pkt);
+                                }
+                                None => audio_inbox_open = false,
+                            }
+                        }
+                        r = &mut dispatch_fut => break r,
+                    }
+                };
+                if let Some((wav_bytes, dur_ms, speech_end)) = captured_audio {
+                    mid_action_voice_barge = true;
+                    pending_audio_update = Some((wav_bytes, dur_ms, speech_end));
+                    exec.task_ledger.clear_transient_ui_failures_for_audio_pivot();
+                    exec.task_ledger
+                        .apply_native_audio_send_policy(settings.enable_system_one_probe);
+                    if !exec.interrupt.is_interrupted() {
+                        exec.task_ledger
+                            .sync_takeover_epoch(exec.interrupt.takeover_epoch());
+                    }
+                    recent_osc_keys.clear();
+                    click_history.record(None);
+                    if eco_mode {
+                        eco_handoff_goal = None;
+                    }
+                    bridge::append_log(&format!(
+                        "[VOICE] 动作执行中收到新语音（{dur_ms}ms），已中止当前批立即重规划"
+                    ));
+                }
+                out
             };
+            drop(_barge_guard);
+            if mid_action_voice_barge {
+                if res.is_ok() && inv.action.is_mutating_os_action() {
+                    executed += 1;
+                    total_actions += 1;
+                }
+                abandon_stream = true;
+                stream_task.abort();
+                break;
+            }
+            let aborted_by_speech_onset = action_barge_abort
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+                && !exec.token.load(Ordering::Acquire);
+            if aborted_by_speech_onset && res.is_err() {
+                bridge::append_log(&format!(
+                    "[VOICE] 开口打断已生效：{desc}（暂停等待用户说完本句）"
+                ));
+                // Hold briefly until the user's finished utterance lands on `audio_inbox` (or VAD
+                // discards a false onset) so we never waste a mid-sentence API round-trip!
+                let speech_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+                let mut barge_pkt: Option<(Vec<u8>, u64, Instant)> = audio_inbox.try_recv().ok();
+                let mut barge_text: Option<String> = None;
+                let mut barge_cancelled = false;
+                while barge_pkt.is_none() && barge_text.is_none() {
+                    if exec.token.load(Ordering::Acquire) || exec.task_ledger.is_hard_stopped() {
+                        barge_cancelled = true;
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        a = audio_inbox.recv(), if audio_inbox_open => {
+                            match a {
+                                Some(pkt) => barge_pkt = Some(pkt),
+                                None => {
+                                    audio_inbox_open = false;
+                                    break;
+                                }
+                            }
+                        }
+                        m = inbox.recv(), if inbox_open => {
+                            match m {
+                                Some(txt) => barge_text = Some(txt),
+                                None => inbox_open = false,
+                            }
+                        }
+                        _ = changes.changed() => {
+                            if exec.token.load(Ordering::Acquire)
+                                || exec.task_ledger.is_hard_stopped()
+                                || exec.task_ledger.is_paused()
+                            {
+                                barge_cancelled = true;
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            if !exec.user_speaking.load(Ordering::Acquire) {
+                                barge_pkt = audio_inbox.try_recv().ok();
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep_until(speech_deadline) => break,
+                    }
+                }
+                if barge_cancelled {
+                    stream_task.abort();
+                    remember_actions(exec, &action_history);
+                    if exec.task_ledger.is_paused() && !exec.token.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    anyhow::bail!("INTERRUPTED_BY_USER");
+                }
+                if let Some((wav_bytes, dur_ms, speech_end)) = barge_pkt {
+                    pending_audio_update = Some((wav_bytes, dur_ms, speech_end));
+                    exec.task_ledger.clear_transient_ui_failures_for_audio_pivot();
+                    exec.task_ledger
+                        .apply_native_audio_send_policy(settings.enable_system_one_probe);
+                    if !exec.interrupt.is_interrupted() {
+                        exec.task_ledger
+                            .sync_takeover_epoch(exec.interrupt.takeover_epoch());
+                    }
+                    recent_osc_keys.clear();
+                    click_history.record(None);
+                    if eco_mode {
+                        eco_handoff_goal = None;
+                    }
+                    bridge::append_log(&format!(
+                        "[VOICE] 开口打断已接住完整语音（{dur_ms}ms），直接携带新指令重规划"
+                    ));
+                    abandon_stream = true;
+                    stream_task.abort();
+                    break;
+                }
+                if let Some(txt) = barge_text {
+                    user_updates.push(txt);
+                    abandon_stream = true;
+                    stream_task.abort();
+                    break;
+                }
+                truncate_batch_after_wait = true;
+                let msg = format!(
+                    "Action paused mid-way because user started speaking ({}). Inspect the updated screen before continuing.",
+                    res.as_ref().unwrap_err()
+                );
+                step_outputs.push((inv.call_id, msg));
+                continue;
+            }
             if res.is_ok() && inv.action.is_mutating_os_action() {
                 exec.voice_receipt("dispatch_returned");
             }
@@ -9272,6 +10103,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 if is_gate_block {
                     bridge::append_log(&format!("[WARN] 最终派发门禁拦截: {err_str}"));
                     step_outputs.push((inv.call_id, format!("BLOCKED: {err_str}")));
+                    truncate_batch_after_wait = true;
                     continue;
                 }
                 if let Some(t) = write_ticket.as_ref() {
@@ -9366,6 +10198,32 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     }
                 }
                 executed += 1;
+                step_had_navigation |= matches!(
+                    inv.action,
+                    AgentAction::OpenApp { .. }
+                        | AgentAction::OpenUrl { .. }
+                        | AgentAction::MenuClick { .. }
+                );
+                step_had_click_or_submit |= matches!(
+                    inv.action,
+                    AgentAction::Click { .. }
+                        | AgentAction::DoubleClick { .. }
+                        | AgentAction::RightClick { .. }
+                        | AgentAction::LongPress { .. }
+                        | AgentAction::ModifierClick { .. }
+                        | AgentAction::Drag { .. }
+                        | AgentAction::Select { .. }
+                        | AgentAction::Form { .. }
+                        | AgentAction::AxPress { .. }
+                        | AgentAction::TypeText { submit: true, .. }
+                ) || matches!(
+                    &inv.action,
+                    AgentAction::Hotkey { keys, .. }
+                        if {
+                            let k = keys.to_ascii_lowercase();
+                            k.contains("return") || k.contains("enter") || k.contains("cmd")
+                        }
+                );
                 if should_track_oscillation_action(&inv.action) {
                     step_osc_candidates.push((
                         action_oscillation_key(&inv.action),
@@ -9449,6 +10307,9 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         ),
                     };
                     step_outputs.push((inv.call_id, msg));
+                    // Batch-failure circuit breaker: stop executing trailing actions in this batch
+                    // after an error so a failed click never cascades into typing/Enter on wrong focus.
+                    truncate_batch_after_wait = true;
                 }
             }
         }
@@ -9530,14 +10391,25 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     || ax_snap_for_step
                         .as_ref()
                         .is_none_or(|s| s.elements.len() <= 2);
-                if is_mirror_front {
-                    let _ = exec.frames.wait_for_settle(&before_sig, 120, 160, 850).await;
-                } else if is_canvas {
-                    let _ = exec.frames.wait_for_settle(&before_sig, 60, 110, 560).await;
-                } else {
-                    let _ = exec.frames.wait_for_settle(&before_sig, 16, 32, 140).await;
-                }
+                let (min_ms, quiet_ms, max_ms) = settle_profile_for_step(
+                    is_mirror_front,
+                    is_canvas,
+                    step_had_navigation,
+                    step_had_click_or_submit,
+                );
+                let _ = exec
+                    .frames
+                    .wait_for_settle(&before_sig, min_ms, quiet_ms, max_ms)
+                    .await;
             }
+            if step_had_watch && executed == 0 {
+                effective_steps = effective_steps.saturating_sub(1);
+            }
+            prev_step_ax_snap = ax_snap_for_step.clone();
+            prev_step_luma_sig = watch_baseline_sig_override
+                .take()
+                .or_else(|| snap.as_ref().map(|s| s.luma_sig.clone()))
+                .unwrap_or_default();
             if is_volcengine && executed == 0 && step_chain_checkpoint.0.is_some() {
                 let (cp_id, cp_out, cp_tok, cp_model) = step_chain_checkpoint;
                 prev_response_id = cp_id;
@@ -9653,6 +10525,8 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 AgentAction::OpenUrl { .. }
                     | AgentAction::OpenApp { .. }
                     | AgentAction::Scroll { .. }
+                    | AgentAction::MenuClick { .. }
+                    | AgentAction::WatchScreen { .. }
             )
         });
         prev_view_identity = Some(cur_view_identity);
@@ -9893,6 +10767,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             };
             if user_updates.is_empty()
                 && inbox.is_empty()
+                && pending_audio_update.is_none()
                 && !exec.task_ledger.is_speech_frozen()
                 && !exec.task_ledger.has_any_unapplied_correction()
             {
@@ -10060,6 +10935,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             if !txt.is_empty()
                 && inbox.is_empty()
                 && user_updates.is_empty()
+                && pending_audio_update.is_none()
                 && !exec.task_ledger.is_speech_frozen()
                 && !exec.task_ledger.has_any_unapplied_correction()
             {
@@ -10193,17 +11069,31 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 || ax_snap_for_step
                     .as_ref()
                     .is_none_or(|s| s.elements.len() <= 2);
-            if is_mirror_front {
-                // iPhone Mirroring over Wi-Fi/AWDL needs ~600-850ms for tap + iOS slide-in push
-                // transition; exits early once pixels update and stay quiet for 160ms.
-                let _ = exec.frames.wait_for_settle(&before_sig, 120, 160, 850).await;
-            } else if is_canvas_or_mirror {
-                let _ = exec.frames.wait_for_settle(&before_sig, 60, 110, 560).await;
-            } else if !reuse_open_settle(&exec.frames, settled_open_pixels, is_canvas_or_mirror) {
-                let _ = exec.frames.wait_for_settle(&before_sig, 16, 32, 140).await;
+            if is_mirror_front
+                || is_canvas_or_mirror
+                || !reuse_open_settle(&exec.frames, settled_open_pixels, is_canvas_or_mirror)
+            {
+                let (min_ms, quiet_ms, max_ms) = settle_profile_for_step(
+                    is_mirror_front,
+                    is_canvas_or_mirror,
+                    step_had_navigation,
+                    step_had_click_or_submit,
+                );
+                let _ = exec
+                    .frames
+                    .wait_for_settle(&before_sig, min_ms, quiet_ms, max_ms)
+                    .await;
             }
             previous_settle_ms = settle_start.elapsed().as_millis() as i64;
         }
+        if step_had_watch && executed == 0 {
+            effective_steps = effective_steps.saturating_sub(1);
+        }
+        prev_step_ax_snap = ax_snap_for_step.clone();
+        prev_step_luma_sig = watch_baseline_sig_override
+            .take()
+            .or_else(|| snap.as_ref().map(|s| s.luma_sig.clone()))
+            .unwrap_or_default();
         if !step_osc_candidates.is_empty() {
             let window_progressed = host_front_pid() != front_pid_now
                 || host_front_window_id() != front_wid_now;
@@ -11181,16 +12071,17 @@ mod tests {
             }
         }
         assert!(saw_barge_in, "loud near-field barge-in must interrupt TTS");
-        // Finalize barge-in after 320ms silence while task is active:
+        // Finalize barge-in after 400ms silence while task is active:
         let mut saw_active_end = false;
-        for _ in 0..18 {
+        for _ in 0..22 {
             for ev in astra_gate.push(&quiet, true, false) {
                 if matches!(ev, AstraGateEvent::Utterance { .. }) {
                     saw_active_end = true;
                 }
             }
         }
-        // Reset cleanly & test natural 450ms idle endpointing (240ms pause must NOT chop sentence!):
+        assert!(saw_active_end, "active barge-in must finalize cleanly after silence");
+        // Reset cleanly & test natural 460ms idle endpointing (360ms pause must NOT chop sentence!):
         let mut astra_gate = AstraUtteranceGate::new();
         for _ in 0..10 {
             let _ = astra_gate.push(&quiet, false, false);
@@ -11205,15 +12096,15 @@ mod tests {
             }
         }
         assert!(saw_onset, "240ms speech must trigger Astra onset");
-        // 240ms mid-sentence pause (12 x 20ms) while idle must NOT finalize prematurely!
-        for _ in 0..12 {
+        // 360ms mid-sentence pause (18 x 20ms) while idle must NOT finalize prematurely!
+        for _ in 0..18 {
             assert!(
                 astra_gate.push(&quiet, false, false).is_empty(),
-                "240ms natural mid-sentence pause while idle must not chop sentence"
+                "360ms natural mid-sentence pause while idle must not chop sentence"
             );
         }
-        // Continuing past 450ms silence (additional 14 x 20ms) finalizes the utterance cleanly:
-        for _ in 0..14 {
+        // Continuing past 460ms silence (additional 12 x 20ms = 600ms total) finalizes cleanly:
+        for _ in 0..12 {
             for ev in astra_gate.push(&quiet, false, false) {
                 if let AstraGateEvent::Utterance {
                     pcm16,
@@ -12137,38 +13028,41 @@ mod tests {
     }
 
     #[test]
-    fn astra_utterance_gate_rejects_active_task_clicks_and_fast_endpoints_short_idle_commands() {
+    fn astra_utterance_gate_rejects_active_task_clicks_and_protects_natural_idle_breaths() {
         let mut gate = AstraUtteranceGate::new();
         let quiet = vec![0.002f32; 16_000];
         assert!(gate.push(&quiet, false, false).is_empty());
 
-        // 1) During an active task, a 180ms ambient/click burst at RMS 0.032 MUST NOT interrupt!
+        // 1) During an active task, a 180ms non-speech ambient/click burst at RMS 0.032 MUST NOT interrupt!
         let click_burst = vec![0.032f32; 16_000 * 180 / 1000];
-        let silence_500ms = vec![0.002f32; 16_000 * 500 / 1000];
+        let silence_600ms = vec![0.002f32; 16_000 * 600 / 1000];
         assert!(gate.push(&click_burst, true, false).is_empty());
-        assert!(gate.push(&silence_500ms, true, false).is_empty());
+        assert!(gate.push(&silence_600ms, true, false).is_empty());
 
-        // 2) Deliberate human barge-in during an active task (560ms at RMS 0.065) DOES fire!
-        let real_barge_in = vec![0.065f32; 16_000 * 560 / 1000];
+        // 2) Deliberate barge-in during an active task (360ms at RMS 0.065) DOES fire quickly!
+        let real_barge_in = vec![0.065f32; 16_000 * 360 / 1000];
         let evs1 = gate.push(&real_barge_in, true, false);
         assert!(evs1.iter().any(|e| matches!(e, AstraGateEvent::SpeechOnset)));
-        let evs2 = gate.push(&silence_500ms, true, false);
-        assert!(evs2.iter().any(|e| matches!(e, AstraGateEvent::Utterance { .. })));
+        let evs2 = gate.push(&silence_600ms, true, false);
+        assert!(evs2
+            .iter()
+            .any(|e| matches!(e, AstraGateEvent::Utterance { .. })));
 
-        // 2b) Immediate trailing burst within 1200ms active barge-in cooldown is suppressed!
-        assert!(gate.push(&real_barge_in, true, false).is_empty());
-        assert!(gate.push(&silence_500ms, true, false).is_empty());
-
-        // 3) When idle, a short 600ms command commits briskly after 320ms silence.
+        // 3) When idle, a 360ms natural breath MUST NOT chop the sentence, and commits cleanly after 520ms!
         let short_cmd = vec![0.045f32; 16_000 * 600 / 1000];
-        let silence_340ms = vec![0.002f32; 16_000 * 340 / 1000];
+        let breath_360ms = vec![0.002f32; 16_000 * 360 / 1000];
+        let tail_240ms = vec![0.002f32; 16_000 * 240 / 1000];
         let _ = gate.push(&short_cmd, false, false);
-        let idle_evs = gate.push(&silence_340ms, false, false);
+        assert!(
+            gate.push(&breath_360ms, false, false).is_empty(),
+            "360ms natural breath must not chop an idle sentence in half"
+        );
+        let idle_evs = gate.push(&tail_240ms, false, false);
         assert!(
             idle_evs
                 .iter()
                 .any(|e| matches!(e, AstraGateEvent::Utterance { .. })),
-            "short idle command should commit after 320ms silence"
+            "idle command should commit cleanly after 460ms+ silence"
         );
     }
 
@@ -12353,14 +13247,53 @@ mod tests {
             .expect_err("word_edit:* lock must survive audio pivot");
         assert!(err_msg.contains("word_edit:doc1"), "got: {err_msg}");
 
-        // 6) Volcengine Ark single-image grounding upgrades zero-AX / iPhone Mirroring to 1440p high
-        //    and keeps AX-backed desktop windows at 1080p low; iPhone Mirroring aliases are recognized.
-        let (p_ax, d_ax) =
-            volcengine_vision_profile_and_detail(ModelSpeed::Fastest, false, false, false);
-        assert_eq!((p_ax.max_width, d_ax), (1080, "low"));
-        let (p_mirror, d_mirror) =
-            volcengine_vision_profile_and_detail(ModelSpeed::Fastest, true, false, false);
-        assert_eq!((p_mirror.max_width, d_mirror), (1440, "high"));
+        // 6) Volcengine Ark single-image grounding uses crisp 1600p high (~938 tok < 1280 cap)
+        //    on Step 1, clicks, guides, view transitions, and zero-AX screens, and only drops to
+        //    1080p low on Step 2+ Fastest same-page non-visual continuations.
+        let (p_s1, d_s1) = volcengine_vision_profile_and_detail(
+            ModelSpeed::Fastest,
+            1,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!((p_s1.max_width, d_s1), (1600, "high"));
+        let (p_click, d_click) = volcengine_vision_profile_and_detail(
+            ModelSpeed::Fastest,
+            2,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!((p_click.max_width, d_click), (1600, "high"));
+        let (p_cont, d_cont) = volcengine_vision_profile_and_detail(
+            ModelSpeed::Fastest,
+            2,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!((p_cont.max_width, d_cont), (1080, "low"));
+        let (p_mirror, d_mirror) = volcengine_vision_profile_and_detail(
+            ModelSpeed::Fastest,
+            2,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!((p_mirror.max_width, d_mirror), (1600, "high"));
         assert!(
             diagnose_uninstalled_app("iPhone镜像").is_none()
                 || !std::path::Path::new("/System/Applications/iPhone Mirroring.app").exists(),
@@ -12869,15 +13802,15 @@ mod tests {
             openai_vision_detail(true, 2, false, false, false, false, false, true),
             "low"
         );
-        // Same-page AX-backed `Click` without view change: Full stays `high` (may open small modal),
-        // Eco drops to `low` (AX tree already carries text; view change would flip back to `high`).
+        // Same-page AX-backed `Click` without view change: BOTH Full and Eco stay `high`
+        // (clicks may reveal dropdowns/modals/dense controls that need sharp grounding).
         assert_eq!(
             openai_vision_detail(false, 2, false, false, false, false, false, false),
             "high"
         );
         assert_eq!(
             openai_vision_detail(true, 2, false, false, false, false, false, false),
-            "low"
+            "high"
         );
     }
 
@@ -12922,5 +13855,252 @@ mod tests {
         assert_eq!(FLAGSHIP_MAX_CHAIN_INPUT_TOKENS, 32_000);
         assert_eq!(max_chain_input_tokens_for_backend(false), 32_000);
         assert_eq!(max_chain_input_tokens_for_backend(true), 24_000);
+    }
+
+    #[test]
+    fn settle_profile_grades_cleanly_by_action_and_surface() {
+        // In-place typing/keys on desktop AX window: super fast 16/32/100ms
+        assert_eq!(settle_profile_for_step(false, false, false, false), (16, 32, 100));
+        // Desktop click / submit: 24/50/220ms
+        assert_eq!(settle_profile_for_step(false, false, false, true), (24, 50, 220));
+        // App / URL / Menu navigation: 60/90/450ms
+        assert_eq!(settle_profile_for_step(false, false, true, false), (60, 90, 450));
+        // Zero-AX / Canvas window: 60/110/560ms (or 80/130/650ms on navigation)
+        assert_eq!(settle_profile_for_step(false, true, false, true), (60, 110, 560));
+        assert_eq!(settle_profile_for_step(false, true, true, false), (80, 130, 650));
+        // iPhone Mirroring always gets 120/160/850ms AWDL/Wi-Fi settle window
+        assert_eq!(settle_profile_for_step(true, true, false, true), (120, 160, 850));
+    }
+
+    #[test]
+    fn screen_receipt_summarizes_ax_transitions_filters_clocks_and_handles_zero_ax() {
+        let mk_el = |id: &str, role: &str, title: &str, value: &str, checked: Option<bool>| {
+            doudive_macos_sys::ReadableElement {
+                id: id.into(),
+                role: role.into(),
+                title: title.into(),
+                value: value.into(),
+                cx: 400,
+                cy: 400,
+                x1: 360,
+                y1: 380,
+                x2: 440,
+                y2: 420,
+                focused: false,
+                checked,
+                enabled: true,
+                occluded: false,
+            }
+        };
+        let prev = doudive_macos_sys::AxSnapshot {
+            incomplete: false,
+            app_name: "微信".into(),
+            app_pid: 100,
+            web: None,
+            document: None,
+            elapsed_ms: 8.0,
+            elements: vec![
+                mk_el("e1", "AXStaticText", "14:19", "", None),
+                mk_el("e2", "AXStaticText", "下午你什么时候过来？", "", None),
+                mk_el("e3", "AXButton", "发送", "", None),
+                mk_el("e4", "AXCheckBox", "静音", "", Some(false)),
+            ],
+        };
+        let curr = doudive_macos_sys::AxSnapshot {
+            incomplete: false,
+            app_name: "微信".into(),
+            app_pid: 100,
+            web: None,
+            document: None,
+            elapsed_ms: 8.0,
+            elements: vec![
+                mk_el("e1", "AXStaticText", "14:21", "", None), // volatile clock tick -> filtered
+                mk_el("e2", "AXStaticText", "下午你什么时候过来？", "", None),
+                mk_el("e3", "AXButton", "发送", "", None),
+                mk_el("e4", "AXCheckBox", "静音", "", Some(true)),
+                mk_el("e5", "AXStaticText", "嗯，我估计要 4 点钟左右吧", "", None),
+            ],
+        };
+        let receipt = build_screen_receipt(Some(&prev), Some(&curr), &[], &[]).unwrap();
+        assert!(receipt.contains("[上步画面变更回执]"), "got={receipt}");
+        assert!(receipt.contains("嗯，我估计要 4 点钟左右吧"), "got={receipt}");
+        assert!(receipt.contains("静音 已选"), "got={receipt}");
+        assert!(!receipt.contains("14:21"), "clock tick must be filtered: {receipt}");
+
+        // Zero-AX fallback: luma change in lower-left reports region; identical luma warns no change
+        let base_sig = vec![40u8; 160 * 100];
+        let mut reply_sig = base_sig.clone();
+        for y in 74..80 {
+            for x in 10..38 {
+                reply_sig[y * 160 + x] = 230;
+            }
+        }
+        let z_changed = build_screen_receipt(None, None, &base_sig, &reply_sig).unwrap();
+        assert!(z_changed.contains("画面左下方内容变化"), "got={z_changed}");
+        let z_same = build_screen_receipt(None, None, &base_sig, &base_sig).unwrap();
+        assert!(z_same.contains("无明显变化"), "got={z_same}");
+    }
+
+    #[tokio::test]
+    async fn watch_screen_ignores_clock_coalesces_replies_and_yields_to_voice() {
+        let hub = FrameHub::new();
+        let make_bgra = |mut mutate: Box<dyn FnMut(&mut [u8])>| {
+            let mut bgra = vec![40u8; 160 * 100 * 4];
+            mutate(&mut bgra);
+            bgra
+        };
+        let push_frame = |hub: &FrameHub, bgra: Vec<u8>| {
+            hub.push_bgra(160, 100, 160 * 4, doudive_vision::DisplayGeometry::default(), bgra);
+        };
+        push_frame(&hub, make_bgra(Box::new(|_| {})));
+        let base = hub.latest().unwrap();
+        let baseline_sig = base.luma_sig.clone();
+        let start_seq = base.seq;
+
+        let token = AtomicBool::new(false);
+        let (_chg_tx, mut chg_rx) = tokio::sync::watch::channel(());
+        let (_a_tx, mut a_rx) = mpsc::unbounded_channel();
+        let (_t_tx, mut t_rx) = mpsc::unbounded_channel();
+        let (mut a_open, mut t_open) = (true, true);
+
+        // Case 1: Menu-bar clock tick is ignored -> chat reply triggers -> 2nd burst line coalesces
+        let hub_clone = hub.clone();
+        let producer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Menu bar clock tick in top 4 rows -> must NOT trigger!
+            let mut clock = vec![40u8; 160 * 100 * 4];
+            for y in 0..4 {
+                for x in 120..160 {
+                    let p = (y * 160 + x) * 4;
+                    clock[p..p + 3].fill(240);
+                }
+            }
+            hub_clone.push_bgra(160, 100, 160 * 4, doudive_vision::DisplayGeometry::default(), clock);
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            // Real incoming reply in lower-left -> triggers!
+            let mut reply = vec![40u8; 160 * 100 * 4];
+            for y in 74..80 {
+                for x in 10..42 {
+                    let p = (y * 160 + x) * 4;
+                    reply[p..p + 3].fill(235);
+                }
+            }
+            hub_clone.push_bgra(160, 100, 160 * 4, doudive_vision::DisplayGeometry::default(), reply);
+        });
+
+        let out = watch_screen_until_change(
+            &hub,
+            &token,
+            &mut chg_rx,
+            || false,
+            &mut a_rx,
+            &mut a_open,
+            &mut t_rx,
+            &mut t_open,
+            &baseline_sig,
+            start_seq,
+            5,
+            60,
+        )
+        .await;
+        producer.await.unwrap();
+        match out {
+            WatchScreenOutcome::Triggered {
+                region,
+                coalesced_ms,
+                ..
+            } => {
+                assert_eq!(region, "画面左下方内容变化");
+                assert!(coalesced_ms >= 50, "coalesced_ms={coalesced_ms}");
+            }
+            other => panic!("expected Triggered, got {other:?}"),
+        }
+
+        // Case 2: Incoming voice audio immediately interrupts watcher
+        let (a_tx2, mut a_rx2) = mpsc::unbounded_channel();
+        let (_t_tx2, mut t_rx2) = mpsc::unbounded_channel();
+        let (mut a_open2, mut t_open2) = (true, true);
+        let latest = hub.latest().unwrap();
+        a_tx2.send((vec![1, 2, 3], 600, Instant::now())).unwrap();
+        let out2 = watch_screen_until_change(
+            &hub,
+            &token,
+            &mut chg_rx,
+            || false,
+            &mut a_rx2,
+            &mut a_open2,
+            &mut t_rx2,
+            &mut t_open2,
+            &latest.luma_sig,
+            latest.seq,
+            30,
+            300,
+        )
+        .await;
+        assert!(matches!(out2, WatchScreenOutcome::VoiceInterrupt((_, 600, _))));
+    }
+
+    #[test]
+    fn menu_click_and_watch_screen_parse_cleanly() {
+        let menu = doudive_ark::types::parse_tool_call(
+            "gui_menu_click",
+            r#"{"path":"显示 > 主屏幕"}"#,
+        )
+        .unwrap();
+        assert!(matches!(menu, AgentAction::MenuClick { ref path } if path == "显示 > 主屏幕"));
+        assert!(menu.is_mutating_os_action());
+
+        let watch = doudive_ark::types::parse_tool_call(
+            "gui_watch_screen",
+            r#"{"timeout_sec":9999,"settle_ms":50,"reason":"等谢虎回复"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            watch,
+            AgentAction::WatchScreen {
+                timeout_sec: 600,
+                settle_ms: 300,
+                reason: "等谢虎回复".into(),
+            }
+        );
+        assert!(!watch.is_mutating_os_action());
+    }
+
+    #[tokio::test]
+    async fn startup_audio_buffers_during_startup_window_only_and_never_swallows_on_teardown() {
+        let dir = std::env::temp_dir().join(format!(
+            "doudive_startup_audio_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = DoudiveRuntime::for_isolated_test(
+            tokio::runtime::Handle::current(),
+            "http://127.0.0.1:1/v1",
+            dir.join("m.json"),
+        );
+        let alive = AtomicBool::new(true);
+
+        // 1) Outside startup window (`starting_native_audio_at == None`, `agent_audio_inbox == None`),
+        //    a fresh utterance MUST start work rather than being swallowed into `pending_startup_audio`.
+        *rt.starting_native_audio_at.lock() = None;
+        rt.deliver_native_audio_utterance(&alive, vec![1, 2, 3, 4], 400, Instant::now(), None);
+        assert!(
+            rt.pending_startup_audio.lock().is_empty(),
+            "utterance outside startup window must start work, never sit orphaned in pending_startup_audio"
+        );
+
+        // 2) While `starting_native_audio_at` is fresh AND task is running before inbox mounts,
+        //    a rapid follow-up clause queues into `pending_startup_audio` instead of killing work!
+        *rt.starting_native_audio_at.lock() = Some(Instant::now());
+        if rt.is_task_running() && rt.agent_audio_inbox.lock().is_none() {
+            rt.deliver_native_audio_utterance(&alive, vec![5, 6, 7, 8], 500, Instant::now(), None);
+            assert_eq!(rt.pending_startup_audio.lock().len(), 1);
+        }
+        rt.stop_active_task();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

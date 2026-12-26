@@ -62,6 +62,7 @@ pub const kCGMouseButtonLeft: u32 = 0;
 pub const kCGMouseButtonRight: u32 = 1;
 
 pub const kCGEventSourceUserData: u32 = 42;
+pub const kCGEventSourceStatePrivate: i32 = -1;
 pub const kCGEventSourceStateCombinedSessionState: i32 = 0;
 pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 pub const kCGMouseEventClickState: u32 = 1;

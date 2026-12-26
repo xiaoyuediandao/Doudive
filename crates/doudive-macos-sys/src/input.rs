@@ -247,6 +247,18 @@ fn modifier_keys_for_flags(flags: CGEventFlags) -> Vec<(CGKeyCode, CGEventFlags)
     mods
 }
 
+/// Caps a single `gui_keys` burst to `<= 12` keys and `<= 2200ms` total inter-key pacing so a
+/// long game/navigation sequence (e.g. 16 arrows × 400ms = 6.4s) can never block voice barge-in.
+pub fn cap_key_sequence_budget(len: usize, interval_ms: u64) -> (usize, u64) {
+    let capped_len = len.min(12);
+    let mut pace_ms = interval_ms.clamp(15, 500);
+    if capped_len > 1 {
+        let max_pace = (2_200 / (capped_len as u64 - 1)).clamp(15, 500);
+        pace_ms = pace_ms.min(max_pace);
+    }
+    (capped_len, pace_ms)
+}
+
 fn validate_key_sequence(
     keys: &[String],
     frontmost_bundle_id: Option<&str>,
@@ -431,6 +443,7 @@ pub struct InputController {
     posted: AtomicBool,
     cursor_sync: Option<CursorSyncFn>,
     ledger: Option<TextLedger>,
+    extra_abort: Option<Arc<AtomicBool>>,
 }
 
 fn drag_progress(i: usize, steps: usize, nudge: f64) -> f64 {
@@ -450,6 +463,7 @@ impl InputController {
             posted: AtomicBool::new(false),
             cursor_sync,
             ledger: None,
+            extra_abort: None,
         }
     }
 
@@ -458,8 +472,20 @@ impl InputController {
         self
     }
 
+    /// Attaches a secondary soft-abort flag (e.g. voice barge-in during long `gui_keys` bursts)
+    /// without altering the primary hardware-takeover `abort_flag` pointer identity.
+    pub fn with_extra_abort(mut self, flag: Option<Arc<AtomicBool>>) -> Self {
+        self.extra_abort = flag;
+        self
+    }
+
     fn check_aborted(&self) -> Result<()> {
-        if self.abort_flag.load(Ordering::Acquire) {
+        if self.abort_flag.load(Ordering::Acquire)
+            || self
+                .extra_abort
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+        {
             return Err(PermitRevoked.into());
         }
         Ok(())
@@ -1255,6 +1281,20 @@ impl InputController {
         submit: bool,
         frontmost_pid: Option<i32>,
     ) -> Result<String> {
+        self.fill_text_live_with_keystroke_pref(content, replace, submit, frontmost_pid, false)
+    }
+
+    /// Live-mode text input with explicit `prefer_keystrokes` routing (for Chromium / Electron apps
+    /// such as Antigravity, VS Code, Chrome, and Feishu whose custom web editors ignore or corrupt
+    /// AX attribute writes and respond reliably to direct private-source keyboard events).
+    pub fn fill_text_live_with_keystroke_pref(
+        &self,
+        content: &str,
+        replace: bool,
+        submit: bool,
+        frontmost_pid: Option<i32>,
+        prefer_keystrokes: bool,
+    ) -> Result<String> {
         self.ensure_input()?;
         self.check_aborted()?;
         anyhow::ensure!(
@@ -1267,30 +1307,33 @@ impl InputController {
             "焦点仍在 Doudive，已取消输入"
         );
 
-        // Quick 35ms probe for standard AX editable focus. When present, use full AX-verified
-        // delivery; when absent (iPhone Mirroring, games, Codex/Electron custom inputs, terminals),
-        // fall straight through without burning 180ms waiting on AX.
-        let probe_start = Instant::now();
-        let mut ax_editable = false;
-        while probe_start.elapsed() < Duration::from_millis(35) {
-            self.check_aborted()?;
-            if let Some(field) = crate::ax::read_focused_text(false) {
-                anyhow::ensure!(!field.secure, "已阻止向密码框输入");
-                anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
-                if field.editable {
-                    ax_editable = true;
-                    break;
+        // Quick 35ms probe for standard native AX editable focus. Skip AXValue/range rewriting
+        // when `prefer_keystrokes` is true (Chromium/Electron editors) and type directly via
+        // private-source Quartz keyboard events.
+        if !prefer_keystrokes {
+            let probe_start = Instant::now();
+            let mut ax_editable = false;
+            while probe_start.elapsed() < Duration::from_millis(35) {
+                self.check_aborted()?;
+                if let Some(field) = crate::ax::read_focused_text(false) {
+                    anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+                    anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+                    if field.editable {
+                        ax_editable = true;
+                        break;
+                    }
                 }
+                thread::sleep(Duration::from_millis(6));
             }
-            thread::sleep(Duration::from_millis(6));
-        }
 
-        if ax_editable {
-            match self.fill_verified(content, replace, submit, None, None, None) {
-                Ok(msg) => return Ok(msg),
-                Err(err)
-                    if err.downcast_ref::<InputBarrier>() == Some(&InputBarrier::Unfocused) => {}
-                Err(err) => return Err(self.editor_error(err)),
+            if ax_editable {
+                match self.fill_verified(content, replace, submit, None, None, None) {
+                    Ok(msg) => return Ok(msg),
+                    Err(err)
+                        if err.downcast_ref::<InputBarrier>() == Some(&InputBarrier::Unfocused) => {
+                    }
+                    Err(err) => return Err(self.editor_error(err)),
+                }
             }
         }
 
@@ -1300,10 +1343,34 @@ impl InputController {
         }
         if replace {
             self.press_hotkey("cmd a", None)?;
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(35));
+            self.check_aborted()?;
+            self.press_hotkey("backspace", None)?;
+            thread::sleep(Duration::from_millis(25));
         }
         let mut chunk = Vec::with_capacity(MAX_UNICODE_CHUNK_UTF16);
         for ch in content.chars() {
+            if prefer_keystrokes && ch == '\r' {
+                continue;
+            }
+            if prefer_keystrokes && ch == '\n' {
+                if !chunk.is_empty() {
+                    self.check_aborted()?;
+                    if let Some(field) = crate::ax::read_focused_text(false) {
+                        anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+                        anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+                    }
+                    self.unicode_chunk(&chunk)?;
+                    chunk.clear();
+                    thread::sleep(Duration::from_millis(10));
+                }
+                self.check_aborted()?;
+                // Chromium/Electron web & chat editors ignore raw U+000A in UnicodeString;
+                // Shift+Return inserts a real soft newline without prematurely submitting.
+                self.press_hotkey("shift return", None)?;
+                thread::sleep(Duration::from_millis(12));
+                continue;
+            }
             if chunk.len() + ch.len_utf16() > MAX_UNICODE_CHUNK_UTF16 {
                 self.check_aborted()?;
                 if let Some(field) = crate::ax::read_focused_text(false) {
@@ -1312,7 +1379,7 @@ impl InputController {
                 }
                 self.unicode_chunk(&chunk)?;
                 chunk.clear();
-                thread::sleep(Duration::from_millis(6));
+                thread::sleep(Duration::from_millis(10));
             }
             chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
         }
@@ -1332,7 +1399,12 @@ impl InputController {
             }
             self.press_hotkey("return", None)?;
         }
-        Ok("Typed directly via CGEvent (custom/canvas editor; inspect updated frame)".into())
+        Ok(if prefer_keystrokes {
+            "Typed directly via private keyboard events (Electron/web editor; inspect updated frame)"
+                .into()
+        } else {
+            "Typed directly via CGEvent (custom/canvas editor; inspect updated frame)".into()
+        })
     }
 
     /// Opens an incremental streaming typing session (`gui_type`) on the calling
@@ -2141,7 +2213,7 @@ impl InputController {
             "当前按键是 Doudive 的快捷键，可在通用设置中更改"
         );
         unsafe {
-            let src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+            let src = CGEventSourceCreate(kCGEventSourceStatePrivate);
             let down = CGEventCreateKeyboardEvent(src, kc, true);
             let up = CGEventCreateKeyboardEvent(src, kc, false);
             if !src.is_null() {
@@ -2299,7 +2371,16 @@ impl InputController {
     /// `NX_NONCOALESCEDMASK` on a single shared `CGEventSource` so remote/mirrored HID
     /// consumers such as `iPhone Mirroring` (`ScreenContinuity`) forward Left GUI/Ctrl/Alt/Shift
     /// accurately to iOS instead of dropping modifiers and typing bare letters.
-    fn key_pair_with_modifier_chord(&self, kc: CGKeyCode, flags: CGEventFlags) -> Result<()> {
+    /// Sends a complete physical modifier chord (`ModDown FlagsChanged` → `KeyDown` → hold →
+    /// `KeyUp` → `ModUp FlagsChanged`) over a private event source so Safari, Chromium/Electron
+    /// (Antigravity, VS Code, Feishu), native AppKit apps, and `iPhone Mirroring` all receive
+    /// clean shortcut state unaffected by residual physical keyboard modifiers.
+    fn key_pair_with_modifier_chord_for(
+        &self,
+        kc: CGKeyCode,
+        flags: CGEventFlags,
+        mirror: bool,
+    ) -> Result<()> {
         anyhow::ensure!(
             !reserved(i64::from(kc), flags, shortcuts()),
             "当前按键是 Doudive 的快捷键，可在通用设置中更改"
@@ -2307,19 +2388,30 @@ impl InputController {
         if flags == 0 {
             return self.key_pair(kc, 0, &[]);
         }
-        let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
-        let res = self.execute_chord_with(flags, 36, 24, 24, |step| match step {
-            ChordStep::ModDown(mod_kc, active_flags) => {
-                self.post_modifier_flag_event(src, mod_kc, true, active_flags)
+        let (hold_ms, post_mod_ms, release_gap_ms) = if mirror {
+            (36, 24, 24)
+        } else {
+            (25, 12, 12)
+        };
+        let src = unsafe { CGEventSourceCreate(kCGEventSourceStatePrivate) };
+        let res = self.execute_chord_with(flags, hold_ms, post_mod_ms, release_gap_ms, |step| {
+            match step {
+                ChordStep::ModDown(mod_kc, active_flags) => {
+                    self.post_modifier_flag_event(src, mod_kc, true, active_flags)
+                }
+                ChordStep::ModUp(mod_kc, remaining_flags) => {
+                    self.post_modifier_flag_event(src, mod_kc, false, remaining_flags)
+                }
+                ChordStep::PrimaryDown(key_flags) => self.post_key_event(src, kc, true, key_flags),
+                ChordStep::PrimaryUp(key_flags) => self.post_key_event(src, kc, false, key_flags),
             }
-            ChordStep::ModUp(mod_kc, remaining_flags) => {
-                self.post_modifier_flag_event(src, mod_kc, false, remaining_flags)
-            }
-            ChordStep::PrimaryDown(key_flags) => self.post_key_event(src, kc, true, key_flags),
-            ChordStep::PrimaryUp(key_flags) => self.post_key_event(src, kc, false, key_flags),
         });
         if !src.is_null() {
             unsafe { CFRelease(src as CFTypeRef) };
+        }
+        if res.is_ok() && !mirror && (flags & kCGEventFlagMaskCommand) != 0 {
+            // Brief settle for Cmd+C / Cmd+V / Cmd+L / Cmd+A delivery inside AppKit & Electron.
+            thread::sleep(Duration::from_millis(28));
         }
         res
     }
@@ -2368,8 +2460,8 @@ impl InputController {
         let mut typed = 0usize;
         for (idx, (kc, flags)) in chords.into_iter().enumerate() {
             self.check_aborted()?;
-            if flags != 0 && mirror {
-                self.key_pair_with_modifier_chord(kc, flags)?;
+            if flags != 0 {
+                self.key_pair_with_modifier_chord_for(kc, flags, mirror)?;
             } else {
                 self.key_pair(kc, flags, &[])?;
             }
@@ -2385,8 +2477,12 @@ impl InputController {
         self.ensure_input()?;
         let (kc, flags) = parse_hotkey_chord(keys, frontmost_bundle_id)?;
         self.check_aborted()?;
-        if flags != 0 && frontmost_bundle_id == Some("com.apple.ScreenContinuity") {
-            return self.key_pair_with_modifier_chord(kc, flags);
+        if flags != 0 {
+            return self.key_pair_with_modifier_chord_for(
+                kc,
+                flags,
+                frontmost_bundle_id == Some("com.apple.ScreenContinuity"),
+            );
         }
         self.key_pair(kc, flags, &[])
     }
@@ -2408,7 +2504,7 @@ impl InputController {
         );
         self.check_aborted()?;
 
-        let src = unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) };
+        let src = unsafe { CGEventSourceCreate(kCGEventSourceStatePrivate) };
         let res = self.execute_chord_with(flags, hold_ms, 24, 16, |step| match step {
             ChordStep::ModDown(mod_kc, active_flags) => {
                 self.post_modifier_flag_event(src, mod_kc, true, active_flags)
@@ -2427,7 +2523,8 @@ impl InputController {
 
     /// Dispatches a fluid sequence of keyboard inputs (e.g. directional moves, navigation bursts)
     /// with atomic upfront validation of all keys and reserved shortcuts before any key is posted,
-    /// interruptible pacing between keys, and explicit progress reporting on mid-sequence failure.
+    /// bounded total burst duration (`<= 12` keys & `<= 2.2s` pacing so voice interrupts stay
+    /// instant), interruptible pacing between keys, and explicit progress reporting on abort.
     pub fn press_key_sequence(
         &self,
         keys: &[String],
@@ -2435,8 +2532,9 @@ impl InputController {
         frontmost_bundle_id: Option<&str>,
     ) -> Result<usize> {
         self.ensure_input()?;
-        let parsed = validate_key_sequence(keys, frontmost_bundle_id, shortcuts())?;
-        let pace_ms = interval_ms.clamp(15, 500);
+        let mut parsed = validate_key_sequence(keys, frontmost_bundle_id, shortcuts())?;
+        let (capped_len, pace_ms) = cap_key_sequence_budget(parsed.len(), interval_ms);
+        parsed.truncate(capped_len);
         let total = parsed.len();
         let mirror = frontmost_bundle_id == Some("com.apple.ScreenContinuity");
         let mut count = 0usize;
@@ -2447,8 +2545,8 @@ impl InputController {
                 }
                 return Err(err);
             }
-            let send_res = if flags != 0 && mirror {
-                self.key_pair_with_modifier_chord(kc, flags)
+            let send_res = if flags != 0 {
+                self.key_pair_with_modifier_chord_for(kc, flags, mirror)
             } else {
                 self.key_pair(kc, flags, &[])
             };
@@ -3805,6 +3903,9 @@ mod interrupted_gesture {
 
         let ctl = InputController::new(Arc::new(AtomicBool::new(true)), None);
         assert!(ctl.press_key_sequence(&[], 40, None).is_err());
+        assert_eq!(cap_key_sequence_budget(16, 400), (12, 200));
+        assert_eq!(cap_key_sequence_budget(4, 45), (4, 45));
+        assert_eq!(cap_key_sequence_budget(1, 500), (1, 500));
         assert!(ctl
             .press_key_sequence(&["left".into(), "down".into()], 40, None)
             .is_err());

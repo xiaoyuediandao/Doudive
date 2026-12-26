@@ -1113,6 +1113,58 @@ fn next_event(buf: &mut BytesMut) -> Result<Option<Value>> {
     Ok(None)
 }
 
+/// Canonical compact tool filter shared by BOTH `build_turn_body` and `build_prewarm_payload`.
+/// Keeping a single source of truth guarantees OpenAI WS `generate: false` pre-warming matches
+/// Turn 1's `tools` array byte-for-byte so Turn 1 hits the prefix KV cache instead of missing.
+pub(crate) fn prune_skydive_compact_tools(tools: &mut Vec<Value>) {
+    tools.retain(|t| {
+        !matches!(
+            t["name"].as_str(),
+            Some(
+                "annotate_circle"
+                    | "annotate_box"
+                    | "annotate_arrow"
+                    | "annotate_spotlight"
+                    | "annotate_note"
+                    | "set_overlay_theme"
+                    | "clear_annotations"
+                    | "present_brief"
+                    | "gui_form"
+                    | "gui_fill"
+                    | "gui_select"
+                    | "gui_combo"
+                    | "gui_plan"
+                    | "gui_long_press"
+                    | "gui_hover"
+                    | "ax_press"
+                    | "ax_set_value"
+            )
+        )
+    });
+}
+
+/// Deterministic, privacy-safe OpenAI `prompt_cache_key` (24 chars, <=64 limit) derived from
+/// `(model, system_instructions, tool_names)` so pre-warm, Turn 1, Turn 2..N, and subsequent
+/// tasks with identical prefix route to the same KV cache worker replica.
+pub(crate) fn openai_prompt_cache_key(model: &str, system_text: &str, tools: &[Value]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+    };
+    mix(model.trim().as_bytes());
+    mix(system_text.trim().as_bytes());
+    for tool in tools {
+        if let Some(name) = tool.get("name").and_then(Value::as_str) {
+            mix(name.as_bytes());
+        }
+    }
+    format!("ddv_oai_{h:016x}")
+}
+
 pub(crate) fn build_turn_body(
     base_url: &str,
     req: ResponsesTurnRequest,
@@ -1280,6 +1332,7 @@ pub(crate) fn build_turn_body(
                         | "screen_draw"
                         | "done"
                         | "gui_zoom"
+                        | "gui_watch_screen"
                         | "present_brief"
                         | "ask_user"
                         | "set_overlay_theme"
@@ -1298,6 +1351,7 @@ pub(crate) fn build_turn_body(
                         | "done"
                         | "gui_zoom"
                         | "gui_wait"
+                        | "gui_watch_screen"
                         | "gui_scroll"
                         | "gui_open_app"
                         | "gui_click"
@@ -1327,28 +1381,7 @@ pub(crate) fn build_turn_body(
         tools.extend(req.context_tools);
     }
     if options.skydive_compact_tools && !options.read_article && !options.single_marker {
-        tools.retain(|t| {
-            !matches!(
-                t["name"].as_str(),
-                Some(
-                    "annotate_circle"
-                        | "annotate_box"
-                        | "annotate_arrow"
-                        | "annotate_spotlight"
-                        | "annotate_note"
-                        | "set_overlay_theme"
-                        | "clear_annotations"
-                        | "present_brief"
-                        | "gui_form"
-                        | "gui_fill"
-                        | "gui_select"
-                        | "gui_long_press"
-                        | "gui_hover"
-                        | "ax_press"
-                        | "ax_set_value"
-                )
-            )
-        });
+        prune_skydive_compact_tools(&mut tools);
     }
     options.configure_tools(&mut tools);
 
@@ -1369,6 +1402,13 @@ pub(crate) fn build_turn_body(
             "input": input_items,
         })
     };
+    if openai_mode && req.enable_session_cache {
+        body["prompt_cache_key"] = Value::String(openai_prompt_cache_key(
+            &req.model,
+            &req.custom_instructions,
+            body["tools"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+        ));
+    }
     if options.require_tool_call && !tools.is_empty() {
         body["tool_choice"] = json!("required");
     }

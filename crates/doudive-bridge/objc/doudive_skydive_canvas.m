@@ -433,6 +433,7 @@ static id gSkyHoverMonitor = nil;
 static id gSkyAppObserver = nil;
 static NSTimer *gSkyTrackTimer = nil;
 static BOOL gSkyHiddenByAppSwitch = NO;
+static BOOL gSkyPassThrough = NO;
 static _Atomic uint64_t gSkyReceiptSeq = 1;
 static NSUInteger gSkyAutoIdSeq = 1;
 
@@ -566,6 +567,7 @@ static void DDSkydiveEnsureWindow(NSScreen *screen, CGPoint origin) {
         pill.contentView = DDSkydiveMakeLiquidGlass(NSMakeRect(0, 0, 82, 30), 15.0, YES, inner, YES);
         pill.btn = btn;
         pill.alphaValue = 0.0;
+        pill.ignoresMouseEvents = gSkyPassThrough;
         gSkyClosePill = pill;
     }
 }
@@ -1056,6 +1058,7 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     panel.hasShadow = !DDSkydiveHasNativeGlass();
     panel.movableByWindowBackground = YES;
     panel.hidesOnDeactivate = NO;
+    panel.ignoresMouseEvents = gSkyPassThrough;
     panel.level = NSFloatingWindowLevel + 2;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
                              | NSWindowCollectionBehaviorFullScreenAuxiliary
@@ -1416,5 +1419,27 @@ void doudive_skydive_canvas_clear_text_overlays(void) {
         clearText();
     } else {
         dispatch_async(dispatch_get_main_queue(), clearText);
+    }
+}
+
+void doudive_skydive_canvas_set_passthrough(bool enabled) {
+    void (^apply)(void) = ^{
+        BOOL ignore = enabled ? YES : NO;
+        gSkyPassThrough = ignore;
+        for (DDSkydiveElementRecord *rec in gSkyElements.allValues) {
+            if (rec.platterPanel && rec.platterPanel.ignoresMouseEvents != ignore) {
+                rec.platterPanel.ignoresMouseEvents = ignore;
+            }
+        }
+        if (gSkyClosePill && gSkyClosePill.ignoresMouseEvents != ignore) {
+            gSkyClosePill.ignoresMouseEvents = ignore;
+        }
+    };
+    if (NSThread.isMainThread) {
+        apply();
+    } else if (enabled) {
+        dispatch_sync(dispatch_get_main_queue(), apply);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), apply);
     }
 }

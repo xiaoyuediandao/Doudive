@@ -2730,6 +2730,139 @@ bool doudive_clipboard_stage_paste(const char *text_c) {
     return ok;
 }
 
+// Privacy-safe pasteboard metadata snapshot: returns changeCount + coarse type code
+// (0 = empty, 1 = text, 2 = image_only, 3 = file_or_other) without reading clipboard contents.
+int64_t doudive_clipboard_state(int32_t *out_kind) {
+    __block int64_t changeCount = 0;
+    __block int32_t kind = 0;
+    void (^inspect)(void) = ^{
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        changeCount = (int64_t)pb.changeCount;
+        NSArray<NSPasteboardType> *types = pb.types;
+        if (!types.count) {
+            kind = 0;
+        } else if ([pb availableTypeFromArray:@[NSPasteboardTypeString]] != nil) {
+            kind = 1;
+        } else if ([pb availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]] != nil) {
+            kind = 2;
+        } else {
+            kind = 3;
+        }
+    };
+    if (NSThread.isMainThread) {
+        inspect();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), inspect);
+    }
+    if (out_kind) *out_kind = kind;
+    return changeCount;
+}
+
+// Temporarily selects a pure ASCII keyboard layout (kTISTypeKeyboardLayout) when the user's active
+// input source is an IME (e.g. Pinyin / Sogou / Japanese) so synthetic typing is never intercepted
+// by a candidate window. Must run on main thread (Carbon HIToolbox TIS requirement).
+void *doudive_ime_select_ascii(void) {
+    __block void *saved = NULL;
+    void (^select)(void) = ^{
+        TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+        if (!cur) return;
+        CFTypeRef typeRef = TISGetInputSourceProperty(cur, kTISPropertyInputSourceType);
+        if (typeRef && CFGetTypeID(typeRef) == CFStringGetTypeID()
+            && CFEqual(typeRef, kTISTypeKeyboardLayout)) {
+            CFRelease(cur);
+            return;
+        }
+        TISInputSourceRef ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        if (!ascii) {
+            ascii = TISCopyCurrentASCIICapableKeyboardInputSource();
+        }
+        if (!ascii) {
+            CFRelease(cur);
+            return;
+        }
+        if (CFEqual(cur, ascii)) {
+            CFRelease(ascii);
+            CFRelease(cur);
+            return;
+        }
+        if (TISSelectInputSource(ascii) == noErr) {
+            saved = (void *)cur; // caller restores & CFReleases via doudive_ime_restore
+        } else {
+            CFRelease(cur);
+        }
+        CFRelease(ascii);
+    };
+    if (NSThread.isMainThread) {
+        select();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), select);
+    }
+    return saved;
+}
+
+void doudive_ime_restore(void *prev_source) {
+    if (!prev_source) return;
+    void (^restore)(void) = ^{
+        TISInputSourceRef prev = (TISInputSourceRef)prev_source;
+        TISSelectInputSource(prev);
+        CFRelease(prev);
+    };
+    if (NSThread.isMainThread) {
+        restore();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), restore);
+    }
+}
+
+// Detects Chromium / Electron apps whose custom web editors ignore or silently corrupt AXValue
+// writes, so typing routes directly through real keyboard events instead.
+bool doudive_app_prefers_keystrokes(int32_t pid) {
+    if (pid <= 0) return false;
+    static os_unfair_lock cacheLock = OS_UNFAIR_LOCK_INIT;
+    static NSMutableDictionary<NSNumber *, NSNumber *> *cache = nil;
+    NSNumber *key = @(pid);
+    os_unfair_lock_lock(&cacheLock);
+    NSNumber *hit = cache[key];
+    os_unfair_lock_unlock(&cacheLock);
+    if (hit != nil) return hit.boolValue;
+
+    BOOL prefers = NO;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (app) {
+        NSString *bid = app.bundleIdentifier ?: @"";
+        NSString *low = bid.lowercaseString;
+        if ([low containsString:@"chrome"] || [low containsString:@"chromium"]
+            || [low containsString:@"edgemac"] || [low containsString:@"brave.browser"]
+            || [low containsString:@"thebrowser.browser"] || [low containsString:@"vivaldi"]
+            || [low containsString:@"openai.atlas"] || [low containsString:@"electron"]
+            || [low containsString:@"vscode"] || [low containsString:@"antigravity"]
+            || [low containsString:@"cursor"] || [low containsString:@"windsurf"]
+            || [low containsString:@"lark"] || [low containsString:@"feishu"]
+            || [low containsString:@"slack"] || [low containsString:@"discord"]
+            || [low containsString:@"notion"] || [low containsString:@"obsidian"]
+            || [low containsString:@"linear"] || [low containsString:@"figma"]) {
+            prefers = YES;
+        } else if (app.bundleURL) {
+            NSURL *fwDir = [app.bundleURL URLByAppendingPathComponent:@"Contents/Frameworks"];
+            NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:fwDir.path error:nil];
+            for (NSString *n in names) {
+                if ([n hasPrefix:@"Electron Framework"]
+                    || ([n hasSuffix:@"Framework.framework"]
+                        && ([n containsString:@"Chrome"] || [n containsString:@"Chromium"] || [n containsString:@"Brave"]))) {
+                    prefers = YES;
+                    break;
+                }
+            }
+        }
+    }
+    os_unfair_lock_lock(&cacheLock);
+    if (!cache) cache = [NSMutableDictionary dictionary];
+    if (cache.count > 64) [cache removeAllObjects];
+    cache[key] = @(prefers);
+    os_unfair_lock_unlock(&cacheLock);
+    return prefers;
+}
+
 // Invokes an enabled top-level menu bar command (e.g. 'V' for Edit -> Paste, 'A' for Edit ->
 // Select All) directly via AXPress on `pid`. Avoids synthetic keystroke delivery entirely so
 // remote/mirrored apps (iPhone Mirroring / ScreenContinuity) never leak bare 'v'/'a' letters.
@@ -2875,6 +3008,7 @@ void doudive_pill_pass_through(bool enabled) {
         if (atomic_load_explicit(&gPassThroughUsers, memory_order_seq_cst) > 0) {
             if (!gUI.floatingPanel.ignoresMouseEvents) gUI.floatingPanel.ignoresMouseEvents = YES;
             if (gUI.answerPanel && !gUI.answerPanel.ignoresMouseEvents) gUI.answerPanel.ignoresMouseEvents = YES;
+            doudive_skydive_canvas_set_passthrough(true);
             atomic_store_explicit(&gPassThroughState, true, memory_order_seq_cst);
         } else {
             // Dekker barrier: publish false before re-reading users so a concurrent
@@ -2886,6 +3020,7 @@ void doudive_pill_pass_through(bool enabled) {
             }
             if (gUI.floatingPanel.ignoresMouseEvents) gUI.floatingPanel.ignoresMouseEvents = NO;
             if (gUI.answerPanel && gUI.answerPanel.ignoresMouseEvents) gUI.answerPanel.ignoresMouseEvents = NO;
+            doudive_skydive_canvas_set_passthrough(false);
         }
     };
     if (NSThread.isMainThread) {

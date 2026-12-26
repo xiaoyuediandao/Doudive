@@ -126,7 +126,11 @@ uint32_t doudive_frontmost_window_id(void);
 bool doudive_screen_has_sensitive_window(void);
 bool doudive_mouse_location(double *out_lx, double *out_ly);
 bool doudive_clipboard_stage_paste(const char *text);
+int64_t doudive_clipboard_state(int32_t *out_kind);
 bool doudive_trigger_menu_cmd(int32_t pid, char cmd_char);
+void *doudive_ime_select_ascii(void);
+void doudive_ime_restore(void *prev_source);
+bool doudive_app_prefers_keystrokes(int32_t pid);
 
 // Pill Bar UI updates (thread-safe; dispatches to main queue)
 void doudive_ui_toggle_pill(void);
@@ -180,6 +184,7 @@ void doudive_overlay_clear(void);
 uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8);
 void doudive_skydive_canvas_clear(void);
 void doudive_skydive_canvas_clear_text_overlays(void);
+void doudive_skydive_canvas_set_passthrough(bool enabled);
 
 // Internal shared access to callbacks
 DoudiveCallbacks doudive_get_callbacks(void);

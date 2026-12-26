@@ -76,6 +76,12 @@ impl Speech {
         !self.heard && (self.quiet_frames >= 80 || self.unheard_frames >= 110)
     }
 
+    /// True when an earlier brief burst set `heard = true` without opening an utterance and the
+    /// channel has since been quiet for ~400ms (`25 x 16ms`), so stale `heard` can be cleared.
+    pub(super) fn stale_heard(&self) -> bool {
+        self.heard && self.quiet_frames >= 25
+    }
+
     pub(super) fn next_turn(&mut self) {
         // Keep the continuous stream and its partial frame, never a vote
         // from the preceding instruction.

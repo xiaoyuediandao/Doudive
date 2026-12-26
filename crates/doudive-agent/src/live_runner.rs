@@ -55,6 +55,7 @@ pub(crate) struct LiveConfirmGate {
     pub(crate) confirm: Option<ConfirmActionFn>,
     pub(crate) final_commit: Option<FinalCommitGateFn>,
     pub(crate) dispatch_ctx: Option<WriteDispatchContext>,
+    pub(crate) barge_abort: Option<Arc<AtomicBool>>,
 }
 
 impl LiveConfirmGate {
@@ -69,6 +70,11 @@ impl LiveConfirmGate {
 
     pub(crate) fn with_dispatch_ctx(mut self, ctx: WriteDispatchContext) -> Self {
         self.dispatch_ctx = Some(ctx);
+        self
+    }
+
+    pub(crate) fn with_barge_abort(mut self, flag: Option<Arc<AtomicBool>>) -> Self {
+        self.barge_abort = flag;
         self
     }
 
@@ -99,6 +105,7 @@ impl LiveConfirmGate {
             })),
             final_commit: None,
             dispatch_ctx: None,
+            barge_abort: None,
         }
     }
 
@@ -123,6 +130,7 @@ impl LiveConfirmGate {
             })),
             final_commit: None,
             dispatch_ctx: None,
+            barge_abort: None,
         }
     }
 
@@ -140,6 +148,7 @@ impl LiveConfirmGate {
             confirm: Some(confirm),
             final_commit: None,
             dispatch_ctx: None,
+            barge_abort: None,
         }
     }
 }
@@ -832,9 +841,150 @@ fn labels_agree(label: &str, title: &str) -> bool {
     l.is_empty() || t.is_empty() || l.contains(&t) || t.contains(&l)
 }
 
+fn strip_target_noise(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '「' | '」' | '『' | '』' | '“' | '”' | '"' | '\'' | '【' | '】' | '《' | '》'
+                )
+        })
+        .to_owned();
+    for suffix in [
+        "按钮",
+        "链接",
+        "选项",
+        "复选框",
+        "单选框",
+        "开关",
+        "图标",
+        "标签",
+        "菜单项",
+        "输入框",
+        " button",
+        " link",
+        " icon",
+        " checkbox",
+        " switch",
+        " option",
+        " tab",
+    ] {
+        if s.to_lowercase().ends_with(suffix) && s.len() > suffix.len() {
+            let cut = s.len() - suffix.len();
+            if s.is_char_boundary(cut) {
+                let candidate = s[..cut]
+                    .trim()
+                    .trim_matches(|c: char| {
+                        matches!(c, '「' | '」' | '『' | '』' | '“' | '”' | '"' | '\'')
+                    });
+                if !candidate.is_empty() {
+                    s = candidate.to_owned();
+                }
+            }
+        }
+    }
+    s
+}
+
+fn extract_quoted_segments(raw: &str) -> Vec<&str> {
+    const PAIRS: &[(char, char)] = &[
+        ('「', '」'),
+        ('『', '』'),
+        ('“', '”'),
+        ('【', '】'),
+        ('"', '"'),
+        ('\'', '\''),
+    ];
+    let mut out = Vec::new();
+    for &(open, close) in PAIRS {
+        let mut rest = raw;
+        while let Some(start) = rest.find(open) {
+            let after = &rest[start + open.len_utf8()..];
+            let Some(end) = after.find(close) else {
+                break;
+            };
+            let inner = after[..end].trim();
+            if !inner.is_empty() {
+                out.push(inner);
+            }
+            rest = &after[end + close.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn is_blank_area_target(label: &str) -> bool {
+    let low = label.to_lowercase();
+    low.contains("空白")
+        || low.contains("背景")
+        || low.contains("外部")
+        || low.contains("blank")
+        || low.contains("empty")
+        || low.contains("background")
+        || low.contains("outside")
+}
+
+fn is_clickable_control_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXLink"
+            | "AXCheckBox"
+            | "AXSwitch"
+            | "AXRadioButton"
+            | "AXMenuItem"
+            | "AXTab"
+            | "AXPopUpButton"
+            | "AXMenuButton"
+            | "AXDisclosureTriangle"
+            | "AXIncrementor"
+    )
+}
+
+fn is_large_container_or_editor(el: &doudive_macos_sys::ReadableElement) -> bool {
+    el.is_text_editor()
+        || matches!(
+            el.role.as_str(),
+            "AXTextArea"
+                | "AXWebArea"
+                | "AXScrollArea"
+                | "AXDocument"
+                | "AXLayoutArea"
+                | "AXGroup"
+                | "AXList"
+                | "AXTable"
+                | "AXOutline"
+        )
+}
+
+fn dist_to_rect(x: f64, y: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let dx = if x < x1 {
+        x1 - x
+    } else if x > x2 {
+        x - x2
+    } else {
+        0.0
+    };
+    let dy = if y < y1 {
+        y1 - y
+    } else if y > y2 {
+        y - y2
+    } else {
+        0.0
+    };
+    dx.hypot(dy)
+}
+
 /// Resolves a model-proposed normalized `[0..1000]` point + target label to the exact verified
-/// AX element `[x1, y1, x2, y2]` bounds when the model referenced an element ID (`e12 ...`)
-/// or exact enabled control title nearby.
+/// AX element `[x1, y1, x2, y2]` bounds across 4 precision tiers:
+/// 1. Explicit monotonic `eNNN` ID (`StableIdBook`) when title agrees or point is nearby (`<= 80`).
+/// 2. Noise-stripped exact title match (`"登录按钮"` -> `"登录"`) within `<= 60` norm units.
+/// 3. Quoted / contained interactive title match (`"行右侧「开通服务」链接"` -> `"开通服务"`)
+///    within `<= 55` norm units.
+/// 4. Isolated compact clickable button near-miss rescue (`<= 22` norm units, unique within `40`,
+///    never firing for blank-area targets or points already inside an interactive control).
 pub(crate) fn resolve_ax_bounds(
     x: f64,
     y: f64,
@@ -853,10 +1003,17 @@ pub(crate) fn resolve_ax_bounds(
         && first_tok[1..].chars().all(|c| c.is_ascii_digit())
     {
         label = trimmed[first_tok.len()..].trim();
-        // AX ids are positional per snapshot. Only trust the id when the title the model
-        // wrote still matches, otherwise it may point at a different control.
+        let clean = strip_target_noise(label);
         if let Some(el) = element_by_id(Some(snap), first_tok) {
-            if labels_agree(label, &el.title) {
+            let near_box = dist_to_rect(
+                x,
+                y,
+                el.x1 as f64,
+                el.y1 as f64,
+                el.x2 as f64,
+                el.y2 as f64,
+            ) <= 80.0;
+            if labels_agree(label, &el.title) || labels_agree(&clean, &el.title) || near_box {
                 return Some((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64));
             }
         }
@@ -864,22 +1021,100 @@ pub(crate) fn resolve_ax_bounds(
             return None;
         }
     }
-    // Secondary match: unique enabled control with exact title within 45/1000 normalized radius
-    // (~90 logical px) so nearby unrelated controls never hijack a visual click.
-    let mut best: Option<((f64, f64, f64, f64), f64)> = None;
+
+    if is_blank_area_target(label) {
+        return None;
+    }
+
+    let clean_label = strip_target_noise(label);
+    let quoted = extract_quoted_segments(label);
+    let label_low = label.to_lowercase();
+
+    // Tier 2: Exact title match (raw or suffix-stripped) within 60 norm units.
+    let mut best_exact: Option<((f64, f64, f64, f64), f64)> = None;
+    // Tier 3: Quoted or contained title match on interactive controls within 55 norm units.
+    let mut best_fuzzy: Option<((f64, f64, f64, f64), u8, f64)> = None;
+
     for el in snap
         .elements
         .iter()
         .filter(|e| e.enabled && !e.occluded && e.role != "AXStaticText")
     {
-        if !el.title.is_empty() && el.title.eq_ignore_ascii_case(label) {
-            let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
-            if d <= 45.0 && best.is_none_or(|b| d < b.1) {
-                best = Some(((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64), d));
+        let title = el.title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
+        let bounds = (el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64);
+
+        if (title.eq_ignore_ascii_case(label) || title.eq_ignore_ascii_case(&clean_label))
+            && d <= 60.0
+            && best_exact.is_none_or(|b| d < b.1)
+        {
+            best_exact = Some((bounds, d));
+            continue;
+        }
+
+        if d > 55.0 || is_large_container_or_editor(el) {
+            continue;
+        }
+        let title_low = title.to_lowercase();
+        let rank = if quoted.iter().any(|q| q.eq_ignore_ascii_case(title)) {
+            Some(0u8)
+        } else if title.chars().count() >= 2 && label_low.contains(&title_low) {
+            Some(1u8)
+        } else {
+            None
+        };
+        if let Some(r) = rank {
+            if best_fuzzy.is_none_or(|(_, br, bd)| r < br || (r == br && d < bd)) {
+                best_fuzzy = Some((bounds, r, d));
             }
         }
     }
-    best.map(|(bounds, _)| bounds)
+
+    if let Some((bounds, _)) = best_exact {
+        return Some(bounds);
+    }
+    if let Some((bounds, _, _)) = best_fuzzy {
+        return Some(bounds);
+    }
+
+    // Tier 4: Unique isolated compact clickable control near-miss rescue (e.g. icon-only modal
+    // close `X` missed by 8-20 norm units). Never triggers if point is already inside a clickable
+    // control or if a second compact clickable control sits within 40 norm units.
+    let inside_any_clickable = snap.elements.iter().any(|el| {
+        el.enabled
+            && !el.occluded
+            && is_clickable_control_role(&el.role)
+            && x >= el.x1 as f64
+            && x <= el.x2 as f64
+            && y >= el.y1 as f64
+            && y <= el.y2 as f64
+    });
+    if !inside_any_clickable {
+        let mut nearby_compact: Vec<((f64, f64, f64, f64), f64)> = Vec::new();
+        for el in snap.elements.iter().filter(|e| {
+            e.enabled
+                && !e.occluded
+                && is_clickable_control_role(&e.role)
+                && (e.x2 - e.x1).abs() <= 80
+                && (e.y2 - e.y1).abs() <= 60
+        }) {
+            let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
+            if d <= 40.0 {
+                nearby_compact.push((
+                    (el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64),
+                    d,
+                ));
+            }
+        }
+        if nearby_compact.len() == 1 && nearby_compact[0].1 <= 22.0 {
+            return Some(nearby_compact[0].0);
+        }
+    }
+
+    None
 }
 
 /// Snaps a drag start point ONLY onto compact draggable controls (`<= 140x90` norm units and not
@@ -979,16 +1214,43 @@ pub(crate) fn execute_memory_tool(
 }
 
 /// Snaps a model-proposed normalized `[0..1000]` point onto the exact verified AX element center
-/// when the model referenced an element ID (`e12 ...`) or exact enabled control title nearby.
+/// when resolved via `resolve_ax_bounds`. Preserves exact interior coordinates ONLY for text
+/// editors and true large containers (so wide buttons, switches, checkboxes, and menu rows ALWAYS
+/// snap accurately to their verified center, while precise caret placement inside text editors is
+/// never yanked to the center).
 pub(crate) fn snap_to_ax_center(
     x: f64,
     y: f64,
     target: &str,
     ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
 ) -> (f64, f64) {
-    resolve_ax_bounds(x, y, target, ax_snap)
-        .map(|(x1, y1, x2, y2)| ((x1 + x2) * 0.5, (y1 + y2) * 0.5))
-        .unwrap_or((x, y))
+    let Some((x1, y1, x2, y2)) = resolve_ax_bounds(x, y, target, ax_snap) else {
+        return (x, y);
+    };
+    let w = (x2 - x1).abs();
+    let h = (y2 - y1).abs();
+    let matched_el = ax_snap.and_then(|snap| {
+        snap.elements.iter().find(|el| {
+            (el.x1 as f64 - x1).abs() < 1.0
+                && (el.y1 as f64 - y1).abs() < 1.0
+                && (el.x2 as f64 - x2).abs() < 1.0
+                && (el.y2 as f64 - y2).abs() < 1.0
+        })
+    });
+    let preserve_interior = match matched_el {
+        Some(el) if is_clickable_control_role(&el.role) => w > 320.0 || h > 140.0,
+        Some(el) => is_large_container_or_editor(el) || w > 180.0 || h > 100.0,
+        None => w > 180.0 || h > 100.0,
+    };
+    if preserve_interior
+        && x >= x1 + 4.0
+        && x <= x2 - 4.0
+        && y >= y1 + 4.0
+        && y <= y2 - 4.0
+    {
+        return (x, y);
+    }
+    ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
 }
 
 /// Maps `annotate_callout` style names onto the bridge `DDGuideStyle` enum values.
@@ -1268,8 +1530,24 @@ pub(crate) async fn dispatch_live_action_raw(
 
     if let AgentAction::Wait { ms } = action {
         let ms = live_wait_ms(ms);
-        sleep_abortable_ms(ms, &token).await?;
+        let start = Instant::now();
+        let target = Duration::from_millis(ms);
+        let barge = confirm.barge_abort.as_ref();
+        while start.elapsed() < target {
+            if token.load(Ordering::Acquire)
+                || barge.is_some_and(|f| f.load(Ordering::Acquire))
+            {
+                anyhow::bail!("INTERRUPTED_BY_USER");
+            }
+            let rem = target.saturating_sub(start.elapsed());
+            tokio::time::sleep(rem.min(Duration::from_millis(20))).await;
+        }
         return Ok(format!("Waited {ms}ms"));
+    }
+    if let AgentAction::WatchScreen { reason, .. } = action {
+        return Ok(format!(
+            "WatchScreen ({reason}) should be handled by the live event loop"
+        ));
     }
     if let Some((out, ticket)) = draw_overlay_action(&action, geom, ax_snap.as_deref()) {
         if let Some(ticket) = ticket {
@@ -1300,6 +1578,7 @@ pub(crate) async fn dispatch_live_action_raw(
 
     let pre_submit_commit = confirm.final_commit.clone();
     let dispatch_ctx = confirm.dispatch_ctx.clone();
+    let barge_abort = confirm.barge_abort.clone();
     let abort_flag = token.clone();
     let frames_for_mirror = frames.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<String> {
@@ -1332,11 +1611,15 @@ pub(crate) async fn dispatch_live_action_raw(
                 }
                 doudive_config::CursorMode::System => None,
             };
-            let ctl =
-                InputController::new(permit, cursor_sync).with_text_ledger(ctx.text_ledger.clone());
+            let ctl = InputController::new(permit, cursor_sync)
+                .with_text_ledger(ctx.text_ledger.clone())
+                .with_extra_abort(barge_abort.clone());
             (ctl, Some((Arc::clone(&ctx.ledger), inflight)))
         } else {
-            (InputController::new(token, None), None)
+            (
+                InputController::new(token, None).with_extra_abort(barge_abort.clone()),
+                None,
+            )
         };
         let snap_ref = ax_snap.as_deref();
         let exec_res: Result<String> = (|| match action {
@@ -1613,7 +1896,16 @@ pub(crate) async fn dispatch_live_action_raw(
                         ));
                     }
                 } else {
-                    ctl.fill_text_live(&content, replace, false, front_pid)?;
+                    let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
+                    let prefer_keys =
+                        !cfg!(test) && front_pid.is_some_and(bridge::app_prefers_keystrokes);
+                    ctl.fill_text_live_with_keystroke_pref(
+                        &content,
+                        replace,
+                        false,
+                        front_pid,
+                        prefer_keys,
+                    )?;
                 }
                 Ok(format!(
                     "Filled {} chars at ({sx:.0},{sy:.0})",
@@ -1701,8 +1993,18 @@ pub(crate) async fn dispatch_live_action_raw(
                             }
                         } else {
                             // Always type body with submit=false first so mid-typing veto/chat-switch
-                            // is re-checked immediately before pressing Return!
-                            ctl.fill_text_live(&content, false, false, front_pid)?;
+                            // is re-checked immediately before pressing Return! Bypass Chinese/IME
+                            // candidate windows and route Chromium/Electron directly via keystrokes.
+                            let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
+                            let prefer_keys = !cfg!(test)
+                                && front_pid.is_some_and(bridge::app_prefers_keystrokes);
+                            ctl.fill_text_live_with_keystroke_pref(
+                                &content,
+                                false,
+                                false,
+                                front_pid,
+                                prefer_keys,
+                            )?;
                         }
                         Ok(())
                     },
@@ -1725,8 +2027,73 @@ pub(crate) async fn dispatch_live_action_raw(
             }
             AgentAction::Hotkey { keys, .. } => {
                 let cur_bundle = bridge::frontmost_bundle_id().or(bundle);
+                let norm = doudive_macos_sys::input::normalize_macos_hotkey(
+                    &keys,
+                    cur_bundle.as_deref(),
+                );
+                if !cfg!(test)
+                    && cur_bundle.as_deref() != Some("com.apple.ScreenContinuity")
+                    && matches!(norm.as_str(), "cmd c" | "cmd x")
+                {
+                    let (before_cc, _) = bridge::clipboard_state();
+                    ctl.press_hotkey(&keys, cur_bundle.as_deref())?;
+                    std::thread::sleep(Duration::from_millis(55));
+                    let (after_cc, after_kind) = bridge::clipboard_state();
+                    if after_cc != before_cc {
+                        return Ok(format!(
+                            "Pressed {keys} (clipboard updated: {})",
+                            after_kind.label()
+                        ));
+                    }
+                    // Fallback once to native macOS Edit -> Copy/Cut menu item via AXPress.
+                    let menu_ch = if norm == "cmd x" { 'X' } else { 'C' };
+                    if let Some((pid, _)) = bridge::frontmost_app_info() {
+                        if bridge::trigger_menu_cmd(pid, menu_ch) {
+                            std::thread::sleep(Duration::from_millis(65));
+                        }
+                    }
+                    let (retry_cc, retry_kind) = bridge::clipboard_state();
+                    if retry_cc != before_cc {
+                        return Ok(format!(
+                            "Pressed {keys} (confirmed via Edit menu; clipboard updated: {})",
+                            retry_kind.label()
+                        ));
+                    }
+                    bridge::append_log(&format!(
+                        "[WARN] {keys} 复制未改变剪贴板（当前仍是：{}）",
+                        retry_kind.label()
+                    ));
+                    return Ok(format!(
+                        "WARNING: Pressed {keys} (and tried native Edit menu), but system clipboard did NOT change (still {}). Nothing new was copied — do NOT paste stale clipboard content; check selection/focus or type text directly with gui_type.",
+                        retry_kind.label()
+                    ));
+                }
+                if !cfg!(test) && norm == "cmd v" {
+                    let (_, cb_kind) = bridge::clipboard_state();
+                    ctl.press_hotkey(&keys, cur_bundle.as_deref())?;
+                    if cb_kind == bridge::ClipboardKind::ImageOnly {
+                        return Ok(format!(
+                            "Pressed {keys} (NOTE: clipboard contained IMAGE ONLY, no plain text — verify whether you meant to paste an image or should copy/type text instead)"
+                        ));
+                    }
+                    if cb_kind == bridge::ClipboardKind::Empty {
+                        return Ok(format!(
+                            "WARNING: Pressed {keys}, but system clipboard is EMPTY!"
+                        ));
+                    }
+                    return Ok(format!(
+                        "Pressed {keys} (clipboard={})",
+                        cb_kind.label()
+                    ));
+                }
                 ctl.press_hotkey(&keys, cur_bundle.as_deref())?;
                 Ok(format!("Pressed {keys}"))
+            }
+            AgentAction::MenuClick { path } => {
+                let front_pid = bridge::frontmost_app_info()
+                    .map(|(pid, _)| pid)
+                    .context("无法获取当前前台应用 PID")?;
+                doudive_macos_sys::ax::trigger_menu_item_by_path_isolated(front_pid, &path)
             }
             AgentAction::KeyHold { keys, hold_ms, .. } => {
                 let cur_bundle = bridge::frontmost_bundle_id().or(bundle);
@@ -1823,7 +2190,10 @@ pub(crate) async fn dispatch_live_action_raw(
                 let _pass = prepare_pointer_pass_through(lx, ly);
                 ctl.click(lx, ly, speed)?;
                 let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
-                ctl.fill_text_live(&value, true, false, front_pid)?;
+                let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
+                let prefer_keys =
+                    !cfg!(test) && front_pid.is_some_and(bridge::app_prefers_keystrokes);
+                ctl.fill_text_live_with_keystroke_pref(&value, true, false, front_pid, prefer_keys)?;
                 Ok(format!("Set {element_id} to {} chars", value.chars().count()))
             }
             AgentAction::Form { fields } => {
@@ -1869,7 +2239,16 @@ pub(crate) async fn dispatch_live_action_raw(
                         _ => {
                             ctl.click(lx, ly, speed)?;
                             let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
-                            ctl.fill_text_live(&field.value, true, false, front_pid)?;
+                            let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
+                            let prefer_keys = !cfg!(test)
+                                && front_pid.is_some_and(bridge::app_prefers_keystrokes);
+                            ctl.fill_text_live_with_keystroke_pref(
+                                &field.value,
+                                true,
+                                false,
+                                front_pid,
+                                prefer_keys,
+                            )?;
                             applied += 1;
                             report.push(format!("{}: filled", field.id));
                         }
@@ -2194,6 +2573,7 @@ mod tests {
             confirm: None,
             final_commit: None,
             dispatch_ctx: None,
+            barge_abort: None,
         };
         assert!(enforce_live_action_guard_with(
             &click,
@@ -2500,6 +2880,137 @@ mod tests {
             t0.elapsed() < std::time::Duration::from_millis(250),
             "wait took {:?} after abort",
             t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn snap_to_ax_center_preserves_precise_point_inside_large_editor_but_snaps_buttons() {
+        let snap = AxSnapshot {
+            incomplete: false,
+            app_name: "Antigravity".into(),
+            app_pid: 99,
+            web: None,
+            document: None,
+            elapsed_ms: 4.0,
+            elements: vec![
+                doudive_macos_sys::ReadableElement {
+                    id: "e1".into(),
+                    role: "AXTextArea".into(),
+                    title: "输入框".into(),
+                    value: String::new(),
+                    cx: 500,
+                    cy: 860,
+                    x1: 200,
+                    y1: 810,
+                    x2: 800,
+                    y2: 910,
+                    focused: true,
+                    checked: None,
+                    enabled: true,
+                    occluded: false,
+                },
+                doudive_macos_sys::ReadableElement {
+                    id: "e2".into(),
+                    role: "AXButton".into(),
+                    title: "发送".into(),
+                    value: String::new(),
+                    cx: 850,
+                    cy: 860,
+                    x1: 820,
+                    y1: 845,
+                    x2: 880,
+                    y2: 875,
+                    focused: false,
+                    checked: None,
+                    enabled: true,
+                    occluded: false,
+                },
+            ],
+        };
+        // Clicking a specific caret offset (320, 860) inside large AXTextArea preserves (320, 860)!
+        assert_eq!(
+            super::snap_to_ax_center(320.0, 860.0, "e1 输入框", Some(&snap)),
+            (320.0, 860.0)
+        );
+        // Clicking slightly outside AXTextArea snaps safely into its center (500, 860).
+        assert_eq!(
+            super::snap_to_ax_center(150.0, 860.0, "e1 输入框", Some(&snap)),
+            (500.0, 860.0)
+        );
+        // Compact button ALWAYS snaps to exact AX center (850, 860).
+        assert_eq!(
+            super::snap_to_ax_center(832.0, 852.0, "e2 发送", Some(&snap)),
+            (850.0, 860.0)
+        );
+    }
+
+    #[test]
+    fn four_tier_ax_snapping_rescues_descriptive_labels_wide_buttons_and_isolated_icons() {
+        let mk = |id: &str, role: &str, title: &str, x1: i32, y1: i32, x2: i32, y2: i32| {
+            doudive_macos_sys::ReadableElement {
+                id: id.into(),
+                role: role.into(),
+                title: title.into(),
+                value: String::new(),
+                cx: (x1 + x2) / 2,
+                cy: (y1 + y2) / 2,
+                x1,
+                y1,
+                x2,
+                y2,
+                focused: false,
+                checked: None,
+                enabled: true,
+                occluded: false,
+            }
+        };
+        let snap = AxSnapshot {
+            incomplete: false,
+            app_name: "Safari".into(),
+            app_pid: 42,
+            web: None,
+            document: None,
+            elapsed_ms: 5.0,
+            elements: vec![
+                // Wide login button (w=200): must still snap to center!
+                mk("e10", "AXButton", "登录", 620, 600, 820, 640),
+                // Table action link with descriptive model target
+                mk("e11", "AXLink", "开通服务", 855, 590, 895, 610),
+                // Isolated icon-only modal close button with empty/English title
+                mk("e12", "AXButton", "", 620, 345, 634, 361),
+                // Console link in top-right nav
+                mk("e13", "AXLink", "控制台", 885, 130, 925, 156),
+            ],
+        };
+
+        // Tier 2: suffix-stripped "登录按钮" matches wide AXButton "登录" and snaps to center (720,620)
+        assert_eq!(
+            super::snap_to_ax_center(745.0, 615.0, "登录按钮", Some(&snap)),
+            (720.0, 620.0)
+        );
+        // Tier 3: quoted & descriptive label rescues 25-unit X miss on "开通服务"!
+        assert_eq!(
+            super::snap_to_ax_center(
+                900.0,
+                598.0,
+                "DeepSeek-V4.1-Flash 行右侧「开通服务」链接",
+                Some(&snap)
+            ),
+            (875.0, 600.0)
+        );
+        assert_eq!(
+            super::snap_to_ax_center(901.0, 143.0, "页面右上角“控制台”", Some(&snap)),
+            (905.0, 143.0)
+        );
+        // Tier 4: isolated icon-only modal close button missed by ~10 units rescues cleanly!
+        assert_eq!(
+            super::snap_to_ax_center(636.0, 358.0, "弹窗右上角关闭按钮", Some(&snap)),
+            (627.0, 353.0)
+        );
+        // Blank-area clicks are NEVER hijacked by nearby controls!
+        assert_eq!(
+            super::snap_to_ax_center(636.0, 358.0, "空白区域，关闭浮层", Some(&snap)),
+            (636.0, 358.0)
         );
     }
 }

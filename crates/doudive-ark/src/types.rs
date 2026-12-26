@@ -410,6 +410,20 @@ pub enum AgentAction {
         url: String,
         browser: Option<String>,
     },
+    /// Triggers an enabled native macOS menu bar item by path (e.g. `"显示 > 主屏幕"` or
+    /// `"文件 > 导出为 PDF"`) directly via isolated `AXPress`, for commands without shortcuts.
+    MenuClick {
+        path: String,
+    },
+    /// Zero-token local screen watcher: sleeps locally at $0 cost until screen content genuinely
+    /// changes (filtering top menu bar clocks & blinking text carets), coalescing bursts for
+    /// `settle_ms` before waking the model to act (e.g. unattended chat auto-reply, build finish).
+    WatchScreen {
+        timeout_sec: u64,
+        settle_ms: u64,
+        #[serde(default)]
+        reason: String,
+    },
     AxPress {
         element_id: String,
         #[serde(default)]
@@ -600,6 +614,7 @@ impl AgentAction {
                 | Self::KeySequence { .. }
                 | Self::OpenApp { .. }
                 | Self::OpenUrl { .. }
+                | Self::MenuClick { .. }
                 | Self::AxPress { .. }
                 | Self::AxSetValue { .. }
                 | Self::WordDocEdit { .. }
@@ -691,6 +706,18 @@ impl AgentAction {
             } => format!("连续按键 {} ({}ms)", keys.join("→"), interval_ms),
             Self::OpenUrl { url, .. } => format!("浏览网页 {url}"),
             Self::OpenApp { app_name } => format!("打开应用 {}", app_name),
+            Self::MenuClick { path } => format!("触发菜单 {path}"),
+            Self::WatchScreen {
+                timeout_sec,
+                reason,
+                ..
+            } => {
+                if reason.trim().is_empty() {
+                    format!("零费用盯屏守候（最长 {timeout_sec}s）")
+                } else {
+                    format!("盯屏守候「{}」（最长 {timeout_sec}s）", reason.trim())
+                }
+            }
             Self::AxPress {
                 element_id, target, ..
             } => format!("无障碍直触 #{} {}", element_id, target),
@@ -1304,6 +1331,44 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             });
             AgentAction::Wait {
                 ms: a.ms.map(|v| v.0.clamp(100, 5000) as u64).unwrap_or(500),
+            }
+        }
+        "gui_menu_click" => {
+            let val: serde_json::Value = serde_json::from_str(args_json)?;
+            let path = val
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            anyhow::ensure!(!path.is_empty(), "gui_menu_click 需要非空菜单路径 path");
+            AgentAction::MenuClick { path }
+        }
+        "gui_watch_screen" => {
+            let val: serde_json::Value =
+                serde_json::from_str(args_json).unwrap_or_else(|_| serde_json::json!({}));
+            let timeout_sec = val
+                .get("timeout_sec")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .map(|s| s.clamp(10, 600) as u64)
+                .unwrap_or(180);
+            let settle_ms = val
+                .get("settle_ms")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .map(|m| m.clamp(300, 3000) as u64)
+                .unwrap_or(900);
+            let reason = val
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default()
+                .chars()
+                .take(48)
+                .collect();
+            AgentAction::WatchScreen {
+                timeout_sec,
+                settle_ms,
+                reason,
             }
         }
         "record_intent" => {

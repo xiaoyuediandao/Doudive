@@ -332,6 +332,7 @@ impl LiveStreamTyper {
                 Err(StreamOpenError::Declined(_)) => return WorkerOutcome::Declined,
                 Err(StreamOpenError::HardBlock(err)) => return WorkerOutcome::HardBlock(err),
             };
+            let _ascii_ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
 
             let mut pending_finish: Option<(String, bool)> = None;
             while !cancel_worker.load(Ordering::Acquire) {

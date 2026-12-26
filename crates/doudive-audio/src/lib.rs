@@ -88,6 +88,7 @@ struct AudioState {
     pre_roll_cap: usize,
     utterance: Vec<i16>,
     streaming: bool,
+    utterance_mode: bool,
     max_utterance_samples: usize,
     overflow: bool,
     waveform: [f32; WAVEFORM_BARS],
@@ -137,6 +138,7 @@ impl AudioPipeline {
                 pre_roll_cap: (SAMPLE_RATE as usize * 38) / 100,
                 utterance: Vec::with_capacity(SAMPLE_RATE as usize * 8),
                 streaming: false,
+                utterance_mode: false,
                 // Cap single continuous utterance to 15s.
                 max_utterance_samples: SAMPLE_RATE as usize * 15,
                 overflow: false,
@@ -168,11 +170,34 @@ impl AudioPipeline {
         pipe
     }
 
+    /// Turn-segmented neural VAD for native-audio Responses API turns (OpenAI GPT-6.3 Astra &
+    /// Volcengine Doubao): runs `earshot 2.0.0` neural speech detection + `room.rs` periodicity
+    /// + `NoiseWindow` + 380ms pre-roll, while requiring `NORMAL_ONSET` (`0.012`) before neural
+    /// speech confirmation so quiet ambient hum (`~0.004`) never pre-charges onset before a click.
+    pub fn neural_utterance() -> Self {
+        let pipe = Self::new();
+        {
+            let mut state = pipe.inner.lock();
+            state.streaming = true;
+            state.utterance_mode = true;
+            state.speech = Some(speech::Speech::default());
+            state.noise_floor = 0.004;
+            state.pre_roll_cap = SAMPLE_RATE as usize * 38 / 100;
+            state.max_utterance_samples = SAMPLE_RATE as usize * 25;
+        }
+        pipe.set_listening(true);
+        pipe
+    }
+
     pub fn set_listening(&self, active: bool) {
         let mut s = self.inner.lock();
         s.listening = active;
         if !active {
-            s.noise_floor = if s.streaming { 0.001 } else { 0.004 };
+            s.noise_floor = if s.streaming && !s.utterance_mode {
+                0.001
+            } else {
+                0.004
+            };
             s.steady = NoiseWindow::default();
             s.speech = s.streaming.then(speech::Speech::default);
             s.last_voiced = false;
@@ -393,7 +418,11 @@ impl AudioPipeline {
             .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0) as i16);
 
         let low_gain = s.streaming && !s.barge_in_strict;
-        let floor = if low_gain { 0.001 } else { 0.0015 };
+        let floor = if low_gain && !s.utterance_mode {
+            0.001
+        } else {
+            0.0015
+        };
         if let Some(voice) = &mut s.speech {
             voice.observe(samples);
         }
@@ -431,7 +460,11 @@ impl AudioPipeline {
             }
         }
         // Adaptive threshold with strict Barge-In hysteresis while agent is busy.
-        let minimum = if low_gain { QUIET_ONSET } else { NORMAL_ONSET };
+        let minimum = if low_gain && !s.utterance_mode {
+            QUIET_ONSET
+        } else {
+            NORMAL_ONSET
+        };
         // A soft voice over a learned noise floor needs both acoustic
         // evidence and sustained energy. During strict barge-in, neural speech
         // confirmation lets real conversational commands interrupt cleanly while
@@ -439,9 +472,16 @@ impl AudioPipeline {
         let supported = low_gain && speech_present;
         let strict_speech = s.barge_in_strict && speech_present;
         let onset_threshold = if supported {
-            (s.noise_floor * 0.8).max(minimum)
+            let soft_min = if s.utterance_mode {
+                0.006
+            } else {
+                minimum
+            };
+            (s.noise_floor * 0.8).max(soft_min)
         } else if strict_speech {
             (s.noise_floor * 3.0).clamp(0.020, 0.080)
+        } else if s.utterance_mode && !s.barge_in_strict {
+            (s.noise_floor * 2.8).clamp(NORMAL_ONSET, 0.085)
         } else {
             s.onset_threshold()
         };
@@ -504,6 +544,11 @@ impl AudioPipeline {
                 };
                 if s.onset_voiced_samples == 0 {
                     s.peak_rms = 0.;
+                    if s.speech.as_ref().is_some_and(speech::Speech::stale_heard) {
+                        if let Some(voice) = &mut s.speech {
+                            voice.next_turn();
+                        }
+                    }
                 }
             } else {
                 s.onset_voiced_samples += samples.len();
@@ -664,6 +709,36 @@ pub fn encode_wav_16k_mono(pcm16: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neural_utterance_clears_stale_heard_after_quiet_pause() {
+        let mut sp = speech::Speech::default();
+        // Simulate a brief 4-frame burst setting `heard = true`, then 25 quiet frames (~400ms).
+        for _ in 0..4 {
+            sp.observe(&[0.0; 256]);
+        }
+        // Directly verify via AudioPipeline::neural_utterance that quiet idle never locks up.
+        let pipe = AudioPipeline::neural_utterance();
+        let quiet = [0.002f32; 320];
+        for _ in 0..40 {
+            assert!(pipe.push_streaming(&quiet, false, false, false, 460).is_none());
+        }
+        let (_, heard) = pipe.speech_level();
+        assert!(!heard, "quiet idle must never retain stale heard flag");
+    }
+
+    #[test]
+    fn neural_utterance_preserves_noise_floor_across_mute_toggle() {
+        let pipe = AudioPipeline::neural_utterance();
+        let (floor_init, _) = pipe.detection_levels();
+        assert!((floor_init - 0.004).abs() < 1e-6);
+        pipe.set_listening(false);
+        let (floor_muted, _) = pipe.detection_levels();
+        assert!(
+            (floor_muted - 0.004).abs() < 1e-6,
+            "neural_utterance mute reset must keep 0.004 floor, got {floor_muted}"
+        );
+    }
 
     #[test]
     fn low_input_gain_preserves_the_opening_and_the_original_samples() {

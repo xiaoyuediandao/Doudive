@@ -320,7 +320,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "gui_keys",
-            "description": "Press a rapid sequence of keys/shortcuts in one fluid burst (e.g. directional moves, list/game navigation ['left','down','left','down']). interval_ms 15-500 (default 45).",
+            "description": "Press a rapid sequence of keys/shortcuts in one fluid burst (max 12 keys, e.g. directional moves, list/game navigation ['left','down','left','down']). interval_ms 15-500 (default 45).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -392,6 +392,18 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         }),
         json!({
             "type": "function",
+            "name": "gui_menu_click",
+            "description": "直接通过 macOS 原生菜单栏触发当前前台应用的任意可用命令，无需鼠标逐层展开菜单（如 '显示 > 主屏幕'、'文件 > 导出为 PDF'、或唯一菜单项名）。当 [MENU_SHORTCUTS] 中某命令没有快捷键或需调用深层菜单项时优先使用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "菜单路径，用 '>' 分隔，例如 '显示 > 主屏幕' 或 '文件 > 导出为 PDF'" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "type": "function",
             "name": "gui_wait",
             "description": "Wait briefly for loading/animation to finish.",
             "parameters": {
@@ -400,6 +412,20 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
                     "ms": { "type": "integer", "description": "Wait milliseconds (200-3000)" }
                 },
                 "required": ["ms"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "gui_watch_screen",
+            "description": "【零费用事件驱动盯屏守候】当用户让你『盯着画面/等对方回复后再接着聊/等编译或下载完成后处理/持续值守』时必须调用此工具，严禁口头说『我盯着』然后调用 done！调用后本机以 0 Token 挂起监听真实画面变化，一旦检测到有效新内容（自动忽略顶部时钟与闪烁光标，合并连续多条回复）立即唤醒你并附最新画面继续执行；超时未变或用户开口插话也会立刻唤醒。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "timeout_sec": { "type": "integer", "description": "单轮最长守候秒数（15–600，默认 180；超时若仍需值守可再次调用）" },
+                    "settle_ms": { "type": "integer", "description": "检测到变化后等待连续消息落定合并的毫秒数（300–3000，默认 900）" },
+                    "reason": { "type": "string", "description": "简短守候原因，例如 '等谢虎回复后按口吻续聊' 或 '等待构建完成'" }
+                },
+                "required": ["reason"]
             }
         }),
         // --- Skydive Native Visual Canvas (Giant Open-Space Typography + Liquid Glass Platters + Vector Ink) ---
@@ -676,6 +702,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
                         | "ask_user"
                         | "done"
                         | "gui_wait"
+                        | "gui_watch_screen"
                         | "gui_zoom"
                 )
         });
@@ -683,7 +710,8 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
 
     for tool in &mut tools {
         let name = tool["name"].as_str().unwrap_or_default();
-        if (name.starts_with("gui_") && !matches!(name, "gui_wait" | "gui_zoom" | "gui_form"))
+        if (name.starts_with("gui_")
+            && !matches!(name, "gui_wait" | "gui_watch_screen" | "gui_zoom" | "gui_form"))
             || matches!(name, "ax_press" | "ax_set_value")
         {
             tool["parameters"]["properties"]["final"] = json!({"type":"boolean"});

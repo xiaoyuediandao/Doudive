@@ -127,7 +127,11 @@ extern "C" {
     fn doudive_screen_has_sensitive_window() -> bool;
     fn doudive_mouse_location(out_lx: *mut f64, out_ly: *mut f64) -> bool;
     fn doudive_clipboard_stage_paste(text: *const c_char) -> bool;
+    fn doudive_clipboard_state(out_kind: *mut i32) -> i64;
     fn doudive_trigger_menu_cmd(pid: i32, cmd_char: c_char) -> bool;
+    fn doudive_ime_select_ascii() -> *mut c_void;
+    fn doudive_ime_restore(prev_source: *mut c_void);
+    fn doudive_app_prefers_keystrokes(pid: i32) -> bool;
 
     fn doudive_ui_toggle_pill();
     fn doudive_pill_pass_through(enabled: bool);
@@ -965,6 +969,80 @@ pub fn stage_clipboard_for_paste(text: &str) -> bool {
         return false;
     };
     unsafe { doudive_clipboard_stage_paste(c_text.as_ptr()) }
+}
+
+/// Coarse privacy-safe pasteboard content classification (never exposes clipboard plaintext).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardKind {
+    Empty,
+    Text,
+    ImageOnly,
+    Other,
+}
+
+impl ClipboardKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "空",
+            Self::Text => "纯文本",
+            Self::ImageOnly => "图片(无文字)",
+            Self::Other => "文件/其他对象",
+        }
+    }
+}
+
+/// Returns `(change_count, ClipboardKind)` for the system general pasteboard.
+pub fn clipboard_state() -> (i64, ClipboardKind) {
+    let mut raw_kind = 0i32;
+    let cc = unsafe { doudive_clipboard_state(&mut raw_kind) };
+    let kind = match raw_kind {
+        1 => ClipboardKind::Text,
+        2 => ClipboardKind::ImageOnly,
+        3 => ClipboardKind::Other,
+        _ => ClipboardKind::Empty,
+    };
+    (cc, kind)
+}
+
+/// True when `pid` is a Chromium/Electron application whose web editors should receive direct
+/// keyboard events instead of `AXValue` attribute writes.
+pub fn app_prefers_keystrokes(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    unsafe { doudive_app_prefers_keystrokes(pid) }
+}
+
+/// RAII guard that temporarily switches an active macOS IME (e.g. Chinese Pinyin) to a pure ASCII
+/// keyboard layout while synthetic text keystrokes are posted, guaranteeing restoration on drop.
+/// Zero overhead (0ms) when the user is already on a plain keyboard layout.
+pub struct AsciiLayoutGuard {
+    prev: *mut c_void,
+}
+
+// SAFETY: `TISInputSourceRef` is only touched on the macOS main thread inside `doudive_ime_*`.
+unsafe impl Send for AsciiLayoutGuard {}
+
+impl AsciiLayoutGuard {
+    pub fn enter() -> Self {
+        let prev = unsafe { doudive_ime_select_ascii() };
+        if !prev.is_null() {
+            std::thread::sleep(std::time::Duration::from_millis(55));
+        }
+        Self { prev }
+    }
+}
+
+impl Drop for AsciiLayoutGuard {
+    fn drop(&mut self) {
+        if !self.prev.is_null() {
+            // Allow target app to drain the trailing Unicode events under ASCII layout before
+            // restoring the user's IME.
+            std::thread::sleep(std::time::Duration::from_millis(110));
+            unsafe { doudive_ime_restore(self.prev) };
+            self.prev = std::ptr::null_mut();
+        }
+    }
 }
 
 /// Triggers an enabled native macOS menu bar `Cmd+<cmd_char>` action (e.g. `'V'` for Edit → Paste,

@@ -278,6 +278,90 @@ pub fn is_significant_change(global_ratio: f32, peak_tile_ratio: f32) -> bool {
     global_ratio >= GLOBAL_CHANGE_THRESHOLD || peak_tile_ratio >= LOCAL_TILE_CHANGE_THRESHOLD
 }
 
+/// Event-driven zero-token screen-change detector for `gui_watch_screen` and zero-AX `ScreenReceipt`.
+///
+/// Compared with `is_significant_change` (which is tuned for post-action settle and intentionally
+/// wakes on tiny 4x2 checkbox/cursor ticks), `watch_content_change`:
+/// - Ignores the top 4% strip (`y < 4` in `160x100` luma sig) where the macOS menu bar clock,
+///   notch status indicators, and the Doudive Pill live.
+/// - Requires a stricter per-pixel delta (`> 14`) and either `>= 2` distinct `10x10` tiles with
+///   `>= 6` changed pixels OR any single tile with `>= 18` changed pixels so blinking 2px text
+///   carets and subtle hover/spinner noise never false-trigger while an incoming chat bubble,
+///   dialog, toast, or build log update wakes immediately.
+/// - Returns a concise coarse screen region label describing where the content changed.
+pub fn watch_content_change(baseline: &[u8], curr: &[u8]) -> Option<&'static str> {
+    if baseline.len() != SIG_W * SIG_H || curr.len() != SIG_W * SIG_H {
+        return None;
+    }
+    const WATCH_PIXEL_DELTA: u8 = 14;
+    const TOP_SKIP_ROWS: usize = 4; // Top 4% menu bar / clock / notch / Pill strip.
+    let mut active_tiles: u32 = 0;
+    let mut peak_tile: u8 = 0;
+    let mut weighted_x: u64 = 0;
+    let mut weighted_y: u64 = 0;
+    let mut total_px: u64 = 0;
+
+    for ty in 0..TILES_Y {
+        let y_start = (ty * TILE_H).max(TOP_SKIP_ROWS);
+        let y_end = (ty + 1) * TILE_H;
+        if y_start >= y_end {
+            continue;
+        }
+        let mut tile_counts = [0u8; TILES_X];
+        for y in y_start..y_end {
+            let row_off = y * SIG_W;
+            let a_row = &baseline[row_off..row_off + SIG_W];
+            let b_row = &curr[row_off..row_off + SIG_W];
+            if a_row == b_row {
+                continue;
+            }
+            for (tx, count_slot) in tile_counts.iter_mut().enumerate() {
+                let col_off = tx * TILE_W;
+                let mut c = 0u8;
+                for dx in 0..TILE_W {
+                    if a_row[col_off + dx].abs_diff(b_row[col_off + dx]) > WATCH_PIXEL_DELTA {
+                        c += 1;
+                    }
+                }
+                *count_slot = count_slot.saturating_add(c);
+            }
+        }
+        for (tx, &cnt) in tile_counts.iter().enumerate() {
+            if cnt >= 6 {
+                active_tiles += 1;
+                let w = cnt as u64;
+                weighted_x += (tx as u64 * TILE_W as u64 + 5) * w;
+                weighted_y += (ty as u64 * TILE_H as u64 + 5) * w;
+                total_px += w;
+            }
+            if cnt > peak_tile {
+                peak_tile = cnt;
+            }
+        }
+    }
+
+    if active_tiles < 2 && peak_tile < 18 {
+        return None;
+    }
+    if total_px == 0 {
+        return Some("画面内容变化");
+    }
+    let cx = (weighted_x / total_px) as usize; // 0..160
+    let cy = (weighted_y / total_px) as usize; // 0..100
+    let region = match (cy, cx) {
+        (0..=35, 0..=53) => "画面左上方内容变化",
+        (0..=35, 54..=106) => "画面上方内容变化",
+        (0..=35, _) => "画面右上方内容变化",
+        (36..=68, 0..=53) => "画面左侧内容变化",
+        (36..=68, 54..=106) => "画面中部内容变化",
+        (36..=68, _) => "画面右侧内容变化",
+        (_, 0..=53) => "画面左下方内容变化",
+        (_, 54..=106) => "画面下方内容变化",
+        _ => "画面右下方内容变化",
+    };
+    Some(region)
+}
+
 /// Fast BGRA -> downscaled RGB -> JPEG encoder for lowest API upload latency.
 pub fn encode_frame_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -> Result<Vec<u8>> {
     let src_w = frame.width as usize;
@@ -1194,5 +1278,51 @@ mod tests {
         // Top-left external margin stays light ruler background
         let margin = img.get_pixel(2, 2);
         assert!(margin[0] > 220 && margin[1] > 220 && margin[2] > 220);
+    }
+
+    #[test]
+    fn watch_content_change_ignores_menu_bar_and_blinking_caret_but_wakes_on_new_message() {
+        let base = vec![40u8; SIG_W * SIG_H];
+        assert_eq!(watch_content_change(&base, &base), None);
+
+        // 1. Menu bar clock / status icon ticks in top 4 rows (y < 4) -> ignored completely
+        let mut clock_tick = base.clone();
+        for y in 0..4 {
+            for x in 120..160 {
+                clock_tick[y * SIG_W + x] = 240;
+            }
+        }
+        assert_eq!(watch_content_change(&base, &clock_tick), None);
+
+        // 2. Blinking text caret (1x4 sig px in one tile) -> ignored completely
+        let mut caret = base.clone();
+        for y in 82..86 {
+            caret[y * SIG_W + 25] = 220;
+        }
+        assert_eq!(watch_content_change(&base, &caret), None);
+
+        // 3. Incoming chat bubble in lower-left (e.g. WeChat reply: 28x6 sig px across 3 tiles) -> wakes!
+        let mut reply = base.clone();
+        for y in 74..80 {
+            for x in 10..38 {
+                reply[y * SIG_W + x] = 230;
+            }
+        }
+        assert_eq!(
+            watch_content_change(&base, &reply),
+            Some("画面左下方内容变化")
+        );
+
+        // 4. Concentrated popup / badge inside a single tile (5x4 = 20 sig px >= 18) -> wakes!
+        let mut popup = base.clone();
+        for y in 42..46 {
+            for x in 72..77 {
+                popup[y * SIG_W + x] = 230;
+            }
+        }
+        assert_eq!(
+            watch_content_change(&base, &popup),
+            Some("画面中部内容变化")
+        );
     }
 }

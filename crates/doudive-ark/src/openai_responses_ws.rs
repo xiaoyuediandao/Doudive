@@ -11,8 +11,9 @@
 
 use crate::openai_realtime::connect_ws_fast;
 use crate::responses::{
-    build_turn_body, error_code, extract_output_text, parse_service_tier, parse_usage,
-    set_speed_for_openai, InferenceOptions, ResponsesTurnRequest, ToolStream,
+    build_turn_body, error_code, extract_output_text, openai_prompt_cache_key, parse_service_tier,
+    parse_usage, prune_skydive_compact_tools, set_speed_for_openai, InferenceOptions,
+    ResponsesTurnRequest, ToolStream,
 };
 use crate::tools::{build_system_prompt, skydive_tools_schema};
 use crate::types::{StreamEvent, TokenUsage, TurnCompletion};
@@ -56,38 +57,44 @@ pub fn build_prewarm_payload(
     speed: ModelSpeed,
     options: InferenceOptions,
 ) -> Value {
+    build_prewarm_payload_with_tools(
+        base_url,
+        model,
+        mode,
+        custom_instructions,
+        Vec::new(),
+        speed,
+        options,
+    )
+}
+
+/// Builds a zero-token pre-warm `response.create` (`generate: false`) frame with explicit
+/// `extra_tools` (e.g. `record_intent` in Eco mode) using the exact same compact tool pruning,
+/// `configure_tools` order, and `prompt_cache_key` as `build_turn_body` so Turn 1 achieves
+/// 100% prefix KV cache hits.
+pub fn build_prewarm_payload_with_tools(
+    base_url: &str,
+    model: &str,
+    mode: OperatingMode,
+    custom_instructions: &str,
+    extra_tools: Vec<Value>,
+    speed: ModelSpeed,
+    options: InferenceOptions,
+) -> Value {
     let mut tools = skydive_tools_schema(mode);
-    options.configure_tools(&mut tools);
+    tools.extend(extra_tools);
     if options.skydive_compact_tools && !options.read_article && !options.single_marker {
-        tools.retain(|t| {
-            !matches!(
-                t["name"].as_str(),
-                Some(
-                    "annotate_circle"
-                        | "annotate_box"
-                        | "annotate_arrow"
-                        | "annotate_spotlight"
-                        | "annotate_note"
-                        | "set_overlay_theme"
-                        | "clear_annotations"
-                        | "present_brief"
-                        | "gui_form"
-                        | "gui_fill"
-                        | "gui_select"
-                        | "gui_combo"
-                        | "ax_press"
-                        | "ax_set_value"
-                        | "gui_plan"
-                )
-            )
-        });
+        prune_skydive_compact_tools(&mut tools);
     }
+    options.configure_tools(&mut tools);
+    let cache_key = openai_prompt_cache_key(model, custom_instructions, &tools);
     let mut body = if options.skydive_compact_tools && !custom_instructions.trim().is_empty() {
         json!({
             "type": "response.create",
             "model": model,
             "store": false,
             "generate": false,
+            "prompt_cache_key": cache_key,
             "tools": tools,
             "input": [{
                 "type": "message",
@@ -101,6 +108,7 @@ pub fn build_prewarm_payload(
             "model": model,
             "store": false,
             "generate": false,
+            "prompt_cache_key": cache_key,
             "instructions": build_system_prompt(mode, custom_instructions),
             "tools": tools,
             "input": [],
@@ -544,11 +552,34 @@ impl OpenAiResponsesWs {
         speed: ModelSpeed,
         options: InferenceOptions,
     ) -> Result<String> {
-        let payload = build_prewarm_payload(
+        self.prewarm_with_tools(
+            model,
+            mode,
+            custom_instructions,
+            Vec::new(),
+            speed,
+            options,
+        )
+        .await
+    }
+
+    /// Pre-warms instructions and an exact tool list (including Eco `record_intent`) with
+    /// `generate: false` (0 tokens) so Turn 1 achieves 100% prefix KV cache hits.
+    pub async fn prewarm_with_tools(
+        &mut self,
+        model: &str,
+        mode: OperatingMode,
+        custom_instructions: &str,
+        extra_tools: Vec<Value>,
+        speed: ModelSpeed,
+        options: InferenceOptions,
+    ) -> Result<String> {
+        let payload = build_prewarm_payload_with_tools(
             &self.base_url,
             model,
             mode,
             custom_instructions,
+            extra_tools,
             speed,
             options,
         );
@@ -1083,6 +1114,101 @@ mod tests {
             "boolean"
         );
         assert_eq!(wait["parameters"]["required"], json!(["ms"]));
+    }
+
+    #[test]
+    fn prewarm_and_step1_turn_body_match_byte_for_byte_in_full_and_eco_modes() {
+        let opts = InferenceOptions {
+            openai_backend: true,
+            require_tool_call: true,
+            strip_final_flag: true,
+            adaptive_loading_wait: true,
+            skydive_compact_tools: true,
+            ..Default::default()
+        };
+        let sys = "Doudive 测试系统指令\n用户偏好：记住我常用 Safari";
+
+        for (eco_mode, extra_tools) in [
+            (false, Vec::new()),
+            (true, vec![crate::tools::record_intent_tool_schema()]),
+        ] {
+            let prewarm = build_prewarm_payload_with_tools(
+                doudive_config::DEFAULT_OPENAI_BASE_URL,
+                "gpt-6.3-astra",
+                OperatingMode::Live,
+                sys,
+                extra_tools.clone(),
+                ModelSpeed::Fastest,
+                opts,
+            );
+            let turn1 = build_turn_body(
+                doudive_config::DEFAULT_OPENAI_BASE_URL,
+                ResponsesTurnRequest {
+                    model: "gpt-6.3-astra".into(),
+                    mode: OperatingMode::Live,
+                    speed: ModelSpeed::Fastest,
+                    custom_instructions: sys.into(),
+                    context_tools: extra_tools.clone(),
+                    read_only: false,
+                    revision_only: false,
+                    review_viewport: false,
+                    allow_zoom: true,
+                    previous_response_id: Some("resp_prewarm_0".into()),
+                    enable_session_cache: true,
+                    tool_outputs: vec![],
+                    parts: vec![MultimodalPart::Text("打开设置".into())],
+                    max_output_tokens: Some(1536),
+                },
+                opts,
+                true,
+            )
+            .unwrap();
+
+            assert_eq!(
+                prewarm["tools"], turn1["tools"],
+                "prewarm tools MUST equal Step 1 tools byte-for-byte (eco={eco_mode})"
+            );
+            assert_eq!(
+                prewarm["tool_choice"], turn1["tool_choice"],
+                "tool_choice must match (eco={eco_mode})"
+            );
+            assert_eq!(
+                prewarm["prompt_cache_key"], turn1["prompt_cache_key"],
+                "prompt_cache_key must match (eco={eco_mode})"
+            );
+            assert!(
+                prewarm["prompt_cache_key"]
+                    .as_str()
+                    .is_some_and(|k| k.starts_with("ddv_oai_") && k.len() == 24),
+                "unexpected prompt_cache_key: {:?}",
+                prewarm["prompt_cache_key"]
+            );
+            // Unchained cold fallback (`previous_response_id: None`) must also emit identical system text & key.
+            let turn1_cold = build_turn_body(
+                doudive_config::DEFAULT_OPENAI_BASE_URL,
+                ResponsesTurnRequest {
+                    model: "gpt-6.3-astra".into(),
+                    mode: OperatingMode::Live,
+                    speed: ModelSpeed::Fastest,
+                    custom_instructions: sys.into(),
+                    context_tools: extra_tools,
+                    read_only: false,
+                    revision_only: false,
+                    review_viewport: false,
+                    allow_zoom: true,
+                    previous_response_id: None,
+                    enable_session_cache: true,
+                    tool_outputs: vec![],
+                    parts: vec![MultimodalPart::Text("打开设置".into())],
+                    max_output_tokens: Some(1536),
+                },
+                opts,
+                true,
+            )
+            .unwrap();
+            assert_eq!(prewarm["input"][0], turn1_cold["input"][0]);
+            assert_eq!(prewarm["prompt_cache_key"], turn1_cold["prompt_cache_key"]);
+        }
     }
 
     #[test]

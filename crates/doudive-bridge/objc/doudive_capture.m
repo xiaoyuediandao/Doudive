@@ -201,7 +201,7 @@ static DoudiveCaptureManager *gCapture = nil;
                                                              excludingApplications:excludedApps
                                                                   exceptingWindows:@[]];
 
-                double capScale = (bounds.size.width > 0) ? MIN(scale, 1600.0 / bounds.size.width) : 1.0;
+                double capScale = (bounds.size.width > 0) ? MIN(scale, 1920.0 / bounds.size.width) : 1.0;
 
                 size_t outW = ((size_t)(bounds.size.width * capScale)) & ~1;
                 size_t outH = ((size_t)(bounds.size.height * capScale)) & ~1;

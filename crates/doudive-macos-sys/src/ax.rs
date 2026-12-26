@@ -959,6 +959,89 @@ pub struct ReadTimings {
     pub traversal: Duration,
 }
 
+#[derive(Debug, Clone)]
+struct StableControlEntry {
+    id: String,
+    app_pid: i32,
+    role: String,
+    title: String,
+    cx: i32,
+    cy: i32,
+}
+
+#[derive(Default, Clone)]
+struct StableIdBook {
+    last_pid: i32,
+    entries: Vec<StableControlEntry>,
+}
+
+impl StableIdBook {
+    /// Assigns monotonically increasing, never-reused IDs (`e1`, `e2`, ...) while preserving the
+    /// SAME ID when an identical control stays in place across consecutive snapshots of the same
+    /// application (`app_pid`, `role`, `title`, and normalized center within `<= 28`, or `<= 12`
+    /// for untitled controls). Any vanished control's ID is retired forever so a newly appearing
+    /// button at the same coordinates can NEVER inherit a stale ID.
+    fn assign(
+        &mut self,
+        app_pid: i32,
+        elements: &mut [ReadableElement],
+        handles: &mut HashMap<String, ControlHandle>,
+        next_id: &std::sync::atomic::AtomicUsize,
+    ) {
+        let same_app = app_pid > 0 && app_pid == self.last_pid;
+        let mut claimed = vec![false; self.entries.len()];
+        let mut renumbered = HashMap::with_capacity(handles.len());
+        let mut next_entries = Vec::with_capacity(elements.len());
+
+        for el in elements.iter_mut() {
+            let old_id = el.id.clone();
+            let handle = handles.remove(&old_id);
+            let max_dist = if el.title.trim().is_empty() { 12 } else { 28 };
+            let reused_id = if same_app {
+                let mut best: Option<(usize, i32)> = None;
+                for (idx, prev) in self.entries.iter().enumerate() {
+                    if claimed[idx]
+                        || prev.app_pid != app_pid
+                        || prev.role != el.role
+                        || prev.title != el.title
+                    {
+                        continue;
+                    }
+                    let dist = (prev.cx - el.cx).abs().max((prev.cy - el.cy).abs());
+                    if dist <= max_dist && best.is_none_or(|(_, bd)| dist < bd) {
+                        best = Some((idx, dist));
+                    }
+                }
+                best.map(|(idx, _)| {
+                    claimed[idx] = true;
+                    self.entries[idx].id.clone()
+                })
+            } else {
+                None
+            };
+            let assigned = reused_id.unwrap_or_else(|| {
+                let n = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                format!("e{n}")
+            });
+            el.id = assigned.clone();
+            if let Some(h) = handle {
+                renumbered.insert(assigned.clone(), h);
+            }
+            next_entries.push(StableControlEntry {
+                id: assigned,
+                app_pid,
+                role: el.role.clone(),
+                title: el.title.clone(),
+                cx: el.cx,
+                cy: el.cy,
+            });
+        }
+        *handles = renumbered;
+        self.last_pid = app_pid;
+        self.entries = next_entries;
+    }
+}
+
 /// Thread-safe cache of live AXUIElement handles from the latest snapshot,
 /// enabling direct Background-mode `ax_press("e12")` without moving the user's mouse!
 #[derive(Clone, Default)]
@@ -967,6 +1050,7 @@ pub struct AxEngine {
     handles: Arc<Mutex<Arc<References>>>,
     woken_pids: Arc<Mutex<HashMap<i32, Option<Instant>>>>,
     menu_cache: Arc<Mutex<HashMap<i32, (Instant, Option<String>)>>>,
+    stable_ids: Arc<Mutex<StableIdBook>>,
     next_id: Arc<std::sync::atomic::AtomicUsize>,
     input: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1067,6 +1151,333 @@ impl AxEngine {
         summary
     }
 
+    /// Triggers an enabled native macOS menu bar item of `pid` by path (e.g. `"显示 > 主屏幕"`,
+    /// `"文件 > 导出为 PDF"`, or a unique item title) via `AXPress` on an isolated worker thread
+    /// with a hard `900ms` timeout so modal sheets (Print / Save As) can NEVER hang the executor.
+    pub fn trigger_menu_item_by_path(&self, pid: i32, path: &str) -> Result<String> {
+        trigger_menu_item_by_path_isolated(pid, path)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MenuEntryMeta {
+    pub path: Vec<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MenuMatchResult {
+    Found(usize),
+    Ambiguous(Vec<String>),
+    Disabled(String),
+    NotFound(Vec<String>),
+}
+
+/// Blocks obviously irreversible destructive menu bar commands unless triggered explicitly
+/// through normal confirmed interaction.
+pub(crate) fn is_destructive_menu_item(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    let t = title.trim();
+    t.contains("清空废纸篓")
+        || t.contains("清倒废纸篓")
+        || t.contains("删除全部")
+        || t.contains("全部删除")
+        || t.contains("抹掉")
+        || t.contains("重置所有")
+        || t.contains("注销")
+        || t.contains("关机")
+        || t.contains("重新启动")
+        || low.contains("empty trash")
+        || low.contains("delete all")
+        || low.contains("erase all")
+        || low.contains("shut down")
+        || low.contains("log out")
+        || low.contains("sign out")
+}
+
+fn normalize_menu_token(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(['…', '.', ' '])
+        .to_ascii_lowercase()
+}
+
+/// Matches a requested menu path (`"文件 > 导出为 PDF"`, `"显示/主屏幕"`, or unique item title)
+/// against live menu bar entries, preferring enabled exact matches and returning clear candidates
+/// on ambiguity or miss.
+pub(crate) fn match_menu_item_path(asked: &str, entries: &[MenuEntryMeta]) -> MenuMatchResult {
+    let parts: Vec<String> = asked
+        .split(['>', '→', '▸', '›', '/'])
+        .map(normalize_menu_token)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let Some(leaf) = parts.last() else {
+        return MenuMatchResult::NotFound(Vec::new());
+    };
+    let matches_way = |way: &[String], entry: &MenuEntryMeta| -> bool {
+        let Some(entry_leaf) = entry.path.last() else {
+            return false;
+        };
+        if normalize_menu_token(entry_leaf) != *way.last().unwrap() {
+            return false;
+        }
+        if way.len() == 1 {
+            return true;
+        }
+        let mut cursor = 0usize;
+        let parents = &entry.path[..entry.path.len().saturating_sub(1)];
+        for want_parent in &way[..way.len() - 1] {
+            let found = parents[cursor..]
+                .iter()
+                .position(|p| normalize_menu_token(p) == *want_parent);
+            match found {
+                Some(rel) => cursor += rel + 1,
+                None => return false,
+            }
+        }
+        true
+    };
+
+    let mut matched: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches_way(&parts, e))
+        .map(|(i, _)| i)
+        .collect();
+    if matched.is_empty() && parts.len() > 1 {
+        let leaf_only: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches_way(std::slice::from_ref(leaf), e))
+            .map(|(i, _)| i)
+            .collect();
+        if leaf_only.len() == 1 {
+            matched = leaf_only;
+        }
+    }
+    if matched.is_empty() {
+        let similar: Vec<String> = entries
+            .iter()
+            .filter(|e| {
+                e.enabled
+                    && e.path.last().is_some_and(|t| {
+                        let nt = normalize_menu_token(t);
+                        nt.contains(leaf.as_str()) || leaf.contains(nt.as_str())
+                    })
+            })
+            .take(5)
+            .map(|e| e.path.join(" > "))
+            .collect();
+        return MenuMatchResult::NotFound(similar);
+    }
+    let enabled: Vec<usize> = matched
+        .iter()
+        .copied()
+        .filter(|&i| entries[i].enabled)
+        .collect();
+    if enabled.is_empty() {
+        return MenuMatchResult::Disabled(entries[matched[0]].path.join(" > "));
+    }
+    if enabled.len() == 1 {
+        return MenuMatchResult::Found(enabled[0]);
+    }
+    MenuMatchResult::Ambiguous(
+        enabled
+            .into_iter()
+            .take(5)
+            .map(|i| entries[i].path.join(" > "))
+            .collect(),
+    )
+}
+
+/// Executes an `AXPress` on a matched native macOS menu bar item of `pid` inside an isolated
+/// thread bounded by `900ms`, preventing modal dialogs (Print / Save As) from deadlocking.
+pub fn trigger_menu_item_by_path_isolated(pid: i32, path: &str) -> Result<String> {
+    anyhow::ensure!(pid > 0, "前台应用 PID 无效");
+    let trimmed = path.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "菜单路径不能为空");
+    anyhow::ensure!(
+        !is_destructive_menu_item(trimmed),
+        "已阻止直接触发高危破坏性菜单项「{trimmed}」，请先向用户确认"
+    );
+
+    let path_owned = trimmed.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String>>();
+    std::thread::Builder::new()
+        .name("doudive-menu-press".into())
+        .spawn(move || {
+            let res = unsafe { trigger_menu_item_ax_sync(pid, &path_owned) };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| anyhow::anyhow!("无法创建菜单执行线程: {e}"))?;
+
+    match rx.recv_timeout(Duration::from_millis(900)) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(format!(
+            "Triggered menu \"{trimmed}\" (app did not reply within 900ms — likely opened a modal dialog; inspect updated screen before retrying)"
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("菜单触发线程异常退出")
+        }
+    }
+}
+
+unsafe fn collect_menu_entries_recursive(
+    menu_el: AXUIElementRef,
+    prefix: &[String],
+    depth: usize,
+    t0: Instant,
+    budget: Duration,
+    entries: &mut Vec<(MenuEntryMeta, RetainedAx)>,
+) {
+    if depth > 2 || t0.elapsed() >= budget || entries.len() >= 240 {
+        return;
+    }
+    let Some(mi_arr) = copy_raw_attr(menu_el, "AXChildren") else {
+        return;
+    };
+    if CFGetTypeID(mi_arr) == CFArrayGetTypeID() {
+        let count = CFArrayGetCount(mi_arr as CFArrayRef).min(48);
+        for i in 0..count {
+            if t0.elapsed() >= budget || entries.len() >= 240 {
+                break;
+            }
+            let Some(mi) = child_at(mi_arr, i) else {
+                continue;
+            };
+            let title = copy_string_attr(mi, "AXTitle").unwrap_or_default();
+            let title = title.trim().to_owned();
+            if title.is_empty() || !is_safe_menu_item_title(&title) {
+                continue;
+            }
+            let enabled = copy_bool_attr(mi, "AXEnabled").unwrap_or(true);
+            let mut full_path = prefix.to_vec();
+            full_path.push(title);
+
+            // Check if this item owns a submenu (`AXMenu` child).
+            let mut descended = false;
+            if depth < 2 {
+                if let Some(sub_kids) = copy_raw_attr(mi, "AXChildren") {
+                    if CFGetTypeID(sub_kids) == CFArrayGetTypeID()
+                        && CFArrayGetCount(sub_kids as CFArrayRef) > 0
+                    {
+                        if let Some(sub_menu) = child_at(sub_kids, 0) {
+                            collect_menu_entries_recursive(
+                                sub_menu, &full_path, depth + 1, t0, budget, entries,
+                            );
+                            descended = true;
+                        }
+                    }
+                    CFRelease(sub_kids);
+                }
+            }
+            if !descended {
+                CFRetain(mi as CFTypeRef);
+                entries.push((
+                    MenuEntryMeta {
+                        path: full_path,
+                        enabled,
+                    },
+                    RetainedAx(mi),
+                ));
+            }
+        }
+    }
+    CFRelease(mi_arr);
+}
+
+unsafe fn trigger_menu_item_ax_sync(pid: i32, path: &str) -> Result<String> {
+    let app = AXUIElementCreateApplication(pid);
+    if app.is_null() {
+        anyhow::bail!("无法连接应用 AX 接口 (pid={pid})");
+    }
+    let _app_guard = RetainedAx(app);
+    AXUIElementSetMessagingTimeout(app, 0.40);
+
+    let Some(bar) = copy_ax_attr(app, "AXMenuBar").map(RetainedAx) else {
+        anyhow::bail!("当前应用未暴露原生菜单栏");
+    };
+    let Some(bar_kids) = copy_raw_attr(bar.0, "AXChildren") else {
+        anyhow::bail!("无法读取应用菜单栏项目");
+    };
+    let t0 = Instant::now();
+    let budget = Duration::from_millis(320);
+    let mut entries: Vec<(MenuEntryMeta, RetainedAx)> = Vec::new();
+    if CFGetTypeID(bar_kids) == CFArrayGetTypeID() {
+        let bar_count = CFArrayGetCount(bar_kids as CFArrayRef).min(14);
+        for i in 1..bar_count {
+            if t0.elapsed() >= budget {
+                break;
+            }
+            let Some(mbi) = child_at(bar_kids, i) else {
+                continue;
+            };
+            let menu_title = copy_string_attr(mbi, "AXTitle").unwrap_or_default();
+            let menu_title = menu_title.trim().to_owned();
+            if menu_title.is_empty() || menu_title.eq_ignore_ascii_case("apple") {
+                continue;
+            }
+            if let Some(mbi_kids) = copy_raw_attr(mbi, "AXChildren") {
+                if CFGetTypeID(mbi_kids) == CFArrayGetTypeID()
+                    && CFArrayGetCount(mbi_kids as CFArrayRef) > 0
+                {
+                    if let Some(menu_el) = child_at(mbi_kids, 0) {
+                        collect_menu_entries_recursive(
+                            menu_el,
+                            &[menu_title],
+                            0,
+                            t0,
+                            budget,
+                            &mut entries,
+                        );
+                    }
+                }
+                CFRelease(mbi_kids);
+            }
+        }
+    }
+    CFRelease(bar_kids);
+
+    let metas: Vec<MenuEntryMeta> = entries.iter().map(|(m, _)| m.clone()).collect();
+    match match_menu_item_path(path, &metas) {
+        MenuMatchResult::Found(idx) => {
+            let full = entries[idx].0.path.join(" > ");
+            anyhow::ensure!(
+                !is_destructive_menu_item(&full),
+                "已阻止直接触发高危破坏性菜单项「{full}」，请先向用户确认"
+            );
+            let press = cfstring_new("AXPress");
+            let err = AXUIElementPerformAction(entries[idx].1 .0, press);
+            CFRelease(press as CFTypeRef);
+            if err == kAXErrorSuccess {
+                Ok(format!("Triggered menu \"{full}\" via AXPress"))
+            } else {
+                anyhow::bail!("菜单项「{full}」触发失败 (AXError={err})，可改用快捷键或点击顶部菜单栏")
+            }
+        }
+        MenuMatchResult::Disabled(full) => {
+            anyhow::bail!("菜单项「{full}」当前处于置灰不可用状态")
+        }
+        MenuMatchResult::Ambiguous(cands) => {
+            anyhow::bail!(
+                "找到多个同名菜单项，请提供完整路径（如「菜单 > 子项」）：{}",
+                cands.join(" / ")
+            )
+        }
+        MenuMatchResult::NotFound(similar) => {
+            if similar.is_empty() {
+                anyhow::bail!("当前应用菜单栏未找到「{path}」")
+            } else {
+                anyhow::bail!(
+                    "未找到菜单项「{path}」，相近可用项：{}",
+                    similar.join(" / ")
+                )
+            }
+        }
+    }
+}
+
+impl AxEngine {
+
     // Sharing this set across isolated reads is important on Chromium.
     // A second enable request can restart the renderer's two-second wait.
     unsafe fn request_accessibility(&self, pid: i32, app: AXUIElementRef) -> bool {
@@ -1140,6 +1551,7 @@ impl AxEngine {
             handles: Default::default(),
             woken_pids: self.woken_pids.clone(),
             menu_cache: self.menu_cache.clone(),
+            stable_ids: Arc::new(Mutex::new(self.stable_ids.lock().clone())),
             next_id: self.next_id.clone(),
             input: self.input.clone(),
         }
@@ -1152,6 +1564,7 @@ impl AxEngine {
         }
         let handles = observed.handles.lock().clone();
         *self.handles.lock() = handles;
+        *self.stable_ids.lock() = observed.stable_ids.lock().clone();
         true
     }
 
@@ -1716,22 +2129,12 @@ impl AxEngine {
                 new_handles.remove(&el.id);
             }
         }
-        // Never alias an earlier visible id to a different field after a
-        // scroll, reflow or navigation. Static text also occupies a slot.
-        let base = self
-            .next_id
-            .fetch_add(elements.len(), std::sync::atomic::Ordering::Relaxed);
-        if base > 0 {
-            let mut renumbered = HashMap::with_capacity(new_handles.len());
-            for (n, el) in elements.iter_mut().enumerate() {
-                let h = new_handles.remove(&el.id);
-                el.id = format!("e{}", base + n + 1);
-                if let Some(h) = h {
-                    renumbered.insert(el.id.clone(), h);
-                }
-            }
-            new_handles = renumbered;
-        }
+        // Assign stable-yet-never-reused monotonic control IDs (Benson `ControlNumbers` style):
+        // unchanged controls keep their exact `eN` across steps while any vanished control's ID
+        // is retired permanently so newly appearing buttons never inherit stale IDs.
+        self.stable_ids
+            .lock()
+            .assign(app_pid, &mut elements, &mut new_handles, &self.next_id);
         if !can_activate && !incomplete && app_pid > 0 && document.is_some() && !elements.is_empty()
         {
             // Web content was already exposed. Re-enabling the same mode
@@ -3616,27 +4019,30 @@ unsafe fn read_app_menu_shortcuts_bounded(pid: i32, budget: Duration) -> Option<
                             if copy_bool_attr(mi, "AXEnabled") == Some(false) {
                                 continue;
                             }
-                            let Some(cmd_char) = copy_string_attr(mi, "AXMenuItemCmdChar") else {
-                                continue;
-                            };
-                            if cmd_char.is_empty() {
-                                continue;
-                            }
-                            let mods = copy_int_attr(mi, "AXMenuItemCmdModifiers").unwrap_or(0);
-                            let Some(hk) = format_ax_menu_hotkey(&cmd_char, mods) else {
-                                continue;
-                            };
-                            if is_boilerplate_menu_hotkey(&hk) {
-                                continue;
-                            }
                             let title = copy_string_attr(mi, "AXTitle").unwrap_or_default();
                             let title = title.trim();
-                            if !is_safe_menu_item_title(title) {
+                            if !is_safe_menu_item_title(title) || is_destructive_menu_item(title) {
                                 continue;
                             }
-                            let entry = format!("{title}({hk})");
-                            if !items_out.contains(&entry) {
-                                items_out.push(entry);
+                            if let Some(cmd_char) =
+                                copy_string_attr(mi, "AXMenuItemCmdChar").filter(|s| !s.is_empty())
+                            {
+                                let mods = copy_int_attr(mi, "AXMenuItemCmdModifiers").unwrap_or(0);
+                                if let Some(hk) = format_ax_menu_hotkey(&cmd_char, mods) {
+                                    if !is_boilerplate_menu_hotkey(&hk) {
+                                        let entry = format!("{title}({hk})");
+                                        if !items_out.contains(&entry) {
+                                            items_out.push(entry);
+                                        }
+                                    }
+                                }
+                            } else if items_out.len() < 8 {
+                                // Include concise high-signal shortcut-less menu items (triggerable
+                                // directly via `gui_menu_click("菜单 > 项名")`).
+                                let entry = title.to_owned();
+                                if !items_out.contains(&entry) {
+                                    items_out.push(entry);
+                                }
                             }
                         }
                     }
@@ -3657,7 +4063,7 @@ unsafe fn read_app_menu_shortcuts_bounded(pid: i32, budget: Duration) -> Option<
         None
     } else {
         Some(format!(
-            "[应用菜单与快捷键（可用 gui_hotkey 直接触发）] {}",
+            "[应用菜单与快捷键（带括号用 gui_hotkey，无括号用 gui_menu_click）] {}",
             truncate(&sections.join(" | "), MAX_TOTAL_CHARS)
         ))
     }
@@ -5477,5 +5883,95 @@ mod click_target_tests {
         assert!(is_safe_menu_item_title("主屏幕"));
         assert!(is_safe_menu_item_title("App 切换器"));
         assert!(!is_safe_menu_item_title("使用“机密合同.docx”新建文件夹"));
+    }
+
+    #[test]
+    fn menu_item_path_matcher_and_destructive_guard() {
+        let entries = vec![
+            MenuEntryMeta {
+                path: vec!["显示".into(), "主屏幕".into()],
+                enabled: true,
+            },
+            MenuEntryMeta {
+                path: vec!["文件".into(), "导出为 PDF…".into()],
+                enabled: true,
+            },
+            MenuEntryMeta {
+                path: vec!["文件".into(), "打印…".into()],
+                enabled: false,
+            },
+            MenuEntryMeta {
+                path: vec!["编辑".into(), "复制".into()],
+                enabled: true,
+            },
+            MenuEntryMeta {
+                path: vec!["格式".into(), "复制".into()],
+                enabled: true,
+            },
+        ];
+        assert_eq!(
+            match_menu_item_path("显示 > 主屏幕", &entries),
+            MenuMatchResult::Found(0)
+        );
+        assert_eq!(
+            match_menu_item_path("主屏幕", &entries),
+            MenuMatchResult::Found(0)
+        );
+        assert_eq!(
+            match_menu_item_path("文件/导出为 PDF", &entries),
+            MenuMatchResult::Found(1)
+        );
+        assert!(matches!(
+            match_menu_item_path("文件 > 打印", &entries),
+            MenuMatchResult::Disabled(_)
+        ));
+        assert!(matches!(
+            match_menu_item_path("复制", &entries),
+            MenuMatchResult::Ambiguous(ref c) if c.len() == 2
+        ));
+        assert_eq!(
+            match_menu_item_path("格式 > 复制", &entries),
+            MenuMatchResult::Found(4)
+        );
+        assert!(matches!(
+            match_menu_item_path("导出", &entries),
+            MenuMatchResult::NotFound(ref s) if s.iter().any(|x| x.contains("导出为 PDF"))
+        ));
+        assert!(is_destructive_menu_item("清倒废纸篓…"));
+        assert!(is_destructive_menu_item("Empty Trash..."));
+        assert!(is_destructive_menu_item("删除全部历史"));
+        assert!(!is_destructive_menu_item("显示 > 主屏幕"));
+        assert!(!is_destructive_menu_item("文件 > 导出为 PDF"));
+    }
+
+    #[test]
+    fn stable_id_book_keeps_unchanged_controls_and_never_reuses_vanished_ids() {
+        let mut book = StableIdBook::default();
+        let next_id = std::sync::atomic::AtomicUsize::new(0);
+        let mut handles = HashMap::new();
+
+        // Step 1: Send + Cancel
+        let mut s1 = vec![
+            mk("e1", "AXButton", "发送", 840, 920),
+            mk("e2", "AXButton", "取消", 760, 920),
+        ];
+        book.assign(100, &mut s1, &mut handles, &next_id);
+        assert_eq!(s1[0].id, "e1");
+        assert_eq!(s1[1].id, "e2");
+
+        // Step 2: Send stays near (842, 920) -> keeps e1; Cancel vanished and Delete appeared
+        // at the exact same spot (760, 920) -> MUST get fresh e3, NEVER e2!
+        let mut s2 = vec![
+            mk("e1", "AXButton", "发送", 842, 920),
+            mk("e2", "AXButton", "删除", 760, 920),
+        ];
+        book.assign(100, &mut s2, &mut handles, &next_id);
+        assert_eq!(s2[0].id, "e1");
+        assert_eq!(s2[1].id, "e3");
+
+        // Step 3: App switched to pid=200 -> even same label/coords gets fresh e4!
+        let mut s3 = vec![mk("e1", "AXButton", "发送", 842, 920)];
+        book.assign(200, &mut s3, &mut handles, &next_id);
+        assert_eq!(s3[0].id, "e4");
     }
 }

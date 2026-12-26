@@ -49,6 +49,7 @@ pub enum SanitizedStage {
     SavingRevision,
     Navigating,
     Observing,
+    Watching,
     Executing,
     Guiding,
 }
@@ -65,6 +66,7 @@ impl SanitizedStage {
             Self::SavingRevision => "Working · 保存修订稿",
             Self::Navigating => "Working · 页面导航",
             Self::Observing => "Working · 核对画面",
+            Self::Watching => "Watching · 盯屏守候中",
             Self::Executing => "Working · 执行操作",
             Self::Guiding => "Guiding · 屏幕领航",
         }
@@ -115,6 +117,7 @@ impl TurnCapability {
                             | "ask_user"
                             | "done"
                             | "gui_zoom"
+                            | "gui_watch_screen"
                             | "set_overlay_theme"
                             | "clear_annotations"
                             | "gui_memory"
@@ -131,6 +134,7 @@ impl TurnCapability {
                             | "done"
                             | "gui_zoom"
                             | "gui_wait"
+                            | "gui_watch_screen"
                             | "gui_scroll"
                             | "gui_open_app"
                             | "gui_click"
@@ -175,6 +179,8 @@ pub fn sanitized_pill_label_for_hint(code: i32, raw_hint: &str) -> &'static str 
                 SanitizedStage::InspectingDoc.pill_label()
             } else if raw_hint.contains("格式") || raw_hint.contains("样式") {
                 SanitizedStage::VerifyingFormat.pill_label()
+            } else if raw_hint.contains("盯屏") || raw_hint.contains("守候") {
+                SanitizedStage::Watching.pill_label()
             } else if raw_hint.contains("放大")
                 || raw_hint.contains("等待")
                 || raw_hint.contains("观察")
@@ -226,6 +232,7 @@ pub fn classify_action_stage(
         AgentAction::OpenApp { .. } | AgentAction::OpenUrl { .. } => SanitizedStage::OpeningApp,
         AgentAction::Scroll { .. } => SanitizedStage::Navigating,
         AgentAction::Wait { .. } | AgentAction::ZoomRegion { .. } => SanitizedStage::Observing,
+        AgentAction::WatchScreen { .. } => SanitizedStage::Watching,
         AgentAction::RecordIntent { .. } => SanitizedStage::Planning,
         AgentAction::ScreenDraw { .. }
         | AgentAction::AnnotateCallout { .. }
@@ -6035,6 +6042,7 @@ fn target_family_for_action(action: &AgentAction, pid: i32) -> String {
         AgentAction::Scroll { .. } => format!("scroll:{pid}"),
         AgentAction::OpenApp { app_name } => format!("open_app:{}", app_name.to_ascii_lowercase()),
         AgentAction::Hotkey { keys, .. } => format!("hotkey:{pid}:{}", keys.to_ascii_lowercase()),
+        AgentAction::MenuClick { path } => format!("menu:{pid}:{}", path.to_ascii_lowercase()),
         _ => format!("ui:{pid}"),
     }
 }

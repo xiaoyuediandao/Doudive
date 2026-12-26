@@ -585,6 +585,21 @@ pub struct DoudiveRuntime {
     /// utterances directly into an active flagship loop for mid-task steering/interruption.
     pub(crate) agent_audio_inbox:
         Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<(Vec<u8>, u64, Instant)>)>>,
+    /// Buffers follow-up native-audio utterances that arrive during the brief startup window
+    /// between `start_work` and `agent_audio_inbox` registration so rapid split sentences merge
+    /// cleanly instead of cancelling the first half.
+    pub(crate) pending_startup_audio:
+        Mutex<std::collections::VecDeque<(Vec<u8>, u64, Instant, Instant)>>,
+    /// Timestamp set ONLY while a newly spawned native-audio task is between `start_work` and
+    /// `agent_audio_inbox` registration, preventing task teardown / non-audio tasks from ever
+    /// swallowing a fresh utterance into `pending_startup_audio`.
+    pub(crate) starting_native_audio_at: Mutex<Option<Instant>>,
+    /// True between neural VAD `SpeechOnset` and `Utterance`/`SpeechDiscarded` so a speech-barge
+    /// abort holds briefly for the user's finished sentence instead of firing a mid-sentence turn.
+    pub(crate) user_speaking: AtomicBool,
+    /// Soft abort flag bound ONLY while an interruptible long action (`gui_keys`, `gui_wait`,
+    /// `gui_key_hold`, `gui_long_press`, `gui_scroll`) is executing so voice onset stops it cleanly.
+    pub(crate) interruptible_action_abort: Mutex<Option<Arc<AtomicBool>>>,
     /// Short rolling memory of recent user turns, replies and actions shared across tasks.
     pub(crate) agent_memory: Mutex<std::collections::VecDeque<String>>,
     /// Session-cumulative estimated API spend in micro-USD (`1_000_000 == $1.00`), reset on clear_session.
@@ -755,6 +770,10 @@ impl DoudiveRuntime {
             prewarming_openai: AtomicBool::new(false),
             agent_inbox: Mutex::new(None),
             agent_audio_inbox: Mutex::new(None),
+            pending_startup_audio: Mutex::new(std::collections::VecDeque::new()),
+            starting_native_audio_at: Mutex::new(None),
+            user_speaking: AtomicBool::new(false),
+            interruptible_action_abort: Mutex::new(None),
             agent_memory: Mutex::new(std::collections::VecDeque::new()),
             session_cost_micro_usd: std::sync::atomic::AtomicU64::new(0),
             session_cost_micro_cny: std::sync::atomic::AtomicU64::new(0),
@@ -906,6 +925,10 @@ impl DoudiveRuntime {
             prewarming_openai: AtomicBool::new(false),
             agent_inbox: Mutex::new(None),
             agent_audio_inbox: Mutex::new(None),
+            pending_startup_audio: Mutex::new(std::collections::VecDeque::new()),
+            starting_native_audio_at: Mutex::new(None),
+            user_speaking: AtomicBool::new(false),
+            interruptible_action_abort: Mutex::new(None),
             agent_memory: Mutex::new(std::collections::VecDeque::new()),
             session_cost_micro_usd: std::sync::atomic::AtomicU64::new(0),
             session_cost_micro_cny: std::sync::atomic::AtomicU64::new(0),
@@ -1771,6 +1794,18 @@ impl DoudiveRuntime {
     /// Route A (`gpt-6.3-astra`): delivers a segmented 16kHz WAV utterance straight to the
     /// running flagship loop (mid-task voice interruption) or starts a fresh single-hop task
     /// with zero intermediate STT cloud hop.
+    /// Immediately aborts any currently running interruptible multi-beat action (`gui_keys`,
+    /// `gui_key_hold`, `gui_wait`, `gui_long_press`, `gui_scroll`) when the user begins speaking,
+    /// without killing the overall task or corrupting atomic single clicks/typing.
+    pub(crate) fn abort_interruptible_action_for_speech(&self) -> bool {
+        if let Some(flag) = self.interruptible_action_abort.lock().as_ref() {
+            flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn deliver_native_audio_utterance(
         self: &Arc<Self>,
         source: &AtomicBool,
@@ -1784,6 +1819,7 @@ impl DoudiveRuntime {
             return;
         }
         self.stop_voice_reply();
+        let _ = self.abort_interruptible_action_for_speech();
         if let Some(p) = point {
             self.bind_utterance_point(Some(p));
         }
@@ -1797,10 +1833,19 @@ impl DoudiveRuntime {
                 "[VOICE] [Astra 原声回答确认] {duration_ms}ms ({}KB) · 原问题：{prev_q}",
                 wav_bytes.len() / 1024
             ));
-            self.start_work(
+            struct ClearStartingGuard(Arc<DoudiveRuntime>);
+            impl Drop for ClearStartingGuard {
+                fn drop(&mut self) {
+                    *self.0.starting_native_audio_at.lock() = None;
+                }
+            }
+            *self.starting_native_audio_at.lock() = Some(Instant::now());
+            let rt_clear = Arc::clone(self);
+            if !self.start_work(
                 Origin::Typed,
                 Some(format!("原声回复（{duration_ms}ms）")),
                 move |mut job| async move {
+                    let _clear_starting = ClearStartingGuard(rt_clear);
                     job.spoken_end = Some(speech_end);
                     job.voice_resume_prompt = Some(resume_prompt);
                     job.run_task(UserInputTurn::Voice {
@@ -1812,17 +1857,47 @@ impl DoudiveRuntime {
                     .await
                 },
                 false,
-            );
+            ) {
+                *self.starting_native_audio_at.lock() = None;
+            }
             return;
         }
-        if let Some((_, tx)) = self.agent_audio_inbox.lock().as_ref() {
-            if !tx.is_closed()
+        {
+            // Strict lock order: `agent_audio_inbox` -> `starting_native_audio_at` -> `pending_startup_audio`
+            // guarantees atomic handoff with `run_openai_flagship_loop_with_audio` and ensures an
+            // utterance arriving during task teardown (after inbox drop) is NEVER swallowed!
+            let inbox_guard = self.agent_audio_inbox.lock();
+            if let Some((_, tx)) = inbox_guard.as_ref() {
+                if !tx.is_closed()
+                    && !self.task_ledger.is_awaiting_answer()
+                    && !self.task_ledger.is_paused()
+                {
+                    if tx.send((wav_bytes.clone(), duration_ms, speech_end)).is_ok() {
+                        bridge::append_log(&format!(
+                            "[VOICE] [Astra 原声追加] {}ms ({}KB)",
+                            duration_ms,
+                            wav_bytes.len() / 1024
+                        ));
+                        return;
+                    }
+                }
+            }
+            let starting_fresh = self
+                .starting_native_audio_at
+                .lock()
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+            if starting_fresh
+                && self.is_task_running()
                 && !self.task_ledger.is_awaiting_answer()
                 && !self.task_ledger.is_paused()
             {
-                if tx.send((wav_bytes.clone(), duration_ms, speech_end)).is_ok() {
+                let mut q = self.pending_startup_audio.lock();
+                let now = Instant::now();
+                q.retain(|(_, _, _, queued_at)| queued_at.elapsed() < Duration::from_secs(6));
+                if q.len() < 2 {
+                    q.push_back((wav_bytes.clone(), duration_ms, speech_end, now));
                     bridge::append_log(&format!(
-                        "[VOICE] [Astra 原声追加] {}ms ({}KB)",
+                        "[VOICE] [Astra 启动期语音合并入队] {}ms ({}KB)",
                         duration_ms,
                         wav_bytes.len() / 1024
                     ));
@@ -1830,6 +1905,7 @@ impl DoudiveRuntime {
                 }
             }
         }
+        self.pending_startup_audio.lock().clear();
         if self.stamp().paused {
             self.active_task.lock().invalidate();
             bridge::set_held(false);
@@ -1841,10 +1917,19 @@ impl DoudiveRuntime {
             "[VOICE] [原声直达] {duration_ms}ms ({}KB) → {target_model}",
             wav_bytes.len() / 1024
         ));
-        self.start_work(
+        struct ClearStartingGuard(Arc<DoudiveRuntime>);
+        impl Drop for ClearStartingGuard {
+            fn drop(&mut self) {
+                *self.0.starting_native_audio_at.lock() = None;
+            }
+        }
+        *self.starting_native_audio_at.lock() = Some(Instant::now());
+        let rt_clear = Arc::clone(self);
+        if !self.start_work(
             Origin::Typed,
             Some(label),
             move |mut job| async move {
+                let _clear_starting = ClearStartingGuard(rt_clear);
                 job.spoken_end = Some(speech_end);
                 job.run_task(UserInputTurn::Voice {
                     wav_bytes,
@@ -1855,7 +1940,9 @@ impl DoudiveRuntime {
                 .await
             },
             false,
-        );
+        ) {
+            *self.starting_native_audio_at.lock() = None;
+        }
     }
 
     pub(crate) fn deliver_streaming_clause_at(
@@ -11037,6 +11124,27 @@ impl Execution {
                     crate::live_runner::execute_memory_tool(&self.runtime, settings, act, content);
                 Ok((out, false, false, sys_one_ms))
             }
+            AgentAction::MenuClick { path } => {
+                let front_pid = bridge::frontmost_app_info()
+                    .map(|(pid, _)| pid)
+                    .context("无法获取当前前台应用 PID")?;
+                let path_owned = path.clone();
+                let out = tokio::task::spawn_blocking(move || {
+                    doudive_macos_sys::ax::trigger_menu_item_by_path_isolated(
+                        front_pid,
+                        &path_owned,
+                    )
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("menu click task join: {e}"))??;
+                Ok((out, false, true, sys_one_ms))
+            }
+            AgentAction::WatchScreen { reason, .. } => Ok((
+                format!("WatchScreen ({reason}) is handled by the live flagship loop."),
+                false,
+                false,
+                sys_one_ms,
+            )),
         }
     }
 
