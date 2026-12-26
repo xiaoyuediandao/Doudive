@@ -606,6 +606,11 @@ pub struct SendGrant {
     pub bound_draft_digest: Option<u64>,
     pub bound_attachment_digest: Option<String>,
     pub consumed: bool,
+    /// Set ONLY for native-audio voice turns when the user has turned OFF the "额外的安全检查"
+    /// (`enable_system_one_probe`) toggle and has not spoken any send-hold veto: lets the
+    /// multimodal model that directly heard the user's voice navigate to the requested chat,
+    /// compose, and send without deadlocking on placeholder `"原声语音指令"` text rules.
+    pub native_audio_unrestricted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1070,6 +1075,7 @@ impl TaskLedger {
                 bound_draft_digest: None,
                 bound_attachment_digest: None,
                 consumed: false,
+                native_audio_unrestricted: false,
             }),
             dirty_gen: 1,
             selection_gen: 1,
@@ -1256,6 +1262,7 @@ impl TaskLedger {
                 bound_draft_digest: g.draft_digest,
                 bound_attachment_digest: g.attachment_digest.clone(),
                 consumed: false,
+                native_audio_unrestricted: false,
             });
             g.requirements.needs_send_delivery = true;
             g.requirements.send_verified = false;
@@ -1549,6 +1556,84 @@ impl TaskLedger {
             .is_some_and(|sg| !sg.consumed)
     }
 
+    /// Configures outbound send authorization for native-audio turns (`gpt-6.3-astra` /
+    /// `doubao-seed`) where no local text transcript exists and `goal` is a placeholder like
+    /// `"原声语音指令（2500ms）"`.
+    /// - When `require_extra_safety == false` (Settings → "额外的安全检查" is OFF) and no
+    ///   send-hold veto is recorded, grants an unbound `native_audio_unrestricted` send grant so
+    ///   the multimodal model that directly heard the user's voice can execute spoken send
+    ///   commands immediately instead of deadlocking in `SEND_BLOCKED`.
+    /// - When `require_extra_safety == true`, keeps outbound sends gated until explicitly confirmed.
+    pub fn apply_native_audio_send_policy(&self, require_extra_safety: bool) {
+        let mut g = self.inner.lock();
+        if g.task_id == 0 || g.capability != TurnCapability::ExecuteAuthorized {
+            return;
+        }
+        if require_extra_safety || contains_send_hold(&g.goal) {
+            if g.send_grant
+                .as_ref()
+                .is_some_and(|sg| sg.native_audio_unrestricted)
+            {
+                g.send_grant = None;
+            }
+            return;
+        }
+        if g.send_grant.is_none() {
+            g.send_grant = Some(SendGrant {
+                granted_at_rev: g.intent_rev,
+                bound_window_sig: None,
+                bound_recipient_sig: None,
+                bound_draft_digest: None,
+                bound_attachment_digest: None,
+                consumed: false,
+                native_audio_unrestricted: true,
+            });
+        }
+    }
+
+    /// Synchronizes an intent string extracted from native audio (e.g. via Eco `record_intent` or
+    /// `[意图]`):
+    /// - Any explicit send-hold / veto (`"暂不发送"`, `"不发送"`, `"别发"`, `"先看看"`, `"保留草稿"`)
+    ///   IMMEDIATELY revokes `send_grant` even when "额外的安全检查" is OFF!
+    /// - Otherwise, when `!require_extra_safety` or when explicit send authorization is present,
+    ///   keeps/grants send authorization cleanly without stranding follow-up steps in `SEND_BLOCKED`.
+    pub fn sync_extracted_intent(&self, intent: &str, require_extra_safety: bool) {
+        let trimmed = intent.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock();
+        if g.task_id == 0 || g.capability != TurnCapability::ExecuteAuthorized {
+            return;
+        }
+        if contains_send_hold(trimmed) {
+            g.send_grant = None;
+            g.requirements.needs_send_delivery = false;
+            return;
+        }
+        if contains_explicit_send(trimmed) {
+            g.send_grant = Some(SendGrant {
+                granted_at_rev: g.intent_rev,
+                bound_window_sig: None,
+                bound_recipient_sig: None,
+                bound_draft_digest: None,
+                bound_attachment_digest: None,
+                consumed: false,
+                native_audio_unrestricted: !require_extra_safety,
+            });
+        } else if !require_extra_safety && g.send_grant.is_none() {
+            g.send_grant = Some(SendGrant {
+                granted_at_rev: g.intent_rev,
+                bound_window_sig: None,
+                bound_recipient_sig: None,
+                bound_draft_digest: None,
+                bound_attachment_digest: None,
+                consumed: false,
+                native_audio_unrestricted: true,
+            });
+        }
+    }
+
     pub fn takeover_epoch(&self) -> u64 {
         self.inner.lock().takeover_epoch
     }
@@ -1613,26 +1698,28 @@ impl TaskLedger {
         let attach_now = g.attachment_digest.clone();
         let mut invalidate = false;
         if let Some(sg) = g.send_grant.as_mut() {
-            if let (Some(bound), Some(now)) = (sg.bound_draft_digest, draft_now) {
-                if bound != now {
-                    invalidate = true;
-                }
-            } else if draft_changed {
-                invalidate = true;
-            } else if sg.bound_draft_digest.is_none() {
-                sg.bound_draft_digest = draft_now;
-            }
-            if !invalidate {
-                if let (Some(bound), Some(now)) =
-                    (sg.bound_attachment_digest.as_deref(), attach_now.as_deref())
-                {
+            if !sg.native_audio_unrestricted {
+                if let (Some(bound), Some(now)) = (sg.bound_draft_digest, draft_now) {
                     if bound != now {
                         invalidate = true;
                     }
-                } else if attach_changed {
+                } else if draft_changed {
                     invalidate = true;
-                } else if sg.bound_attachment_digest.is_none() {
-                    sg.bound_attachment_digest = attach_now;
+                } else if sg.bound_draft_digest.is_none() {
+                    sg.bound_draft_digest = draft_now;
+                }
+                if !invalidate {
+                    if let (Some(bound), Some(now)) =
+                        (sg.bound_attachment_digest.as_deref(), attach_now.as_deref())
+                    {
+                        if bound != now {
+                            invalidate = true;
+                        }
+                    } else if attach_changed {
+                        invalidate = true;
+                    } else if sg.bound_attachment_digest.is_none() {
+                        sg.bound_attachment_digest = attach_now;
+                    }
                 }
             }
         }
@@ -2275,13 +2362,15 @@ impl TaskLedger {
         // R2: Switching conversation/recipient immediately revokes any bound SendGrant!
         if recipient_changed || win_id_changed || bundle_changed || pid_changed {
             if let Some(sg) = &g.send_grant {
-                let bound_mismatch = sg
-                    .bound_recipient_sig
-                    .as_deref()
-                    .is_some_and(|r| scene.recipient_sig.as_deref() != Some(r))
-                    || recipient_changed;
-                if bound_mismatch {
-                    g.send_grant = None;
+                if !sg.native_audio_unrestricted {
+                    let bound_mismatch = sg
+                        .bound_recipient_sig
+                        .as_deref()
+                        .is_some_and(|r| scene.recipient_sig.as_deref() != Some(r))
+                        || recipient_changed;
+                    if bound_mismatch {
+                        g.send_grant = None;
+                    }
                 }
             }
         }
@@ -3133,6 +3222,7 @@ impl TaskLedger {
                 bound_draft_digest: g.draft_digest,
                 bound_attachment_digest: g.attachment_digest.clone(),
                 consumed: false,
+                native_audio_unrestricted: false,
             });
             g.requirements.needs_send_delivery = true;
             g.requirements.send_verified = false;
@@ -3537,6 +3627,9 @@ impl TaskLedger {
                 if sg.consumed {
                     return false;
                 }
+                if sg.native_audio_unrestricted {
+                    return true;
+                }
                 if let (Some(bound_r), Some(cur_r)) = (
                     sg.bound_recipient_sig.as_deref(),
                     g.recipient_sig.as_deref(),
@@ -3757,7 +3850,9 @@ impl TaskLedger {
                 if ticket.is_send_action {
                     g.requirements.send_verified = true;
                     if let Some(sg) = g.send_grant.as_mut() {
-                        sg.consumed = true;
+                        if !sg.native_audio_unrestricted {
+                            sg.consumed = true;
+                        }
                     }
                 }
                 // The requested app name is not a foreground observation.
@@ -6540,5 +6635,66 @@ mod tests {
         assert!(!label.contains("白吉尔"));
         assert!(!label.contains("docx"));
         assert!(!label.contains("344"));
+    }
+
+    #[test]
+    fn native_audio_send_policy_respects_extra_safety_toggle_and_extracted_intent_veto() {
+        let abort = AtomicBool::new(false);
+        let send_enter = AgentAction::Hotkey {
+            keys: "return".into(),
+            description: "发送消息".into(),
+        };
+
+        // 1) Extra safety OFF (`require_extra_safety = false`) on native-audio placeholder:
+        //    send is allowed even after navigating to recipient and composing a draft!
+        let ledger = TaskLedger::new();
+        ledger.begin_task_with_mode("原声语音指令（2100ms）", OperatingMode::Live);
+        assert!(!ledger.is_send_authorized());
+        ledger.apply_native_audio_send_policy(false);
+        assert!(ledger.is_send_authorized());
+        // Navigating to WeChat contact & typing draft must NOT revoke native-audio send trust.
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(777),
+            front_bundle: Some("com.tencent.xinWeChat".into()),
+            window_id: Some(10),
+            window_sig: 0xAA,
+            ax_struct_sig: Some(0xBB),
+            recipient_sig: Some("谢虎".into()),
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: Some("下午几点到？".into()),
+        });
+        assert!(ledger.is_send_authorized());
+        let t_send = ledger.prepare_write_ticket_with_context(
+            &send_enter,
+            Some(777),
+            Some("com.tencent.xinWeChat"),
+            FocusedInputKind::MessageBox,
+        );
+        assert!(ledger
+            .authorize_write(&t_send, CheckStage::BeforeStart, Some(777), &abort)
+            .is_ok());
+
+        // 2) If Eco `record_intent` extracts an explicit send-hold veto ("不发送"/"暂不发送"),
+        //    `sync_extracted_intent` IMMEDIATELY revokes send authorization even when extra safety is OFF!
+        ledger.sync_extracted_intent("电脑微信谢虎私聊拟写草稿，暂不发送", false);
+        assert!(!ledger.is_send_authorized());
+        let t_blocked = ledger.prepare_write_ticket_with_context(
+            &send_enter,
+            Some(777),
+            Some("com.tencent.xinWeChat"),
+            FocusedInputKind::MessageBox,
+        );
+        let err = ledger
+            .authorize_write(&t_blocked, CheckStage::BeforeStart, Some(777), &abort)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SEND_BLOCKED"), "expected SEND_BLOCKED, got {err}");
+
+        // 3) Extra safety ON (`require_extra_safety = true`): native-audio stays blocked until explicit send intent.
+        let strict = TaskLedger::new();
+        strict.begin_task_with_mode("原声语音指令（1800ms）", OperatingMode::Live);
+        strict.apply_native_audio_send_policy(true);
+        assert!(!strict.is_send_authorized());
     }
 }

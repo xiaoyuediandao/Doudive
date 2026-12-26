@@ -1301,6 +1301,7 @@ pub(crate) async fn dispatch_live_action_raw(
     let pre_submit_commit = confirm.final_commit.clone();
     let dispatch_ctx = confirm.dispatch_ctx.clone();
     let abort_flag = token.clone();
+    let frames_for_mirror = frames.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<String> {
         let submit_token = token.clone();
         let action_desc = action.short_description();
@@ -1518,13 +1519,19 @@ pub(crate) async fn dispatch_live_action_raw(
                     .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
                 let is_mirror =
                     hit_mirror || bundle.as_deref() == Some("com.apple.ScreenContinuity");
+                let is_mirror_ascii = is_mirror
+                    && content
+                        .chars()
+                        .all(|c| doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some());
                 // Pre-stage macOS pasteboard BEFORE clicking into iPhone Mirroring so Apple
                 // Universal Clipboard propagates to iOS in parallel with window focus & tap settle.
-                let mut staged_at = if is_mirror && bridge::stage_clipboard_for_paste(&content) {
-                    Some(Instant::now())
-                } else {
-                    None
-                };
+                let mut staged_at =
+                    if is_mirror && !is_mirror_ascii && bridge::stage_clipboard_for_paste(&content)
+                    {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                 if hit.as_ref().is_some_and(|(switched, _)| *switched) {
                     std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
                 }
@@ -1532,7 +1539,7 @@ pub(crate) async fn dispatch_live_action_raw(
                 bridge::overlay_click_ripple(lx, ly);
                 if is_canvas {
                     ctl.click_canvas(lx, ly, speed)?;
-                    std::thread::sleep(Duration::from_millis(if is_mirror { 190 } else { 65 }));
+                    std::thread::sleep(Duration::from_millis(if is_mirror { 220 } else { 65 }));
                 } else {
                     ctl.click(lx, ly, speed)?;
                     std::thread::sleep(Duration::from_millis(35));
@@ -1546,15 +1553,37 @@ pub(crate) async fn dispatch_live_action_raw(
                 } else {
                     None
                 });
+                let mirror_ascii_now = mirror_now
+                    && content
+                        .chars()
+                        .all(|c| doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some());
+                if mirror_ascii_now {
+                    let n = ctl.press_ascii_hardware_keys(
+                        &content,
+                        replace,
+                        front_pid,
+                        effective_bundle,
+                    )?;
+                    bridge::append_log(&format!(
+                        "[ACT] iPhone 镜像物理键入 ({sx:.0},{sy:.0}) · {n} ASCII"
+                    ));
+                    return Ok(format!(
+                        "Filled {n} ASCII chars via hardware keycodes at ({sx:.0},{sy:.0})"
+                    ));
+                }
                 if mirror_now && staged_at.is_none() && bridge::stage_clipboard_for_paste(&content)
                 {
                     staged_at = Some(Instant::now());
                 }
                 if let Some(t0) = staged_at {
                     let pid = front_pid.unwrap_or(0);
-                    // Ensure at least 550ms elapsed since NSPasteboard write so Universal Clipboard
-                    // finishes syncing to iPhone (most of which already overlapped the tap settle).
-                    let remain_ms = 550u64.saturating_sub(t0.elapsed().as_millis() as u64).max(80);
+                    let before_paste_sig = frames_for_mirror
+                        .latest()
+                        .map(|f| f.luma_sig.clone())
+                        .unwrap_or_default();
+                    // Allow up to 900ms since NSPasteboard write so Apple Universal Clipboard
+                    // finishes syncing over BLE/Wi-Fi to iOS before firing Cmd+V.
+                    let remain_ms = 900u64.saturating_sub(t0.elapsed().as_millis() as u64).max(100);
                     let via = ctl.paste_staged_clipboard(
                         replace,
                         false,
@@ -1564,10 +1593,25 @@ pub(crate) async fn dispatch_live_action_raw(
                         || pid > 0 && bridge::trigger_menu_cmd(pid, 'A'),
                         || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
                     )?;
+                    std::thread::sleep(Duration::from_millis(160));
+                    let changed = !before_paste_sig.is_empty()
+                        && frames_for_mirror.latest().is_some_and(|f| {
+                            let (g, t) = doudive_vision::luma_change_metrics(
+                                &before_paste_sig,
+                                &f.luma_sig,
+                            );
+                            doudive_vision::is_significant_change(g, t)
+                        });
                     bridge::append_log(&format!(
-                        "[ACT] iPhone 镜像填充 ({sx:.0},{sy:.0}) · sync={}ms · {via}",
+                        "[ACT] iPhone 镜像填充 ({sx:.0},{sy:.0}) · sync={}ms · changed={changed} · {via}",
                         t0.elapsed().as_millis()
                     ));
+                    if !changed && !before_paste_sig.is_empty() {
+                        return Ok(format!(
+                            "WARNING: Attempted iPhone Mirroring paste ({} chars) at ({sx:.0},{sy:.0}), but screen showed NO visual change. Text remains staged on Mac clipboard for 6s. Try tapping/long-pressing the input field for iOS's native '粘贴' bubble; if iOS blocks Universal Clipboard, suggest switching to the Mac desktop app or enabling iPhone Settings → App → 从其他 App 粘贴 → 允许 & 接力.",
+                            content.chars().count()
+                        ));
+                    }
                 } else {
                     ctl.fill_text_live(&content, replace, false, front_pid)?;
                 }
@@ -1603,28 +1647,58 @@ pub(crate) async fn dispatch_live_action_raw(
             AgentAction::TypeText { content, submit } => {
                 let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
                 let cur_bundle = bridge::frontmost_bundle_id();
+                let is_mirror = cur_bundle.as_deref() == Some("com.apple.ScreenContinuity");
+                let is_mirror_ascii = is_mirror
+                    && content
+                        .chars()
+                        .all(|c| doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some());
+                let mirror_paste_no_change = std::cell::Cell::new(false);
                 dispatch_type_text_with_pre_submit_gate(
                     &content,
                     submit,
                     &submit_token,
                     pre_submit_commit.as_ref(),
                     || {
-                        if cur_bundle.as_deref() == Some("com.apple.ScreenContinuity")
-                            && bridge::stage_clipboard_for_paste(&content)
-                        {
+                        if is_mirror_ascii {
+                            let n = ctl.press_ascii_hardware_keys(
+                                &content,
+                                false,
+                                front_pid,
+                                Some("com.apple.ScreenContinuity"),
+                            )?;
+                            bridge::append_log(&format!(
+                                "[ACT] iPhone 镜像物理键入 · {n} ASCII"
+                            ));
+                        } else if is_mirror && bridge::stage_clipboard_for_paste(&content) {
                             let pid = front_pid.unwrap_or(0);
+                            let before_paste_sig = frames_for_mirror
+                                .latest()
+                                .map(|f| f.luma_sig.clone())
+                                .unwrap_or_default();
                             let via = ctl.paste_staged_clipboard(
                                 false,
                                 false, // NEVER submit before the final pre-submit gate runs!
-                                500,
+                                900,
                                 front_pid,
                                 Some("com.apple.ScreenContinuity"),
                                 || false,
                                 || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
                             )?;
+                            std::thread::sleep(Duration::from_millis(160));
+                            let changed = !before_paste_sig.is_empty()
+                                && frames_for_mirror.latest().is_some_and(|f| {
+                                    let (g, t) = doudive_vision::luma_change_metrics(
+                                        &before_paste_sig,
+                                        &f.luma_sig,
+                                    );
+                                    doudive_vision::is_significant_change(g, t)
+                                });
                             bridge::append_log(&format!(
-                                "[ACT] iPhone 镜像键入 · sync=500ms · {via}"
+                                "[ACT] iPhone 镜像键入 · sync=900ms · changed={changed} · {via}"
                             ));
+                            if !changed && !before_paste_sig.is_empty() {
+                                mirror_paste_no_change.set(true);
+                            }
                         } else {
                             // Always type body with submit=false first so mid-typing veto/chat-switch
                             // is re-checked immediately before pressing Return!
@@ -1632,9 +1706,22 @@ pub(crate) async fn dispatch_live_action_raw(
                         }
                         Ok(())
                     },
-                    || ctl.press_hotkey("return", cur_bundle.as_deref()),
+                    || {
+                        if mirror_paste_no_change.get() {
+                            Ok(())
+                        } else {
+                            ctl.press_hotkey("return", cur_bundle.as_deref())
+                        }
+                    },
                 )?;
-                Ok(format!("Typed {} chars", content.chars().count()))
+                if mirror_paste_no_change.get() {
+                    Ok(format!(
+                        "WARNING: Attempted iPhone Mirroring paste ({} chars), but screen showed NO visual change (did NOT press Return). Text remains staged on Mac clipboard for 6s. Try tapping/long-pressing the input field for iOS's native '粘贴' bubble; if iOS blocks Universal Clipboard, suggest switching to the Mac desktop app or enabling iPhone Settings → App → 从其他 App 粘贴 → 允许 & 接力.",
+                        content.chars().count()
+                    ))
+                } else {
+                    Ok(format!("Typed {} chars", content.chars().count()))
+                }
             }
             AgentAction::Hotkey { keys, .. } => {
                 let cur_bundle = bridge::frontmost_bundle_id().or(bundle);

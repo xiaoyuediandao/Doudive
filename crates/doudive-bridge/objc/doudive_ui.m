@@ -2701,9 +2701,10 @@ bool doudive_clipboard_stage_paste(const char *text_c) {
         ok = [pb setString:text forType:NSPasteboardTypeString];
         if (!ok) return;
         NSInteger stagedChangeCount = pb.changeCount;
-        // Continuity / Universal Clipboard takes 400-1000ms to sync to iPhone; wait 3.0s before
-        // restoring the user's original pasteboard (only if nothing else copied in the meantime).
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+        // Continuity / Universal Clipboard takes 800-1500ms to sync to iPhone; wait 6.0s before
+        // restoring the user's original pasteboard (only if nothing else copied in the meantime)
+        // so both Cmd+V and a follow-up tap on iOS's native "Paste" bubble still find the text.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             NSPasteboard *cur = [NSPasteboard generalPasteboard];
             if (cur.changeCount != stagedChangeCount) return;

@@ -489,7 +489,7 @@ fn build_astra_custom_instructions(user_custom: &str, eco_mode: bool) -> String 
     1. 像靠谱的真人同事一样听懂并落地：你直接听取用户原声语音并实时看到桌面画面与 `[AX_TREE]`，支持连续多轮自然对话。\n\
        - 【行动优先，一做到底 & 连贯组合动作】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台（用户要打开手机/iPhone 镜像时直调 `gui_open_app(\"iPhone Mirroring\")`）；打开明确网址直接用 `gui_open_url`（勿拆成点地址栏→输入→回车三步）；对确定且安全的小连招（例如“点击搜索框 + 输入关键词并回车”）尽量在**同一轮连续返回多个工具调用**，彻底避免机械的“截一张图只点一下”；仅在页面会大跳转或控件位置不确定时单步核验。\n\
        - 【通用 OS 菜单探索原则（拒绝盲猜撞墙）】上下文中的 `[应用菜单与快捷键]` 实时列出了当前前台 Mac 应用的全部原生菜单命令与精确快捷键（如 `主屏幕(cmd+1)`、`放大(cmd+plus)`）。凡遇到画面里找不到返回/主页/切换/缩放/功能入口、或同一操作 1~2 次无进展时，**严禁盲猜快捷键或死磕原地点击**，立刻先对照 `[应用菜单与快捷键]` 直接调用对应 `gui_hotkey(...)` 破局，必要时 `gui_zoom` 看细节。\n\
-       - 【尊重边界与否定词】严格听清语音里的否定词（「先别点」「别发」「只帮我看看」「等我确认」），遇到同名歧义、关键选择缺失或必须本人登录/支付时，用 `ask_user` 问清楚（不要塞进 `done`）。\n\
+       - 【尊重边界、果断落地与减少打扰】严格听清语音里的否定词（「先别点」「别发」「只帮我看看」「等我确认」）；但只要用户目标清晰且未要求确认，就一气呵成直接办完，绝不动辄弹 `ask_user` 打断用户。遇到同名歧义、必须本人登录/支付或系统级限制时再用 `ask_user` 说明。若工具提示 iPhone 镜像剪贴板粘贴未生效，优先轻点/长按当前输入框尝试点击 iOS 原生「粘贴」气泡；若仍被 iOS 跨设备粘贴权限拦截且电脑端有同名应用，优先建议或切电脑端完成，或一次性提醒用户开启 iPhone「从其他 App 粘贴 → 允许」。\n\
        - 【过滤杂音】若原声只是咳嗽、键盘声、环境噪音或旁人无关闲聊，静默调用 `done(summary=\"\")`，不画屏不出声。\n\
     2. 【统一液态玻璃视觉展示（Apple Liquid Glass Platter 优先）】\n\
        - 当你要回答问题、解释画面、给结论、列步骤/对比、或在屏幕上指路标注时，**首选 `screen_draw` 工具**直接在桌面呈现统一的原生液态玻璃浮板：\n\
@@ -5232,6 +5232,7 @@ struct AstraUtteranceGate {
     silence_samples: usize,
     pcm16: Vec<i16>,
     last_voice: Option<Instant>,
+    last_active_utterance: Option<Instant>,
 }
 
 enum AstraGateEvent {
@@ -5247,18 +5248,20 @@ impl AstraUtteranceGate {
     const CHUNK: usize = 320; // 20ms @ 16kHz
     const PREROLL_SAMPLES: usize = 16_000 * 240 / 1000;
     const ONSET_MIN_SAMPLES: usize = 16_000 * 60 / 1000;
-    /// During an active task, require 120ms of continuous energy before opening an interruption
-    /// gate so mechanical keyboard clicks (15-80ms), mouse clicks, and brief desk knocks never
-    /// fire false `abandon_stream` interrupts, while deliberate near-field speech barge-in wins.
-    const ACTIVE_ONSET_MIN_SAMPLES: usize = 16_000 * 120 / 1000;
+    /// During an active task, require 220ms of sustained near-field speech above a raised
+    /// threshold (and 480ms total voiced duration + 1.2s barge-in cooldown) so room noise,
+    /// keyboard/mouse clicks, sighs, or brief background voices never cause `abandon_stream`
+    /// storms that thrash the context chain and desync clicks.
+    const ACTIVE_ONSET_MIN_SAMPLES: usize = 16_000 * 220 / 1000;
     const MIN_VOICED_SAMPLES: usize = 16_000 * 180 / 1000;
-    const ACTIVE_MIN_VOICED_SAMPLES: usize = 16_000 * 320 / 1000;
+    const ACTIVE_MIN_VOICED_SAMPLES: usize = 16_000 * 480 / 1000;
+    const ACTIVE_BARGE_IN_COOLDOWN: Duration = Duration::from_millis(1200);
     /// Dynamic conversational pause window when idle: short commands (< 1.6s) fire briskly
     /// after 320ms silence while longer multi-clause sentences get 440ms so they aren't chopped.
     const IDLE_SHORT_ENDPOINT_SILENCE_SAMPLES: usize = 16_000 * 320 / 1000;
     const IDLE_LONG_ENDPOINT_SILENCE_SAMPLES: usize = 16_000 * 440 / 1000;
     const SHORT_UTTERANCE_VOICED_SAMPLES: usize = 16_000 * 1600 / 1000;
-    const ACTIVE_ENDPOINT_SILENCE_SAMPLES: usize = 16_000 * 300 / 1000;
+    const ACTIVE_ENDPOINT_SILENCE_SAMPLES: usize = 16_000 * 340 / 1000;
     const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 20;
 
     fn new() -> Self {
@@ -5271,6 +5274,7 @@ impl AstraUtteranceGate {
             silence_samples: 0,
             pcm16: Vec::new(),
             last_voice: None,
+            last_active_utterance: None,
         }
     }
 
@@ -5305,14 +5309,18 @@ impl AstraUtteranceGate {
                 while self.preroll.len() > Self::PREROLL_SAMPLES {
                     self.preroll.pop_front();
                 }
+                let in_barge_cooldown = task_active
+                    && self
+                        .last_active_utterance
+                        .is_some_and(|t| t.elapsed() < Self::ACTIVE_BARGE_IN_COOLDOWN);
                 let onset_th = if tts_playing {
-                    (self.noise_floor * 4.8).clamp(0.034, 0.088)
+                    (self.noise_floor * 5.4).clamp(0.042, 0.095)
                 } else if task_active {
-                    (self.noise_floor * 4.2).clamp(0.024, 0.080)
+                    (self.noise_floor * 5.2).clamp(0.038, 0.095)
                 } else {
                     (self.noise_floor * 3.2).clamp(0.012, 0.065)
                 };
-                if rms >= onset_th {
+                if !in_barge_cooldown && rms >= onset_th {
                     self.onset_samples = self.onset_samples.saturating_add(chunk.len());
                     if self.onset_samples >= onset_min {
                         self.in_speech = true;
@@ -5329,7 +5337,7 @@ impl AstraUtteranceGate {
                     }
                 } else {
                     self.onset_samples = 0;
-                    if !tts_playing {
+                    if !tts_playing && !in_barge_cooldown {
                         self.noise_floor =
                             (self.noise_floor * 0.93 + rms * 0.07).clamp(0.0008, 0.020);
                     }
@@ -5339,7 +5347,7 @@ impl AstraUtteranceGate {
                     self.pcm16.push(Self::f32_to_i16(s));
                 }
                 let sustain_th = if task_active {
-                    (self.noise_floor * 2.4).clamp(0.009, 0.055)
+                    (self.noise_floor * 3.0).clamp(0.016, 0.065)
                 } else {
                     (self.noise_floor * 1.9).clamp(0.0055, 0.045)
                 };
@@ -5367,6 +5375,9 @@ impl AstraUtteranceGate {
                     self.voiced_samples = 0;
                     self.silence_samples = 0;
                     if voiced >= min_voiced {
+                        if task_active {
+                            self.last_active_utterance = Some(Instant::now());
+                        }
                         let duration_ms = (pcm16.len() as u64 * 1000) / 16_000;
                         events.push(AstraGateEvent::Utterance {
                             pcm16,
@@ -6159,6 +6170,10 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         exec.task_ledger
             .begin_task_with_mode(base_goal, settings.operating_mode);
     }
+    if initial_audio_wav.is_some() {
+        exec.task_ledger
+            .apply_native_audio_send_policy(settings.enable_system_one_probe);
+    }
     let mut presented_brief_in_turn = false;
     let mut presentation_retries = 0;
     let mut presentation_rev = 0;
@@ -6394,6 +6409,15 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         if exec.token.load(Ordering::Acquire) || exec.task_ledger.is_hard_stopped() {
             remember_actions(exec, &action_history);
             anyhow::bail!("INTERRUPTED_BY_USER");
+        }
+        // Sync hardware `takeover_epoch` at the start of each fresh observation step (BEFORE
+        // capturing the new screenshot) when no stop/pause is active: prevents an incidental mouse
+        // bump during a previous Wait/inference turn from permanently poisoning Steps 2..N with
+        // `HUMAN_TAKEOVER`, while strictly preserving R1 protection for any takeover that happens
+        // AFTER this step's observation (during inference, confirmation, or dispatch).
+        if !exec.interrupt.is_interrupted() {
+            exec.task_ledger
+                .sync_takeover_epoch(exec.interrupt.takeover_epoch());
         }
         // R9: Token-budgeted & share-epoch-bounded chain retention (Ark uses tighter visual
         // compaction because server-side KV cache resets to static prefix on `input_audio` turns).
@@ -7645,6 +7669,12 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                             // old oscillation history, and prior Eco handoff goal on voice pivot,
                             // while preserving `word_edit:*` document verification locks.
                             exec.task_ledger.clear_transient_ui_failures_for_audio_pivot();
+                            exec.task_ledger
+                                .apply_native_audio_send_policy(settings.enable_system_one_probe);
+                            if !exec.interrupt.is_interrupted() {
+                                exec.task_ledger
+                                    .sync_takeover_epoch(exec.interrupt.takeover_epoch());
+                            }
                             recent_osc_keys.clear();
                             click_history.record(None);
                             if eco_mode {
@@ -8363,6 +8393,8 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     eco_handoff_goal = Some(cleaned.to_owned());
                     current_goal = cleaned.to_owned();
                     working_memory.set_objective(cleaned);
+                    exec.task_ledger
+                        .sync_extracted_intent(cleaned, settings.enable_system_one_probe);
                     remember(exec, format!("用户意图：{cleaned}"));
                     bridge::append_log(&format!("[ECO] 首跳并行提取意图：{cleaned}"));
                 }
@@ -9487,6 +9519,25 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             }
             exec.task_ledger.mark_all_sent_corrections_fallback();
             pending_zoom_crop = None;
+            // CRITICAL SYNC GUARD: if this aborted step already dispatched a real UI action
+            // (e.g. an iPhone Mirroring tap just before a voice interrupt), ALWAYS wait for the
+            // screen transition to settle before capturing the next step's frame — preventing
+            // stale-frame clicks from hitting wrong buttons on the newly transitioned page!
+            if executed > 0 && !before_sig.is_empty() {
+                let is_mirror_front =
+                    bridge::frontmost_bundle_id().as_deref() == Some("com.apple.ScreenContinuity");
+                let is_canvas = is_mirror_front
+                    || ax_snap_for_step
+                        .as_ref()
+                        .is_none_or(|s| s.elements.len() <= 2);
+                if is_mirror_front {
+                    let _ = exec.frames.wait_for_settle(&before_sig, 120, 160, 850).await;
+                } else if is_canvas {
+                    let _ = exec.frames.wait_for_settle(&before_sig, 60, 110, 560).await;
+                } else {
+                    let _ = exec.frames.wait_for_settle(&before_sig, 16, 32, 140).await;
+                }
+            }
             if is_volcengine && executed == 0 && step_chain_checkpoint.0.is_some() {
                 let (cp_id, cp_out, cp_tok, cp_model) = step_chain_checkpoint;
                 prev_response_id = cp_id;
@@ -9578,6 +9629,8 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             if let Some(intent) = extract_eco_handoff_intent(&comp.full_text) {
                 eco_handoff_goal = Some(intent.clone());
                 current_goal = intent.clone();
+                exec.task_ledger
+                    .sync_extracted_intent(&intent, settings.enable_system_one_probe);
                 remember(exec, format!("用户意图：{intent}"));
                 bridge::append_log(&format!("[ECO] 首跳识别意图：{intent}"));
             }
@@ -10134,13 +10187,17 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
 
         if executed > 0 && !before_sig.is_empty() {
             let settle_start = Instant::now();
-            let is_canvas_or_mirror = ax_snap_for_step
-                .as_ref()
-                .is_none_or(|s| s.elements.len() <= 2)
-                || bridge::frontmost_bundle_id().as_deref() == Some("com.apple.ScreenContinuity");
-            if is_canvas_or_mirror {
-                // Phone mirroring / remote streams need ~350-500ms for a tap + iOS transition
-                // animation round-trip; exits early once pixels update and stay quiet for 110ms.
+            let is_mirror_front =
+                bridge::frontmost_bundle_id().as_deref() == Some("com.apple.ScreenContinuity");
+            let is_canvas_or_mirror = is_mirror_front
+                || ax_snap_for_step
+                    .as_ref()
+                    .is_none_or(|s| s.elements.len() <= 2);
+            if is_mirror_front {
+                // iPhone Mirroring over Wi-Fi/AWDL needs ~600-850ms for tap + iOS slide-in push
+                // transition; exits early once pixels update and stay quiet for 160ms.
+                let _ = exec.frames.wait_for_settle(&before_sig, 120, 160, 850).await;
+            } else if is_canvas_or_mirror {
                 let _ = exec.frames.wait_for_settle(&before_sig, 60, 110, 560).await;
             } else if !reuse_open_settle(&exec.frames, settled_open_pixels, is_canvas_or_mirror) {
                 let _ = exec.frames.wait_for_settle(&before_sig, 16, 32, 140).await;
@@ -11114,9 +11171,9 @@ mod tests {
                 "moderate TTS speaker bleed must not trigger false Astra onset"
             );
         }
-        // Deliberate near-field human barge-in during TTS playback MUST still win:
+        // Deliberate near-field human barge-in during TTS playback (240ms >= 220ms active onset) MUST still win:
         let mut saw_barge_in = false;
-        for _ in 0..6 {
+        for _ in 0..12 {
             for ev in astra_gate.push(&loud_barge_in, true, true) {
                 if matches!(ev, AstraGateEvent::SpeechOnset) {
                     saw_barge_in = true;
@@ -12085,18 +12142,22 @@ mod tests {
         let quiet = vec![0.002f32; 16_000];
         assert!(gate.push(&quiet, false, false).is_empty());
 
-        // 1) During an active task, a 100ms mechanical key/mouse burst at RMS 0.04 MUST NOT interrupt!
-        let click_burst = vec![0.04f32; 16_000 * 100 / 1000];
+        // 1) During an active task, a 180ms ambient/click burst at RMS 0.032 MUST NOT interrupt!
+        let click_burst = vec![0.032f32; 16_000 * 180 / 1000];
         let silence_500ms = vec![0.002f32; 16_000 * 500 / 1000];
         assert!(gate.push(&click_burst, true, false).is_empty());
         assert!(gate.push(&silence_500ms, true, false).is_empty());
 
-        // 2) Deliberate human barge-in during an active task (420ms at RMS 0.055) DOES fire!
-        let real_barge_in = vec![0.055f32; 16_000 * 420 / 1000];
+        // 2) Deliberate human barge-in during an active task (560ms at RMS 0.065) DOES fire!
+        let real_barge_in = vec![0.065f32; 16_000 * 560 / 1000];
         let evs1 = gate.push(&real_barge_in, true, false);
         assert!(evs1.iter().any(|e| matches!(e, AstraGateEvent::SpeechOnset)));
         let evs2 = gate.push(&silence_500ms, true, false);
         assert!(evs2.iter().any(|e| matches!(e, AstraGateEvent::Utterance { .. })));
+
+        // 2b) Immediate trailing burst within 1200ms active barge-in cooldown is suppressed!
+        assert!(gate.push(&real_barge_in, true, false).is_empty());
+        assert!(gate.push(&silence_500ms, true, false).is_empty());
 
         // 3) When idle, a short 600ms command commits briskly after 320ms silence.
         let short_cmd = vec![0.045f32; 16_000 * 600 / 1000];

@@ -1376,7 +1376,7 @@ impl InputController {
             anyhow::ensure!(!field.secure, "已阻止向密码框输入");
             anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
         }
-        let wait_ms = sync_wait_ms.clamp(80, 900);
+        let wait_ms = sync_wait_ms.clamp(80, 1500);
         // Sleep in small slices so user abort remains responsive while Universal Clipboard syncs.
         let wait_start = Instant::now();
         while wait_start.elapsed() < Duration::from_millis(wait_ms) {
@@ -2324,6 +2324,63 @@ impl InputController {
         res
     }
 
+    /// Types pure printable ASCII text using real macOS US-ANSI hardware virtual keycodes
+    /// (with hardware-style Left Shift chord for uppercase/shifted punctuation) instead of
+    /// `keycode = 0` `UnicodeString` or Universal Clipboard. Works reliably in `iPhone Mirroring`
+    /// (`com.apple.ScreenContinuity`) and remote canvases where synthetic Unicode events are dropped.
+    pub fn press_ascii_hardware_keys(
+        &self,
+        content: &str,
+        replace: bool,
+        frontmost_pid: Option<i32>,
+        bundle: Option<&str>,
+    ) -> Result<usize> {
+        self.ensure_input()?;
+        self.check_aborted()?;
+        anyhow::ensure!(
+            !content.is_empty() && !content.contains('\0'),
+            "输入文本为空或无效"
+        );
+        let own_pid = std::process::id() as i32;
+        anyhow::ensure!(
+            frontmost_pid != Some(own_pid),
+            "焦点仍在 Doudive，已取消输入"
+        );
+        if let Some(field) = crate::ax::read_focused_text(false) {
+            anyhow::ensure!(!field.secure, "已阻止向密码框输入");
+            anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
+        }
+        let mut chords: Vec<(CGKeyCode, CGEventFlags)> = Vec::with_capacity(content.len());
+        for ch in content.chars() {
+            let chord = ascii_char_to_hardware_chord(ch)
+                .ok_or_else(|| anyhow::anyhow!("字符 {ch:?} 无法映射为物理键码"))?;
+            chords.push(chord);
+        }
+        if replace {
+            self.press_hotkey("cmd a", bundle)?;
+            thread::sleep(Duration::from_millis(45));
+            self.check_aborted()?;
+            self.press_hotkey("backspace", bundle)?;
+            thread::sleep(Duration::from_millis(45));
+        }
+        let mirror = bundle == Some("com.apple.ScreenContinuity");
+        let total = chords.len();
+        let mut typed = 0usize;
+        for (idx, (kc, flags)) in chords.into_iter().enumerate() {
+            self.check_aborted()?;
+            if flags != 0 && mirror {
+                self.key_pair_with_modifier_chord(kc, flags)?;
+            } else {
+                self.key_pair(kc, flags, &[])?;
+            }
+            typed += 1;
+            if idx + 1 < total {
+                self.sleep_interruptible(if mirror { 22 } else { 10 })?;
+            }
+        }
+        Ok(typed)
+    }
+
     pub fn press_hotkey(&self, keys: &str, frontmost_bundle_id: Option<&str>) -> Result<()> {
         self.ensure_input()?;
         let (kc, flags) = parse_hotkey_chord(keys, frontmost_bundle_id)?;
@@ -2711,6 +2768,64 @@ fn normalize_key_alias(token: &str) -> String {
         "lbracket" | "leftbracket" => "[".to_string(),
         "rbracket" | "rightbracket" => "]".to_string(),
         _ => token.to_string(),
+    }
+}
+
+/// Maps printable US-ANSI ASCII characters (plus space/tab/newline) to macOS physical virtual
+/// keycode + Shift modifier flag so remote HID consumers like `iPhone Mirroring` receive real
+/// hardware keystrokes instead of dropped `keycode=0` synthetic Unicode strings.
+pub fn ascii_char_to_hardware_chord(ch: char) -> Option<(CGKeyCode, CGEventFlags)> {
+    let shift = kCGEventFlagMaskShift;
+    match ch {
+        'a'..='z' => {
+            let mut buf = [0u8; 4];
+            lookup_keycode(ch.encode_utf8(&mut buf)).map(|kc| (kc, 0))
+        }
+        'A'..='Z' => {
+            let lower = ch.to_ascii_lowercase();
+            let mut buf = [0u8; 4];
+            lookup_keycode(lower.encode_utf8(&mut buf)).map(|kc| (kc, shift))
+        }
+        '0'..='9' => {
+            let mut buf = [0u8; 4];
+            lookup_keycode(ch.encode_utf8(&mut buf)).map(|kc| (kc, 0))
+        }
+        ' ' => Some((49, 0)),
+        '\t' => Some((48, 0)),
+        '\n' | '\r' => Some((36, 0)),
+        '-' => Some((27, 0)),
+        '=' => Some((24, 0)),
+        '[' => Some((33, 0)),
+        ']' => Some((30, 0)),
+        '\\' => Some((42, 0)),
+        ';' => Some((41, 0)),
+        '\'' => Some((39, 0)),
+        ',' => Some((43, 0)),
+        '.' => Some((47, 0)),
+        '/' => Some((44, 0)),
+        '`' => Some((50, 0)),
+        '!' => Some((18, shift)),
+        '@' => Some((19, shift)),
+        '#' => Some((20, shift)),
+        '$' => Some((21, shift)),
+        '%' => Some((23, shift)),
+        '^' => Some((22, shift)),
+        '&' => Some((26, shift)),
+        '*' => Some((28, shift)),
+        '(' => Some((25, shift)),
+        ')' => Some((29, shift)),
+        '_' => Some((27, shift)),
+        '+' => Some((24, shift)),
+        '{' => Some((33, shift)),
+        '}' => Some((30, shift)),
+        '|' => Some((42, shift)),
+        ':' => Some((41, shift)),
+        '"' => Some((39, shift)),
+        '<' => Some((43, shift)),
+        '>' => Some((47, shift)),
+        '?' => Some((44, shift)),
+        '~' => Some((50, shift)),
+        _ => None,
     }
 }
 
@@ -3950,5 +4065,26 @@ mod interrupted_gesture {
         assert_eq!(ok[0], (49, 0));
         assert_eq!(ok[1], (123, 0));
         assert_eq!(ok[2], (8, kCGEventFlagMaskCommand));
+    }
+
+    #[test]
+    fn ascii_hardware_chord_maps_printable_ascii_and_rejects_non_ascii() {
+        assert_eq!(ascii_char_to_hardware_chord('a'), Some((0, 0)));
+        assert_eq!(
+            ascii_char_to_hardware_chord('A'),
+            Some((0, kCGEventFlagMaskShift))
+        );
+        assert_eq!(ascii_char_to_hardware_chord('0'), Some((29, 0)));
+        assert_eq!(ascii_char_to_hardware_chord(' '), Some((49, 0)));
+        assert_eq!(
+            ascii_char_to_hardware_chord('?'),
+            Some((44, kCGEventFlagMaskShift))
+        );
+        assert_eq!(
+            ascii_char_to_hardware_chord('@'),
+            Some((19, kCGEventFlagMaskShift))
+        );
+        assert_eq!(ascii_char_to_hardware_chord('谢'), None);
+        assert_eq!(ascii_char_to_hardware_chord('？'), None);
     }
 }
