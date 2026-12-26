@@ -148,7 +148,7 @@ pub fn screen_draw_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_draw",
-        "description": "【首选视觉回复与标注画布（Skydive 风格）】直接在屏幕留白处打出大号醒目文字、铺液态毛玻璃浮板、画弯弧箭头/圆圈/聚光灯，并可同步用 `spoken` 简短自然语音播报——全面替代笨重的 Markdown 弹窗！单次调用可组合多个元素：\n- `label`：在屏幕空位打大字（style 支持 hero 56pt / largetitle 40pt / title1 28pt / title2 21pt / headline 17pt / body 15pt，支持 `[[sf:图标名]]` 如 `[[sf:checkmark.circle.fill]]` 与 `**加粗**`；**省略 x/y 即由系统自动寻找整屏最干净留白并自动适配背景明暗**；可传 near_x/near_y 靠近目标）。\n- `platter`：原生 macOS 液态毛玻璃浮板（title + 可选 subtitle / body / items 数组 + 可选 tint 色调；**省略 x1/y1/x2/y2 自动找最宽敞留白放置**，鼠标悬停浮现 × 关闭，可拖拽挪位）。\n- `arc` / `arrow` / `line` / `polyline` / `circle` / `rect` / `spotlight`：弯弧指示箭头、圆圈高亮、手绘折线与聚光灯（坐标 0–1000）。\n支持 `id` 就地更新、`remove_ids` 定向移除、`clear` 清空旧画布、`attach_window`（默认 true，跟随目标窗口移动并在切应用时自动隐藏）。",
+        "description": "【首选视觉回复与标注画布（统一 Apple Liquid Glass 液态玻璃风格）】在桌面呈现通透原生液态玻璃浮板、弯弧箭头/圆圈/聚光灯，并可同步用 `spoken` 简短自然语音播报。单次调用可组合多个元素：\n- `platter`（所有问答/总结/说明/短句回复的默认首选）：原生 macOS 液态毛玻璃浮板（`title` + 可选 `subtitle` / `body` / `items` 数组 + 可选 `tint`；支持 `**加粗**` 与 `[[sf:checkmark.circle.fill]]`；**省略 x1/y1/x2/y2 自动找最干净位置**，鼠标悬停浮现复制/关闭，可拖拽挪位；**禁止在末尾加 `●`**）。\n- `arc` / `arrow` / `line` / `polyline` / `circle` / `rect` / `spotlight`：弯弧指示箭头、圆圈高亮、手绘折线与聚光灯（坐标 0–1000）。\n- `label`：仅用于配合 `arc`/`arrow`/`circle` 的极短单行指向标签（≤ 12 字，勿用于多行正文回复）。\n支持 `id` 就地更新、`remove_ids` 定向移除、`clear` 清空旧画布、`attach_window`（默认 true，跟随目标窗口移动并在切应用时自动隐藏）。",
         "parameters": {
             "type": "object",
             "properties": {

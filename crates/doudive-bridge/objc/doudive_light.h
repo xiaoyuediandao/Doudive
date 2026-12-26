@@ -107,10 +107,20 @@ static void DDEdgeLight(NSRect rect,CGFloat radius,CGFloat phase,NSColor *tint,C
 
 static void DDGlassFill(NSRect rect,CGFloat radius,BOOL dark) {
     NSBezierPath *shape=DDRound(rect,radius);
+    BOOL reduce=NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+    BOOL nativeGlass=(!reduce && NSClassFromString(@"NSGlassEffectView")!=nil);
+    if(nativeGlass){
+        // Let macOS 26/27 NSGlassEffectView carry the optical refraction; keep only a whisper tint
+        // so the floating capsule stays genuinely translucent instead of milky-opaque.
+        NSColor *tint=dark?[NSColor colorWithWhite:0.08 alpha:0.16]:[NSColor colorWithWhite:1.0 alpha:0.18];
+        [tint setFill];
+        [shape fill];
+        return;
+    }
     NSColor *paper=DDColor(DDSurface),*base=DDColor(DDCanvas);
     NSColor *top=DDMix(paper,DDColor(DDBrandDeep),dark?.045:.026);
     NSColor *bottom=DDMix(paper,base,dark?.71:.28);
-    CGFloat alpha=NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency?1:.94;
+    CGFloat alpha=reduce?1:.94;
     DDShade(shape,[bottom colorWithAlphaComponent:alpha],[top colorWithAlphaComponent:alpha],74);
 }
 
@@ -175,4 +185,215 @@ static void DDDrawRim(NSRect rect,CGFloat radius,CGFloat phase,CGFloat intensity
     }
     CGContextRestoreGState(cg);
     CGPathRelease(rimPath);
+}
+
+// Concave-ear notch silhouette in flipped AppKit coordinates (y=0 flush with top bezel).
+static CGPathRef DDCreateIslandPath(CGFloat xL, CGFloat xR, CGFloat bodyH, CGFloat earR, CGFloat botR, BOOL closed) {
+    static const CGFloat k = 0.55228475;
+    CGFloat e = MAX(0.0, MIN(earR, bodyH * 0.45));
+    CGFloat b = MAX(0.0, MIN(botR, MIN((xR - xL) * 0.5, bodyH - e)));
+    CGMutablePathRef path = CGPathCreateMutable();
+    if (closed) {
+        CGPathMoveToPoint(path, NULL, xL - e, 0);
+        CGPathAddLineToPoint(path, NULL, xR + e, 0);
+    } else {
+        CGPathMoveToPoint(path, NULL, xR + e, 0);
+    }
+    // Right concave ear joining top bezel into right vertical side
+    CGPathAddCurveToPoint(path, NULL, xR + e * (1.0 - k), 0, xR, e * (1.0 - k), xR, e);
+    CGPathAddLineToPoint(path, NULL, xR, bodyH - b);
+    // Bottom-right convex corner
+    CGPathAddCurveToPoint(path, NULL, xR, bodyH - b * (1.0 - k), xR - b * (1.0 - k), bodyH, xR - b, bodyH);
+    CGPathAddLineToPoint(path, NULL, xL + b, bodyH);
+    // Bottom-left convex corner
+    CGPathAddCurveToPoint(path, NULL, xL + b * (1.0 - k), bodyH, xL, bodyH - b * (1.0 - k), xL, bodyH - b);
+    CGPathAddLineToPoint(path, NULL, xL, e);
+    // Left concave ear flaring outward to top bezel
+    CGPathAddCurveToPoint(path, NULL, xL, e * (1.0 - k), xL - e * (1.0 - k), 0, xL - e, 0);
+    if (closed) CGPathCloseSubpath(path);
+    return path;
+}
+
+// True arc-length point along the bottom U-contour (left side -> bottom-left arc
+// -> bottom straight -> bottom-right arc -> right side) for constant-speed rim flow.
+static NSPoint DDIslandRimPoint(CGFloat xL, CGFloat xR, CGFloat bodyH, CGFloat earR, CGFloat botR, CGFloat phase, NSPoint *outTangent) {
+    CGFloat e = MAX(0.0, MIN(earR, bodyH * 0.45));
+    CGFloat b = MAX(0.0, MIN(botR, MIN((xR - xL) * 0.5, bodyH - e)));
+    CGFloat vLen = MAX(0.0, bodyH - e - b);
+    CGFloat hLen = MAX(0.0, (xR - xL) - 2.0 * b);
+    CGFloat arcLen = M_PI_2 * b;
+    CGFloat total = 2.0 * vLen + 2.0 * arcLen + hLen;
+    if (total < 1.0) {
+        if (outTangent) *outTangent = NSMakePoint(1, 0);
+        return NSMakePoint((xL + xR) * 0.5, bodyH);
+    }
+    // Ping-pong or continuous loop along the U-contour. Continuous wrap around a
+    // full closed-loop parameter feels silky with zero abrupt jump at top ears.
+    CGFloat u = phase - floor(phase);
+    CGFloat s = u * total;
+    if (s < vLen) {
+        if (outTangent) *outTangent = NSMakePoint(0, 1);
+        return NSMakePoint(xL, e + s);
+    }
+    s -= vLen;
+    if (s < arcLen && b > 0.5) {
+        CGFloat a = M_PI - s / b; // pi -> pi/2
+        if (outTangent) *outTangent = NSMakePoint(sin(a), cos(a));
+        return NSMakePoint(xL + b + b * cos(a), bodyH - b + b * sin(a));
+    }
+    s -= arcLen;
+    if (s < hLen) {
+        if (outTangent) *outTangent = NSMakePoint(1, 0);
+        return NSMakePoint(xL + b + s, bodyH);
+    }
+    s -= hLen;
+    if (s < arcLen && b > 0.5) {
+        CGFloat a = M_PI_2 - s / b; // pi/2 -> 0
+        if (outTangent) *outTangent = NSMakePoint(sin(a), -cos(a));
+        return NSMakePoint(xR - b + b * cos(a), bodyH - b + b * sin(a));
+    }
+    s -= arcLen;
+    if (outTangent) *outTangent = NSMakePoint(0, -1);
+    return NSMakePoint(xR, MAX(e, bodyH - b - s));
+}
+
+// Always-Obsidian notch-merged Dynamic Island shell with Doudive's signature
+// spectral flowing rim light (流光溢动) along the U-contour when active/focused.
+// Designed for flipped coordinate space (y=0 at top edge of display).
+static void DDDrawIslandShell(NSRect bounds, CGFloat xL, CGFloat xR, CGFloat bodyH, CGFloat earR, CGFloat botR,
+                              CGFloat expand, CGFloat phase, CGFloat glowPower, BOOL paused, BOOL done,
+                              CGFloat impact, CGFloat hitX) {
+    if (xR - xL < 4 || bodyH < 4) return;
+    CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
+    CGPathRef silhouette = DDCreateIslandPath(xL, xR, bodyH, earR, botR, YES);
+    CGPathRef uStroke = DDCreateIslandPath(xL, xR, bodyH, earR, botR, NO);
+
+    DDPalette pal = DDCurrentPalette();
+    NSColor *deep = done ? DDPaletteColor(pal, DDSuccess, YES)
+                         : (paused ? DDPaletteColor(pal, DDWarning, YES)
+                                   : DDPaletteColor(pal, DDBrandDeep, YES));
+    NSColor *bright = done ? DDPaletteColor(pal, DDSuccess, YES)
+                           : (paused ? DDPaletteColor(pal, DDWarning, YES)
+                                     : DDPaletteColor(pal, DDBrandLight, YES));
+    NSColor *glint = done ? DDPaletteColor(pal, DDSuccess, YES)
+                          : (paused ? DDPaletteColor(pal, DDWarning, YES)
+                                    : DDPaletteColor(pal, DDGlint, YES));
+    CGFloat power = DDUnit(glowPower);
+    CGFloat rimStrength = MAX(power, impact);
+
+    // 1. Stationary outside shadow (expanded) + soft outer spectral halo (active).
+    if (expand > 0.02 || rimStrength > 0.05) {
+        CGContextSaveGState(cg);
+        CGMutablePathRef outside = CGPathCreateMutable();
+        CGPathAddRect(outside, NULL, bounds);
+        CGPathAddPath(outside, NULL, silhouette);
+        CGContextAddPath(cg, outside);
+        CGContextEOClip(cg);
+        CGPathRelease(outside);
+
+        if (expand > 0.02) {
+            CGColorRef shadowCol = [NSColor.blackColor colorWithAlphaComponent:0.16 + 0.34 * expand].CGColor;
+            CGContextSetShadowWithColor(cg, CGSizeMake(0, -(2.0 + 7.0 * expand)), 6.0 + 14.0 * expand, shadowCol);
+            CGContextSetFillColorWithColor(cg, NSColor.blackColor.CGColor);
+            CGContextAddPath(cg, silhouette);
+            CGContextFillPath(cg);
+            CGContextSetShadowWithColor(cg, CGSizeZero, 0, NULL);
+        }
+        if (rimStrength > 0.05) {
+            NSColor *halo = DDMix(deep, bright, 0.48);
+            CGFloat outerW = 3.8 + 2.4 * expand;
+            CGFloat innerW = 1.8 + 0.8 * expand;
+            CGContextSetStrokeColorWithColor(cg, [halo colorWithAlphaComponent:(0.14 + 0.06 * expand) * rimStrength].CGColor);
+            CGContextSetLineWidth(cg, outerW);
+            CGContextAddPath(cg, uStroke);
+            CGContextStrokePath(cg);
+            CGContextSetStrokeColorWithColor(cg, [halo colorWithAlphaComponent:(0.26 + 0.08 * expand) * rimStrength].CGColor);
+            CGContextSetLineWidth(cg, innerW);
+            CGContextAddPath(cg, uStroke);
+            CGContextStrokePath(cg);
+        }
+        CGContextRestoreGState(cg);
+    }
+
+    // 2. Pure #000000 notch bezel transitioning seamlessly into deep obsidian drawer surface.
+    CGContextSaveGState(cg);
+    CGContextAddPath(cg, silhouette);
+    CGContextClip(cg);
+    static CGColorSpaceRef srgb = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); });
+    CGFloat bottomLum = 0.030 * expand;
+    CGFloat comps[12] = {
+        0.0, 0.0, 0.0, 1.0,
+        0.0, 0.0, 0.0, 1.0,
+        bottomLum, bottomLum * 1.12, bottomLum * 1.48, 1.0
+    };
+    CGFloat locs[3] = {0.0, expand > 0.05 ? 0.22 : 0.90, 1.0};
+    CGGradientRef bg = CGGradientCreateWithColorComponents(srgb, comps, locs, 3);
+    if (bg) {
+        CGContextDrawLinearGradient(cg, bg, CGPointMake(0, 0), CGPointMake(0, bodyH), 0);
+        CGGradientRelease(bg);
+    } else {
+        CGContextSetFillColorWithColor(cg, NSColor.blackColor.CGColor);
+        CGContextFillRect(cg, bounds);
+    }
+
+    // 3. Concentrated inside-obsidian flowing edge sheen (matches classic Doudive DDEdgeLight).
+    NSPoint tan1 = NSMakePoint(1, 0), tan2 = NSMakePoint(1, 0);
+    NSPoint p1 = DDIslandRimPoint(xL, xR, bodyH, earR, botR, phase, &tan1);
+    NSPoint p2 = DDIslandRimPoint(xL, xR, bodyH, earR, botR, phase + 0.5, &tan2);
+    if (power > 0.08) {
+        CGContextSaveGState(cg);
+        CGContextTranslateCTM(cg, p1.x, p1.y);
+        CGContextRotateCTM(cg, atan2(tan1.y, tan1.x));
+        DDGlow(NSZeroPoint, 54.0, 13.0, bright, 0.48 * power);
+        DDGlow(NSZeroPoint, 20.0, 6.0, glint, 0.34 * power);
+        CGContextRestoreGState(cg);
+
+        CGContextSaveGState(cg);
+        CGContextTranslateCTM(cg, p2.x, p2.y);
+        CGContextRotateCTM(cg, atan2(tan2.y, tan2.x));
+        DDGlow(NSZeroPoint, 42.0, 11.0, deep, 0.38 * power);
+        CGContextRestoreGState(cg);
+    }
+    if (impact > 0.01) {
+        DDGlow(NSMakePoint(hitX > 0 ? hitX : (xL + xR) * 0.5, bodyH), 30.0 + impact * 68.0, 14.0, bright, impact * 0.76);
+    }
+    CGContextRestoreGState(cg);
+
+    // 4. Crisp inner specular hairline along U-contour (never over the top screen bezel).
+    CGContextSaveGState(cg);
+    CGContextAddPath(cg, silhouette);
+    CGContextClip(cg);
+    CGFloat hairlineAlpha = 0.075 + 0.045 * expand;
+    CGContextSetStrokeColorWithColor(cg, [NSColor.whiteColor colorWithAlphaComponent:hairlineAlpha].CGColor);
+    CGContextSetLineWidth(cg, 1.4);
+    CGContextAddPath(cg, uStroke);
+    CGContextStrokePath(cg);
+
+    // 5. Crisp luminous U-contour base stroke + dual orbiting spectral flowing comets!
+    if (rimStrength > 0.05) {
+        CGFloat rimAlpha = MIN(1.0, 0.36 + 0.58 * rimStrength);
+        NSColor *rimCol = DDMix(deep, bright, 0.55);
+        CGContextAddPath(cg, uStroke);
+        CGContextSetLineWidth(cg, 2.0);
+        CGContextSetStrokeColorWithColor(cg, [rimCol colorWithAlphaComponent:rimAlpha].CGColor);
+        CGContextStrokePath(cg);
+
+        CGContextSaveGState(cg);
+        CGContextAddPath(cg, uStroke);
+        CGContextSetLineWidth(cg, 2.2);
+        CGContextReplacePathWithStrokedPath(cg);
+        CGContextClip(cg);
+        // Primary bright flowing comet (glint + pure white core)
+        DDGlow(p1, 86.0, 52.0, bright, 0.92 * rimStrength);
+        DDGlow(p1, 24.0, 20.0, NSColor.whiteColor, 0.98 * rimStrength);
+        // Counter-phase softer accent wave for rich continuous shimmer
+        DDGlow(p2, 68.0, 40.0, glint, 0.62 * rimStrength);
+        CGContextRestoreGState(cg);
+    }
+    CGContextRestoreGState(cg);
+
+    CGPathRelease(silhouette);
+    CGPathRelease(uStroke);
 }

@@ -16,6 +16,7 @@ pub(crate) mod stream_typing;
 pub mod task_ledger;
 pub mod voice_status;
 mod walkthrough;
+pub(crate) mod working_memory;
 
 pub use orchestrator::{DoudiveRuntime, UserInputTurn};
 pub use safety::{evaluate_local_risk, LocalRiskAssessment};

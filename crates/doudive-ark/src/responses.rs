@@ -1390,6 +1390,7 @@ pub(crate) fn error_code(body: &Value) -> String {
 pub(crate) struct ToolStream {
     pending: HashMap<String, Value>,
     type_deltas: HashMap<String, (String, crate::stream_json::JsonStringFieldExtractor)>,
+    screen_draw_ids: HashMap<String, String>,
     sent: HashSet<String>,
     pub(crate) calls: Vec<ToolInvocation>,
 }
@@ -1424,6 +1425,20 @@ impl ToolStream {
                             self.type_deltas
                                 .insert(id.into(), (call_id.to_owned(), extractor));
                         }
+                    } else if item["name"].as_str() == Some("screen_draw") {
+                        if let Some(call_id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
+                            if let Some(initial) =
+                                item["arguments"].as_str().filter(|s| !s.is_empty())
+                            {
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(StreamEvent::ScreenDrawDelta {
+                                        call_id: call_id.to_owned(),
+                                        delta: initial.to_owned(),
+                                    });
+                                }
+                            }
+                            self.screen_draw_ids.insert(id.into(), call_id.to_owned());
+                        }
                     }
                     self.pending.insert(id.into(), item);
                 }
@@ -1440,12 +1455,22 @@ impl ToolStream {
                                 });
                             }
                         }
+                    } else if let Some(call_id) = self.screen_draw_ids.get(id) {
+                        if !delta.is_empty() {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(StreamEvent::ScreenDrawDelta {
+                                    call_id: call_id.clone(),
+                                    delta: delta.to_owned(),
+                                });
+                            }
+                        }
                     }
                 }
             }
             Some("response.function_call_arguments.done") => {
                 if let (Some(id), Some(args)) = (ev["item_id"].as_str(), ev["arguments"].as_str()) {
                     self.type_deltas.remove(id);
+                    self.screen_draw_ids.remove(id);
                     if let Some(mut item) = self.pending.remove(id) {
                         if item["call_id"].is_string() && item["name"].is_string() {
                             item["arguments"] = Value::String(args.to_owned());

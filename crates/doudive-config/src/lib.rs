@@ -505,6 +505,13 @@ pub struct Settings {
     /// Standard handoff; `full` = end-to-end 6.3 Fast). Defaults to `eco` to protect balance.
     #[serde(default)]
     pub astra_cost_mode: AstraCostMode,
+    /// Opt-in Volcengine Ark Fast service tier (`service_tier: "fast"`). Requires a user-supplied
+    /// Fast-enabled Ark inference endpoint (`ark_fast_endpoint`, e.g. `ep-...`).
+    #[serde(default)]
+    pub ark_fast_tier: bool,
+    /// User-configured Volcengine Ark Fast inference endpoint ID (`ep-...`).
+    #[serde(default)]
+    pub ark_fast_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_openai_steer_pref: Option<bool>,
     pub custom_instructions: String,
@@ -553,6 +560,8 @@ impl Default for Settings {
             ab_fast_tier: true,
             ab_voice_reply: false,
             astra_cost_mode: AstraCostMode::Eco,
+            ark_fast_tier: false,
+            ark_fast_endpoint: String::new(),
             legacy_openai_steer_pref: None,
             custom_instructions: "在目标应用内完成操作，保留结果供检查。只在我提问时简短回答。"
                 .to_string(),
@@ -694,6 +703,15 @@ impl Settings {
         self.enable_voice_reply || self.ab_voice_reply
     }
 
+    /// Returns true when Volcengine Ark Fast tier (`service_tier: "fast"`) is actively armed
+    /// with a non-empty Fast endpoint ID (`ark_fast_endpoint` or an `ep-` active model).
+    pub fn effective_ark_fast_tier(&self) -> bool {
+        self.live_backend == LiveBackendKind::Volcengine
+            && self.ark_fast_tier
+            && (!self.ark_fast_endpoint.trim().is_empty()
+                || self.active_model.trim().starts_with("ep-"))
+    }
+
     fn load_from_path(path: &Path) -> Self {
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(mut parsed) = toml::from_str::<Settings>(&raw) {
@@ -736,7 +754,14 @@ impl Settings {
     /// Returns the active model ID for the currently selected backend provider.
     pub fn effective_action_model(&self) -> &str {
         match self.live_backend {
-            LiveBackendKind::Volcengine => &self.active_model,
+            LiveBackendKind::Volcengine => {
+                let ep = self.ark_fast_endpoint.trim();
+                if self.ark_fast_tier && !ep.is_empty() {
+                    ep
+                } else {
+                    &self.active_model
+                }
+            }
             LiveBackendKind::OpenAi => &self.openai_model,
             LiveBackendKind::GeminiLive => &self.gemini_live_model,
         }

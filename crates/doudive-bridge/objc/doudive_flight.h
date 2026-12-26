@@ -212,6 +212,10 @@ static NSPoint DDReturnEdge(NSRect frame, NSPoint target, NSString *orientation)
     [self.window orderOut:nil];self.window=nil;self.canvas=nil;
     self.departed=self.wantsTop;
     self.bar.mark.travelling=NO;self.bar.mark.impact=0;self.bar.ring.impact=0;
+    if (self.bar.islandCanvas) {
+        self.bar.islandCanvas.impact=0;
+        [self.bar.islandCanvas setNeedsDisplay:YES];
+    }
     [self.bar.ring setNeedsDisplay:YES];
     [self.bar.mark setNeedsDisplay:YES];
     [self displayHome:self.departed?0:1 pulse:0];
@@ -334,6 +338,11 @@ static NSPoint DDReturnEdge(NSRect frame, NSPoint target, NSString *orientation)
     }
     self.bar.mark.impact=r.outbound?DDImpact(t):0;
     self.bar.ring.impact=self.bar.mark.impact;[self.bar.ring setNeedsDisplay:YES];
+    if (self.bar.islandMode && self.bar.islandCanvas) {
+        self.bar.islandCanvas.impact = self.bar.mark.impact;
+        self.bar.islandCanvas.hitX = NSMidX(self.bar.mark.frame);
+        [self.bar.islandCanvas setNeedsDisplay:YES];
+    }
     [self.bar.mark setNeedsDisplay:YES];
     if(CACurrentMediaTime()-self.lastTileUpdate>=1./30 || t>=1) {
         self.lastTileUpdate=CACurrentMediaTime();

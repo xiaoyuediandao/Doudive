@@ -89,6 +89,7 @@
 // A manual relaunch must not cut off a command, active mic or confirmation.
 // Sparkle can still finish installing on a normal quit.
 - (BOOL)updaterShouldRelaunchApplication:(SPUUpdater *)updater {
+    (void)updater;
     return !self.voiceMode && !self.bar.active && !self.confirmPanel.isVisible;
 }
 #endif

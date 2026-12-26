@@ -25,6 +25,7 @@ static DDOfflinePanel *offlinePanel(NSView *content) {
 }
 @end
 static void transitionChecks(void) {
+    DDApplyBarStyle(DDBarStylePill, nil);
     DDCommandBar *bar=[[DDCommandBar alloc]initWithFrame:NSMakeRect(0,0,292,60)];
     DDOfflinePanel *mock=offlinePanel(bar);
     NSView *badge=bar.indicator.contentView;
@@ -254,6 +255,7 @@ static void demoIntro(DDPermissionIntro *intro,CGFloat t) {
 // A single cached backdrop ensures the animation does not benchmark
 // unrelated star-field drawing, codec conversion or desktop capture.
 static int proofFrames(NSString *destination,BOOL movie) {
+    DDApplyBarStyle(DDBarStylePill, nil);
     DDApplyAppearance(DDBay,DDDarkMode,nil);
     gUI=[DoudiveUIController new]; [gUI setupFloatingPanel];gUI.bar.immediate=YES;
     DDPermissionIntro *intro=[DDPermissionIntro new];[intro showStep:DDScreenStep];

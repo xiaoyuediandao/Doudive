@@ -1,0 +1,268 @@
+//! Structured long-horizon working memory persisted across chain rebases, mid-task voice
+//! interruptions, model handoffs (Eco 6.3 -> 6.2-Sol, Ark Fast -> Evolving), and >56K compactions.
+//!
+//! Keeps the model grounded on:
+//! - Full primary objective & user amendments (never truncated to 30 chars)
+//! - Explicit constraints / prohibitions ("先别发", "不提交", "只看文档")
+//! - Distinct visited pages / apps / window titles
+//! - Verified factual findings observed during the task
+//! - Failed or no-progress actions so the agent immediately pivots instead of blind-clicking
+
+use std::collections::VecDeque;
+
+const MAX_OBJECTIVE_CHARS: usize = 420;
+const MAX_AMENDMENTS: usize = 8;
+const MAX_CONSTRAINTS: usize = 8;
+const MAX_LOCATIONS: usize = 12;
+const MAX_FINDINGS: usize = 10;
+const MAX_FAILURES: usize = 8;
+const MAX_RECENT_STEPS: usize = 12;
+
+fn clip_chars(s: &str, max: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn extract_constraint_clauses(text: &str) -> Vec<String> {
+    let markers = [
+        "不要", "别", "先不", "不用", "勿", "不能", "禁止", "不要提交", "先别", "只看",
+        "别发", "别点", "不提交", "don't", "do not", "never ",
+    ];
+    let mut found = Vec::new();
+    for seg in text.split(['，', ',', '。', ';', '；', '\n']) {
+        let s = seg.trim();
+        if s.chars().count() < 2 {
+            continue;
+        }
+        let low = s.to_ascii_lowercase();
+        if markers.iter().any(|m| low.contains(m)) {
+            found.push(clip_chars(s, 80));
+        }
+    }
+    found
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TaskWorkingMemory {
+    pub primary_objective: String,
+    pub amendments: Vec<String>,
+    pub constraints: Vec<String>,
+    pub visited_locations: Vec<String>,
+    pub verified_findings: Vec<String>,
+    /// `(action_summary, count)` for failed or no-effect operations.
+    pub failed_actions: Vec<(String, u32)>,
+    pub recent_steps: VecDeque<String>,
+}
+
+impl TaskWorkingMemory {
+    pub(crate) fn new(initial_goal: &str) -> Self {
+        let mut mem = Self::default();
+        mem.set_objective(initial_goal);
+        mem
+    }
+
+    pub(crate) fn set_objective(&mut self, goal: &str) {
+        let trimmed = goal.trim();
+        if trimmed.is_empty() || trimmed.starts_with('[') {
+            return;
+        }
+        self.primary_objective = clip_chars(trimmed, MAX_OBJECTIVE_CHARS);
+        for c in extract_constraint_clauses(trimmed) {
+            self.record_constraint(&c);
+        }
+    }
+
+    pub(crate) fn record_amendment(&mut self, update: &str) {
+        let clean = clip_chars(update, 180);
+        if clean.is_empty() {
+            return;
+        }
+        if self.primary_objective.is_empty() {
+            self.primary_objective = clip_chars(&clean, MAX_OBJECTIVE_CHARS);
+        } else if self.amendments.last().map(String::as_str) != Some(clean.as_str()) {
+            self.amendments.push(clean.clone());
+            if self.amendments.len() > MAX_AMENDMENTS {
+                self.amendments.remove(0);
+            }
+        }
+        for c in extract_constraint_clauses(&clean) {
+            self.record_constraint(&c);
+        }
+    }
+
+    pub(crate) fn record_constraint(&mut self, constraint: &str) {
+        let clean = clip_chars(constraint, 80);
+        if clean.is_empty() || self.constraints.iter().any(|c| c == &clean) {
+            return;
+        }
+        if self.constraints.len() >= MAX_CONSTRAINTS {
+            self.constraints.remove(0);
+        }
+        self.constraints.push(clean);
+    }
+
+    pub(crate) fn record_location(&mut self, app_or_title: &str) {
+        let clean = clip_chars(app_or_title, 96);
+        if clean.is_empty() {
+            return;
+        }
+        if self.visited_locations.last().map(String::as_str) == Some(clean.as_str()) {
+            return;
+        }
+        if let Some(pos) = self.visited_locations.iter().position(|x| x == &clean) {
+            self.visited_locations.remove(pos);
+        }
+        if self.visited_locations.len() >= MAX_LOCATIONS {
+            self.visited_locations.remove(0);
+        }
+        self.visited_locations.push(clean);
+    }
+
+    pub(crate) fn record_finding(&mut self, finding: &str) {
+        let clean = clip_chars(finding, 160);
+        if clean.is_empty() || self.verified_findings.iter().any(|f| f == &clean) {
+            return;
+        }
+        if self.verified_findings.len() >= MAX_FINDINGS {
+            self.verified_findings.remove(0);
+        }
+        self.verified_findings.push(clean);
+    }
+
+    pub(crate) fn record_step(&mut self, step_desc: &str) {
+        let clean = clip_chars(step_desc, 90);
+        if clean.is_empty() {
+            return;
+        }
+        if self.recent_steps.len() >= MAX_RECENT_STEPS {
+            self.recent_steps.pop_front();
+        }
+        self.recent_steps.push_back(clean);
+    }
+
+    pub(crate) fn record_failure(&mut self, desc: &str, reason: &str) {
+        let key = format!("{} ({})", clip_chars(desc, 64), clip_chars(reason, 64));
+        if let Some(entry) = self.failed_actions.iter_mut().find(|(k, _)| k == &key) {
+            entry.1 = entry.1.saturating_add(1);
+            return;
+        }
+        if self.failed_actions.len() >= MAX_FAILURES {
+            self.failed_actions.remove(0);
+        }
+        self.failed_actions.push((key, 1));
+    }
+
+    /// Renders working memory for prompt injection:
+    /// - When `chain_broken == true` (reconnect, Eco handoff, >56K compaction): emits the full
+    ///   structured long-horizon summary so the model never suffers amnesia.
+    /// - When `chain_broken == false` (unbroken chain): emits only a compact failure-avoidance
+    ///   reminder if repeated failures occurred.
+    pub(crate) fn render_for_prompt(&self, chain_broken: bool) -> String {
+        if !chain_broken {
+            if self.failed_actions.is_empty() {
+                return String::new();
+            }
+            let recent_fails: Vec<String> = self
+                .failed_actions
+                .iter()
+                .rev()
+                .take(3)
+                .rev()
+                .map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() })
+                .collect();
+            return format!(
+                "[避坑提醒：以下尝试已失败或无进展，请勿重复，直接换路径] {}\n",
+                recent_fails.join("；")
+            );
+        }
+
+        let mut lines = Vec::new();
+        if !self.primary_objective.is_empty() {
+            lines.push(format!("- 总目标：{}", self.primary_objective));
+        }
+        if !self.amendments.is_empty() {
+            lines.push(format!("- 中途补充/更正：{}", self.amendments.join(" → ")));
+        }
+        if !self.constraints.is_empty() {
+            lines.push(format!("- 必须遵守的约束/禁忌：{}", self.constraints.join("；")));
+        }
+        if !self.visited_locations.is_empty() {
+            lines.push(format!(
+                "- 已查看的应用/页面：{}",
+                self.visited_locations.join(" → ")
+            ));
+        }
+        if !self.verified_findings.is_empty() {
+            lines.push(format!(
+                "- 已核实结论/证据：{}",
+                self.verified_findings.join("；")
+            ));
+        }
+        if !self.failed_actions.is_empty() {
+            let fails: Vec<String> = self
+                .failed_actions
+                .iter()
+                .map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() })
+                .collect();
+            lines.push(format!("- 失败/无效路径（勿重复）：{}", fails.join("；")));
+        }
+        if !self.recent_steps.is_empty() {
+            let steps: Vec<&str> = self.recent_steps.iter().map(String::as_str).collect();
+            lines.push(format!("- 最近已执行动作：{}", steps.join(" → ")));
+        }
+
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "[长程工作记忆（跨重连/换模型持续保留，严禁丢弃前期进度与约束）]\n{}\n",
+                lines.join("\n")
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_step1_goal_constraints_step10_findings_and_failures_across_rebase() {
+        let mut mem = TaskWorkingMemory::new(
+            "帮我在火山方舟控制台查一下 Seed3D 3.0 的调用方法，先别提交生成任务",
+        );
+        for i in 1..=15 {
+            mem.record_step(&format!("第{i}步 点击页面元素"));
+        }
+        mem.record_location("Safari · 火山方舟 模型广场");
+        mem.record_location("Safari · Seed3D Studio");
+        mem.record_finding("Seed3D Studio 提示暂未开通体验权限，CLI 支持 3d submit");
+        mem.record_failure("点击 doubao-seed-evolving", "页面未跳转");
+        mem.record_failure("点击 doubao-seed-evolving", "页面未跳转");
+        mem.record_amendment("顺便看一下有没有直接的 API 调用文档");
+
+        // Unbroken chain: compact reminder only (no token bloat).
+        let unbroken = mem.render_for_prompt(false);
+        assert!(unbroken.contains("避坑提醒"));
+        assert!(unbroken.contains("×2"));
+        assert!(!unbroken.contains("总目标"));
+
+        // Rebased / reconnected chain: full structured long-horizon memory intact!
+        let rebased = mem.render_for_prompt(true);
+        assert!(rebased.contains("Seed3D 3.0"));
+        assert!(rebased.contains("先别提交生成任务"));
+        assert!(rebased.contains("Safari · Seed3D Studio"));
+        assert!(rebased.contains("暂未开通体验权限"));
+        assert!(rebased.contains("×2"));
+        assert!(rebased.contains("直接的 API 调用文档"));
+        // Recent steps capped at 12 (steps 4..=15 preserved).
+        assert_eq!(mem.recent_steps.len(), 12);
+        assert!(rebased.contains("第15步"));
+    }
+}

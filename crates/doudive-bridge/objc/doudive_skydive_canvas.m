@@ -1,17 +1,35 @@
 // Skydive-inspired native macOS desktop canvas:
 // - Bare giant open-space display typography (`label`: hero/largetitle/title1/title2/headline/body/caption + [[sf:symbol]])
-// - Translucent Liquid Glass floating platters (`platter`: NSVisualEffectView, hover x close, drag-to-move)
+// - Single-layer native Apple Liquid Glass floating platters (`platter`: macOS 26/27 NSGlassEffectView,
+//   zero rectangular backing / zero double border, 8pt big-tech spacing grid, hover copy & close)
+// - Zero-flicker in-place live streaming updates (`streaming: true` with subtle trailing dot ` ●`)
 // - Smooth animated vector & marker ink (`arrow`, `arc`, `line`, `polyline`, `circle`, `rect`, `spotlight`)
-// - Per-ID incremental updates & removals (`id`, `remove_ids`, `clear`)
 // - Window-bound tracking & displacement (`CGWindowListCopyWindowInfo`, hides cleanly on unrelated app switch)
 
 #import "doudive_bridge.h"
 #import "doudive_theme.h"
+#import "doudive_glass.h"
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 #import <stdatomic.h>
+
+static BOOL DDSkydiveHasNativeGlass(void) {
+    return DDHasNativeLiquidGlass();
+}
+
+static NSView *DDSkydiveMakeLiquidGlass(NSRect frame,
+                                        CGFloat cornerRadius,
+                                        BOOL interactive,
+                                        NSView *contentView,
+                                        BOOL darkBg) {
+    return DDMakeLiquidGlassContainer(frame, cornerRadius, interactive, contentView, darkBg);
+}
+
+static void DDSkydiveSetGlassCornerRadius(NSView *glassView, CGFloat cornerRadius) {
+    DDSetLiquidGlassCornerRadius(glassView, cornerRadius);
+}
 
 static NSColor *DDSkydiveColor(NSString *hex, NSColor *fallback) {
     if (![hex isKindOfClass:NSString.class] || hex.length < 3) return fallback;
@@ -19,13 +37,13 @@ static NSColor *DDSkydiveColor(NSString *hex, NSColor *fallback) {
     if ([low isEqualToString:@"auto"] || [low isEqualToString:@"accent"]) return DDAccent();
     if ([low isEqualToString:@"white"]) return NSColor.whiteColor;
     if ([low isEqualToString:@"black"]) return [NSColor colorWithSRGBRed:0.07 green:0.08 blue:0.10 alpha:1.0];
-    if ([low isEqualToString:@"red"] || [low isEqualToString:@"crimson"]) return [NSColor colorWithSRGBRed:0.96 green:0.29 blue:0.32 alpha:1.0];
-    if ([low isEqualToString:@"orange"] || [low isEqualToString:@"amber"]) return [NSColor colorWithSRGBRed:0.98 green:0.62 blue:0.18 alpha:1.0];
-    if ([low isEqualToString:@"yellow"]) return [NSColor colorWithSRGBRed:0.98 green:0.82 blue:0.20 alpha:1.0];
-    if ([low isEqualToString:@"green"] || [low isEqualToString:@"emerald"]) return [NSColor colorWithSRGBRed:0.18 green:0.82 blue:0.48 alpha:1.0];
-    if ([low isEqualToString:@"blue"] || [low isEqualToString:@"sky"]) return [NSColor colorWithSRGBRed:0.22 green:0.68 blue:0.99 alpha:1.0];
-    if ([low isEqualToString:@"purple"] || [low isEqualToString:@"violet"]) return [NSColor colorWithSRGBRed:0.66 green:0.45 blue:0.98 alpha:1.0];
-    if ([low isEqualToString:@"pink"]) return [NSColor colorWithSRGBRed:0.96 green:0.40 blue:0.64 alpha:1.0];
+    if ([low isEqualToString:@"red"] || [low isEqualToString:@"crimson"]) return [NSColor colorWithSRGBRed:0.90 green:0.24 blue:0.27 alpha:1.0];
+    if ([low isEqualToString:@"orange"] || [low isEqualToString:@"amber"]) return [NSColor colorWithSRGBRed:0.90 green:0.52 blue:0.08 alpha:1.0];
+    if ([low isEqualToString:@"yellow"]) return [NSColor colorWithSRGBRed:0.88 green:0.68 blue:0.10 alpha:1.0];
+    if ([low isEqualToString:@"green"] || [low isEqualToString:@"emerald"]) return [NSColor colorWithSRGBRed:0.13 green:0.68 blue:0.38 alpha:1.0];
+    if ([low isEqualToString:@"blue"] || [low isEqualToString:@"sky"]) return [NSColor colorWithSRGBRed:0.14 green:0.49 blue:0.95 alpha:1.0];
+    if ([low isEqualToString:@"purple"] || [low isEqualToString:@"violet"]) return [NSColor colorWithSRGBRed:0.56 green:0.35 blue:0.92 alpha:1.0];
+    if ([low isEqualToString:@"pink"]) return [NSColor colorWithSRGBRed:0.90 green:0.32 blue:0.56 alpha:1.0];
     NSString *clean = [hex stringByReplacingOccurrencesOfString:@"#" withString:@""];
     if (clean.length != 6 && clean.length != 8) return fallback;
     unsigned int val = 0;
@@ -52,17 +70,17 @@ static NSFont *DDSkydiveFont(NSString *style, double explicitSize, BOOL emphasiz
     } else if ([s isEqualToString:@"largetitle"] || [s isEqualToString:@"large"]) {
         pt = 28.0; weight = NSFontWeightSemibold;
     } else if ([s isEqualToString:@"title1"] || [s isEqualToString:@"title"]) {
-        pt = 24.0; weight = NSFontWeightSemibold;
+        pt = 20.0; weight = NSFontWeightSemibold;
     } else if ([s isEqualToString:@"title2"]) {
         pt = 21.0; weight = NSFontWeightMedium;
     } else if ([s isEqualToString:@"title3"] || [s isEqualToString:@"headline"]) {
-        pt = 18.0; weight = NSFontWeightMedium;
+        pt = 17.0; weight = NSFontWeightSemibold;
     } else if ([s isEqualToString:@"body"] || [s isEqualToString:@"callout"]) {
-        pt = 16.0; weight = NSFontWeightRegular;
+        pt = 15.0; weight = NSFontWeightRegular;
     } else if ([s isEqualToString:@"subheadline"]) {
-        pt = 14.5; weight = NSFontWeightRegular;
+        pt = 13.5; weight = NSFontWeightRegular;
     } else if ([s isEqualToString:@"caption"] || [s isEqualToString:@"caption1"] || [s isEqualToString:@"footnote"]) {
-        pt = 13.0; weight = NSFontWeightRegular;
+        pt = 12.5; weight = NSFontWeightRegular;
     }
     if (explicitSize >= 11.0 && explicitSize <= 96.0) {
         pt = (CGFloat)explicitSize;
@@ -71,11 +89,46 @@ static NSFont *DDSkydiveFont(NSString *style, double explicitSize, BOOL emphasiz
         if (weight < NSFontWeightSemibold) weight = NSFontWeightSemibold;
         else weight = NSFontWeightBold;
     }
-    // Pure, razor-sharp Apple system SF Pro / PingFang SC (zero cartoonish rounded distortion).
+    // Pure, razor-sharp Apple system SF Pro / PingFang SC.
     return [NSFont systemFontOfSize:pt weight:weight];
 }
 
-// Parses inline `[[sf:symbol.name]]` SF Symbols and `**bold**` segments into an NSAttributedString.
+// Upgrades jarring raw Unicode emojis into baseline-aligned, color-harmonized native SF Symbols.
+static NSString *DDSkydiveNormalizeSymbols(NSString *raw, BOOL darkBg) {
+    if (!raw.length) return @"";
+    NSString *greenHex = darkBg ? @"#34D399" : @"#16A34A";
+    NSString *redHex   = darkBg ? @"#F87171" : @"#DC2626";
+    NSString *amberHex = darkBg ? @"#FBBF24" : @"#D97706";
+    NSString *blueHex  = darkBg ? @"#60A5FA" : @"#2563EB";
+    NSMutableString *s = [raw mutableCopy];
+    NSArray<NSArray<NSString *> *> *pairs = @[
+        @[@"✅", [NSString stringWithFormat:@"[[sf:checkmark.circle.fill:%@]]", greenHex]],
+        @[@"✔️", [NSString stringWithFormat:@"[[sf:checkmark.circle.fill:%@]]", greenHex]],
+        @[@"☑️", [NSString stringWithFormat:@"[[sf:checkmark.circle.fill:%@]]", greenHex]],
+        @[@"❌", [NSString stringWithFormat:@"[[sf:xmark.circle.fill:%@]]", redHex]],
+        @[@"❎", [NSString stringWithFormat:@"[[sf:xmark.circle.fill:%@]]", redHex]],
+        @[@"✖️", [NSString stringWithFormat:@"[[sf:xmark.circle.fill:%@]]", redHex]],
+        @[@"⚠️", [NSString stringWithFormat:@"[[sf:exclamationmark.triangle.fill:%@]]", amberHex]],
+        @[@"⚠",  [NSString stringWithFormat:@"[[sf:exclamationmark.triangle.fill:%@]]", amberHex]],
+        @[@"ℹ️", [NSString stringWithFormat:@"[[sf:info.circle.fill:%@]]", blueHex]],
+        @[@"📋", @"[[sf:doc.text]]"],
+        @[@"📄", @"[[sf:doc.text]]"],
+        @[@"🖼️", @"[[sf:photo]]"],
+        @[@"🖼",  @"[[sf:photo]]"],
+        @[@"🎬", @"[[sf:film]]"],
+        @[@"🎙️", @"[[sf:mic]]"],
+        @[@"🎤", @"[[sf:mic]]"],
+        @[@"🔍", @"[[sf:magnifyingglass]]"],
+        @[@"⚡️", [NSString stringWithFormat:@"[[sf:bolt.fill:%@]]", amberHex]],
+        @[@"⚡",  [NSString stringWithFormat:@"[[sf:bolt.fill:%@]]", amberHex]],
+    ];
+    for (NSArray<NSString *> *pair in pairs) {
+        [s replaceOccurrencesOfString:pair[0] withString:pair[1] options:0 range:NSMakeRange(0, s.length)];
+    }
+    return s;
+}
+
+// Parses inline `[[sf:symbol.name]]`, `[[sf:symbol.name:#RRGGBB]]`, and `**bold**` segments into NSAttributedString.
 static NSAttributedString *DDSkydiveRichText(NSString *raw,
                                              NSFont *font,
                                              NSColor *color,
@@ -84,11 +137,12 @@ static NSAttributedString *DDSkydiveRichText(NSString *raw,
                                              BOOL withContrastHalo,
                                              BOOL darkBg) {
     if (!raw.length) return [[NSAttributedString alloc] initWithString:@""];
+    NSString *normalized = DDSkydiveNormalizeSymbols(raw, darkBg);
     static NSRegularExpression *tokenRe = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         tokenRe = [NSRegularExpression regularExpressionWithPattern:
-                   @"\\[\\[sf:([a-zA-Z0-9._\\-]+)\\]\\]|\\*\\*([^\\*\r\n]{1,140})\\*\\*"
+                   @"\\[\\[sf:([a-zA-Z0-9._\\-]+)(?::(#[0-9a-fA-F]{6}))?\\]\\]|\\*\\*([^\\*\r\n]{1,140})\\*\\*"
                    options:0 error:nil];
     });
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
@@ -97,7 +151,7 @@ static NSAttributedString *DDSkydiveRichText(NSString *raw,
     para.paragraphSpacing = (withContrastHalo && font.pointSize >= 17.0) ? 14.0 : 6.0;
     para.lineBreakMode = NSLineBreakByWordWrapping;
 
-    CGFloat kern = font.pointSize >= 32.0 ? -0.45 : (font.pointSize >= 20.0 ? -0.15 : 0.0);
+    CGFloat kern = font.pointSize >= 32.0 ? -0.45 : (font.pointSize >= 20.0 ? -0.20 : 0.0);
     NSMutableDictionary *baseAttrs = [@{
         NSFontAttributeName: font,
         NSForegroundColorAttributeName: color,
@@ -105,8 +159,6 @@ static NSAttributedString *DDSkydiveRichText(NSString *raw,
         NSKernAttributeName: @(kern),
     } mutableCopy];
     if (withContrastHalo) {
-        // Pure Skydive aesthetic: ZERO NSStrokeWidth outline border! Only a whisper-soft drop shadow
-        // for crisp legibility directly over dark or light desktop open space.
         NSShadow *shadow = [[NSShadow alloc] init];
         shadow.shadowOffset = darkBg ? CGSizeMake(0, -1.5) : CGSizeMake(0, 0);
         shadow.shadowBlurRadius = font.pointSize >= 28.0 ? 14.0 : 9.0;
@@ -121,33 +173,38 @@ static NSAttributedString *DDSkydiveRichText(NSString *raw,
     boldAttrs[NSFontAttributeName] = boldFont;
 
     NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
-    NSArray<NSTextCheckingResult *> *matches = [tokenRe matchesInString:raw options:0 range:NSMakeRange(0, raw.length)];
+    NSArray<NSTextCheckingResult *> *matches = [tokenRe matchesInString:normalized options:0 range:NSMakeRange(0, normalized.length)];
     NSUInteger cursor = 0;
     for (NSTextCheckingResult *m in matches) {
         if (m.range.location > cursor) {
-            NSString *plain = [raw substringWithRange:NSMakeRange(cursor, m.range.location - cursor)];
+            NSString *plain = [normalized substringWithRange:NSMakeRange(cursor, m.range.location - cursor)];
             [out appendAttributedString:[[NSAttributedString alloc] initWithString:plain attributes:baseAttrs]];
         }
         NSRange sfRange = [m rangeAtIndex:1];
-        NSRange boldRange = [m rangeAtIndex:2];
+        NSRange sfHexRange = [m rangeAtIndex:2];
+        NSRange boldRange = [m rangeAtIndex:3];
         if (sfRange.location != NSNotFound) {
-            NSString *sym = [raw substringWithRange:sfRange];
+            NSString *sym = [normalized substringWithRange:sfRange];
+            NSColor *symTint = color;
+            if (sfHexRange.location != NSNotFound) {
+                NSString *hexStr = [normalized substringWithRange:sfHexRange];
+                symTint = DDSkydiveColor(hexStr, color);
+            }
             NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:nil];
             if (img) {
                 NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration
-                    configurationWithPointSize:font.pointSize * 0.92
-                                        weight:NSFontWeightBold];
+                    configurationWithPointSize:font.pointSize * 0.90
+                                        weight:NSFontWeightMedium];
                 NSImage *styled = [img imageWithSymbolConfiguration:cfg] ?: img;
-                // Tint symbol cleanly to match text ink.
                 NSImage *tinted = [NSImage imageWithSize:styled.size flipped:NO drawingHandler:^BOOL(NSRect dst) {
                     [styled drawInRect:dst];
-                    [color setFill];
+                    [symTint setFill];
                     NSRectFillUsingOperation(dst, NSCompositingOperationSourceAtop);
                     return YES;
                 }];
                 NSTextAttachment *att = [[NSTextAttachment alloc] init];
                 att.image = tinted;
-                CGFloat dy = round((font.capHeight - tinted.size.height) * 0.5);
+                CGFloat dy = round((font.capHeight - tinted.size.height) * 0.5) - 0.5;
                 att.bounds = CGRectMake(0, dy, tinted.size.width, tinted.size.height);
                 NSMutableAttributedString *symStr = [[NSAttributedString attributedStringWithAttachment:att] mutableCopy];
                 [symStr addAttributes:@{
@@ -159,13 +216,13 @@ static NSAttributedString *DDSkydiveRichText(NSString *raw,
                 [out appendAttributedString:symStr];
             }
         } else if (boldRange.location != NSNotFound) {
-            NSString *b = [raw substringWithRange:boldRange];
+            NSString *b = [normalized substringWithRange:boldRange];
             [out appendAttributedString:[[NSAttributedString alloc] initWithString:b attributes:boldAttrs]];
         }
         cursor = NSMaxRange(m.range);
     }
-    if (cursor < raw.length) {
-        [out appendAttributedString:[[NSAttributedString alloc] initWithString:[raw substringFromIndex:cursor] attributes:baseAttrs]];
+    if (cursor < normalized.length) {
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:[normalized substringFromIndex:cursor] attributes:baseAttrs]];
     }
     return out;
 }
@@ -223,6 +280,8 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 @property (nonatomic, copy) NSString *elementId;
 @property (nonatomic, assign) uint32_t attachedWindowId;
 @property (nonatomic, assign) CGRect baseFrame;
+@property (nonatomic, assign) CGFloat anchorX;
+@property (nonatomic, assign) CGFloat anchorY;
 @end
 
 @implementation DDSkydiveLabelView
@@ -259,7 +318,15 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 }
 @end
 
-// --- Native Liquid Glass Floating Platter Window (Skydive PlatterGlassView + GlassHoverClose) ---
+// --- Flipped inner layout canvas inside NSGlassEffectView (strict 8pt grid) ---
+@interface DDSkydiveFlippedContent : NSView
+@end
+@implementation DDSkydiveFlippedContent
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isOpaque { return NO; }
+@end
+
+// --- Single-Layer Native Liquid Glass Floating Platter Window ---
 @interface DDSkydivePlatterPanel : NSPanel
 @property (nonatomic, copy) NSString *elementId;
 @property (nonatomic, assign) uint32_t attachedWindowId;
@@ -267,9 +334,17 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 @property (nonatomic, assign) NSPoint baseOrigin;
 @property (nonatomic, assign) NSPoint userDragOffset;
 @property (nonatomic, assign) BOOL trackingDrag;
+@property (nonatomic, assign) BOOL darkBg;
+@property (nonatomic, assign) CGFloat logicalTopX;
+@property (nonatomic, assign) CGFloat logicalTopY;
+@property (nonatomic, assign) CGFloat cardWidth;
+@property (nonatomic, assign) CGFloat requestedRadius;
 @property (nonatomic, copy) NSString *copyableText;
-@property (nonatomic, strong) NSVisualEffectView *glassView;
-@property (nonatomic, strong) NSView *tintOverlay;
+@property (nonatomic, strong) NSView *glassContainer;
+@property (nonatomic, strong) DDSkydiveFlippedContent *innerContent;
+@property (nonatomic, strong) NSTextField *headerField;
+@property (nonatomic, strong) NSView *dividerLine;
+@property (nonatomic, strong) NSTextField *bodyField;
 @property (nonatomic, strong) NSButton *closeButton;
 @property (nonatomic, strong) NSButton *clipButton;
 @property (nonatomic, strong) NSTrackingArea *hoverArea;
@@ -326,7 +401,7 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 @property (nonatomic, strong) NSMutableArray<CALayer *> *layers;
 @property (nonatomic, strong) DDSkydiveLabelView *labelView;
 @property (nonatomic, strong) DDSkydivePlatterPanel *platterPanel;
-@property (nonatomic, assign) CGRect screenBoundsLocal; // in overlay view coords for hover close detection
+@property (nonatomic, assign) CGRect screenBoundsLocal;
 @end
 
 @implementation DDSkydiveElementRecord
@@ -338,7 +413,7 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 }
 @end
 
-// --- Floating Hover Close Pill for Bare Drawings (Skydive InkClosePanel) ---
+// --- Floating Hover Close Pill for Bare Drawings (Single-Layer Liquid Glass Pill) ---
 @interface DDSkydiveClosePillPanel : NSPanel
 @property (nonatomic, strong) NSButton *btn;
 @end
@@ -445,7 +520,9 @@ static void DDSkydiveEnsureWindow(NSScreen *screen, CGPoint origin) {
         w.opaque = NO;
         w.hasShadow = NO;
         w.ignoresMouseEvents = YES;
-        w.level = NSScreenSaverWindowLevel;
+        // Float cleanly above regular app windows without ever slicing over interactive
+        // Liquid Glass ask_user (+3), confirm (+4), or the notch Dynamic Island (StatusLevel).
+        w.level = NSFloatingWindowLevel + 1;
         w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
                              | NSWindowCollectionBehaviorFullScreenAuxiliary
                              | NSWindowCollectionBehaviorStationary
@@ -463,37 +540,30 @@ static void DDSkydiveEnsureWindow(NSScreen *screen, CGPoint origin) {
     }
     if (!gSkyClosePill) {
         DDSkydiveClosePillPanel *pill = [[DDSkydiveClosePillPanel alloc]
-            initWithContentRect:NSMakeRect(0, 0, 84, 30)
+            initWithContentRect:NSMakeRect(0, 0, 82, 30)
                       styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                         backing:NSBackingStoreBuffered
                           defer:NO];
         pill.backgroundColor = NSColor.clearColor;
         pill.opaque = NO;
-        pill.hasShadow = YES;
-        pill.level = NSScreenSaverWindowLevel + 1;
+        pill.hasShadow = !DDSkydiveHasNativeGlass();
+        pill.level = NSFloatingWindowLevel + 2;
         pill.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
                                 | NSWindowCollectionBehaviorFullScreenAuxiliary
                                 | NSWindowCollectionBehaviorIgnoresCycle;
-        NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 84, 30)];
-        ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-        ve.material = NSVisualEffectMaterialHUDWindow;
-        ve.state = NSVisualEffectStateActive;
-        ve.wantsLayer = YES;
-        ve.layer.cornerRadius = 15.0;
-        ve.layer.masksToBounds = YES;
-        ve.layer.borderWidth = 0.75;
-        ve.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.28].CGColor;
-        NSButton *btn = [[NSButton alloc] initWithFrame:ve.bounds];
+        pill.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+        NSView *inner = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 82, 30)];
+        NSButton *btn = [[NSButton alloc] initWithFrame:inner.bounds];
         btn.bordered = NO;
         btn.title = @" 清除";
         btn.image = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"清除标注"];
         btn.imagePosition = NSImageLeft;
         btn.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
-        btn.contentTintColor = NSColor.whiteColor;
+        btn.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.94];
         btn.target = DDSkydiveCloseTarget.class;
         btn.action = @selector(clearAll:);
-        [ve addSubview:btn];
-        pill.contentView = ve;
+        [inner addSubview:btn];
+        pill.contentView = DDSkydiveMakeLiquidGlass(NSMakeRect(0, 0, 82, 30), 15.0, YES, inner, YES);
         pill.btn = btn;
         pill.alphaValue = 0.0;
         gSkyClosePill = pill;
@@ -613,11 +683,10 @@ static void DDSkydiveEnsureTracking(void) {
                 mouseAppKit.x - gSkyScreenOrigin.x,
                 (primaryTop - mouseAppKit.y) - gSkyScreenOrigin.y
             );
-            // Only show the floating bare-canvas close pill when hovering near bare drawings/labels.
             CGRect bareUnion = CGRectNull;
             BOOL hoveringBare = NO;
             for (DDSkydiveElementRecord *rec in gSkyElements.allValues) {
-                if (rec.platterPanel) continue; // Glass platters have their own integrated hover x!
+                if (rec.platterPanel) continue;
                 if (!CGRectIsEmpty(rec.screenBoundsLocal)) {
                     bareUnion = CGRectUnion(bareUnion, rec.screenBoundsLocal);
                     if (CGRectContainsPoint(CGRectInset(rec.screenBoundsLocal, -28, -28), mouseLocal)) {
@@ -631,7 +700,7 @@ static void DDSkydiveEnsureTracking(void) {
             if (hoveringBare && !CGRectIsNull(bareUnion)) {
                 CGFloat px = gSkyScreenOrigin.x + MIN(NSWidth(gSkyView.bounds) - 96.0, MAX(12.0, CGRectGetMaxX(bareUnion) - 74.0));
                 CGFloat py = gSkyScreenOrigin.y + MAX(44.0, CGRectGetMinY(bareUnion) - 34.0);
-                NSRect pillRect = DDSkydiveToAppKitRect(px, py, 84.0, 30.0);
+                NSRect pillRect = DDSkydiveToAppKitRect(px, py, 82.0, 30.0);
                 [gSkyClosePill setFrameOrigin:pillRect.origin];
                 if (!gSkyClosePill.visible) {
                     gSkyClosePill.alphaValue = 0.0;
@@ -650,7 +719,6 @@ static void DDSkydiveEnsureTracking(void) {
 
 static void DDSkydiveApplySpringAnimation(CALayer *layer, CFTimeInterval delay) {
     if (DDReducedMotion()) return;
-    // Calm Apple/Skydive editorial entrance: crisp fade + subtle 6pt rise (no toy bounce).
     CABasicAnimation *rise = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
     rise.fromValue = @(6.0);
     rise.toValue = @(0.0);
@@ -737,212 +805,312 @@ static void DDSkydiveAddStrokePair(DDSkydiveElementRecord *rec,
     rec.screenBoundsLocal = CGRectUnion(rec.screenBoundsLocal, CGPathGetPathBoundingBox(path));
 }
 
-// Builds a native Liquid Glass floating platter (Skydive PlatterGlassView + GlassHoverClose).
-static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
-                                                    NSString *eid,
-                                                    uint32_t attachWinId,
-                                                    NSString *attachBundle,
-                                                    CFTimeInterval delay) {
-    double lx1 = [el[@"x1"] doubleValue];
-    double ly1 = [el[@"y1"] doubleValue];
-    double lx2 = [el[@"x2"] doubleValue];
-    double ly2 = [el[@"y2"] doubleValue];
-    BOOL darkBg = el[@"dark_bg"] ? [el[@"dark_bg"] boolValue] : YES;
-    CGFloat radius = el[@"radius"] ? MAX(12.0, MIN(32.0, [el[@"radius"] doubleValue])) : 22.0;
-    NSColor *tint = el[@"tint"] ? DDSkydiveColor(el[@"tint"], nil) : nil;
+static NSString *DDSkydiveStripTrailingDot(NSString *raw) {
+    NSString *s = [raw ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    while ([s hasSuffix:@"●"]) {
+        s = [[s substringToIndex:s.length - 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    }
+    return s;
+}
 
-    NSString *title = [el[@"title"] isKindOfClass:NSString.class] ? el[@"title"] : @"";
+// Composes a restrained, big-tech 8pt-grid header + body pair for a Liquid Glass platter.
+// Semantic tint expresses status ONLY via a refined SF Symbol badge beside the neutral-ink title —
+// never washing the glass slab in opaque mud or painting whole headings bright red/blue.
+static void DDSkydiveComposePlatterDocs(NSDictionary *el,
+                                        BOOL darkBg,
+                                        BOOL streaming,
+                                        NSAttributedString **outHeader,
+                                        NSAttributedString **outBody,
+                                        NSString **outCopyText) {
+    (void)streaming;
+    NSString *title = [el[@"title"] isKindOfClass:NSString.class] ? DDSkydiveStripTrailingDot(el[@"title"]) : @"";
     NSString *titleStyle = [el[@"title_style"] isKindOfClass:NSString.class] ? el[@"title_style"] : @"title1";
-    NSString *subtitle = [el[@"subtitle"] isKindOfClass:NSString.class] ? el[@"subtitle"] : @"";
-    NSString *body = [el[@"body"] isKindOfClass:NSString.class] ? el[@"body"] : @"";
+    NSString *subtitle = [el[@"subtitle"] isKindOfClass:NSString.class] ? DDSkydiveStripTrailingDot(el[@"subtitle"]) : @"";
+    NSString *body = [el[@"body"] isKindOfClass:NSString.class] ? DDSkydiveStripTrailingDot(el[@"body"]) : @"";
     NSArray *items = [el[@"items"] isKindOfClass:NSArray.class] ? el[@"items"] : nil;
+    NSString *tintStr = [el[@"tint"] isKindOfClass:NSString.class] ? [el[@"tint"] lowercaseString] : @"";
 
-    CGFloat w = MAX(220.0, MIN(560.0, fabs(lx2 - lx1)));
-    CGFloat padX = 22.0, padY = 18.0;
-    CGFloat innerW = w - padX * 2.0;
-
-    // Compose airy editorial attributed content (NO cramped tiny markdown!)
-    NSMutableAttributedString *doc = [[NSMutableAttributedString alloc] init];
-    NSMutableArray<NSString *> *copyLines = [NSMutableArray array];
     NSColor *primaryInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.98]
-        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.96];
+        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.97]
+        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.95];
+    NSColor *bodyInk = darkBg
+        ? [NSColor colorWithSRGBRed:0.93 green:0.95 blue:0.98 alpha:0.90]
+        : [NSColor colorWithSRGBRed:0.13 green:0.15 blue:0.20 alpha:0.90];
     NSColor *secondaryInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.84 green:0.87 blue:0.92 alpha:0.82]
-        : [NSColor colorWithSRGBRed:0.25 green:0.28 blue:0.34 alpha:0.84];
+        ? [NSColor colorWithSRGBRed:0.78 green:0.82 blue:0.88 alpha:0.76]
+        : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.80];
+
+    NSMutableAttributedString *headerDoc = [[NSMutableAttributedString alloc] init];
+    NSMutableAttributedString *bodyDoc = [[NSMutableAttributedString alloc] init];
+    NSMutableArray<NSString *> *copyLines = [NSMutableArray array];
 
     if (title.length) {
+        // Optional subtle semantic status badge beside neutral title when caller supplies tint
+        // and title does not already carry an inline icon/symbol.
+        BOOL titleHasInlineIcon = [title containsString:@"[[sf:"]
+            || [title containsString:@"✅"] || [title containsString:@"❌"]
+            || [title containsString:@"⚠️"] || [title containsString:@"ℹ️"];
+        NSString *decoratedTitle = title;
+        if (!titleHasInlineIcon && tintStr.length) {
+            if ([tintStr isEqualToString:@"green"] || [tintStr isEqualToString:@"emerald"]) {
+                decoratedTitle = [NSString stringWithFormat:@"[[sf:checkmark.circle.fill:%@]]  %@", darkBg ? @"#34D399" : @"#16A34A", title];
+            } else if ([tintStr isEqualToString:@"red"] || [tintStr isEqualToString:@"crimson"]) {
+                decoratedTitle = [NSString stringWithFormat:@"[[sf:xmark.circle.fill:%@]]  %@", darkBg ? @"#F87171" : @"#DC2626", title];
+            } else if ([tintStr isEqualToString:@"orange"] || [tintStr isEqualToString:@"amber"]) {
+                decoratedTitle = [NSString stringWithFormat:@"[[sf:exclamationmark.triangle.fill:%@]]  %@", darkBg ? @"#FBBF24" : @"#D97706", title];
+            } else if ([tintStr isEqualToString:@"blue"] || [tintStr isEqualToString:@"sky"]) {
+                decoratedTitle = [NSString stringWithFormat:@"[[sf:info.circle.fill:%@]]  %@", darkBg ? @"#60A5FA" : @"#2563EB", title];
+            }
+        }
         NSFont *tf = DDSkydiveFont(titleStyle, 0, YES);
-        NSColor *titleColor = (tint && ![titleStyle.lowercaseString isEqualToString:@"body"])
-            ? (darkBg ? [tint blendedColorWithFraction:0.45 ofColor:NSColor.whiteColor] ?: primaryInk
-                      : [tint blendedColorWithFraction:0.30 ofColor:NSColor.blackColor] ?: primaryInk)
-            : primaryInk;
-        [doc appendAttributedString:DDSkydiveRichText(title, tf, titleColor, NSTextAlignmentLeft, 3.0, NO, darkBg)];
+        // Cap platter heading at crisp editorial scale (19-20pt) per Apple HIG / Fluent 2 cards.
+        if (tf.pointSize > 22.0) {
+            tf = [NSFont systemFontOfSize:20.0 weight:NSFontWeightSemibold];
+        }
+        [headerDoc appendAttributedString:DDSkydiveRichText(decoratedTitle, tf, primaryInk, NSTextAlignmentLeft, 3.0, NO, darkBg)];
         [copyLines addObject:title];
     }
     if (subtitle.length) {
-        if (doc.length) [doc appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-        NSFont *sf = DDSkydiveFont(@"subheadline", 0, NO);
+        if (headerDoc.length) [headerDoc appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+        NSFont *sf = DDSkydiveFont(@"subheadline", 13.5, NO);
         NSMutableAttributedString *sub = [DDSkydiveRichText(subtitle, sf, secondaryInk, NSTextAlignmentLeft, 3.5, NO, darkBg) mutableCopy];
         NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
         p.paragraphSpacingBefore = 4.0;
         p.lineSpacing = 3.5;
         [sub addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, sub.length)];
-        [doc appendAttributedString:sub];
+        [headerDoc appendAttributedString:sub];
         [copyLines addObject:subtitle];
     }
     if (body.length) {
-        if (doc.length) [doc appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-        NSFont *bf = DDSkydiveFont(@"body", 0, NO);
-        NSMutableAttributedString *bd = [DDSkydiveRichText(body, bf, primaryInk, NSTextAlignmentLeft, 5.0, NO, darkBg) mutableCopy];
+        NSFont *bf = DDSkydiveFont(@"body", 15.0, NO);
+        NSMutableAttributedString *bd = [DDSkydiveRichText(body, bf, bodyInk, NSTextAlignmentLeft, 6.0, NO, darkBg) mutableCopy];
         NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-        p.paragraphSpacingBefore = 10.0;
-        p.lineSpacing = 5.0;
+        p.lineSpacing = 6.0;
+        p.paragraphSpacing = 6.0;
         [bd addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, bd.length)];
-        [doc appendAttributedString:bd];
+        [bodyDoc appendAttributedString:bd];
         [copyLines addObject:body];
     }
     if (items.count) {
-        NSFont *itf = DDSkydiveFont(@"body", 15.0, NO);
+        NSFont *itf = DDSkydiveFont(@"body", 14.5, NO);
         NSUInteger idx = 0;
         for (id rawItem in items) {
-            NSString *line = [rawItem isKindOfClass:NSString.class] ? rawItem : @"";
+            NSString *line = [rawItem isKindOfClass:NSString.class] ? DDSkydiveStripTrailingDot(rawItem) : @"";
             if (!line.length) continue;
-            if (doc.length) [doc appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-            NSString *prefixed = [line hasPrefix:@"[[sf:"] ? line : [NSString stringWithFormat:@"[[sf:circle.fill]]  %@", line];
-            // Actually use a subtle bullet dot instead of oversized circle SF icon for clean scannability:
-            prefixed = [line hasPrefix:@"[[sf:"] ? line : [NSString stringWithFormat:@"•  %@", line];
-            NSMutableAttributedString *li = [DDSkydiveRichText(prefixed, itf, primaryInk, NSTextAlignmentLeft, 4.5, NO, darkBg) mutableCopy];
+            if (bodyDoc.length) [bodyDoc appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+            BOOL hasOwnLead = [line hasPrefix:@"[[sf:"] || [line hasPrefix:@"•"] || [line hasPrefix:@"✅"]
+                || [line hasPrefix:@"❌"] || [line hasPrefix:@"⚠️"] || [line hasPrefix:@"🖼️"]
+                || [line hasPrefix:@"🎬"] || [line hasPrefix:@"🎙️"] || [line hasPrefix:@"📄"];
+            NSString *prefixed = hasOwnLead ? line : [NSString stringWithFormat:@"•  %@", line];
+            NSMutableAttributedString *li = [DDSkydiveRichText(prefixed, itf, bodyInk, NSTextAlignmentLeft, 5.0, NO, darkBg) mutableCopy];
             NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-            p.paragraphSpacingBefore = (idx == 0) ? 10.0 : 6.0;
-            p.headIndent = 16.0;
-            p.lineSpacing = 4.5;
+            p.paragraphSpacingBefore = (idx == 0 && body.length) ? 8.0 : (idx == 0 ? 0.0 : 8.0);
+            p.headIndent = hasOwnLead ? 0.0 : 14.0;
+            p.lineSpacing = 5.0;
             [li addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, li.length)];
-            [doc appendAttributedString:li];
+            [bodyDoc appendAttributedString:li];
             [copyLines addObject:line];
             idx++;
         }
     }
 
-    CGFloat measuredH = 0;
-    if (doc.length) {
-        NSRect bounds = [doc boundingRectWithSize:NSMakeSize(innerW, 560.0)
-                                          options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-        measuredH = ceil(NSHeight(bounds)) + padY * 2.0 + 6.0;
-    }
-    CGFloat reqH = fabs(ly2 - ly1);
-    CGFloat h = doc.length ? MAX(68.0, MIN(560.0, MAX(measuredH, MIN(reqH, 160.0)))) : MAX(64.0, reqH);
+    if (outHeader) *outHeader = headerDoc;
+    if (outBody) *outBody = bodyDoc;
+    if (outCopyText) *outCopyText = [copyLines componentsJoinedByString:@"\n"];
+}
 
-    // Clamp cleanly inside target display bounds.
-    NSScreen *screen = DDSkydiveScreenForRect(lx1 + w * 0.5, ly1 + h * 0.5, NULL);
-    NSRect appKitRect = DDSkydiveToAppKitRect(MIN(lx1, lx2), MIN(ly1, ly2), w, h);
-    if (screen) {
-        NSRect safe = NSInsetRect(screen.visibleFrame, 14, 14);
-        appKitRect.origin.x = MAX(NSMinX(safe), MIN(appKitRect.origin.x, NSMaxX(safe) - w));
-        appKitRect.origin.y = MAX(NSMinY(safe), MIN(appKitRect.origin.y, NSMaxY(safe) - h));
+static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *el, BOOL streaming) {
+    NSAttributedString *headerDoc = nil;
+    NSAttributedString *bodyDoc = nil;
+    NSString *copyText = nil;
+    DDSkydiveComposePlatterDocs(el, panel.darkBg, streaming, &headerDoc, &bodyDoc, &copyText);
+    panel.copyableText = copyText ?: @"";
+
+    CGFloat w = panel.cardWidth;
+    CGFloat padX = 24.0;
+    CGFloat padY = 20.0;
+    CGFloat innerW = w - padX * 2.0;
+
+    CGFloat headerH = 0.0;
+    if (headerDoc.length) {
+        NSRect hb = [headerDoc boundingRectWithSize:NSMakeSize(innerW - 28.0, 240.0)
+                                            options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+        headerH = ceil(NSHeight(hb)) + 2.0;
     }
+    CGFloat bodyH = 0.0;
+    if (bodyDoc.length) {
+        NSRect bb = [bodyDoc boundingRectWithSize:NSMakeSize(innerW, 480.0)
+                                          options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+        bodyH = ceil(NSHeight(bb)) + 4.0;
+    }
+
+    BOOL hasBoth = (headerH > 0.0 && bodyH > 0.0);
+    CGFloat dividerGap = hasBoth ? 24.0 : 0.0; // 12pt above + 0.5pt line + 11.5pt below
+    CGFloat totalH = padY * 2.0 + headerH + dividerGap + bodyH;
+    totalH = MAX(64.0, MIN(580.0, ceil(totalH)));
+
+    // Compact single-line platters adopt a true pill silhouette; multi-line cards use smooth 24pt squircle.
+    CGFloat effectiveRadius = (totalH <= 72.0 && !hasBoth) ? round(totalH * 0.5) : panel.requestedRadius;
+    effectiveRadius = MIN(effectiveRadius, floor(totalH * 0.5));
+
+    NSScreen *screen = DDSkydiveScreenForRect(panel.logicalTopX + w * 0.5, panel.logicalTopY + totalH * 0.5, NULL);
+    NSRect appKitRect = DDSkydiveToAppKitRect(panel.logicalTopX, panel.logicalTopY, w, totalH);
+    if (screen) {
+        NSRect safe = NSInsetRect(screen.visibleFrame, 16, 16);
+        appKitRect.origin.x = MAX(NSMinX(safe), MIN(appKitRect.origin.x, NSMaxX(safe) - w));
+        appKitRect.origin.y = MAX(NSMinY(safe), MIN(appKitRect.origin.y, NSMaxY(safe) - totalH));
+    }
+
+    [panel setFrame:appKitRect display:YES];
+    panel.baseOrigin = appKitRect.origin;
+    panel.glassContainer.frame = NSMakeRect(0, 0, w, totalH);
+    DDSkydiveSetGlassCornerRadius(panel.glassContainer, effectiveRadius);
+    panel.innerContent.frame = NSMakeRect(0, 0, w, totalH);
+
+    CGFloat cursorY = padY;
+    if (headerH > 0.0) {
+        panel.headerField.hidden = NO;
+        panel.headerField.frame = NSMakeRect(padX, cursorY, innerW - 28.0, headerH + 2.0);
+        panel.headerField.attributedStringValue = headerDoc;
+        cursorY += headerH;
+    } else {
+        panel.headerField.hidden = YES;
+        panel.headerField.stringValue = @"";
+    }
+
+    if (hasBoth) {
+        panel.dividerLine.hidden = NO;
+        panel.dividerLine.frame = NSMakeRect(padX, cursorY + 12.0, innerW, 0.5);
+        cursorY += dividerGap;
+    } else {
+        panel.dividerLine.hidden = YES;
+    }
+
+    if (bodyH > 0.0) {
+        panel.bodyField.hidden = NO;
+        panel.bodyField.frame = NSMakeRect(padX, cursorY, innerW, bodyH + 2.0);
+        panel.bodyField.attributedStringValue = bodyDoc;
+    } else {
+        panel.bodyField.hidden = YES;
+        panel.bodyField.stringValue = @"";
+    }
+
+    // Flipped coordinates inside innerContent: top-right micro pill buttons at y = 14.
+    panel.closeButton.frame = NSMakeRect(w - 38.0, 14.0, 26.0, 26.0);
+    panel.clipButton.frame = NSMakeRect(w - 70.0, 14.0, 26.0, 26.0);
+}
+
+static NSTextField *DDSkydiveMakePlatterLabel(void) {
+    NSTextField *tf = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    tf.editable = NO;
+    tf.selectable = YES;
+    tf.bordered = NO;
+    tf.drawsBackground = NO;
+    tf.allowsEditingTextAttributes = YES;
+    tf.lineBreakMode = NSLineBreakByWordWrapping;
+    tf.usesSingleLineMode = NO;
+    return tf;
+}
+
+// Builds a genuine single-layer rounded Apple Liquid Glass floating platter.
+static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
+                                                    NSString *eid,
+                                                    uint32_t attachWinId,
+                                                    NSString *attachBundle,
+                                                    CFTimeInterval delay,
+                                                    BOOL streaming) {
+    double lx1 = [el[@"x1"] doubleValue];
+    double ly1 = [el[@"y1"] doubleValue];
+    double lx2 = [el[@"x2"] doubleValue];
+    double ly2 = [el[@"y2"] doubleValue];
+    BOOL darkBg = el[@"dark_bg"] ? [el[@"dark_bg"] boolValue] : YES;
+    CGFloat radius = el[@"radius"] ? MAX(16.0, MIN(32.0, [el[@"radius"] doubleValue])) : 24.0;
+    CGFloat w = MAX(240.0, MIN(500.0, fabs(lx2 - lx1)));
+    CGFloat topX = MIN(lx1, lx2);
+    CGFloat topY = MIN(ly1, ly2);
+
+    NSColor *primaryInk = darkBg
+        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.96]
+        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.94];
+    NSColor *secondaryInk = darkBg
+        ? [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.78]
+        : [NSColor colorWithSRGBRed:0.30 green:0.34 blue:0.42 alpha:0.82];
 
     DDSkydivePlatterPanel *panel = [[DDSkydivePlatterPanel alloc]
-        initWithContentRect:appKitRect
+        initWithContentRect:DDSkydiveToAppKitRect(topX, topY, w, 96.0)
                   styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                     backing:NSBackingStoreBuffered
                       defer:NO];
     panel.elementId = eid;
     panel.attachedWindowId = attachWinId;
     panel.attachedBundleId = attachBundle;
-    panel.baseOrigin = appKitRect.origin;
-    panel.copyableText = [copyLines componentsJoinedByString:@"\n"];
+    panel.darkBg = darkBg;
+    panel.logicalTopX = topX;
+    panel.logicalTopY = topY;
+    panel.cardWidth = w;
+    panel.requestedRadius = radius;
     panel.backgroundColor = NSColor.clearColor;
     panel.opaque = NO;
-    panel.hasShadow = YES;
+    // CRITICAL: disable rectangular WindowServer shadow when native NSGlassEffectView is active
+    // so there is strictly ONE crisp rounded Liquid Glass silhouette with zero double-layer rim!
+    panel.hasShadow = !DDSkydiveHasNativeGlass();
     panel.movableByWindowBackground = YES;
     panel.hidesOnDeactivate = NO;
-    panel.level = NSFloatingWindowLevel + 1;
+    panel.level = NSFloatingWindowLevel + 2;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
                              | NSWindowCollectionBehaviorFullScreenAuxiliary
                              | NSWindowCollectionBehaviorIgnoresCycle;
     panel.appearance = [NSAppearance appearanceNamed:darkBg ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight];
 
-    NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
-    ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    ve.material = darkBg ? NSVisualEffectMaterialHUDWindow : NSVisualEffectMaterialPopover;
-    ve.state = NSVisualEffectStateActive;
-    ve.wantsLayer = YES;
-    ve.layer.cornerRadius = radius;
-    ve.layer.masksToBounds = YES;
-    ve.layer.borderWidth = 1.0;
-    ve.layer.borderColor = darkBg
-        ? [[NSColor whiteColor] colorWithAlphaComponent:0.22].CGColor
+    DDSkydiveFlippedContent *inner = [[DDSkydiveFlippedContent alloc] initWithFrame:NSMakeRect(0, 0, w, 96.0)];
+    panel.innerContent = inner;
+
+    panel.headerField = DDSkydiveMakePlatterLabel();
+    [inner addSubview:panel.headerField];
+
+    NSView *divider = [[NSView alloc] initWithFrame:NSZeroRect];
+    divider.wantsLayer = YES;
+    divider.layer.backgroundColor = darkBg
+        ? [[NSColor whiteColor] colorWithAlphaComponent:0.14].CGColor
         : [[NSColor blackColor] colorWithAlphaComponent:0.10].CGColor;
-    panel.glassView = ve;
+    [inner addSubview:divider];
+    panel.dividerLine = divider;
 
-    if (tint) {
-        NSView *wash = [[NSView alloc] initWithFrame:ve.bounds];
-        wash.wantsLayer = YES;
-        wash.layer.backgroundColor = [tint colorWithAlphaComponent:darkBg ? 0.14 : 0.10].CGColor;
-        [ve addSubview:wash];
-        panel.tintOverlay = wash;
-    }
+    panel.bodyField = DDSkydiveMakePlatterLabel();
+    [inner addSubview:panel.bodyField];
 
-    if (doc.length) {
-        NSTextField *tf = [[NSTextField alloc] initWithFrame:NSMakeRect(padX, padY - 2, innerW, h - padY * 2 + 4)];
-        tf.editable = NO;
-        tf.selectable = YES;
-        tf.bordered = NO;
-        tf.drawsBackground = NO;
-        tf.allowsEditingTextAttributes = YES;
-        tf.lineBreakMode = NSLineBreakByWordWrapping;
-        tf.usesSingleLineMode = NO;
-        tf.attributedStringValue = doc;
-        [ve addSubview:tf];
-    }
-
-    // Hover-to-reveal sleek glass close (×) & copy buttons in top-right corner!
-    NSButton *closeBtn = [[NSButton alloc] initWithFrame:NSMakeRect(w - 34, h - 34, 24, 24)];
-    closeBtn.bordered = NO;
-    closeBtn.wantsLayer = YES;
-    closeBtn.layer.cornerRadius = 12.0;
-    closeBtn.layer.backgroundColor = darkBg
-        ? [[NSColor whiteColor] colorWithAlphaComponent:0.16].CGColor
-        : [[NSColor blackColor] colorWithAlphaComponent:0.08].CGColor;
-    closeBtn.image = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"关闭"];
-    closeBtn.contentTintColor = primaryInk;
+    NSButton *closeBtn = DDMakeGlassMicroButton(
+        NSMakeRect(w - 38.0, 14.0, 26.0, 26.0), @"xmark", @"关闭", primaryInk, darkBg, 0.14, panel, @selector(onCloseTapped:));
     closeBtn.alphaValue = 0.0;
-    closeBtn.target = panel;
-    closeBtn.action = @selector(onCloseTapped:);
-    [ve addSubview:closeBtn];
+    [inner addSubview:closeBtn];
     panel.closeButton = closeBtn;
 
-    NSButton *copyBtn = [[NSButton alloc] initWithFrame:NSMakeRect(w - 64, h - 34, 24, 24)];
-    copyBtn.bordered = NO;
-    copyBtn.wantsLayer = YES;
-    copyBtn.layer.cornerRadius = 12.0;
-    copyBtn.layer.backgroundColor = darkBg
-        ? [[NSColor whiteColor] colorWithAlphaComponent:0.14].CGColor
-        : [[NSColor blackColor] colorWithAlphaComponent:0.07].CGColor;
-    copyBtn.image = [NSImage imageWithSystemSymbolName:@"doc.on.doc" accessibilityDescription:@"复制"];
-    copyBtn.contentTintColor = secondaryInk;
+    NSButton *copyBtn = DDMakeGlassMicroButton(
+        NSMakeRect(w - 70.0, 14.0, 26.0, 26.0), @"doc.on.doc", @"复制", secondaryInk, darkBg, 0.12, panel, @selector(onCopyTapped:));
     copyBtn.alphaValue = 0.0;
-    copyBtn.target = panel;
-    copyBtn.action = @selector(onCopyTapped:);
-    [ve addSubview:copyBtn];
+    [inner addSubview:copyBtn];
     panel.clipButton = copyBtn;
 
-    NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:ve.bounds
+    NSView *glass = DDSkydiveMakeLiquidGlass(NSMakeRect(0, 0, w, 96.0), radius, YES, inner, darkBg);
+    panel.glassContainer = glass;
+    panel.contentView = glass;
+
+    NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:glass.bounds
                                                       options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
                                                         owner:panel
                                                      userInfo:nil];
-    [ve addTrackingArea:ta];
+    [glass addTrackingArea:ta];
     panel.hoverArea = ta;
-    panel.contentView = ve;
+
     panel.onDismiss = ^(NSString *dismissId) {
         DDSkydiveRemoveElement(dismissId, YES);
     };
 
-    // Spring-like smooth entrance
-    panel.alphaValue = DDReducedMotion() ? 1.0 : 0.0;
+    DDSkydiveLayoutPlatter(panel, el, streaming);
+
+    panel.alphaValue = (DDReducedMotion() || streaming) ? 1.0 : 0.0;
     [panel orderFrontRegardless];
-    if (!DDReducedMotion()) {
+    if (!DDReducedMotion() && !streaming) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
                 ctx.duration = 0.22;
@@ -952,6 +1120,28 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
         });
     }
     return panel;
+}
+
+static NSAttributedString *DDSkydiveBuildLabelAttributed(NSDictionary *el,
+                                                         NSFont **outFont,
+                                                         NSTextAlignment *outAlign) {
+    NSString *text = [el[@"text"] isKindOfClass:NSString.class] ? DDSkydiveStripTrailingDot(el[@"text"]) : @"";
+    BOOL darkBg = el[@"dark_bg"] ? [el[@"dark_bg"] boolValue] : YES;
+    NSString *style = [el[@"style"] isKindOfClass:NSString.class] ? el[@"style"] : @"title2";
+    double size = [el[@"size"] doubleValue];
+    BOOL emphasized = [el[@"emphasized"] boolValue];
+    NSString *alignStr = [el[@"align"] isKindOfClass:NSString.class] ? [el[@"align"] lowercaseString] : @"left";
+    NSTextAlignment align = [alignStr isEqualToString:@"center"] ? NSTextAlignmentCenter
+        : ([alignStr isEqualToString:@"right"] ? NSTextAlignmentRight : NSTextAlignmentLeft);
+    NSFont *font = DDSkydiveFont(style, size, emphasized);
+    NSColor *defaultInk = darkBg
+        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.98]
+        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.96];
+    NSColor *ink = el[@"color"] ? DDSkydiveColor(el[@"color"], defaultInk) : defaultInk;
+    NSMutableAttributedString *attr = [DDSkydiveRichText(text, font, ink, align, 9.0, YES, darkBg) mutableCopy];
+    if (outFont) *outFont = font;
+    if (outAlign) *outAlign = align;
+    return attr;
 }
 
 uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
@@ -975,6 +1165,22 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
         NSArray *elements = [payload[@"elements"] isKindOfClass:NSArray.class] ? payload[@"elements"] : nil;
         if (!elements.count) return;
 
+        // Single-surface mutual exclusion: when Skydive presents a new answer platter or text
+        // overlay, dismiss any stale interactive/brief answerPanel from an earlier turn so two
+        // floating Liquid Glass cards never overlap on screen.
+        BOOL hasTextOverlay = NO;
+        for (id item in elements) {
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSString *k = [item[@"kind"] isKindOfClass:NSString.class] ? [item[@"kind"] lowercaseString] : @"";
+            if ([k isEqualToString:@"platter"] || [k isEqualToString:@"label"]) {
+                hasTextOverlay = YES;
+                break;
+            }
+        }
+        if (hasTextOverlay) {
+            doudive_ui_dismiss_stale_answer_for_canvas();
+        }
+
         double dispOx = [payload[@"display_origin_x"] doubleValue];
         double dispOy = [payload[@"display_origin_y"] doubleValue];
         double dispW = [payload[@"display_width"] doubleValue];
@@ -987,10 +1193,9 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
         NSString *attachBundle = [payload[@"attach_bundle_id"] isKindOfClass:NSString.class] ? payload[@"attach_bundle_id"] : @"";
         CGRect initWinRect = CGRectZero;
         if (attachWinId != 0 && !DDSkydiveQueryWindowRect(attachWinId, &initWinRect)) {
-            attachWinId = 0; // Window unavailable -> gracefully stay display-bound
+            attachWinId = 0;
         }
 
-        // Unhide any previously hidden elements when fresh drawings arrive.
         gSkyHiddenByAppSwitch = NO;
 
         NSUInteger idx = 0;
@@ -998,12 +1203,45 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
             if (![item isKindOfClass:NSDictionary.class]) continue;
             NSDictionary *el = item;
             NSString *kind = [el[@"kind"] isKindOfClass:NSString.class] ? [el[@"kind"] lowercaseString] : @"";
+            BOOL streaming = [el[@"streaming"] boolValue];
             NSString *eid = ([el[@"id"] isKindOfClass:NSString.class] && [el[@"id"] length] > 0)
                 ? el[@"id"]
                 : [NSString stringWithFormat:@"sky_%lu", (unsigned long)(gSkyAutoIdSeq++)];
 
-            // Per-ID in-place update: cleanly replace only this element.
-            if (gSkyElements[eid]) {
+            // Zero-flicker in-place updates for live streaming `label` and `platter` elements!
+            DDSkydiveElementRecord *existing = gSkyElements[eid];
+            if (existing && [kind isEqualToString:@"label"] && existing.labelView) {
+                NSString *text = [el[@"text"] isKindOfClass:NSString.class] ? el[@"text"] : @"";
+                if (!text.length) continue;
+                NSFont *font = nil;
+                NSTextAlignment align = NSTextAlignmentLeft;
+                NSAttributedString *attr = DDSkydiveBuildLabelAttributed(el, &font, &align);
+                CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? (CGFloat)[el[@"max_width"] doubleValue] : 820.0;
+                NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 24.0, 560.0)
+                                                     options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 36.0);
+                CGFloat vh = MAX(ceil(font.pointSize * 1.45) + 20.0, ceil(NSHeight(measured)) + 26.0);
+                CGFloat sx = existing.labelView.anchorX;
+                CGFloat sy = existing.labelView.anchorY;
+                if (align == NSTextAlignmentCenter) sx -= vw * 0.5;
+                else if (align == NSTextAlignmentRight) sx -= vw;
+                sx = MAX(14.0, MIN(sx, NSWidth(gSkyView.bounds) - vw - 14.0));
+                sy = MAX(42.0, MIN(sy, NSHeight(gSkyView.bounds) - vh - 16.0));
+                existing.labelView.attributed = attr;
+                existing.labelView.frame = NSMakeRect(round(sx), round(sy), vw, vh);
+                existing.labelView.baseFrame = existing.labelView.frame;
+                existing.screenBoundsLocal = existing.labelView.frame;
+                [existing.labelView setNeedsDisplay:YES];
+                idx++;
+                continue;
+            }
+            if (existing && [kind isEqualToString:@"platter"] && existing.platterPanel) {
+                DDSkydiveLayoutPlatter(existing.platterPanel, el, streaming);
+                idx++;
+                continue;
+            }
+
+            if (existing) {
                 DDSkydiveRemoveElement(eid, NO);
             }
 
@@ -1013,34 +1251,26 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
             rec.attachedBundleId = attachBundle;
             rec.initialWindowRect = initWinRect;
             rec.screenBoundsLocal = CGRectNull;
-            CFTimeInterval delay = MIN(0.32, idx * 0.055);
+            CFTimeInterval delay = streaming ? 0.0 : MIN(0.32, idx * 0.055);
 
             if ([kind isEqualToString:@"platter"]) {
-                rec.platterPanel = DDSkydiveBuildPlatter(el, eid, attachWinId, attachBundle, delay);
+                rec.platterPanel = DDSkydiveBuildPlatter(el, eid, attachWinId, attachBundle, delay, streaming);
             } else if ([kind isEqualToString:@"label"]) {
                 NSString *text = [el[@"text"] isKindOfClass:NSString.class] ? el[@"text"] : @"";
                 if (!text.length) continue;
-                BOOL darkBg = el[@"dark_bg"] ? [el[@"dark_bg"] boolValue] : YES;
-                NSString *style = [el[@"style"] isKindOfClass:NSString.class] ? el[@"style"] : @"title2";
-                double size = [el[@"size"] doubleValue];
-                BOOL emphasized = [el[@"emphasized"] boolValue];
-                NSString *alignStr = [el[@"align"] isKindOfClass:NSString.class] ? [el[@"align"] lowercaseString] : @"left";
-                NSTextAlignment align = [alignStr isEqualToString:@"center"] ? NSTextAlignmentCenter
-                    : ([alignStr isEqualToString:@"right"] ? NSTextAlignmentRight : NSTextAlignmentLeft);
-                NSFont *font = DDSkydiveFont(style, size, emphasized);
-                NSColor *defaultInk = darkBg
-                    ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.98]
-                    : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.96];
-                NSColor *ink = el[@"color"] ? DDSkydiveColor(el[@"color"], defaultInk) : defaultInk;
-                NSAttributedString *attr = DDSkydiveRichText(text, font, ink, align, 9.0, YES, darkBg);
+                NSFont *font = nil;
+                NSTextAlignment align = NSTextAlignmentLeft;
+                NSAttributedString *attr = DDSkydiveBuildLabelAttributed(el, &font, &align);
 
                 CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? (CGFloat)[el[@"max_width"] doubleValue] : 820.0;
                 NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 24.0, 560.0)
                                                      options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 32.0);
+                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 36.0);
                 CGFloat vh = MAX(ceil(font.pointSize * 1.45) + 20.0, ceil(NSHeight(measured)) + 26.0);
-                CGFloat sx = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
-                CGFloat sy = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
+                CGFloat rawX = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
+                CGFloat rawY = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
+                CGFloat sx = rawX;
+                CGFloat sy = rawY;
                 if (align == NSTextAlignmentCenter) sx -= vw * 0.5;
                 else if (align == NSTextAlignmentRight) sx -= vw;
                 sx = MAX(14.0, MIN(sx, NSWidth(gSkyView.bounds) - vw - 14.0));
@@ -1051,9 +1281,13 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 lv.attributed = attr;
                 lv.elementId = eid;
                 lv.attachedWindowId = attachWinId;
+                lv.anchorX = rawX;
+                lv.anchorY = rawY;
                 lv.baseFrame = lv.frame;
                 [gSkyView addSubview:lv];
-                DDSkydiveApplySpringAnimation(lv.layer, delay);
+                if (!streaming) {
+                    DDSkydiveApplySpringAnimation(lv.layer, delay);
+                }
                 rec.labelView = lv;
                 rec.screenBoundsLocal = lv.frame;
             } else if ([kind isEqualToString:@"arrow"] || [kind isEqualToString:@"line"] || [kind isEqualToString:@"arc"]) {
@@ -1069,7 +1303,6 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGPathMoveToPoint(path, NULL, x1, y1);
                 double backAngle = atan2(y1 - y2, x1 - x2);
                 if ([kind isEqualToString:@"arc"]) {
-                    // Graceful curved quadratic connector between (x1,y1) and (x2,y2).
                     double bend = el[@"bend"] ? [el[@"bend"] doubleValue] : 0.22;
                     double mx = (x1 + x2) * 0.5, my = (y1 + y2) * 0.5;
                     double dx = x2 - x1, dy = y2 - y1;
@@ -1167,4 +1400,21 @@ void doudive_skydive_canvas_clear(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         DDSkydiveClearAllNow();
     });
+}
+
+void doudive_skydive_canvas_clear_text_overlays(void) {
+    void (^clearText)(void) = ^{
+        NSArray<NSString *> *keys = [gSkyElements.allKeys copy];
+        for (NSString *k in keys) {
+            DDSkydiveElementRecord *rec = gSkyElements[k];
+            if (rec && (rec.platterPanel != nil || rec.labelView != nil)) {
+                DDSkydiveRemoveElement(k, NO);
+            }
+        }
+    };
+    if (NSThread.isMainThread) {
+        clearText();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), clearText);
+    }
 }

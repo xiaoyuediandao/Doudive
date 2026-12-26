@@ -34,6 +34,8 @@ const EDITABLE: &[&str] = &[
     "ab_fast_tier",
     "ab_voice_reply",
     "astra_cost_mode",
+    "ark_fast_tier",
+    "ark_fast_endpoint",
 ];
 
 impl Settings {
@@ -49,6 +51,7 @@ impl Settings {
         }
         let mut next: Self = serde_json::from_value(merged)?;
         next.active_model = next.active_model.trim().to_owned();
+        next.ark_fast_endpoint = next.ark_fast_endpoint.trim().to_owned();
         next.openai_model = next.openai_model.trim().to_owned();
         next.gemini_live_model = next.gemini_live_model.trim().to_owned();
         next.openai_base_url = next.openai_base_url.trim().trim_end_matches('/').to_owned();
@@ -93,7 +96,7 @@ mod tests {
             .copied()
             .filter(|field| initial[*field].is_boolean())
             .collect();
-        assert_eq!(switches.len(), 17);
+        assert_eq!(switches.len(), 18);
         for field in switches {
             let before = initial[field].as_bool().unwrap();
             for value in [!before, before] {
@@ -145,6 +148,35 @@ mod tests {
         assert!(doubao.use_volcengine_native_audio());
         assert!(doubao.use_unified_native_audio());
         assert!(!doubao.effective_voice_reply());
+        assert!(!doubao.effective_ark_fast_tier());
+        // Ark Fast requires a non-empty EP; turning it on without an EP stays safely disabled.
+        let fast_no_ep = doubao
+            .with_ui_patch(r#"{"ark_fast_tier":true,"ark_fast_endpoint":""}"#)
+            .unwrap();
+        assert!(!fast_no_ep.effective_ark_fast_tier());
+        assert_eq!(
+            fast_no_ep.effective_action_model(),
+            "doubao-seed-2-2-turbo-261215"
+        );
+        // Once an EP is provided, effective_action_model routes directly to the EP with Fast tier.
+        let fast_with_ep = fast_no_ep
+            .with_ui_patch(r#"{"ark_fast_endpoint":"ep-20261226093058-jwlqk"}"#)
+            .unwrap();
+        assert!(fast_with_ep.effective_ark_fast_tier());
+        assert_eq!(
+            fast_with_ep.effective_action_model(),
+            "ep-20261226093058-jwlqk"
+        );
+        // Turning Fast off cleanly restores the base model while keeping the saved EP intact.
+        let fast_off = fast_with_ep
+            .with_ui_patch(r#"{"ark_fast_tier":false}"#)
+            .unwrap();
+        assert!(!fast_off.effective_ark_fast_tier());
+        assert_eq!(fast_off.ark_fast_endpoint, "ep-20261226093058-jwlqk");
+        assert_eq!(
+            fast_off.effective_action_model(),
+            "doubao-seed-2-2-turbo-261215"
+        );
         let live = settings
             .with_ui_patch(r#"{"openai_model":"gpt-live-1.2"}"#)
             .unwrap();

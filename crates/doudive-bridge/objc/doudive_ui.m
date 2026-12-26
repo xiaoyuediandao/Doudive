@@ -12,6 +12,7 @@
 #import <fcntl.h>
 #import <sys/stat.h>
 #import "doudive_style.h"
+#import "doudive_glass.h"
 
 // Atomic UI visibility & geometry caches to keep hot worker threads off the AppKit main queue.
 static _Atomic(bool) gRuntimeLogging = false;
@@ -90,46 +91,38 @@ DoudiveCallbacks doudive_get_callbacks(void) {
 }
 
 /// Helper: wraps `contentView` inside genuine macOS 26/27 `NSGlassEffectView` (Liquid Glass)
-/// via dynamic Objective-C runtime lookup (avoids Rust/clang `___isPlatformVersionAtLeast` symbol issue),
-/// with clean fallback to `NSVisualEffectView` on macOS 14/15.
+/// via shared `doudive_glass.h`, with clean 9-slice fallback on macOS 14/15.
 static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL interactive, NSView *contentView) {
-    Class glassCls = NSClassFromString(@"NSGlassEffectView");
-    if (glassCls) {
-        @try {
-            id glass = [[glassCls alloc] initWithFrame:frame];
-            if ([glass respondsToSelector:@selector(setStyle:)]) {
-                [glass setValue:@(0) forKey:@"style"]; // NSGlassEffectViewStyleRegular
-            }
-            if ([glass respondsToSelector:@selector(setCornerRadius:)]) {
-                [glass setValue:@(cornerRadius) forKey:@"cornerRadius"];
-            }
-            if (interactive && [glass respondsToSelector:@selector(setEffectIsInteractive:)]) {
-                [glass setValue:@(YES) forKey:@"effectIsInteractive"];
-            }
-            contentView.frame = NSMakeRect(0, 0, frame.size.width, frame.size.height);
-            contentView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            [glass setValue:contentView forKey:@"contentView"];
-            return (NSView *)glass;
-        } @catch (NSException *ex) {
-            NSLog(@"[Doudive] NSGlassEffectView fallback: %@", ex);
-        }
-    }
-    NSVisualEffectView *vev = [[NSVisualEffectView alloc] initWithFrame:frame];
-    vev.material = NSVisualEffectMaterialPopover;
-    vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    vev.state = NSVisualEffectStateActive;
-    vev.wantsLayer = YES;
-    vev.layer.cornerRadius = cornerRadius;
-    vev.layer.masksToBounds = YES;
-    // DDRing draws the appearance-aware edge on both glass implementations.
-    contentView.frame = vev.bounds;
-    contentView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [vev addSubview:contentView];
-    return vev;
+    return DDMakeLiquidGlassContainer(frame, cornerRadius, interactive, contentView, NO);
 }
 
+// Flipped transparent host mounted inside a single-layer NSGlassEffectView card.
+// Tracks hover to reveal subtle top-right micro-actions identically across all floating cards.
+@interface DDGlassCardHost : DDPane
+@property(nonatomic, strong) NSTrackingArea *cardHoverArea;
+@property(nonatomic, copy) void (^onHoverChanged)(BOOL hovering);
+@end
+@implementation DDGlassCardHost
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.cardHoverArea) [self removeTrackingArea:self.cardHoverArea];
+    self.cardHoverArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.cardHoverArea];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    if (self.onHoverChanged) self.onHoverChanged(YES);
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    if (self.onHoverChanged) self.onHoverChanged(NO);
+}
+@end
+
 // Native NSButtons retain keyboard navigation, focus rings, hit testing and
-// accessibility. A long file label truncates in the middle so both ends survive.
+// accessibility. Styled as translucent Apple Liquid Glass pill rows.
 @interface DDBriefChoice : DDButton
 @property(nonatomic, copy) NSString *optionID;
 @property(nonatomic) NSInteger ordinal;
@@ -137,27 +130,71 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @implementation DDBriefChoice
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
-    BOOL on = self.enabled && (self.highlighted || self.hovering);
-    NSBezierPath *back = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5) xRadius:9 yRadius:9];
-    [DDColor(on ? DDSelection : DDWash) setFill]; [back fill];
-    [DDColor(on ? DDAccentFill : DDBorder) setStroke]; [back stroke];
+    BOOL dark = DDDark(self.effectiveAppearance);
+    BOOL pressed = self.enabled && self.highlighted;
+    BOOL hovered = self.enabled && self.hovering;
+    NSRect r = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *back = [NSBezierPath bezierPathWithRoundedRect:r xRadius:12.0 yRadius:12.0];
+    NSColor *fill;
+    NSColor *stroke;
+    if (pressed) {
+        fill = [DDAccent() colorWithAlphaComponent:dark ? 0.28 : 0.18];
+        stroke = [DDAccent() colorWithAlphaComponent:0.65];
+    } else if (hovered) {
+        fill = [DDAccent() colorWithAlphaComponent:dark ? 0.18 : 0.11];
+        stroke = [DDAccent() colorWithAlphaComponent:0.45];
+    } else {
+        fill = dark
+            ? [NSColor.whiteColor colorWithAlphaComponent:0.09]
+            : [NSColor.whiteColor colorWithAlphaComponent:0.46];
+        stroke = dark
+            ? [NSColor.whiteColor colorWithAlphaComponent:0.15]
+            : [NSColor.blackColor colorWithAlphaComponent:0.09];
+    }
+    [fill setFill];
+    [back fill];
+    [stroke setStroke];
+    back.lineWidth = 0.8;
+    [back stroke];
+
     CGFloat h = NSHeight(self.bounds), w = NSWidth(self.bounds);
-    NSFont *font = self.font ?: [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    NSColor *ink = dark
+        ? [NSColor colorWithSRGBRed:0.97 green:0.98 blue:1.00 alpha:0.96]
+        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.95];
+    NSColor *chevCol = dark
+        ? [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.65]
+        : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.65];
+    NSFont *font = self.font ?: [NSFont systemFontOfSize:14.0 weight:NSFontWeightMedium];
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
     style.lineBreakMode = NSLineBreakByTruncatingMiddle;
     CGFloat line = ceil(font.ascender - font.descender + font.leading);
-    [self.title drawInRect:NSMakeRect(43, round((h-line)*.5), w-76, line + 2)
-        withAttributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:DDColor(DDInk), NSParagraphStyleAttributeName:style}];
-    NSRect badge = NSMakeRect(11, round(h/2-10), 20, 20);
-    [DDColor(DDAccentFill) setFill]; [[NSBezierPath bezierPathWithOvalInRect:badge] fill];
+    [self.title drawInRect:NSMakeRect(44, round((h - line) * 0.5), MAX(20.0, w - 74.0), line + 2.0)
+        withAttributes:@{NSFontAttributeName: font, NSForegroundColorAttributeName: ink, NSParagraphStyleAttributeName: style}];
+
+    NSRect badge = NSMakeRect(12, round((h - 22.0) * 0.5), 22.0, 22.0);
+    [DDColor(DDAccentFill) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:badge] fill];
     NSString *num = [NSString stringWithFormat:@"%ld", (long)self.ordinal];
-    NSDictionary *attrs = @{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName:DDColor(DDOnAccent)};
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: DDColor(DDOnAccent)
+    };
     NSSize size = [num sizeWithAttributes:attrs];
-    [num drawAtPoint:NSMakePoint(round(NSMidX(badge)-size.width/2),round(NSMidY(badge)-size.height/2)) withAttributes:attrs];
-    [DDSymbol(@"chevron.right", 12, NSFontWeightMedium)
-        drawInRect:NSMakeRect(w-24,round(h/2-6),10,12) fromRect:NSZeroRect
-        operation:NSCompositingOperationSourceOver fraction:0.6 respectFlipped:YES hints:nil];
+    [num drawAtPoint:NSMakePoint(round(NSMidX(badge) - size.width * 0.5), round(NSMidY(badge) - size.height * 0.5))
+      withAttributes:attrs];
+
+    NSImage *chev = DDSymbol(@"chevron.right", 11.5, NSFontWeightSemibold);
+    if (chev) {
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:chevCol];
+        NSImage *tinted = [chev imageWithSymbolConfiguration:cfg] ?: chev;
+        NSSize cs = tinted.size;
+        [tinted drawInRect:NSMakeRect(w - 22.0, round((h - cs.height) * 0.5), cs.width, cs.height)
+                  fromRect:NSZeroRect
+                 operation:NSCompositingOperationSourceOver
+                  fraction:1.0
+            respectFlipped:YES
+                     hints:nil];
+    }
 }
 @end
 
@@ -197,6 +234,10 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
     [super sendEvent:event];
 }
 - (BOOL)canBecomeMainWindow { return NO; }
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    if (self.level >= NSMainMenuWindowLevel) return frameRect;
+    return [super constrainFrameRect:frameRect toScreen:screen];
+}
 @end
 
 #import "doudive_command.h"
@@ -223,6 +264,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic,strong) NSMenuItem *modeMenu;
 @property (nonatomic,strong) NSMenuItem *doubaoTurboMenuItem;
 @property (nonatomic,strong) NSMenuItem *doubaoFastMenuItem;
+@property (nonatomic,strong) NSMenuItem *arkFastMenuItem;
 @property (nonatomic,strong) NSMenuItem *ecoModeMenuItem;
 @property (nonatomic,strong) NSMenuItem *fullModeMenuItem;
 @property (nonatomic,strong) NSMenuItem *fastTierMenuItem;
@@ -237,6 +279,11 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) NSButton *applySelection;
 @property (nonatomic, copy) NSDictionary *briefActionContext;
 @property (nonatomic, strong) DDPane *answerBodyPane;
+@property (nonatomic, strong) NSView *answerGlassView;
+@property (nonatomic, strong) NSView *answerHeaderDivider;
+@property (nonatomic, strong) NSImageView *answerHeaderBadge;
+@property (nonatomic, strong) NSButton *answerCopyBtn;
+@property (nonatomic, strong) NSButton *answerCloseBtn;
 @property (nonatomic, copy) NSString *currentBriefId;
 @property (nonatomic, copy) NSString *lastBriefJson;
 @property (nonatomic, copy) NSString *briefBoundBundleId;
@@ -303,6 +350,8 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic,strong) DDToggle *docCheck;
 @property (nonatomic,strong) NSArray<DDNavButton*> *navItems;
 @property (nonatomic,strong) NSSegmentedControl *appearanceMode;
+@property (nonatomic,strong) NSSegmentedControl *barStyleSeg;
+@property (nonatomic,strong) NSMenuItem *barStyleMenuItem;
 @property (nonatomic,strong) DDPreviewBackdrop *preview;
 @property (nonatomic,strong) NSButton *previewButton;
 @property (nonatomic,strong) NSArray<DDPaletteButton *> *paletteButtons;
@@ -341,6 +390,10 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, copy) NSArray<NSDictionary *> *memoryEntries;
 @property (nonatomic, assign) BOOL enableOpenAiLive;
 @property (nonatomic, assign) BOOL abFastTier;
+@property (nonatomic, assign) BOOL arkFastTier;
+@property (nonatomic, copy) NSString *arkFastEndpoint;
+@property (nonatomic, strong) NSButton *arkFastBtn;
+@property (nonatomic, strong) NSTextField *arkFastEpField;
 @property (nonatomic, assign) BOOL legacyEnablePriorityTier;
 @property (nonatomic, assign) BOOL abVoiceReply;
 @property (nonatomic, assign) BOOL legacyEnableVoiceReply;
@@ -375,6 +428,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 
 - (void)onToggleVoiceClicked:(id)sender;
 - (void)onStopClicked:(id)sender;
+- (void)returnKeyboardToTarget;
 - (void)syncStopShortcut;
 - (void)flushPendingLogs;
 - (void)syncPillGeometryCache;
@@ -410,9 +464,20 @@ static OSStatus hotKeyHandler(EventHandlerCallRef nextHandler,EventRef event,voi
         if(gUI.bar.active)[gUI onStopClicked:nil];
     }
     else if(hk.id==gBindings[0].identifier){
-        // While running the target normally holds the keyboard. A single
-        // shortcut should bring it back for a correction, not hide the bar.
-        if(gUI.bar.active && !gUI.bar.ring.focused && gUI.floatingPanel.visible){
+        if (gUI.bar.islandMode) {
+            if (!gUI.floatingPanel.visible) {
+                [gUI.floatingPanel orderFrontRegardless];
+                [gUI.bar setIslandExpanded:YES animated:YES focusEditor:YES];
+            } else if (!gUI.bar.islandExpanded || !gUI.bar.ring.focused) {
+                [gUI.bar setIslandExpanded:YES animated:YES focusEditor:YES];
+            } else {
+                [gUI returnKeyboardToTarget];
+                [gUI.bar collapseIslandImmediately];
+            }
+            [gUI syncPillGeometryCache];
+        } else if(gUI.bar.active && !gUI.bar.ring.focused && gUI.floatingPanel.visible){
+            // While running the target normally holds the keyboard. A single
+            // shortcut should bring it back for a correction, not hide the bar.
             [gUI.floatingPanel makeKeyAndOrderFront:nil];
             [gUI.floatingPanel makeFirstResponder:gUI.bar.editor];
             [gUI.bar syncActivity];
@@ -462,9 +527,14 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender; (void)flag;
     if (self.floatingPanel) {
-        [self.floatingPanel makeKeyAndOrderFront:nil];
-        [self.floatingPanel makeFirstResponder:self.bar.editor];
-        [self.bar syncActivity];
+        if (self.bar.islandMode) {
+            [self.floatingPanel orderFrontRegardless];
+            [self.bar setIslandExpanded:YES animated:YES focusEditor:YES];
+        } else {
+            [self.floatingPanel makeKeyAndOrderFront:nil];
+            [self.floatingPanel makeFirstResponder:self.bar.editor];
+            [self.bar syncActivity];
+        }
         [self syncPillGeometryCache];
     }
     return YES;
@@ -682,6 +752,9 @@ static NSRunningApplication *DDVisibleOwner(void) {
     };
     add(@"显示或隐藏悬浮条",@"rectangle.topthird.inset.filled",@selector(menuTogglePill:),@"");
     self.statusPanelItem=menu.itemArray.lastObject;
+    add(DDCurrentBarStyle()==DDBarStyleIsland ? @"形态 · 灵动岛（切换为经典悬浮药丸）" : @"形态 · 悬浮药丸（切换为灵动岛）",
+        @"macwindow.on.rectangle",@selector(menuToggleBarStyle:),@"");
+    self.barStyleMenuItem=menu.itemArray.lastObject;
     add(@"切换语音输入",@"waveform",@selector(onToggleVoiceClicked:),@"");
     self.statusVoiceItem=menu.itemArray.lastObject;
     add(@"停止任务",@"stop.circle",@selector(onStopClicked:),@"");
@@ -693,6 +766,8 @@ static NSRunningApplication *DDVisibleOwner(void) {
     self.doubaoTurboMenuItem=menu.itemArray.lastObject;
     add(@"火山豆包 · Seed 2.1 Ultra Vision (极速 0.8s)",@"hare",@selector(onSelectDoubaoFast:),@"");
     self.doubaoFastMenuItem=menu.itemArray.lastObject;
+    add(@"火山方舟 · Fast 极速通道 (需填 EP)",@"bolt.fill",@selector(onToggleArkFastMenu:),@"");
+    self.arkFastMenuItem=menu.itemArray.lastObject;
     add(@"OpenAI · 6.3 极简省钱版 (6.3 听声 + 6.2-Sol)",@"leaf",@selector(onSelectEcoMode:),@"");
     self.ecoModeMenuItem=menu.itemArray.lastObject;
     add(@"OpenAI · 6.3 满血旗舰版 (全程 6.3 Astra)",@"sparkles",@selector(onSelectFullMode:),@"");
@@ -763,8 +838,16 @@ static NSRunningApplication *DDVisibleOwner(void) {
             case 4:
                 // One Escape exits the editor. The physical double-Escape
                 // monitor still owns the global stop shortcut.
-                [s returnKeyboardToTarget];break;
+                [s returnKeyboardToTarget];
+                if (s.bar.islandMode) [s.bar collapseIslandImmediately];
+                break;
         }
+    };
+    self.bar.islandResume = ^{
+        __strong typeof(self) s = weakSelf;
+        if (!s) return;
+        s.bar.editor.string = @"继续";
+        [s onTextEnter:nil];
     };
     p.contentView=self.bar;
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -799,43 +882,54 @@ static NSRunningApplication *DDVisibleOwner(void) {
 }
 
 - (void)setupConfirmPillPanel {
-    NSRect rect=NSMakeRect(0,0,402,136);
-    DoudiveFloatingPanel *panel=[[DoudiveFloatingPanel alloc] initWithContentRect:rect
+    NSRect rect = NSMakeRect(0, 0, 420, 152);
+    DoudiveFloatingPanel *panel = [[DoudiveFloatingPanel alloc] initWithContentRect:rect
         styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
         backing:NSBackingStoreBuffered defer:NO];
-    panel.level=NSFloatingWindowLevel+4;
-    panel.opaque=NO;
-    panel.backgroundColor=NSColor.clearColor;
-    panel.hasShadow=YES;
-    panel.hidesOnDeactivate=NO;
-    panel.becomesKeyOnlyIfNeeded=YES;
-    panel.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
-    DDPane *body=[[DDPane alloc] initWithFrame:rect];
-    body.radius=20;
-    body.tint=DDColor(DDSurface);
-    body.stroke=DDColor(DDBorder);
-    DDPane *glyph=DDPanel(body,NSMakeRect(16,15,30,30),DDColor(DDWarningWash),10);
-    DDIcon(glyph,@"hand.raised.fill",NSMakeRect(4,4,22,22),16,DDColor(DDWarning));
-    self.confirmTitle=DDText(body,@"允许这次操作吗？",NSMakeRect(56,15,324,30),14,NSFontWeightSemibold,nil);
-    self.confirmLabel=DDWrap(body,@"",NSMakeRect(56,45,328,40),12.5);
-    self.confirmLabel.maximumNumberOfLines=2;
-    self.confirmLabel.lineBreakMode=NSLineBreakByWordWrapping;
-    DDIcon(body,@"timer",NSMakeRect(19,96,16,17),13,DDMuted());
-    self.confirmTimerLabel=DDText(body,@"",NSMakeRect(40,94,150,21),12,NSFontWeightRegular,DDMuted());
-    for(NSInteger n=0;n<2;n++) {
-        NSRect r=n?NSMakeRect(288,89,96,31):NSMakeRect(204,89,76,31);
-        DDPane *base=DDPanel(body,r,n?DDColor(DDAccentFill):DDColor(DDControl),10);
-        NSButton *btn=[[NSButton alloc] initWithFrame:base.bounds];
-        btn.bordered=NO;btn.title=n?@"允许一次":@"取消";
-        btn.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
-        btn.contentTintColor=n?DDColor(DDOnAccent):DDColor(DDInk);
-        btn.target=self;
-        btn.action=n?@selector(onConfirmApprove:):@selector(onConfirmDeny:);
+    panel.level = NSFloatingWindowLevel + 4;
+    panel.opaque = NO;
+    panel.backgroundColor = NSColor.clearColor;
+    // Match unified single-layer Liquid Glass cards: zero double-layer WindowServer shadow.
+    panel.hasShadow = !DDHasNativeLiquidGlass();
+    panel.movableByWindowBackground = YES;
+    panel.hidesOnDeactivate = NO;
+    panel.becomesKeyOnlyIfNeeded = YES;
+    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+    DDPane *body = [[DDPane alloc] initWithFrame:rect];
+    body.tint = nil;
+    body.stroke = nil;
+    DDPane *glyph = DDPanel(body, NSMakeRect(24, 20, 32, 32), DDColor(DDWarningWash), 11);
+    DDIcon(glyph, @"hand.raised.fill", NSMakeRect(5, 5, 22, 22), 16, DDColor(DDWarning));
+    self.confirmTitle = DDText(body, @"允许这次操作吗？", NSMakeRect(66, 20, 330, 28), 16.5, NSFontWeightSemibold, nil);
+    self.confirmLabel = DDWrap(body, @"", NSMakeRect(66, 48, 330, 40), 13.5);
+    self.confirmLabel.maximumNumberOfLines = 2;
+    self.confirmLabel.lineBreakMode = NSLineBreakByWordWrapping;
+
+    NSView *divider = [[NSView alloc] initWithFrame:NSMakeRect(24, 96, 372, 0.5)];
+    divider.wantsLayer = YES;
+    divider.layer.backgroundColor = [DDColor(DDSeparator) colorWithAlphaComponent:0.7].CGColor;
+    [body addSubview:divider];
+
+    DDIcon(body, @"timer", NSMakeRect(24, 111, 16, 17), 13, DDMuted());
+    self.confirmTimerLabel = DDText(body, @"", NSMakeRect(45, 109, 150, 21), 12.5, NSFontWeightRegular, DDMuted());
+    for (NSInteger n = 0; n < 2; n++) {
+        NSRect r = n ? NSMakeRect(296, 104, 100, 32) : NSMakeRect(212, 104, 76, 32);
+        DDPane *base = DDPanel(body, r, n ? DDColor(DDAccentFill) : [DDColor(DDControl) colorWithAlphaComponent:0.75], 11);
+        if (!n) base.stroke = [DDColor(DDBorder) colorWithAlphaComponent:0.65];
+        NSButton *btn = [[NSButton alloc] initWithFrame:base.bounds];
+        btn.bordered = NO;
+        btn.title = n ? @"允许一次" : @"取消";
+        btn.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightMedium];
+        btn.contentTintColor = n ? DDColor(DDOnAccent) : DDColor(DDInk);
+        btn.target = self;
+        btn.action = n ? @selector(onConfirmApprove:) : @selector(onConfirmDeny:);
         [base addSubview:btn];
-        if(n)self.confirmAction=btn;
+        if (n) self.confirmAction = btn;
     }
-    panel.contentView=body;
-    self.confirmPanel=panel;
+    BOOL dark = DDDark(NSApp.effectiveAppearance);
+    panel.contentView = DDMakeLiquidGlassContainer(rect, 24.0, YES, body, dark);
+    self.confirmPanel = panel;
 }
 
 #include "doudive_settings.inc"
@@ -847,7 +941,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
     NSScreen *screen=self.floatingPanel.screen ?: NSScreen.mainScreen;
     NSRect vf=NSInsetRect(screen.visibleFrame,10,10);
     cf.origin.x=MIN(MAX(NSMinX(vf),NSMidX(pf)-NSWidth(cf)/2),NSMaxX(vf)-NSWidth(cf));
-    CGFloat y=NSMinY(pf)-(self.bar.active?39:7)-NSHeight(cf);
+    CGFloat y=NSMinY(pf)-(self.bar.islandMode?8:(self.bar.active?39:7))-NSHeight(cf);
     if(y<NSMinY(vf)) y=NSMaxY(pf)+8;
     cf.origin.y=MIN(MAX(NSMinY(vf),y),NSMaxY(vf)-NSHeight(cf));
     [self.confirmPanel setFrameOrigin:cf.origin];
@@ -855,6 +949,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
 
 - (void)configureConfirmation:(NSString *)title detail:(NSString *)detail remaining:(int)remaining {
     [self dismissAnswer:nil];
+    doudive_skydive_canvas_clear_text_overlays();
     self.confirmTitle.stringValue=title;
     self.confirmLabel.stringValue=detail;
     self.confirmLabel.toolTip=detail;
@@ -1071,6 +1166,11 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
 }
 
 - (void)menuTogglePill:(id)sender { (void)sender; doudive_ui_toggle_pill(); }
+- (void)menuToggleBarStyle:(id)sender {
+    (void)sender;
+    DDBarStyle next = (DDCurrentBarStyle() == DDBarStyleIsland) ? DDBarStylePill : DDBarStyleIsland;
+    DDApplyBarStyle(next, NSUserDefaults.standardUserDefaults);
+}
 - (void)menuOpenLiveHud:(id)sender {
     (void)sender;
     [self selectPage:4];
@@ -1110,6 +1210,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     DoudiveFloatingPanel *panel=self.floatingPanel;
     panel.yieldingKeyboard=YES;
     [self returnKeyboardToTarget];
+    if (self.bar.islandMode) [self.bar collapseIslandImmediately];
     [self.bar updateFocus];
     [self.bar setStatusCode:2];
     [self.bar render:YES];
@@ -1179,9 +1280,10 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     (void)sender;
     self.backendSeg.selectedSegment = 0;
     self.arkModelId = @"doubao-seed-evolving";
+    self.arkFastTier = NO;
     self.currentModelId = self.arkModelId;
     [self rebuildModelPopupForBackend:0];
-    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-evolving" }];
+    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-evolving", @"ark_fast_tier": @NO }];
 }
 - (void)onSelectDoubaoFast:(id)sender {
     (void)sender;
@@ -1190,6 +1292,78 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     self.currentModelId = self.arkModelId;
     [self rebuildModelPopupForBackend:0];
     [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-2-1-lite-ultra-vision-260920" }];
+}
+- (void)promptArkFastEndpointWithSheet:(BOOL)useSheet {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"开启火山方舟 Fast 极速通道";
+    alert.informativeText = @"火山方舟 Fast 模式需要填入你已开通 Fast 档位的推理接入点（EP ID）。开启后首包可降至 <1 秒，费用约为标准档 2×。";
+    NSTextField *entry = [NSTextField textFieldWithString:self.arkFastEndpoint ?: @""];
+    entry.frame = NSMakeRect(0, 0, 340, 26);
+    entry.placeholderString = @"例如 ep-20261226093058-jwlqk";
+    [entry setAccessibilityLabel:@"火山方舟 Fast 接入点 EP"];
+    alert.accessoryView = entry;
+    [alert addButtonWithTitle:@"启用 Fast"];
+    [alert addButtonWithTitle:@"取消"];
+    [alert.window setInitialFirstResponder:entry];
+    void (^applyChoice)(NSModalResponse) = ^(NSModalResponse choice) {
+        NSString *val = [entry.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (choice == NSAlertFirstButtonReturn && val.length > 0) {
+            self.backendSeg.selectedSegment = 0;
+            self.arkFastEndpoint = val;
+            self.arkFastTier = YES;
+            if (self.arkFastEpField) {
+                self.arkFastEpField.stringValue = val;
+                [(DDEntryPanel *)self.arkFastEpField.superview layoutField];
+            }
+            [self sendSettingsPatch:@{
+                @"live_backend": @"volcengine",
+                @"ark_fast_tier": @YES,
+                @"ark_fast_endpoint": val
+            }];
+        } else {
+            [self updateSettingsLabels];
+        }
+    };
+    if (useSheet && self.settingsWindow.visible) {
+        [alert beginSheetModalForWindow:self.settingsWindow completionHandler:applyChoice];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+        applyChoice([alert runModal]);
+    }
+}
+- (void)onToggleArkFastButton:(id)sender {
+    (void)sender;
+    if (self.arkFastTier) {
+        self.arkFastTier = NO;
+        [self sendSettingsPatch:@{ @"ark_fast_tier": @NO }];
+        return;
+    }
+    NSString *ep = [self.arkFastEpField ? self.arkFastEpField.stringValue : (self.arkFastEndpoint ?: @"")
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (ep.length > 0) {
+        self.arkFastEndpoint = ep;
+        self.arkFastTier = YES;
+        [self sendSettingsPatch:@{ @"ark_fast_tier": @YES, @"ark_fast_endpoint": ep }];
+    } else {
+        [self promptArkFastEndpointWithSheet:YES];
+    }
+}
+- (void)onToggleArkFastMenu:(id)sender {
+    (void)sender;
+    if (self.backendSeg.selectedSegment == 0 && self.arkFastTier) {
+        self.arkFastTier = NO;
+        [self sendSettingsPatch:@{ @"ark_fast_tier": @NO }];
+        return;
+    }
+    NSString *ep = [(self.arkFastEndpoint ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (ep.length > 0) {
+        self.backendSeg.selectedSegment = 0;
+        self.arkFastTier = YES;
+        [self rebuildModelPopupForBackend:0];
+        [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"ark_fast_tier": @YES, @"ark_fast_endpoint": ep }];
+    } else {
+        [self promptArkFastEndpointWithSheet:NO];
+    }
 }
 - (void)onSelectEcoMode:(id)sender {
     (void)sender;
@@ -1328,9 +1502,18 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     NSArray *cModes = @[@"system", @"secondary"];
     NSArray *capModes = @[@"auto_video_audio", @"image_and_audio", @"image_only"];
 
+    NSString *arkEp = [self.arkFastEpField ? self.arkFastEpField.stringValue : (self.arkFastEndpoint ?: @"")
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    self.arkFastEndpoint = arkEp;
+    if (self.arkFastTier && !arkEp.length) {
+        self.arkFastTier = NO;
+    }
+
     NSDictionary *dict = @{
         @"live_backend": backends[backend],
         @"active_model": self.arkModelId,
+        @"ark_fast_tier": @(self.arkFastTier),
+        @"ark_fast_endpoint": arkEp ?: @"",
         @"openai_model": self.openaiModelId,
         @"enable_openai_live": @NO,
         @"enable_openai_live_video": @NO,
@@ -2648,7 +2831,13 @@ bool doudive_pill_avoid(double x, double y) {
             moved = !NSPointInRect(point, gUI.answerPanel.frame);
         }
         NSWindow *panel=gUI.floatingPanel;
-        if (panel.isVisible && !panel.isKeyWindow && !gUI.bar.ring.focused &&
+        if (gUI.bar.islandMode) {
+            if (panel.isVisible && gUI.bar.islandExpanded && !gUI.bar.ring.focused &&
+                NSPointInRect(point, panel.frame)) {
+                [gUI.bar collapseIslandImmediately];
+                moved = YES;
+            }
+        } else if (panel.isVisible && !panel.isKeyWindow && !gUI.bar.ring.focused &&
             (NSPointInRect(point,panel.frame) || NSPointInRect(point,gUI.bar.indicator.frame))) {
             NSScreen *screen=panel.screen ?: NSScreen.mainScreen;
             NSInteger previous=gUI.bar.alignment;
@@ -2713,10 +2902,16 @@ void doudive_ui_toggle_pill(void) {
         if (gUI.floatingPanel.isVisible) {
             [gUI.floatingPanel makeFirstResponder:nil];
             if (!gUI.briefPersistent) [gUI dismissAnswer:nil];
+            if (gUI.bar.islandMode) [gUI.bar collapseIslandImmediately];
             [gUI.floatingPanel orderOut:nil];
         } else {
-            [gUI.floatingPanel makeKeyAndOrderFront:nil];
-            [gUI.floatingPanel makeFirstResponder:gUI.bar.editor];
+            if (gUI.bar.islandMode) {
+                [gUI.floatingPanel orderFrontRegardless];
+                [gUI.bar setIslandExpanded:YES animated:YES focusEditor:YES];
+            } else {
+                [gUI.floatingPanel makeKeyAndOrderFront:nil];
+                [gUI.floatingPanel makeFirstResponder:gUI.bar.editor];
+            }
         }
         [gUI.bar syncActivity];
         [gUI syncPillGeometryCache];
@@ -2733,6 +2928,19 @@ static _Atomic uint64_t gMountedBriefRevision;
 bool doudive_brief_mounted(uint64_t session, uint64_t rev) {
     return rev && atomic_load(&gMountedBriefRevision) == rev
         && atomic_load(&gMountedBriefSession) == session;
+}
+
+void doudive_ui_dismiss_stale_answer_for_canvas(void) {
+    void (^dismiss)(void) = ^{
+        if (gUI && gUI.answerPanel) {
+            [gUI dismissAnswer:nil];
+        }
+    };
+    if (NSThread.isMainThread) {
+        dismiss();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), dismiss);
+    }
 }
 
 void doudive_ui_present_brief(const char *snapshot_json) {
@@ -3090,6 +3298,12 @@ void doudive_ui_sync_settings_json(const char *settings_json) {
         gUI.enableOpenAiLiveVideo = NO;
         gUI.enableOpenAiLive = NO;
         gUI.legacyEnablePriorityTier = d[@"enable_openai_priority_tier"] ? [d[@"enable_openai_priority_tier"] boolValue] : NO;
+        gUI.arkFastTier = d[@"ark_fast_tier"] ? [d[@"ark_fast_tier"] boolValue] : NO;
+        gUI.arkFastEndpoint = [d[@"ark_fast_endpoint"] isKindOfClass:NSString.class] ? d[@"ark_fast_endpoint"] : @"";
+        if (gUI.arkFastEpField) {
+            gUI.arkFastEpField.stringValue = gUI.arkFastEndpoint ?: @"";
+            [(DDEntryPanel *)gUI.arkFastEpField.superview layoutField];
+        }
         BOOL abFast = d[@"ab_fast_tier"] ? [d[@"ab_fast_tier"] boolValue] : YES;
         gUI.abFastTier = abFast || gUI.legacyEnablePriorityTier;
         NSString *costMode = [d[@"astra_cost_mode"] isKindOfClass:NSString.class] ? d[@"astra_cost_mode"] : @"eco";
@@ -3159,6 +3373,7 @@ void doudive_ui_show_confirm(const char *title, const char *detail, double risk_
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gUI || !gUI.confirmPanel) return;
         [gUI.confirmTimer invalidate];
+        if (gUI.bar.islandMode) [gUI.bar collapseIslandImmediately];
         [gUI configureConfirmation:heading detail:det remaining:countdown_secs>0?countdown_secs:3];
         [gUI repositionConfirmPanel:gUI.floatingPanel.frame];
         [gUI.confirmPanel orderFrontRegardless];
@@ -3213,6 +3428,7 @@ bool doudive_fixture_preview(const char *dir, int page, bool dark) {
             [gUI flushPendingLogs];
             view=gUI.settingsWindow.contentView;
         }else if((page>=5 && page<8) || page>=10){
+            DDApplyBarStyle(DDBarStylePill, nil);
             DDCommandBar *bar=gUI.bar;
             [gUI.settingsWindow orderOut:nil];
             atomic_store_explicit(&gSettingsVisible, false, memory_order_release);
@@ -3316,6 +3532,7 @@ bool doudive_fixture_edit(int32_t phase){
                 }
                 if(doudive_registered_shortcuts()!=before)return;
             }
+            DDApplyBarStyle(DDBarStylePill, nil);
             bar.immediate=YES;bar.voice=NO;bar.held=NO;bar.code=0;
             [bar updateMic];[bar refresh];editor.string=@"";[bar render:NO];
             [panel makeKeyAndOrderFront:nil];[panel makeFirstResponder:editor];

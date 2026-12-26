@@ -5,15 +5,19 @@
 NSNotificationName const DDThemeDidChange = @"DoudiveThemeDidChange";
 static NSString *const PaletteKey = @"DoudivePalette";
 static NSString *const ModeKey = @"DoudiveAppearance";
+static NSString *const BarStyleKey = @"DoudiveBarStyle";
 static _Atomic NSInteger currentPalette = DDBay;
 static DDAppearanceMode currentMode = DDFollowSystem;
+static _Atomic NSInteger currentBarStyle = DDBarStyleIsland;
 // These keys are persisted by earlier builds. Keep each user’s selected slot.
 static NSArray<NSString *> *paletteIDs(void) { return @[@"bay", @"jade", @"dusk", @"sunset"]; }
 static NSArray<NSString *> *modeIDs(void) { return @[@"system", @"light", @"dark"]; }
+static NSArray<NSString *> *barStyleIDs(void) { return @[@"island", @"pill"]; }
 
 NSString *DDPaletteID(DDPalette palette) { return paletteIDs()[palette]; }
 DDPalette DDCurrentPalette(void) { return atomic_load(&currentPalette); }
 DDAppearanceMode DDCurrentMode(void) { return currentMode; }
+DDBarStyle DDCurrentBarStyle(void) { return (DDBarStyle)atomic_load(&currentBarStyle); }
 NSString *DDPaletteName(DDPalette palette) { return @[@"海湾蓝", @"极光青", @"星云紫", @"日落橙"][palette]; }
 
 BOOL DDDark(NSAppearance *appearance) {
@@ -35,9 +39,22 @@ void DDApplyAppearance(DDPalette palette, DDAppearanceMode mode, NSUserDefaults 
     if (changed) [NSNotificationCenter.defaultCenter postNotificationName:DDThemeDidChange object:nil];
 }
 
+void DDApplyBarStyle(DDBarStyle style, NSUserDefaults *defaults) {
+    NSCAssert(NSThread.isMainThread, @"Bar style changes are made on the AppKit thread");
+    if (style < 0 || style >= DDBarStyleCount) style = DDBarStyleIsland;
+    BOOL changed = style != DDCurrentBarStyle();
+    atomic_store(&currentBarStyle, style);
+    if (defaults) [defaults setObject:barStyleIDs()[style] forKey:BarStyleKey];
+    if (changed) [NSNotificationCenter.defaultCenter postNotificationName:DDThemeDidChange object:nil];
+}
+
 void DDRestoreAppearance(NSUserDefaults *defaults) {
     NSInteger palette = [paletteIDs() indexOfObject:[defaults stringForKey:PaletteKey] ?: @""];
     NSInteger mode = [modeIDs() indexOfObject:[defaults stringForKey:ModeKey] ?: @""];
+    NSString *rawStyle = [defaults stringForKey:BarStyleKey];
+    NSInteger style = rawStyle.length ? [barStyleIDs() indexOfObject:rawStyle] : DDBarStyleIsland;
+    if (style == NSNotFound) style = DDBarStyleIsland;
+    atomic_store(&currentBarStyle, style);
     DDApplyAppearance(palette, mode, nil);
 }
 

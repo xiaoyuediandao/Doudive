@@ -150,6 +150,7 @@ void doudive_ui_set_telemetry(const char *telemetry_line);
 void doudive_ui_append_log(const char *line);
 void doudive_ui_answer(const char *text);
 void doudive_ui_present_brief(const char *snapshot_json);
+void doudive_ui_dismiss_stale_answer_for_canvas(void);
 void doudive_ui_clear_session(uint64_t new_session_gen);
 void doudive_ui_sync_settings_json(const char *settings_json);
 void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok, bool monitor);
@@ -178,6 +179,7 @@ void doudive_overlay_flash_border(void);
 void doudive_overlay_clear(void);
 uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8);
 void doudive_skydive_canvas_clear(void);
+void doudive_skydive_canvas_clear_text_overlays(void);
 
 // Internal shared access to callbacks
 DoudiveCallbacks doudive_get_callbacks(void);

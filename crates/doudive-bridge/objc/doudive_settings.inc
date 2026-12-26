@@ -128,7 +128,7 @@
     if ([border isKindOfClass:DDEntryPanel.class]) {
         border.stroke=DDColor(DDBorder); [border setNeedsDisplay:YES];
     }
-    if (note.object==self.openaiBaseUrlField) [self onSettingsChanged:note.object];
+    if (note.object==self.openaiBaseUrlField || note.object==self.arkFastEpField) [self onSettingsChanged:note.object];
 }
 - (void)textDidEndEditing:(NSNotification *)note {
     if (note.object == self.customPromptView) {
@@ -246,6 +246,11 @@
     self.modelHelp=DDText(model,@"",NSMakeRect(20,83,274,18),11.5,NSFontWeightRegular,DDMuted());
     self.modelPopup=[self picker:@[@"正在读取…"] label:@"执行模型" in:model y:66];
     self.modelPopup.enabled=NO;
+    self.arkFastBtn=[self button:@"Fast" in:model frame:NSMakeRect(486,66,66,30) action:@selector(onToggleArkFastButton:)];
+    self.arkFastBtn.image=DDSymbol(@"bolt.fill",11.5,NSFontWeightSemibold);
+    self.arkFastBtn.imagePosition=NSImageLeft;
+    self.arkFastBtn.toolTip=@"开启火山方舟 Fast 极速通道（需填写自己的 Fast EP 接入点，首包 <1s）";
+    [self.arkFastBtn setAccessibilityLabel:@"火山方舟 Fast 极速开关"];
     DDDivider(model,108);
     DDText(model,@"推理深度",NSMakeRect(20,116,270,21),13,NSFontWeightMedium,nil);
     DDText(model,@"更深入的推理需要更长时间",NSMakeRect(20,137,274,18),11.5,NSFontWeightRegular,DDMuted());
@@ -275,6 +280,8 @@
     self.openaiBaseUrlLabel=DDText(key,@"Base URL",NSMakeRect(20,46,76,22),12,NSFontWeightMedium,DDMuted());
     self.openaiBaseUrlField=[self entry:@"https://api.openai.com/v1" label:@"OpenAI Base URL" in:key frame:NSMakeRect(104,42,448,30) secret:NO];
     self.openaiBaseUrlField.action=@selector(onSettingsChanged:);
+    self.arkFastEpField=[self entry:@"填写已开通 Fast 的 EP（如 ep-20261226093058-jwlqk）" label:@"火山方舟 Fast EP 接入点" in:key frame:NSMakeRect(104,42,448,30) secret:NO];
+    self.arkFastEpField.action=@selector(onSettingsChanged:);
     self.apiKeyField=(NSSecureTextField*)[self entry:@"输入新的方舟 API Key" label:@"模型密钥" in:key frame:NSMakeRect(20,78,438,30) secret:YES];
     self.apiKeyField.action=@selector(onSaveKeyClicked:);
     [self button:@"保存" in:key frame:NSMakeRect(466,78,86,30) action:@selector(onSaveKeyClicked:)];
@@ -386,6 +393,9 @@
     [self syncPaletteButtons];
 
     DDText(page,@"悬浮条预览",NSMakeRect(32,356,230,22),14,NSFontWeightSemibold,nil);
+    self.barStyleSeg=[self segments:@[@"灵动岛",@"悬浮药丸"] label:@"交互形态" in:page frame:NSMakeRect(332,352,160,30)];
+    self.barStyleSeg.action=@selector(changeBarStyle:);
+    self.barStyleSeg.selectedSegment=DDCurrentBarStyle();
     self.preview=[[DDPreviewBackdrop alloc] initWithFrame:NSMakeRect(32,390,572,156)];
     [page addSubview:self.preview];
     NSButton *play=[self button:@"播放动效" in:page frame:NSMakeRect(500,352,104,30) action:@selector(play:)];
@@ -405,12 +415,23 @@
 - (void)changeMode:(NSSegmentedControl *)sender {
     DDApplyAppearance(DDCurrentPalette(),sender.selectedSegment,NSUserDefaults.standardUserDefaults);
 }
+- (void)changeBarStyle:(NSSegmentedControl *)sender {
+    DDApplyBarStyle((DDBarStyle)sender.selectedSegment, NSUserDefaults.standardUserDefaults);
+}
 - (void)changePalette:(NSButton *)sender {
     DDApplyAppearance(sender.tag,DDCurrentMode(),NSUserDefaults.standardUserDefaults);
 }
 - (void)themeChanged:(NSNotification *)notification {
+    (void)notification;
     self.appearanceMode.selectedSegment=DDCurrentMode();
+    if (self.barStyleSeg) self.barStyleSeg.selectedSegment=DDCurrentBarStyle();
+    if (self.barStyleMenuItem) {
+        self.barStyleMenuItem.title = DDCurrentBarStyle()==DDBarStyleIsland
+            ? @"形态 · 灵动岛（切换为经典悬浮药丸）"
+            : @"形态 · 悬浮药丸（切换为灵动岛）";
+    }
     [self syncPaletteButtons];
+    [self.bar syncBarStyle];
     [self.bar updateMic];
     // Inactive tab views are detached by NSTabView. Invalidate them as well,
     // without recreating controls, affecting the editor or firing callbacks.
@@ -676,7 +697,16 @@
     BOOL oaiRealtime = backend == 1 && [idText.lowercaseString containsString:@"realtime"];
     BOOL isEco = ![self.astraCostMode isEqualToString:@"full"];
     BOOL effectiveFast = !isEco && self.abFastTier;
-    self.modelHelp.stringValue=custom?idText:(backend==1?(isEco?@"极简省钱版 · 6.3 Std 听原声 + 第 2 步起自动接力 6.2-Sol Std（$2/$10，省 ~75%）":(effectiveFast?@"满血旗舰版 (Fast) · 全程 6.3 Astra Priority 极速通道（2×费用）":@"满血旗舰版 (Standard) · 全程 6.3 Astra Standard（已关 Fast，直省 50%）")):(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步")));
+    BOOL isArkFastOn = (backend == 0 && self.arkFastTier && self.arkFastEndpoint.length > 0);
+    if (self.arkFastBtn) {
+        self.arkFastBtn.hidden = (backend != 0);
+        self.modelPopup.frame = (backend == 0) ? NSMakeRect(304, 66, 174, 30) : NSMakeRect(304, 66, 248, 30);
+        self.arkFastBtn.title = isArkFastOn ? @"Fast 开" : @"Fast";
+        self.arkFastBtn.contentTintColor = isArkFastOn ? DDAccent() : nil;
+    }
+    self.modelHelp.stringValue=isArkFastOn
+        ? [NSString stringWithFormat:@"Fast 已启用 · %@", self.arkFastEndpoint]
+        : (custom?idText:(backend==1?(isEco?@"极简省钱版 · 6.3 Std 听原声 + 第 2 步起自动接力 6.2-Sol Std（$2/$10，省 ~75%）":(effectiveFast?@"满血旗舰版 (Fast) · 全程 6.3 Astra Priority 极速通道（2×费用）":@"满血旗舰版 (Standard) · 全程 6.3 Astra Standard（已关 Fast，直省 50%）")):(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流（右侧可点 Fast 配 EP 提速）":@"识别画面并决定下一步（右侧可点 Fast 配 EP 提速）"))));
     self.recoveryRow.hidden = backend == 1;
     self.openAiVoiceRow.hidden = backend != 1;
     self.abFastTierModelCheck.state = effectiveFast ? NSControlStateValueOn : NSControlStateValueOff;
@@ -688,19 +718,25 @@
             : @"满血版 · 当前为 Standard 标准档（已关 Fast，直省 50%）");
     BOOL isDoubaoEvolving = (backend == 0 && ([idText isEqualToString:@"doubao-seed-evolving"] || [idText isEqualToString:@"doubao-seed-2-2-turbo-261215"]));
     BOOL isDoubaoFast = (backend == 0 && [idText isEqualToString:@"doubao-seed-2-1-lite-ultra-vision-260920"]);
-    self.doubaoTurboMenuItem.state = (backend == 0 && [idText isEqualToString:@"doubao-seed-evolving"]) ? NSControlStateValueOn : NSControlStateValueOff;
-    self.doubaoFastMenuItem.state = isDoubaoFast ? NSControlStateValueOn : NSControlStateValueOff;
+    self.doubaoTurboMenuItem.state = (backend == 0 && !isArkFastOn && [idText isEqualToString:@"doubao-seed-evolving"]) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.doubaoFastMenuItem.state = (isDoubaoFast && !isArkFastOn) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.arkFastMenuItem.state = isArkFastOn ? NSControlStateValueOn : NSControlStateValueOff;
+    self.arkFastMenuItem.title = self.arkFastEndpoint.length
+        ? [NSString stringWithFormat:@"火山方舟 · Fast 极速通道 (%@)", self.arkFastEndpoint]
+        : @"火山方舟 · Fast 极速通道 (需填 EP…)";
     self.ecoModeMenuItem.state = (backend == 1 && isEco) ? NSControlStateValueOn : NSControlStateValueOff;
     self.fullModeMenuItem.state = (backend == 1 && !isEco) ? NSControlStateValueOn : NSControlStateValueOff;
     self.fastTierMenuItem.state = (backend == 1 && effectiveFast) ? NSControlStateValueOn : NSControlStateValueOff;
     self.fastTierMenuItem.enabled = (backend == 1 && !isEco && !oaiRealtime);
     self.voiceReplyMenuItem.state = self.abVoiceReply ? NSControlStateValueOn : NSControlStateValueOff;
     if (backend == 0) {
-        self.modelMenu.title = [idText isEqualToString:@"doubao-seed-evolving"]
-            ? @"当前 · 火山豆包 Seed Evolving…"
-            : (isDoubaoFast
-                ? @"当前 · 火山豆包 2.1 极速…"
-                : (isDoubaoEvolving ? @"当前 · 火山豆包 2.2 Turbo…" : @"当前 · 火山方舟…"));
+        self.modelMenu.title = isArkFastOn
+            ? @"当前 · 火山方舟 Fast (EP)…"
+            : ([idText isEqualToString:@"doubao-seed-evolving"]
+                ? @"当前 · 火山豆包 Seed Evolving…"
+                : (isDoubaoFast
+                    ? @"当前 · 火山豆包 2.1 极速…"
+                    : (isDoubaoEvolving ? @"当前 · 火山豆包 2.2 Turbo…" : @"当前 · 火山方舟…")));
     } else if (backend == 1) {
         self.modelMenu.title = isEco
             ? @"当前 · OpenAI 6.3 + 6.2-Sol 极简…"
@@ -736,15 +772,24 @@
     self.providerKeyTitle.stringValue = backend == 1 ? @"OpenAI 连接" : (backend == 2 ? @"Gemini Live 连接" : @"方舟连接");
     self.apiKeyField.placeholderString = backend == 1 ? @"输入 OpenAI API Key (sk-...)" : (backend == 2 ? @"输入 Gemini API Key" : @"输入新的方舟 API Key");
     BOOL isOpenAi = backend == 1;
-    self.openaiBaseUrlField.enabled = isOpenAi;
-    self.openaiBaseUrlField.superview.alphaValue = isOpenAi ? 1.0 : 0.48;
-    self.openaiBaseUrlLabel.alphaValue = isOpenAi ? 1.0 : 0.48;
-    if (!isOpenAi) {
+    BOOL isVolc = backend == 0;
+    self.openaiBaseUrlField.superview.hidden = isVolc;
+    self.arkFastEpField.superview.hidden = !isVolc;
+    if (isVolc) {
+        self.openaiBaseUrlLabel.stringValue = @"Fast EP";
+        self.openaiBaseUrlLabel.alphaValue = 1.0;
+        self.arkFastEpField.enabled = YES;
+        self.arkFastEpField.superview.alphaValue = 1.0;
+    } else if (!isOpenAi) {
+        self.openaiBaseUrlField.enabled = NO;
+        self.openaiBaseUrlField.superview.alphaValue = 0.48;
+        self.openaiBaseUrlLabel.alphaValue = 0.48;
         self.openaiBaseUrlLabel.stringValue = @"服务协议";
-        self.openaiBaseUrlField.placeholderString = backend == 2
-            ? @"wss://generativelanguage.googleapis.com (v1beta)"
-            : @"https://ark.cn-beijing.volces.com/api/v3";
+        self.openaiBaseUrlField.placeholderString = @"wss://generativelanguage.googleapis.com (v1beta)";
     } else {
+        self.openaiBaseUrlField.enabled = YES;
+        self.openaiBaseUrlField.superview.alphaValue = 1.0;
+        self.openaiBaseUrlLabel.alphaValue = 1.0;
         self.openaiBaseUrlLabel.stringValue = @"Base URL";
         self.openaiBaseUrlField.placeholderString = @"https://api.openai.com/v1";
     }

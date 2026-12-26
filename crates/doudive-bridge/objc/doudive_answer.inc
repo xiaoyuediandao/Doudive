@@ -16,7 +16,7 @@
     }
     NSRect safe = NSInsetRect((self.floatingPanel.screen ?: NSScreen.mainScreen).visibleFrame, 12, 12);
     CGFloat w = NSWidth(panel.frame), h = NSHeight(panel.frame);
-    CGFloat gap = self.bar.active ? 38 : 4;
+    CGFloat gap = self.bar.islandMode ? 6 : (self.bar.active ? 38 : 4);
     CGFloat x = MIN(MAX(NSMinX(safe), round(NSMidX(bar) - w / 2)), NSMaxX(safe) - w);
     CGFloat below = NSMinY(bar) - gap - h, above = NSMaxY(bar) + gap;
     CGFloat y = below;
@@ -67,6 +67,11 @@
     self.answerScrollView = nil;
     self.answerTitleLabel = nil;
     self.answerBodyPane = nil;
+    self.answerGlassView = nil;
+    self.answerHeaderDivider = nil;
+    self.answerHeaderBadge = nil;
+    self.answerCopyBtn = nil;
+    self.answerCloseBtn = nil;
     self.briefControls = nil;
     self.briefButtons = nil;
     self.applySelection = nil;
@@ -93,6 +98,7 @@
     self.briefHiddenByAppSwitch = NO;
     self.answerVersion++;
     [self dismissAnswer:nil];
+    doudive_skydive_canvas_clear();
 }
 
 - (void)ensureBriefAppSwitchObserver {
@@ -211,8 +217,16 @@
     [self displayAnswer:self.lastAnswer];
 }
 
+static NSString *DDStripTrailingSkydiveDot(NSString *raw) {
+    NSString *s = [raw ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    while ([s hasSuffix:@"●"]) {
+        s = [[s substringToIndex:s.length - 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    }
+    return s;
+}
+
 // Inline Markdown formatter for a single logical line (outside fenced code blocks).
-// Renders `inline code` pills, **bold**, and readable [label](url) links cleanly.
+// Renders `inline code` pills, **bold** (including padded **bold **), and readable [label](url) links.
 static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *baseFont, NSColor *baseColor, NSParagraphStyle *para) {
     static NSRegularExpression *inlineCodeRe, *boldRe, *linkRe;
     static dispatch_once_t once;
@@ -229,7 +243,7 @@ static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *
     NSDictionary *codeAttrs = @{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:MAX(11.5, baseFont.pointSize - 1.0) weight:NSFontWeightRegular],
         NSForegroundColorAttributeName: baseColor,
-        NSBackgroundColorAttributeName: DDColor(DDControl),
+        NSBackgroundColorAttributeName: [DDColor(DDControl) colorWithAlphaComponent:0.65],
         NSParagraphStyleAttributeName: para
     };
     NSFont *boldFont = [NSFont systemFontOfSize:baseFont.pointSize weight:NSFontWeightSemibold];
@@ -253,10 +267,18 @@ static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *
         }
         NSArray<NSTextCheckingResult *> *bolds = [boldRe matchesInString:part.string options:0 range:NSMakeRange(0, part.length)];
         for (NSTextCheckingResult *hit in bolds.reverseObjectEnumerator) {
-            NSRange inner = [hit rangeAtIndex:1];
-            [part addAttribute:NSFontAttributeName value:boldFont range:inner];
-            [part deleteCharactersInRange:NSMakeRange(NSMaxRange(inner), 2)];
-            [part deleteCharactersInRange:NSMakeRange(hit.range.location, 2)];
+            NSString *innerText = [[part.string substringWithRange:[hit rangeAtIndex:1]]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if (!innerText.length) {
+                [part deleteCharactersInRange:hit.range];
+            } else {
+                NSAttributedString *styledBold = [[NSAttributedString alloc] initWithString:innerText attributes:@{
+                    NSFontAttributeName: boldFont,
+                    NSForegroundColorAttributeName: baseColor,
+                    NSParagraphStyleAttributeName: para
+                }];
+                [part replaceCharactersInRange:hit.range withAttributedString:styledBold];
+            }
         }
         [out appendAttributedString:part];
     };
@@ -272,6 +294,22 @@ static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *
     }
     if (cursor < line.length) {
         appendProse([line substringFromIndex:cursor]);
+    }
+    return out;
+}
+
+static NSMutableAttributedString *DDStyleInlineMarkdownMultiline(NSString *text, NSFont *baseFont, NSColor *baseColor, NSParagraphStyle *para) {
+    NSString *clean = [DDStripTrailingSkydiveDot(text) stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
+    NSArray<NSString *> *lines = [clean componentsSeparatedByString:@"\n"];
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        if (i > 0) {
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:@{
+                NSFontAttributeName: baseFont,
+                NSParagraphStyleAttributeName: para
+            }]];
+        }
+        [out appendAttributedString:DDStyleInlineMarkdown(lines[i], baseFont, baseColor, para)];
     }
     return out;
 }
@@ -305,8 +343,8 @@ static NSString *DDCircledNumber(NSInteger n) {
     scale = MIN(1.6, MAX(0.8, scale));
 
     NSFont *headingFont = [NSFont systemFontOfSize:round(15.5 * scale * 2) / 2 weight:NSFontWeightSemibold];
-    NSFont *bodyFont = [NSFont systemFontOfSize:round(14.5 * scale * 2) / 2 weight:NSFontWeightRegular];
-    NSFont *itemFont = [NSFont systemFontOfSize:round(14.0 * scale * 2) / 2 weight:NSFontWeightMedium];
+    NSFont *bodyFont = [NSFont systemFontOfSize:round(15.0 * scale * 2) / 2 weight:NSFontWeightRegular];
+    NSFont *itemFont = [NSFont systemFontOfSize:round(15.0 * scale * 2) / 2 weight:NSFontWeightMedium];
     NSFont *metaFont = [NSFont systemFontOfSize:round(12.5 * scale * 2) / 2 weight:NSFontWeightRegular];
     NSColor *accent = DDAccent();
 
@@ -316,11 +354,11 @@ static NSString *DDCircledNumber(NSInteger n) {
     hPara.lineSpacing = 3.5;
 
     NSMutableParagraphStyle *bPara = [NSMutableParagraphStyle new];
-    bPara.lineSpacing = 5.5;
+    bPara.lineSpacing = 6.0;
     bPara.paragraphSpacing = 7.0;
 
     NSMutableParagraphStyle *itemPara = [NSMutableParagraphStyle new];
-    itemPara.lineSpacing = 4.5;
+    itemPara.lineSpacing = 5.0;
     itemPara.paragraphSpacing = 6.0;
     itemPara.firstLineHeadIndent = 2.0;
     itemPara.headIndent = 22.0;
@@ -332,27 +370,18 @@ static NSString *DDCircledNumber(NSInteger n) {
         }
     };
 
-    // Pending question first, even for a long brief (`ask_user`) rendered inside the brief without destroying suggestions
+    // Pending question renders directly under the single unified Liquid Glass title —
+    // no redundant "待您确认" sub-heading, and full inline Markdown formatting (**bold** / `code`).
     NSDictionary *pq = [dict[@"pending_question"] isKindOfClass:NSDictionary.class] ? dict[@"pending_question"] : nil;
     if (pq) {
         NSString *qText = [pq[@"question"] isKindOfClass:NSString.class] ? pq[@"question"] : @"";
         if (qText.length) {
             appendNewline();
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"待您确认" attributes:@{
-                NSFontAttributeName: headingFont,
-                NSForegroundColorAttributeName: DDColor(DDWarning),
-                NSParagraphStyleAttributeName: hPara
-            }]];
-            appendNewline();
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:qText attributes:@{
-                NSFontAttributeName: itemFont,
-                NSForegroundColorAttributeName: ink,
-                NSParagraphStyleAttributeName: bPara
-            }]];
+            [out appendAttributedString:DDStyleInlineMarkdownMultiline(qText, itemFont, ink, bPara)];
         }
     }
 
-    // 1) Sections (blue headings + crisp body)
+    // 1) Sections (accent headings + crisp body)
     NSArray *sections = [dict[@"sections"] isKindOfClass:NSArray.class] ? dict[@"sections"] : @[];
     for (id rawSec in sections) {
         if (![rawSec isKindOfClass:NSDictionary.class]) continue;
@@ -368,7 +397,7 @@ static NSString *DDCircledNumber(NSInteger n) {
         }
         if (body.length) {
             appendNewline();
-            [out appendAttributedString:DDStyleInlineMarkdown(body, bodyFont, ink, bPara)];
+            [out appendAttributedString:DDStyleInlineMarkdownMultiline(body, bodyFont, ink, bPara)];
         }
     }
 
@@ -506,7 +535,7 @@ static NSString *DDCircledNumber(NSInteger n) {
 }
 
 static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width, CGFloat scale) {
-    if (question || ![item[@"detail"] isKindOfClass:NSString.class] || ![item[@"detail"] length]) return ceil(42*scale);
+    if (question || ![item[@"detail"] isKindOfClass:NSString.class] || ![item[@"detail"] length]) return ceil(45*scale);
     NSFont *font = [NSFont systemFontOfSize:12*scale];
     NSRect rect = [item[@"detail"] boundingRectWithSize:NSMakeSize(width-42, CGFLOAT_MAX)
         options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
@@ -538,12 +567,22 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     DDPane *container = DDPanel(self.answerBodyPane, frame, nil, 0);
     self.briefControls = container;
     CGFloat width = NSWidth(frame);
-    DDDivider(container,0);
+    BOOL darkSurface = DDDark(self.answerPanel.appearance ?: NSApp.effectiveAppearance);
+    NSView *hairline = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, 0.5)];
+    hairline.wantsLayer = YES;
+    hairline.layer.backgroundColor = darkSurface
+        ? [[NSColor whiteColor] colorWithAlphaComponent:0.14].CGColor
+        : [[NSColor blackColor] colorWithAlphaComponent:0.10].CGColor;
+    [container addSubview:hairline];
+
+    NSColor *hintInk = darkSurface
+        ? [NSColor colorWithSRGBRed:0.78 green:0.82 blue:0.88 alpha:0.78]
+        : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.82];
     CGFloat y = 0;
-    CGFloat listHeight = NSHeight(frame) - (isQuestion ? 34 : 70);
-    DDText(container, isQuestion ? @"点击选择，或说出序号" : @"勾选要修改的项目", NSMakeRect(2, 6, width-4, 20),
-        12, NSFontWeightMedium, DDMuted());
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 30, width, listHeight)];
+    CGFloat listHeight = MAX(42.0, NSHeight(frame) - (isQuestion ? 36.0 : 74.0));
+    DDText(container, isQuestion ? @"点击选择，或说出序号" : @"勾选要修改的项目", NSMakeRect(0, 10, width, 18),
+        12.5, NSFontWeightMedium, hintInk);
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 34, width, listHeight)];
     scroll.drawsBackground = NO;
     scroll.hasVerticalScroller = YES;
     scroll.autohidesScrollers = YES;
@@ -574,15 +613,15 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
             button.lineBreakMode = NSLineBreakByTruncatingMiddle;
             button.state = [selected containsObject:item[@"id"]] ? NSControlStateValueOn : NSControlStateValueOff;
         }
-        button.font = [NSFont systemFontOfSize:13*scale weight:NSFontWeightMedium];
+        button.font = [NSFont systemFontOfSize:(isQuestion ? 14.0 : 13.5)*scale weight:NSFontWeightMedium];
         button.toolTip = label;
         CGFloat rowH = DDBriefRowHeight(item, isQuestion, width, scale);
-        CGFloat buttonH = ceil((isQuestion ? 37 : 32)*scale);
-        button.frame = NSMakeRect(2, y+1, width-10, buttonH);
+        CGFloat buttonH = ceil((isQuestion ? 39 : 32)*scale);
+        button.frame = NSMakeRect(0, y + 1, width, buttonH);
         [rows addSubview:button];
         if (!isQuestion && [item[@"detail"] isKindOfClass:NSString.class] && [item[@"detail"] length]) {
             [button setAccessibilityHelp:item[@"detail"]];
-            DDWrap(rows, item[@"detail"], NSMakeRect(26,y+buttonH,width-42,rowH-buttonH-6), 12*scale);
+            DDWrap(rows, item[@"detail"], NSMakeRect(26,y+buttonH,width-34,rowH-buttonH-6), 12*scale);
         }
         y += rowH;
         [buttons addObject:button];
@@ -592,8 +631,8 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     scroll.documentView = rows;
     [container addSubview:scroll];
     if (!isQuestion) {
-        DDText(container, @"另存修订稿，不发送", NSMakeRect(2, NSHeight(frame)-31, width-158, 22), 12, NSFontWeightRegular, DDMuted());
-        DDButton *apply = [[DDButton alloc] initWithFrame:NSMakeRect(width-151,NSHeight(frame)-36,148,33)];
+        DDText(container, @"另存修订稿，不发送", NSMakeRect(0, NSHeight(frame)-31, width-158, 22), 12.5, NSFontWeightRegular, hintInk);
+        DDButton *apply = [[DDButton alloc] initWithFrame:NSMakeRect(width-148,NSHeight(frame)-36,148,33)];
         apply.target = self;
         apply.action = @selector(sendBriefSelection:);
         apply.title = @"修改所选项";
@@ -655,24 +694,22 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
         self.briefHiddenByAppSwitch = NO;
     }
 
-    NSColor *bgColor = DDColor(DDSurface);
-    NSColor *inkColor = DDColor(DDInk);
-    NSColor *mutedColor = DDMuted();
-    NSColor *borderColor = DDColor(DDBorder);
-    NSAppearance *forcedApp = nil;
-    if ([theme isEqualToString:@"light"]) {
-        bgColor = [NSColor colorWithSRGBRed:0.99 green:0.99 blue:1.0 alpha:0.96];
-        inkColor = [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.14 alpha:1.0];
-        mutedColor = [NSColor colorWithSRGBRed:0.38 green:0.42 blue:0.48 alpha:1.0];
-        borderColor = [NSColor colorWithSRGBRed:0.84 green:0.87 blue:0.91 alpha:0.85];
-        forcedApp = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
-    } else if ([theme isEqualToString:@"dark"]) {
-        bgColor = [NSColor colorWithSRGBRed:0.10 green:0.11 blue:0.14 alpha:0.95];
-        inkColor = [NSColor colorWithSRGBRed:0.95 green:0.96 blue:0.98 alpha:1.0];
-        mutedColor = [NSColor colorWithSRGBRed:0.65 green:0.69 blue:0.76 alpha:1.0];
-        borderColor = [NSColor colorWithSRGBRed:0.26 green:0.29 blue:0.36 alpha:0.85];
-        forcedApp = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    }
+    BOOL darkSurface = [theme isEqualToString:@"dark"]
+        ? YES
+        : ([theme isEqualToString:@"light"] ? NO : DDDark(NSApp.effectiveAppearance));
+    NSAppearance *forcedApp = [NSAppearance appearanceNamed:darkSurface ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight];
+    NSColor *inkColor = darkSurface
+        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.96]
+        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.95];
+    NSColor *mutedColor = darkSurface
+        ? [NSColor colorWithSRGBRed:0.78 green:0.82 blue:0.88 alpha:0.78]
+        : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.82];
+    NSColor *warnBadgeColor = darkSurface
+        ? [NSColor colorWithSRGBRed:0.98 green:0.75 blue:0.14 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.85 green:0.47 blue:0.02 alpha:1.0];
+    CGColorRef dividerCg = darkSurface
+        ? [[NSColor whiteColor] colorWithAlphaComponent:0.14].CGColor
+        : [[NSColor blackColor] colorWithAlphaComponent:0.10].CGColor;
 
     NSDictionary *question = [dict[@"pending_question"] isKindOfClass:NSDictionary.class] ? dict[@"pending_question"] : nil;
     NSArray *rawControls = question ? question[@"options"] : dict[@"checklist"];
@@ -704,27 +741,37 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
         return;
     }
     if (self.confirmPanel.visible || !self.floatingPanel.visible) return;
+    doudive_skydive_canvas_clear_text_overlays();
     [self ensureBriefAppSwitchObserver];
 
     NSScreen *screen = self.floatingPanel.screen ?: NSScreen.mainScreen;
-    CGFloat width = MIN(500.0, MAX(360.0, NSWidth(screen.visibleFrame) - 40.0));
-    CGFloat contentWidth = width - 42.0;
-    NSRect inkRect = [styled boundingRectWithSize:NSMakeSize(contentWidth - 8, CGFLOAT_MAX)
+    CGFloat width = MIN(480.0, MAX(360.0, NSWidth(screen.visibleFrame) - 40.0));
+    CGFloat padX = 24.0;
+    CGFloat padY = 20.0;
+    CGFloat innerW = width - padX * 2.0;
+    CGFloat contentWidth = innerW;
+    NSRect inkRect = [styled boundingRectWithSize:NSMakeSize(contentWidth - 8.0, CGFLOAT_MAX)
         options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-    CGFloat textHeight = MAX(56.0, ceil(NSHeight(inkRect)) + 26.0);
+    CGFloat textHeight = MAX(32.0, ceil(NSHeight(inkRect)) + 16.0);
     CGFloat scale = [style[@"font_scale"] respondsToSelector:@selector(doubleValue)] ?
         MAX(1, MIN(1.45,[style[@"font_scale"] doubleValue])) : 1;
     CGFloat maxH = MIN(680.0, floor(NSHeight(screen.visibleFrame) * 0.74));
     CGFloat rowsH = 0;
-    for (NSDictionary *item in items) rowsH += DDBriefRowHeight(item, question != nil, width-36, scale);
-    CGFloat controlsH = items.count ? MIN(rowsH+(question ? 34:70), MAX(140, floor(maxH*.52))) : 0;
-    CGFloat viewport = MIN(textHeight, MIN(560.0, MAX(60, maxH-controlsH)));
-    CGFloat headerH = 40.0;
-    NSRect controlsFrame = NSMakeRect(18,headerH+viewport+6,width-36,controlsH);
-
+    for (NSDictionary *item in items) rowsH += DDBriefRowHeight(item, question != nil, innerW, scale);
+    CGFloat controlsH = items.count ? MIN(rowsH + (question ? 38.0 : 74.0), MAX(168.0, floor(maxH * 0.56))) : 0.0;
+    CGFloat controlsGap = items.count ? 12.0 : 0.0;
+    CGFloat headerH = 26.0;
+    CGFloat dividerY = padY + headerH + 12.0;
+    CGFloat contentTopY = dividerY + 12.0;
+    CGFloat viewport = MIN(textHeight, MIN(520.0, MAX(44.0, maxH - contentTopY - controlsGap - controlsH - padY)));
+    CGFloat desiredH = ceil(contentTopY + viewport + controlsGap + controlsH + padY);
+    NSRect scrollFrame = NSMakeRect(padX - 4.0, contentTopY, innerW + 8.0, viewport);
+    NSRect controlsFrame = NSMakeRect(padX, contentTopY + viewport + controlsGap, innerW, controlsH);
+    CGFloat titleX = question ? (padX + 26.0) : padX;
+    CGFloat titleW = MAX(80.0, width - titleX - 80.0);
 
     // IN-PLACE REUSE: preserve scroll offset and text selection when updating the same brief!
-    if (self.answerPanel && self.answerTextView && self.answerScrollView
+    if (self.answerPanel && self.answerTextView && self.answerScrollView && self.answerGlassView
         && [self.currentBriefId isEqualToString:briefId]) {
         [self.answerProgressTimer invalidate];
         self.answerProgressTimer = nil;
@@ -735,28 +782,32 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
         NSArray<NSValue *> *savedSel = newQuestion ? @[] : [self.answerTextView.selectedRanges copy];
 
         self.answerPanel.appearance = forcedApp;
-        self.answerBodyPane.tint = bgColor;
-        self.answerBodyPane.stroke = borderColor;
-        [self.answerBodyPane setNeedsDisplay:YES];
         self.answerTitleLabel.stringValue = title;
         self.answerTitleLabel.textColor = inkColor;
+        self.answerTitleLabel.frame = NSMakeRect(titleX, padY, titleW, headerH);
+        if (self.answerHeaderBadge) {
+            self.answerHeaderBadge.hidden = (question == nil);
+            self.answerHeaderBadge.contentTintColor = warnBadgeColor;
+        }
+        if (self.answerHeaderDivider) {
+            self.answerHeaderDivider.frame = NSMakeRect(padX, dividerY, innerW, 0.5);
+            self.answerHeaderDivider.layer.backgroundColor = dividerCg;
+        }
 
         [self.answerTextView.textStorage setAttributedString:styled];
 
         // Resize gently if needed while preserving scroll & selection.
         NSRect frame = self.answerPanel.frame;
-        CGFloat desiredH = headerH + viewport + controlsH + 16.0;
-        if (fabs(frame.size.height - desiredH) > 8.0 || fabs(frame.size.width - width) > 8.0) {
+        if (fabs(frame.size.height - desiredH) > 4.0 || fabs(frame.size.width - width) > 4.0) {
             frame.size = NSMakeSize(width, desiredH);
             [self.answerPanel setFrame:frame display:YES];
+            self.answerGlassView.frame = NSMakeRect(0, 0, width, desiredH);
             self.answerBodyPane.frame = NSMakeRect(0, 0, width, desiredH);
-            self.answerScrollView.frame = NSMakeRect(16, headerH + 6, width - 28, viewport);
-            [self.answerTextView setFrameSize:NSMakeSize(contentWidth, MAX(viewport, textHeight))];
-        } else {
-            [self.answerTextView setFrameSize:NSMakeSize(contentWidth, MAX(viewport, textHeight))];
+            self.answerCopyBtn.frame = NSMakeRect(width - 70.0, 14.0, 26.0, 26.0);
+            self.answerCloseBtn.frame = NSMakeRect(width - 38.0, 14.0, 26.0, 26.0);
         }
-
-        self.answerScrollView.frame = NSMakeRect(16, headerH + 6, width - 28, viewport);
+        self.answerScrollView.frame = scrollFrame;
+        [self.answerTextView setFrameSize:NSMakeSize(contentWidth, MAX(viewport, textHeight))];
         [self installBriefControls:dict options:items frame:controlsFrame question:question != nil scale:scale];
 
         // Restore selection clamped to new string bounds
@@ -785,13 +836,13 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
         return;
     }
 
-    // Build a new persistent in-place brief panel
+    // Build a new persistent unified Apple Liquid Glass brief/question panel.
     [self dismissAnswer:nil];
     self.currentBriefId = briefId;
     self.briefPersistent = !ephemeral;
     self.answerVersion++;
 
-    NSRect frame = NSMakeRect(0, 0, width, headerH + viewport + controlsH + 16.0);
+    NSRect frame = NSMakeRect(0, 0, width, desiredH);
     DoudiveFloatingPanel *panel = [[DoudiveFloatingPanel alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
@@ -799,32 +850,49 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     panel.appearance = forcedApp;
     panel.becomesKeyOnlyIfNeeded = YES;
     panel.hidesOnDeactivate = NO;
-    panel.level = NSFloatingWindowLevel + 1;
+    // Interactive ask_user/brief sits cleanly above read-only Skydive platters (+2) and below high-risk confirm (+4).
+    panel.level = NSFloatingWindowLevel + 3;
     panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
-    panel.hasShadow = YES;
+    panel.hasShadow = !DDHasNativeLiquidGlass();
+    panel.movableByWindowBackground = YES;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
 
-    DDPane *body = [[DDPane alloc] initWithFrame:frame];
-    body.radius = 16;
-    body.tint = bgColor;
-    body.stroke = borderColor;
-    [body addSubview:[[DDLogoView alloc] initWithFrame:NSMakeRect(16, 10, 20, 20)]];
-    NSTextField *titleLbl = DDText(body, title, NSMakeRect(43, 9, width - 126, 22), 13.0, NSFontWeightSemibold, inkColor);
-    for (NSInteger i = 0; i < 2; i++) {
-        NSString *label = i ? @"收起简报" : @"复制内容";
-        NSButton *button = [NSButton buttonWithImage:DDSymbol(i ? @"xmark" : @"doc.on.doc", 13, NSFontWeightMedium)
-            target:self action:i ? @selector(dismissAnswer:) : @selector(copyAnswer:)];
-        button.frame = NSMakeRect(width - (i ? 38 : 68), 6.5, 28, 27);
-        button.bordered = NO;
-        button.contentTintColor = mutedColor;
-        button.toolTip = label;
-        [button setAccessibilityLabel:label];
-        [body addSubview:button];
-    }
-    DDDivider(body, headerH - 1);
+    DDGlassCardHost *body = [[DDGlassCardHost alloc] initWithFrame:frame];
+    body.tint = nil;
+    body.stroke = nil;
 
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, headerH + 6, width - 28, viewport)];
+    NSImageView *badge = DDIcon(body, @"questionmark.circle.fill", NSMakeRect(padX, padY + 3.0, 20.0, 20.0), 17.0, warnBadgeColor);
+    badge.hidden = (question == nil);
+
+    NSTextField *titleLbl = DDText(body, title, NSMakeRect(titleX, padY, titleW, headerH), 20.0, NSFontWeightSemibold, inkColor);
+
+    NSButton *copyBtn = DDMakeGlassMicroButton(
+        NSMakeRect(width - 70.0, 14.0, 26.0, 26.0), @"doc.on.doc", @"复制内容", mutedColor, darkSurface, 0.12, self, @selector(copyAnswer:));
+    copyBtn.alphaValue = 0.0;
+    [body addSubview:copyBtn];
+
+    NSButton *closeBtn = DDMakeGlassMicroButton(
+        NSMakeRect(width - 38.0, 14.0, 26.0, 26.0), @"xmark", @"收起", inkColor, darkSurface, 0.14, self, @selector(dismissAnswer:));
+    closeBtn.alphaValue = 0.42;
+    [body addSubview:closeBtn];
+
+    __weak NSButton *wCopy = copyBtn;
+    __weak NSButton *wClose = closeBtn;
+    body.onHoverChanged = ^(BOOL hovering) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.15;
+            wCopy.animator.alphaValue = hovering ? 0.95 : 0.0;
+            wClose.animator.alphaValue = hovering ? 1.0 : 0.42;
+        }];
+    };
+
+    NSView *divider = [[NSView alloc] initWithFrame:NSMakeRect(padX, dividerY, innerW, 0.5)];
+    divider.wantsLayer = YES;
+    divider.layer.backgroundColor = dividerCg;
+    [body addSubview:divider];
+
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:scrollFrame];
     scroll.drawsBackground = NO;
     scroll.hasVerticalScroller = YES;
     scroll.autohidesScrollers = YES;
@@ -835,21 +903,27 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     value.selectable = YES;
     value.richText = YES;
     value.drawsBackground = NO;
-    value.textContainerInset = NSMakeSize(2, 6);
+    value.textContainerInset = NSMakeSize(0, 2);
     value.textContainer.lineFragmentPadding = 4;
     value.textContainer.widthTracksTextView = YES;
     value.verticallyResizable = YES;
     value.autoresizingMask = NSViewWidthSizable;
     [value.textStorage setAttributedString:styled];
-    value.delegate=self;
-    value.linkTextAttributes=@{NSForegroundColorAttributeName:DDAccent(),NSUnderlineStyleAttributeName:@(NSUnderlineStyleSingle)};
+    value.delegate = self;
+    value.linkTextAttributes = @{NSForegroundColorAttributeName: DDAccent(), NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle)};
     [value setAccessibilityLabel:@"原位简报与清单"];
     scroll.documentView = value;
     [body addSubview:scroll];
 
-    panel.contentView = body;
+    NSView *glass = DDMakeLiquidGlassContainer(frame, 24.0, YES, body, darkSurface);
+    panel.contentView = glass;
     self.answerPanel = panel;
+    self.answerGlassView = glass;
     self.answerBodyPane = body;
+    self.answerHeaderDivider = divider;
+    self.answerHeaderBadge = badge;
+    self.answerCopyBtn = copyBtn;
+    self.answerCloseBtn = closeBtn;
     self.answerTitleLabel = titleLbl;
     self.answerScrollView = scroll;
     self.answerTextView = value;
@@ -864,8 +938,8 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
 // Structured native Markdown renderer: headings, bullets, numbered lists,
 // inline code pills, fenced code blocks, and bold emphasis. Safe & theme-aware.
 - (NSAttributedString *)styledAnswer:(NSString *)text {
-    NSString *clean = [[text ?: @"" stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
-        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *clean = DDStripTrailingSkydiveDot([[text ?: @"" stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
     if (!clean.length) return [[NSAttributedString alloc] initWithString:@""];
 
     static NSRegularExpression *headingRe, *bulletRe, *orderedRe;
@@ -876,12 +950,15 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
         orderedRe = [NSRegularExpression regularExpressionWithPattern:@"^(\\s*)(\\d+[\\.、])\\s*(.+)$" options:0 error:nil];
     });
 
-    NSFont *bodyFont = [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular];
-    NSFont *headingFont = [NSFont systemFontOfSize:14.5 weight:NSFontWeightSemibold];
-    NSFont *codeBlockFont = [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular];
-    NSColor *ink = DDColor(DDInk);
+    NSFont *bodyFont = [NSFont systemFontOfSize:15.0 weight:NSFontWeightRegular];
+    NSFont *headingFont = [NSFont systemFontOfSize:17.0 weight:NSFontWeightSemibold];
+    NSFont *codeBlockFont = [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular];
+    BOOL darkSurface = DDDark(NSApp.effectiveAppearance);
+    NSColor *ink = darkSurface
+        ? [NSColor colorWithSRGBRed:0.96 green:0.97 blue:0.99 alpha:0.95]
+        : [NSColor colorWithSRGBRed:0.09 green:0.10 blue:0.13 alpha:0.94];
     NSColor *accent = DDAccent();
-    NSColor *codeBg = DDColor(DDInset);
+    NSColor *codeBg = [DDColor(DDControl) colorWithAlphaComponent:0.55];
 
     NSMutableParagraphStyle *bodyPara = [NSMutableParagraphStyle new];
     bodyPara.lineSpacing = 5.5;
@@ -998,7 +1075,8 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
 }
 
 - (void)displayAnswer:(NSString *)text {
-    if (!text.length) {
+    NSString *cleanText = DDStripTrailingSkydiveDot(text);
+    if (!cleanText.length) {
         // Temporary empty-string hide only hides transient (non-persistent) replies;
         // explicit session clearing uses `clearSessionBriefAndAnswers:`.
         if (!self.briefPersistent) {
@@ -1010,66 +1088,67 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     self.currentBriefId = nil;
     [self dismissAnswer:nil];
     NSUInteger version = ++self.answerVersion;
-    self.lastAnswer = text;
+    self.lastAnswer = cleanText;
     // Structured or longer replies stay persistent until the user dismisses or clears session;
     // short one-line replies keep gentle auto-hide (paused on hover).
-    BOOL structured = [text containsString:@"\n"] || text.length > 90;
+    BOOL structured = [cleanText containsString:@"\n"] || cleanText.length > 90;
     if (structured) {
         self.briefPersistent = YES;
     }
-    double autoHideSeconds = fmin(22.0, fmax(5.0, 3.5 + (double)text.length * 0.095));
+    double autoHideSeconds = fmin(22.0, fmax(5.0, 3.5 + (double)cleanText.length * 0.095));
     if (self.confirmPanel.visible || !self.floatingPanel.visible) return;
+    doudive_skydive_canvas_clear_text_overlays();
     NSScreen *screen = self.floatingPanel.screen ?: NSScreen.mainScreen;
-    CGFloat width = MIN(structured ? 520 : 396, NSWidth(screen.visibleFrame) - 32);
-    CGFloat contentWidth = width - 42;
-    NSAttributedString *answer = [self styledAnswer:text];
-    NSRect ink = [answer boundingRectWithSize:NSMakeSize(contentWidth - 8, CGFLOAT_MAX)
+    BOOL darkSurface = DDDark(NSApp.effectiveAppearance);
+    NSColor *inkColor = darkSurface
+        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.96]
+        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.95];
+    NSColor *mutedColor = darkSurface
+        ? [NSColor colorWithSRGBRed:0.78 green:0.82 blue:0.88 alpha:0.78]
+        : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.82];
+    CGFloat width = MIN(structured ? 480.0 : 410.0, NSWidth(screen.visibleFrame) - 32.0);
+    CGFloat padX = 24.0;
+    CGFloat padY = 20.0;
+    CGFloat innerW = width - padX * 2.0;
+    NSAttributedString *answer = [self styledAnswer:cleanText];
+    NSRect ink = [answer boundingRectWithSize:NSMakeSize(innerW - 8.0, CGFLOAT_MAX)
         options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-    CGFloat textHeight = MAX(28, ceil(NSHeight(ink)) + 20);
-    CGFloat viewport = MIN(textHeight, MIN(480, floor(NSHeight(screen.visibleFrame) * 0.56)));
-    CGFloat headerH = 40;
-    NSRect frame = NSMakeRect(0, 0, width, headerH + viewport + 16);
+    CGFloat textHeight = MAX(26.0, ceil(NSHeight(ink)) + 12.0);
+    CGFloat viewport = MIN(textHeight, MIN(480.0, floor(NSHeight(screen.visibleFrame) * 0.56)));
+    CGFloat totalH = MAX(64.0, ceil(padY * 2.0 + viewport));
+    CGFloat effectiveRadius = (totalH <= 72.0 && !structured) ? round(totalH * 0.5) : 24.0;
+    effectiveRadius = MIN(effectiveRadius, floor(totalH * 0.5));
+
+    NSRect frame = NSMakeRect(0, 0, width, totalH);
     DoudiveFloatingPanel *panel = [[DoudiveFloatingPanel alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     panel.title = @"Doudive 回答";
+    panel.appearance = [NSAppearance appearanceNamed:darkSurface ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight];
     panel.becomesKeyOnlyIfNeeded = YES;
     panel.hidesOnDeactivate = NO;
-    panel.level = NSFloatingWindowLevel + 1;
+    panel.level = NSFloatingWindowLevel + 2;
     panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
-    panel.hasShadow = YES;
+    panel.hasShadow = !DDHasNativeLiquidGlass();
+    panel.movableByWindowBackground = YES;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-    DDPane *body = [[DDPane alloc] initWithFrame:frame];
-    body.radius = 18;
-    body.tint = DDColor(DDSurface);
-    body.stroke = DDColor(DDBorder);
-    [body addSubview:[[DDLogoView alloc] initWithFrame:NSMakeRect(16, 10, 20, 20)]];
-    NSString *headerTitle = structured ? @"Doudive 简报" : (text.length > 45 ? @"Doudive  ·  悬停暂停收起" : @"Doudive");
-    NSTextField *titleLbl = DDText(body, headerTitle, NSMakeRect(43, 9, width - 126, 22), 12.5, NSFontWeightSemibold, DDColor(DDInk));
-    for (NSInteger i = 0; i < 2; i++) {
-        NSString *label = i ? @"收起回答" : @"复制回答";
-        NSButton *button = [NSButton buttonWithImage:DDSymbol(i ? @"xmark" : @"doc.on.doc", 13, NSFontWeightMedium)
-            target:self action:i ? @selector(dismissAnswer:) : @selector(copyAnswer:)];
-        button.frame = NSMakeRect(width - (i ? 38 : 68), 6.5, 28, 27);
-        button.bordered = NO;
-        button.contentTintColor = DDMuted();
-        button.toolTip = label;
-        [button setAccessibilityLabel:label];
-        [body addSubview:button];
-    }
-    DDDivider(body, headerH - 1);
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, headerH + 6, width - 28, viewport)];
+
+    DDGlassCardHost *body = [[DDGlassCardHost alloc] initWithFrame:frame];
+    body.tint = nil;
+    body.stroke = nil;
+
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(padX - 4.0, padY, innerW + 8.0, viewport)];
     scroll.drawsBackground = NO;
     scroll.hasVerticalScroller = YES;
     scroll.autohidesScrollers = YES;
     scroll.scrollerStyle = NSScrollerStyleOverlay;
-    NSTextView *value = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, contentWidth, textHeight)];
+    NSTextView *value = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, innerW, textHeight)];
     value.editable = NO;
     value.selectable = YES;
     value.richText = YES;
     value.drawsBackground = NO;
-    value.textContainerInset = NSMakeSize(2, 6);
+    value.textContainerInset = NSMakeSize(0, 2);
     value.textContainer.lineFragmentPadding = 4;
     value.textContainer.widthTracksTextView = YES;
     value.verticallyResizable = YES;
@@ -1078,18 +1157,47 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     [value setAccessibilityLabel:@"回答内容"];
     scroll.documentView = value;
     [body addSubview:scroll];
+
+    // Identical hover-revealed circular micro-actions as Skydive Liquid Glass platters.
+    NSButton *copyBtn = DDMakeGlassMicroButton(
+        NSMakeRect(width - 70.0, 14.0, 26.0, 26.0), @"doc.on.doc", @"复制回答", mutedColor, darkSurface, 0.12, self, @selector(copyAnswer:));
+    copyBtn.alphaValue = 0.0;
+    [body addSubview:copyBtn];
+
+    NSButton *closeBtn = DDMakeGlassMicroButton(
+        NSMakeRect(width - 38.0, 14.0, 26.0, 26.0), @"xmark", @"收起回答", inkColor, darkSurface, 0.14, self, @selector(dismissAnswer:));
+    closeBtn.alphaValue = 0.0;
+    [body addSubview:closeBtn];
+
+    __weak NSButton *wCopy = copyBtn;
+    __weak NSButton *wClose = closeBtn;
+    body.onHoverChanged = ^(BOOL hovering) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.15;
+            wCopy.animator.alphaValue = hovering ? 0.95 : 0.0;
+            wClose.animator.alphaValue = hovering ? 1.0 : 0.0;
+        }];
+    };
+
     if (!structured) {
-        DDPane *progressTrack = DDPanel(body, NSMakeRect(18, NSHeight(frame) - 4, width - 36, 2), DDColor(DDSeparator), 1);
+        DDPane *progressTrack = DDPanel(body, NSMakeRect(24, totalH - 4, width - 48, 2), [DDColor(DDSeparator) colorWithAlphaComponent:0.4], 1);
         DDPane *progressFill = DDPanel(progressTrack, progressTrack.bounds, DDColor(DDBrandLight), 1);
-        progressFill.alphaValue = 0.68;
+        progressFill.alphaValue = 0.65;
         self.answerProgressFill = progressFill;
     } else {
         self.answerProgressFill = nil;
     }
-    panel.contentView = body;
+
+    NSView *glass = DDMakeLiquidGlassContainer(frame, effectiveRadius, YES, body, darkSurface);
+    panel.contentView = glass;
     self.answerPanel = panel;
+    self.answerGlassView = glass;
     self.answerBodyPane = body;
-    self.answerTitleLabel = titleLbl;
+    self.answerHeaderDivider = nil;
+    self.answerHeaderBadge = nil;
+    self.answerCopyBtn = copyBtn;
+    self.answerCloseBtn = closeBtn;
+    self.answerTitleLabel = nil;
     self.answerScrollView = scroll;
     self.answerTextView = value;
     [self positionAnswer:self.floatingPanel.frame];

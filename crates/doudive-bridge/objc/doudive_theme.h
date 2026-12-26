@@ -5,6 +5,9 @@
 typedef NS_ENUM(NSInteger, DDAppearanceMode) {
     DDFollowSystem, DDLight, DDDarkMode, DDModeCount
 };
+typedef NS_ENUM(NSInteger, DDBarStyle) {
+    DDBarStyleIsland = 0, DDBarStylePill = 1, DDBarStyleCount
+};
 typedef NS_ENUM(NSInteger, DDPalette) {
     DDBay, DDJade, DDDusk, DDSunset, DDPaletteCount
 };
@@ -20,10 +23,12 @@ typedef NS_ENUM(NSInteger, DDColorRole) {
 extern NSNotificationName const DDThemeDidChange;
 DDPalette DDCurrentPalette(void);
 DDAppearanceMode DDCurrentMode(void);
+DDBarStyle DDCurrentBarStyle(void);
 NSString *DDPaletteName(DDPalette palette);
 NSString *DDPaletteID(DDPalette palette);
 void DDRestoreAppearance(NSUserDefaults *defaults);
 void DDApplyAppearance(DDPalette palette, DDAppearanceMode mode, NSUserDefaults *defaults);
+void DDApplyBarStyle(DDBarStyle style, NSUserDefaults *defaults);
 BOOL DDDark(NSAppearance *appearance);
 
 // Dynamic AppKit colors. Use the explicit variants for palette samples and

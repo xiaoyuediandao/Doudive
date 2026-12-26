@@ -265,7 +265,14 @@ static void preferences(void) {
     require(DDCurrentPalette()==DDJade && DDDark(NSApp.effectiveAppearance),@"persisted mode");
     [prefs removePersistentDomainForName:suite];
     DDRestoreAppearance(prefs);
-    require(DDCurrentPalette()==DDBay && !NSApp.appearance,@"default preset");
+    require(DDCurrentPalette()==DDBay && !NSApp.appearance && DDCurrentBarStyle()==DDBarStyleIsland,@"default preset");
+    DDApplyBarStyle(DDBarStylePill, prefs);
+    DDApplyBarStyle(DDBarStyleIsland, nil);
+    DDRestoreAppearance(prefs);
+    require(DDCurrentBarStyle()==DDBarStylePill, @"bar style round trip");
+    [prefs removePersistentDomainForName:suite];
+    DDRestoreAppearance(prefs);
+    require(DDCurrentBarStyle()==DDBarStyleIsland, @"default bar style is dynamic island");
 }
 static DDGuideView *guideSample(void) {
     DDGuideView *guide=[[DDGuideView alloc] initWithFrame:NSMakeRect(0,0,470,150)];
@@ -502,6 +509,7 @@ int main(int argc, char **argv) {
         checkHalo();
         transitionChecks();
         preferences();
+        DDApplyBarStyle(DDBarStylePill, nil);
         gUI=[DoudiveUIController new];
         [gUI setupFloatingPanel];
         [gUI setupConfirmPillPanel];
@@ -868,6 +876,58 @@ int main(int argc, char **argv) {
             [gUI presentBriefFromJson:staleJson forceReopen:NO];
             require(gUI.answerPanel == nil && gUI.lastBriefJson == nil, @"stale session_gen replay rejected");
             puts("persistent-brief-lifecycle PASS");
+        }
+
+        // Native AppKit minimal Dynamic Island verification: collapsed pure-icon notch bar,
+        // strict right-wing no-expand safe zone, spectral flowing rim light, and spacious multi-line editor.
+        {
+            folder = [NSString stringWithUTF8String:argv[1]];
+            DDApplyAppearance(DDBay, DDDarkMode, nil);
+            DDApplyBarStyle(DDBarStyleIsland, nil);
+            DDCommandBar *bar = gUI.bar;
+            bar.immediate = YES;
+            [gUI.floatingPanel orderFrontRegardless];
+            require(bar.islandMode && !bar.islandCanvas.hidden && bar.glass.hidden && !bar.indicator.visible,
+                    @"island mode hides classic pill and detached indicator");
+            require(bar.editor.window == gUI.floatingPanel && bar.scroll.superview == bar.islandInputWell,
+                    @"editor mounted inside island input well");
+            require(bar.mark.superview == bar.islandCanvas && bar.mark.onObsidian,
+                    @"orb mounted inside island left wing");
+            require(!bar.islandExpanded && !bar.islandStartBtn.hidden && bar.islandDrawer.hidden,
+                    @"collapsed idle shows pure start symbol only");
+            require(NSPointInRect(NSMakePoint(NSMidX(bar.islandStartBtn.frame), NSMidY(bar.islandStartBtn.frame)), bar.islandButtonSafeRect),
+                    @"start button sits strictly inside right-wing no-expand safe zone");
+            require(!NSPointInRect(NSMakePoint(NSMidX(bar.mark.frame), NSMidY(bar.mark.frame)), bar.islandButtonSafeRect),
+                    @"left wing status triggers hover expand outside safe zone");
+            [bar layoutSubtreeIfNeeded];
+            savePNG(inSRGB(capture(bar, 2)), @"island-collapsed-idle");
+
+            // Active working state (collapsed): flowing rim light + waveform + pure stop symbol
+            bar.voice = YES;
+            bar.code = 3;
+            bar.statusStage = @"Working · 查找附件";
+            [bar updateMic];
+            [bar refresh];
+            [bar sampleLight:0.35];
+            [bar render:NO];
+            require(!bar.islandWaveBtn.hidden && !bar.islandStopBtn.hidden && bar.islandStartBtn.hidden,
+                    @"active collapsed right wing shows wave + stop");
+            require([bar.islandShortStatus.stringValue isEqualToString:@"工作中"],
+                    @"collapsed left wing shows concise working status");
+            savePNG(inSRGB(capture(bar, 2)), @"island-collapsed-working");
+
+            // Expanded spacious multi-line editor (zero extra tabs/menus!)
+            [bar setIslandExpanded:YES animated:NO focusEditor:NO];
+            require(bar.islandExpanded && !bar.islandDrawer.hidden && NSHeight(bar.scroll.frame) >= 112.0,
+                    @"expanded island opens spacious multi-line editor");
+            bar.editor.string = @"第一行：打开项目发布台检查版本号\n第二行：核对所有交付日期并保留原编号\n第三行：整理改动摘要，停在预览页等我确认";
+            [bar render:NO];
+            require([bar isIslandLockedOpen] && bar.islandSendBtn.activeState, @"draft locks island and enables send");
+            savePNG(inSRGB(capture(bar, 2)), @"island-expanded-typing");
+            bar.editor.string = @"";
+            [bar collapseIslandImmediately];
+            require(!bar.islandExpanded, @"collapse returns to compact notch");
+            puts("native-dynamic-island PASS");
         }
     }
     return 0;

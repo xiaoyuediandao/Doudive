@@ -233,6 +233,12 @@ pub enum StreamEvent {
         call_id: String,
         delta: String,
     },
+    /// Incremental raw JSON argument chunk for `screen_draw` so Doudive can live-type
+    /// bare screen typography and Liquid Glass platters onto the desktop as tokens arrive.
+    ScreenDrawDelta {
+        call_id: String,
+        delta: String,
+    },
     ToolCallReady(ToolInvocation),
     InvalidCall(String, CallIssue),
     Completed(TurnCompletion),

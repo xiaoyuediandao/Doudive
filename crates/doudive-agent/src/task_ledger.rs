@@ -2224,6 +2224,13 @@ impl TaskLedger {
             scene.front_bundle.as_deref().or(g.front_bundle.as_deref()),
         ) || scene.web_messaging
             || g.web_messaging;
+        let same_browser_window = !is_messaging
+            && !bundle_changed
+            && !pid_changed
+            && !win_id_changed
+            && g.front_window_id.is_some()
+            && g.front_window_id == scene.window_id
+            && is_browser_bundle(scene.front_bundle.as_deref().or(g.front_bundle.as_deref()));
         let recipient_changed = match (g.recipient_sig.as_deref(), scene.recipient_sig.as_deref()) {
             (Some(old), Some(new)) => old != new,
             _ => false,
@@ -2231,7 +2238,7 @@ impl TaskLedger {
         if bundle_changed
             || pid_changed
             || win_id_changed
-            || win_changed
+            || (win_changed && !same_browser_window)
             || (is_messaging && ax_changed)
             || recipient_changed
         {
@@ -5889,6 +5896,21 @@ fn target_family_for_action(action: &AgentAction, pid: i32) -> String {
     }
 }
 
+fn is_browser_bundle(bundle: Option<&str>) -> bool {
+    let Some(b) = bundle else {
+        return false;
+    };
+    let lower = b.to_ascii_lowercase();
+    lower.contains("safari")
+        || lower.contains("google.chrome")
+        || lower.contains("thebrowser.browser")
+        || lower.contains("mozilla.firefox")
+        || lower.contains("microsoft.edgemac")
+        || lower.contains("brave.browser")
+        || lower.contains("operasoftware")
+        || lower.contains("vivaldi")
+}
+
 fn is_messaging_bundle(bundle: Option<&str>) -> bool {
     let Some(b) = bundle else {
         return false;
@@ -6255,6 +6277,71 @@ mod tests {
         ledger.observe_scene(Some(100), Some("com.tencent.xinWeChat"), 0xBB02);
         assert!(ledger
             .authorize_write(&t_chat_a, CheckStage::BeforeCommit, Some(100), &abort)
+            .unwrap_err()
+            .to_string()
+            .contains("SCENE_CHANGED"));
+    }
+
+    #[test]
+    fn same_browser_window_title_refresh_does_not_false_block_click() {
+        let ledger = TaskLedger::new();
+        let abort = AtomicBool::new(false);
+        ledger.begin_task("打开火山方舟模型详情");
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(420),
+            front_bundle: Some("com.apple.Safari".into()),
+            window_id: Some(777),
+            window_sig: 0x1111,
+            ax_struct_sig: Some(0xAAA1),
+            recipient_sig: None,
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        let click = AgentAction::Click {
+            x: 340.0,
+            y: 570.0,
+            target: "生成与资产".into(),
+        };
+        let ticket = ledger.prepare_write_ticket_with_context(
+            &click,
+            Some(420),
+            Some("com.apple.Safari"),
+            FocusedInputKind::Other,
+        );
+        // Same Safari PID + same window_id, only page `<title>` (`window_sig`) refreshed after load.
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(420),
+            front_bundle: Some("com.apple.Safari".into()),
+            window_id: Some(777),
+            window_sig: 0x2222,
+            ax_struct_sig: Some(0xAAA2),
+            recipient_sig: None,
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        assert!(
+            ledger
+                .authorize_write_full(&ticket, CheckStage::BeforeCommit, Some(420), Some(777), &abort)
+                .is_ok(),
+            "same-window Safari page title change must not false-block ordinary browsing clicks"
+        );
+
+        // Switching to a different Safari window (`window_id` changes) STILL strictly blocks!
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(420),
+            front_bundle: Some("com.apple.Safari".into()),
+            window_id: Some(888),
+            window_sig: 0x3333,
+            ax_struct_sig: Some(0xAAA3),
+            recipient_sig: None,
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        assert!(ledger
+            .authorize_write_full(&ticket, CheckStage::BeforeCommit, Some(420), Some(888), &abort)
             .unwrap_err()
             .to_string()
             .contains("SCENE_CHANGED"));

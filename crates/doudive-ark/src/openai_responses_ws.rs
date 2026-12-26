@@ -58,15 +58,54 @@ pub fn build_prewarm_payload(
 ) -> Value {
     let mut tools = skydive_tools_schema(mode);
     options.configure_tools(&mut tools);
-    let mut body = json!({
-        "type": "response.create",
-        "model": model,
-        "store": false,
-        "generate": false,
-        "instructions": build_system_prompt(mode, custom_instructions),
-        "tools": tools,
-        "input": [],
-    });
+    if options.skydive_compact_tools && !options.read_article && !options.single_marker {
+        tools.retain(|t| {
+            !matches!(
+                t["name"].as_str(),
+                Some(
+                    "annotate_circle"
+                        | "annotate_box"
+                        | "annotate_arrow"
+                        | "annotate_spotlight"
+                        | "annotate_note"
+                        | "set_overlay_theme"
+                        | "clear_annotations"
+                        | "present_brief"
+                        | "gui_form"
+                        | "gui_fill"
+                        | "gui_select"
+                        | "gui_combo"
+                        | "ax_press"
+                        | "ax_set_value"
+                        | "gui_plan"
+                )
+            )
+        });
+    }
+    let mut body = if options.skydive_compact_tools && !custom_instructions.trim().is_empty() {
+        json!({
+            "type": "response.create",
+            "model": model,
+            "store": false,
+            "generate": false,
+            "tools": tools,
+            "input": [{
+                "type": "message",
+                "role": "system",
+                "content": [{ "type": "input_text", "text": custom_instructions.trim() }]
+            }],
+        })
+    } else {
+        json!({
+            "type": "response.create",
+            "model": model,
+            "store": false,
+            "generate": false,
+            "instructions": build_system_prompt(mode, custom_instructions),
+            "tools": tools,
+            "input": [],
+        })
+    };
     if options.require_tool_call && !tools.is_empty() {
         body["tool_choice"] = json!("required");
     }
@@ -78,6 +117,9 @@ pub fn build_prewarm_payload(
         options.openai_reasoning_effort,
         options.openai_backend,
     );
+    if options.openai_priority_tier {
+        body["service_tier"] = json!("priority");
+    }
     body
 }
 

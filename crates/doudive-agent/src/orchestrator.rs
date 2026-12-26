@@ -658,6 +658,9 @@ fn model_route_summary(s: &Settings) -> String {
         "静默视觉"
     };
     if s.live_backend == LiveBackendKind::Volcengine {
+        if s.effective_ark_fast_tier() {
+            return format!("火山方舟 Fast · {executor} (service_tier=fast) · {voice_tag}");
+        }
         if s.use_volcengine_native_audio() {
             return format!("火山豆包 · {executor} (原声单跳满血) · {voice_tag}");
         }
@@ -1422,7 +1425,9 @@ impl DoudiveRuntime {
                 let summary = (stop_capture
                     || next.enable_openai_steer != settings.enable_openai_steer
                     || next.ab_fast_tier != settings.ab_fast_tier
-                    || next.enable_openai_priority_tier != settings.enable_openai_priority_tier)
+                    || next.enable_openai_priority_tier != settings.enable_openai_priority_tier
+                    || next.ark_fast_tier != settings.ark_fast_tier
+                    || next.ark_fast_endpoint != settings.ark_fast_endpoint)
                     .then(|| model_route_summary(&next));
                 *settings = next;
                 drop(settings);
