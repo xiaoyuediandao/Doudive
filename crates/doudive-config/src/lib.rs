@@ -301,19 +301,19 @@ pub fn is_openai_native_audio_model(model: &str) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum AstraCostMode {
     /// Eco / 极简省钱版: audio turns on `gpt-6.3-astra` Standard (no Fast, effort=low)
-    /// with seamless handoff to `gpt-6.1-terra` Standard ($1/$5) on Steps 2..N & typed turns.
+    /// with seamless handoff to `gpt-6.2-sol` Standard ($2/$10) on Steps 2..N & typed turns.
     #[default]
     Eco,
-    /// Full / 满血旗舰版: full `gpt-6.3-astra` Fast (`priority`) end-to-end with adaptive effort
-    /// and cross-turn 6.3 WS conversation chains.
+    /// Full / 满血旗舰版: full `gpt-6.3-astra` Fast (`priority`) or Standard end-to-end with
+    /// adaptive effort and cross-turn 6.3 WS conversation chains.
     Full,
 }
 
 impl AstraCostMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Eco => "极简省钱版 (6.3 Std + Terra 接力)",
-            Self::Full => "满血旗舰版 (全程 6.3 Fast)",
+            Self::Eco => "极简省钱版 (6.3 Std + 6.2-Sol 接力)",
+            Self::Full => "满血旗舰版 (全程 6.3 Astra)",
         }
     }
 }

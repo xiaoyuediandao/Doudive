@@ -4158,6 +4158,15 @@ impl TaskLedger {
         Self::check_done_evidence_locked(&g).map(|_| ())
     }
 
+    /// Clears stale `open_app:*` failure locks and stale `expected_open_app` obligations when the
+    /// user pivots via a new mid-task audio instruction or when an app is confirmed not installed
+    /// on this Mac, while strictly preserving document/edit verification locks.
+    pub fn clear_open_app_failures(&self) {
+        let mut g = self.inner.lock();
+        g.failed_targets.retain(|k, _| !k.starts_with("open_app:"));
+        g.requirements.expected_open_app = None;
+    }
+
     /// STRICTLY READ-ONLY evidence validation: inspects whether all required edits, app launches,
     /// sends, execution receipts, and selected checklist items have verified evidence. NEVER mutates `TaskPhase`!
     pub fn check_done_evidence(&self) -> Result<&'static str, String> {

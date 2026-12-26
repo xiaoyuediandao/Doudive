@@ -207,7 +207,7 @@
     NSAlert *sheet=[NSAlert new];
     sheet.messageText = backend == 1 ? @"自定义 OpenAI 模型" : (backend == 2 ? @"自定义 Gemini Live 模型" : @"自定义接入点");
     sheet.informativeText = backend == 1
-        ? @"输入 OpenAI A/B 测试模型 ID，推荐使用 gpt-6.3-astra（原声单跳）或 gpt-6.1-terra（Whisper + Terra Fast）。"
+        ? @"输入 OpenAI 模型 ID，推荐使用 gpt-6.3-astra（原声单跳，极简模式自动接力 gpt-6.2-sol）。"
         : (backend == 2
             ? @"请输入 Gemini Live API 模型 ID（例如 gemini-4-live）。"
             : @"请输入方舟的模型 ID 或推理接入点 ID。使用自定义模型时，自动推理调整与复核会暂停。");
@@ -676,19 +676,19 @@
     BOOL oaiRealtime = backend == 1 && [idText.lowercaseString containsString:@"realtime"];
     BOOL isEco = ![self.astraCostMode isEqualToString:@"full"];
     BOOL effectiveFast = !isEco && self.abFastTier;
-    self.modelHelp.stringValue=custom?idText:(backend==1?(isEco?@"极简省钱版 · 6.3 Std 听原声 + 第 2 步起自动接力 Terra Std（省 75%–85%）":(effectiveFast?@"满血旗舰版 (Fast) · 全程 6.3 Astra Priority 极速通道（2×费用）":@"满血旗舰版 (Standard) · 全程 6.3 Astra Standard（已关 Fast，直省 50%）")):(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步")));
+    self.modelHelp.stringValue=custom?idText:(backend==1?(isEco?@"极简省钱版 · 6.3 Std 听原声 + 第 2 步起自动接力 6.2-Sol Std（$2/$10，省 ~75%）":(effectiveFast?@"满血旗舰版 (Fast) · 全程 6.3 Astra Priority 极速通道（2×费用）":@"满血旗舰版 (Standard) · 全程 6.3 Astra Standard（已关 Fast，直省 50%）")):(backend==2?@"全双工原生实时视频流 WebSocket":(primary?@"默认 · 极速响应式视频帧流":@"识别画面并决定下一步")));
     self.recoveryRow.hidden = backend == 1;
     self.openAiVoiceRow.hidden = backend != 1;
     self.abFastTierModelCheck.state = effectiveFast ? NSControlStateValueOn : NSControlStateValueOff;
     self.abFastTierModelCheck.enabled = !isEco && !oaiRealtime;
     self.openAiVoiceHelp.stringValue = isEco
-        ? @"极简版已自动关闭 Fast（6.3 Standard 听声 + Terra Standard 接力）"
+        ? @"极简版已自动关闭 Fast（6.3 Standard 听声 + 6.2-Sol Standard 接力）"
         : (effectiveFast
             ? @"满血版 · 已开启 Fast (Priority · 2×单价)，关闭可直省 50%"
             : @"满血版 · 当前为 Standard 标准档（已关 Fast，直省 50%）");
-    BOOL isDoubaoTurbo = (backend == 0 && [idText isEqualToString:@"doubao-seed-2-2-turbo-261215"]);
+    BOOL isDoubaoEvolving = (backend == 0 && ([idText isEqualToString:@"doubao-seed-evolving"] || [idText isEqualToString:@"doubao-seed-2-2-turbo-261215"]));
     BOOL isDoubaoFast = (backend == 0 && [idText isEqualToString:@"doubao-seed-2-1-lite-ultra-vision-260920"]);
-    self.doubaoTurboMenuItem.state = isDoubaoTurbo ? NSControlStateValueOn : NSControlStateValueOff;
+    self.doubaoTurboMenuItem.state = (backend == 0 && [idText isEqualToString:@"doubao-seed-evolving"]) ? NSControlStateValueOn : NSControlStateValueOff;
     self.doubaoFastMenuItem.state = isDoubaoFast ? NSControlStateValueOn : NSControlStateValueOff;
     self.ecoModeMenuItem.state = (backend == 1 && isEco) ? NSControlStateValueOn : NSControlStateValueOff;
     self.fullModeMenuItem.state = (backend == 1 && !isEco) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -696,12 +696,14 @@
     self.fastTierMenuItem.enabled = (backend == 1 && !isEco && !oaiRealtime);
     self.voiceReplyMenuItem.state = self.abVoiceReply ? NSControlStateValueOn : NSControlStateValueOff;
     if (backend == 0) {
-        self.modelMenu.title = isDoubaoTurbo
-            ? @"当前 · 火山豆包 2.2 Turbo (满血)…"
-            : (isDoubaoFast ? @"当前 · 火山豆包 2.1 极速…" : @"当前 · 火山方舟…");
+        self.modelMenu.title = [idText isEqualToString:@"doubao-seed-evolving"]
+            ? @"当前 · 火山豆包 Seed Evolving…"
+            : (isDoubaoFast
+                ? @"当前 · 火山豆包 2.1 极速…"
+                : (isDoubaoEvolving ? @"当前 · 火山豆包 2.2 Turbo…" : @"当前 · 火山方舟…"));
     } else if (backend == 1) {
         self.modelMenu.title = isEco
-            ? @"当前 · OpenAI 6.3 极简省钱版…"
+            ? @"当前 · OpenAI 6.3 + 6.2-Sol 极简…"
             : (effectiveFast ? @"当前 · OpenAI 6.3 满血 (Fast)…" : @"当前 · OpenAI 6.3 满血 (Standard)…");
     }
     self.bar.menu=[self.statusItem.menu copy];
@@ -716,7 +718,7 @@
     }
     self.modelStatus.stringValue = backend == 1
         ? (isEco
-            ? @"极简省钱版：首步用 6.3 Standard（关 Fast、锁 low）听原声，多步视觉自动接力 Terra Standard（$1/$5），费用直降 75%–85%，完整保留大字/浮板/语音。"
+            ? @"极简省钱版：首步用 6.3 Standard（关 Fast、锁 low）听原声，多步视觉自动接力 6.2-Sol Standard（$2/$10，智商对齐旗舰），费用直降 ~75%，完整保留屏幕裸字与浮板。"
             : (effectiveFast
                 ? @"满血旗舰版 (Fast)：全程 6.3 Astra Priority 极速通道（2×费用），保留完整跨轮多轮链与自适应思考，最接近原生 Skydive。"
                 : @"满血旗舰版 (Standard)：全程 6.3 Astra Standard（已关闭 Fast，比 Fast 直省 50%），保留完整跨轮多轮链与自适应思考。"))

@@ -689,11 +689,11 @@ static NSRunningApplication *DDVisibleOwner(void) {
     add(@"切换模式",@"cursorarrow.click",@selector(onCycleModeClicked:),@"");
     self.modeMenu=menu.itemArray.lastObject;
     [menu addItem:NSMenuItem.separatorItem];
-    add(@"火山豆包 · Seed 2.2 Turbo (四模态满血 · 推荐)",@"flame",@selector(onSelectDoubaoTurbo:),@"");
+    add(@"火山豆包 · Seed Evolving (四模态推荐 · 1.2s)",@"flame",@selector(onSelectDoubaoTurbo:),@"");
     self.doubaoTurboMenuItem=menu.itemArray.lastObject;
-    add(@"火山豆包 · Seed 2.1 Ultra Vision (极速 1.1s)",@"hare",@selector(onSelectDoubaoFast:),@"");
+    add(@"火山豆包 · Seed 2.1 Ultra Vision (极速 0.8s)",@"hare",@selector(onSelectDoubaoFast:),@"");
     self.doubaoFastMenuItem=menu.itemArray.lastObject;
-    add(@"OpenAI · 6.3 极简省钱版 (6.3 听声 + Terra)",@"leaf",@selector(onSelectEcoMode:),@"");
+    add(@"OpenAI · 6.3 极简省钱版 (6.3 听声 + 6.2-Sol)",@"leaf",@selector(onSelectEcoMode:),@"");
     self.ecoModeMenuItem=menu.itemArray.lastObject;
     add(@"OpenAI · 6.3 满血旗舰版 (全程 6.3 Astra)",@"sparkles",@selector(onSelectFullMode:),@"");
     self.fullModeMenuItem=menu.itemArray.lastObject;
@@ -1178,10 +1178,10 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
 - (void)onSelectDoubaoTurbo:(id)sender {
     (void)sender;
     self.backendSeg.selectedSegment = 0;
-    self.arkModelId = @"doubao-seed-2-2-turbo-261215";
+    self.arkModelId = @"doubao-seed-evolving";
     self.currentModelId = self.arkModelId;
     [self rebuildModelPopupForBackend:0];
-    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-2-2-turbo-261215" }];
+    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-evolving" }];
 }
 - (void)onSelectDoubaoFast:(id)sender {
     (void)sender;
