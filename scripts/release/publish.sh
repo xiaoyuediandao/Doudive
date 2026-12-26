@@ -2,10 +2,6 @@
 # Publish only a complete draft, never replace a previously public package.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-if [[ "${NOTARIZED:-false}" != true ]]; then
-    echo "Refusing to publish without Developer ID signing and successful Apple notarization." >&2
-    exit 1
-fi
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' assets/Info.plist)
 build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' assets/Info.plist)
 tag="v$version"
@@ -21,7 +17,11 @@ if [[ -n "$previous" ]]; then
         exit 1
     fi
 fi
-status="已使用 Apple Developer ID 签名并通过 Apple 公证。"
+if [[ "${NOTARIZED:-false}" == true ]]; then
+    status="已使用 Apple Developer ID 签名并通过 Apple 公证。"
+else
+    status="本次为跨机测试包，使用临时签名，尚未通过 Apple 公证。请先核对来源和校验值。如系统提示无法验证开发者，请参阅 [Apple 官方说明](https://support.apple.com/zh-cn/102445)。"
+fi
 arm="Doudive-$version-arm64.dmg"
 intel="Doudive-$version-x86_64.dmg"
 base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"

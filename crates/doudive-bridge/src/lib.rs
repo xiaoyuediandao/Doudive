@@ -1523,7 +1523,7 @@ pub fn fixture_command(command: Option<&str>) {
     extern "C" {
         fn doudive_fixture_command(text: *const c_char);
     }
-    let text = command.map(|value| CString::new(value).unwrap());
+    let text = command.and_then(|value| CString::new(value.replace('\0', "")).ok());
     unsafe { doudive_fixture_command(text.as_ref().map_or(std::ptr::null(), |s| s.as_ptr())) }
 }
 

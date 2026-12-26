@@ -833,13 +833,13 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
     NSString *tintStr = [el[@"tint"] isKindOfClass:NSString.class] ? [el[@"tint"] lowercaseString] : @"";
 
     NSColor *primaryInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.97]
+        ? [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.98]
         : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.95];
     NSColor *bodyInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.93 green:0.95 blue:0.98 alpha:0.90]
+        ? [NSColor colorWithSRGBRed:0.96 green:0.97 blue:0.99 alpha:0.94]
         : [NSColor colorWithSRGBRed:0.13 green:0.15 blue:0.20 alpha:0.90];
     NSColor *secondaryInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.78 green:0.82 blue:0.88 alpha:0.76]
+        ? [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.80]
         : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.80];
 
     NSMutableAttributedString *headerDoc = [[NSMutableAttributedString alloc] init];
@@ -865,36 +865,36 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
             }
         }
         NSFont *tf = DDSkydiveFont(titleStyle, 0, YES);
-        // Cap platter heading at crisp editorial scale (19-20pt) per Apple HIG / Fluent 2 cards.
-        if (tf.pointSize > 22.0) {
-            tf = [NSFont systemFontOfSize:20.0 weight:NSFontWeightSemibold];
+        // Compact, refined heading scale (16.5pt) so corner platters stay crisp and unobtrusive.
+        if (tf.pointSize > 16.5) {
+            tf = [NSFont systemFontOfSize:16.5 weight:NSFontWeightSemibold];
         }
-        [headerDoc appendAttributedString:DDSkydiveRichText(decoratedTitle, tf, primaryInk, NSTextAlignmentLeft, 3.0, NO, darkBg)];
+        [headerDoc appendAttributedString:DDSkydiveRichText(decoratedTitle, tf, primaryInk, NSTextAlignmentLeft, 2.5, NO, darkBg)];
         [copyLines addObject:title];
     }
     if (subtitle.length) {
         if (headerDoc.length) [headerDoc appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-        NSFont *sf = DDSkydiveFont(@"subheadline", 13.5, NO);
-        NSMutableAttributedString *sub = [DDSkydiveRichText(subtitle, sf, secondaryInk, NSTextAlignmentLeft, 3.5, NO, darkBg) mutableCopy];
+        NSFont *sf = DDSkydiveFont(@"subheadline", 12.0, NO);
+        NSMutableAttributedString *sub = [DDSkydiveRichText(subtitle, sf, secondaryInk, NSTextAlignmentLeft, 2.5, NO, darkBg) mutableCopy];
         NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-        p.paragraphSpacingBefore = 4.0;
-        p.lineSpacing = 3.5;
+        p.paragraphSpacingBefore = 2.5;
+        p.lineSpacing = 2.5;
         [sub addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, sub.length)];
         [headerDoc appendAttributedString:sub];
         [copyLines addObject:subtitle];
     }
     if (body.length) {
-        NSFont *bf = DDSkydiveFont(@"body", 15.0, NO);
-        NSMutableAttributedString *bd = [DDSkydiveRichText(body, bf, bodyInk, NSTextAlignmentLeft, 6.0, NO, darkBg) mutableCopy];
+        NSFont *bf = DDSkydiveFont(@"body", 13.5, NO);
+        NSMutableAttributedString *bd = [DDSkydiveRichText(body, bf, bodyInk, NSTextAlignmentLeft, 4.5, NO, darkBg) mutableCopy];
         NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-        p.lineSpacing = 6.0;
-        p.paragraphSpacing = 6.0;
+        p.lineSpacing = 4.5;
+        p.paragraphSpacing = 4.5;
         [bd addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, bd.length)];
         [bodyDoc appendAttributedString:bd];
         [copyLines addObject:body];
     }
     if (items.count) {
-        NSFont *itf = DDSkydiveFont(@"body", 14.5, NO);
+        NSFont *itf = DDSkydiveFont(@"body", 13.5, NO);
         NSUInteger idx = 0;
         for (id rawItem in items) {
             NSString *line = [rawItem isKindOfClass:NSString.class] ? DDSkydiveStripTrailingDot(rawItem) : @"";
@@ -904,11 +904,11 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
                 || [line hasPrefix:@"❌"] || [line hasPrefix:@"⚠️"] || [line hasPrefix:@"🖼️"]
                 || [line hasPrefix:@"🎬"] || [line hasPrefix:@"🎙️"] || [line hasPrefix:@"📄"];
             NSString *prefixed = hasOwnLead ? line : [NSString stringWithFormat:@"•  %@", line];
-            NSMutableAttributedString *li = [DDSkydiveRichText(prefixed, itf, bodyInk, NSTextAlignmentLeft, 5.0, NO, darkBg) mutableCopy];
+            NSMutableAttributedString *li = [DDSkydiveRichText(prefixed, itf, bodyInk, NSTextAlignmentLeft, 4.0, NO, darkBg) mutableCopy];
             NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-            p.paragraphSpacingBefore = (idx == 0 && body.length) ? 8.0 : (idx == 0 ? 0.0 : 8.0);
-            p.headIndent = hasOwnLead ? 0.0 : 14.0;
-            p.lineSpacing = 5.0;
+            p.paragraphSpacingBefore = (idx == 0 && body.length) ? 5.5 : (idx == 0 ? 0.0 : 5.0);
+            p.headIndent = hasOwnLead ? 0.0 : 13.0;
+            p.lineSpacing = 4.0;
             [li addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, li.length)];
             [bodyDoc appendAttributedString:li];
             [copyLines addObject:line];
@@ -929,36 +929,36 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
     panel.copyableText = copyText ?: @"";
 
     CGFloat w = panel.cardWidth;
-    CGFloat padX = 24.0;
-    CGFloat padY = 20.0;
+    CGFloat padX = 18.0;
+    CGFloat padY = 14.0;
     CGFloat innerW = w - padX * 2.0;
 
     CGFloat headerH = 0.0;
     if (headerDoc.length) {
-        NSRect hb = [headerDoc boundingRectWithSize:NSMakeSize(innerW - 28.0, 240.0)
+        NSRect hb = [headerDoc boundingRectWithSize:NSMakeSize(innerW - 24.0, 200.0)
                                             options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
         headerH = ceil(NSHeight(hb)) + 2.0;
     }
     CGFloat bodyH = 0.0;
     if (bodyDoc.length) {
-        NSRect bb = [bodyDoc boundingRectWithSize:NSMakeSize(innerW, 480.0)
+        NSRect bb = [bodyDoc boundingRectWithSize:NSMakeSize(innerW, 380.0)
                                           options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
         bodyH = ceil(NSHeight(bb)) + 4.0;
     }
 
     BOOL hasBoth = (headerH > 0.0 && bodyH > 0.0);
-    CGFloat dividerGap = hasBoth ? 24.0 : 0.0; // 12pt above + 0.5pt line + 11.5pt below
+    CGFloat dividerGap = hasBoth ? 14.0 : 0.0; // 7pt above + 0.5pt line + 6.5pt below
     CGFloat totalH = padY * 2.0 + headerH + dividerGap + bodyH;
-    totalH = MAX(64.0, MIN(580.0, ceil(totalH)));
+    totalH = MAX(50.0, MIN(440.0, ceil(totalH)));
 
-    // Compact single-line platters adopt a true pill silhouette; multi-line cards use smooth 24pt squircle.
-    CGFloat effectiveRadius = (totalH <= 72.0 && !hasBoth) ? round(totalH * 0.5) : panel.requestedRadius;
+    // Compact single-line platters adopt a true pill silhouette; multi-line cards use sleek 18pt squircle.
+    CGFloat effectiveRadius = (totalH <= 58.0 && !hasBoth) ? round(totalH * 0.5) : panel.requestedRadius;
     effectiveRadius = MIN(effectiveRadius, floor(totalH * 0.5));
 
     NSScreen *screen = DDSkydiveScreenForRect(panel.logicalTopX + w * 0.5, panel.logicalTopY + totalH * 0.5, NULL);
     NSRect appKitRect = DDSkydiveToAppKitRect(panel.logicalTopX, panel.logicalTopY, w, totalH);
     if (screen) {
-        NSRect safe = NSInsetRect(screen.visibleFrame, 16, 16);
+        NSRect safe = NSInsetRect(screen.visibleFrame, 14, 14);
         appKitRect.origin.x = MAX(NSMinX(safe), MIN(appKitRect.origin.x, NSMaxX(safe) - w));
         appKitRect.origin.y = MAX(NSMinY(safe), MIN(appKitRect.origin.y, NSMaxY(safe) - totalH));
     }
@@ -972,7 +972,7 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
     CGFloat cursorY = padY;
     if (headerH > 0.0) {
         panel.headerField.hidden = NO;
-        panel.headerField.frame = NSMakeRect(padX, cursorY, innerW - 28.0, headerH + 2.0);
+        panel.headerField.frame = NSMakeRect(padX, cursorY, innerW - 24.0, headerH + 2.0);
         panel.headerField.attributedStringValue = headerDoc;
         cursorY += headerH;
     } else {
@@ -982,7 +982,7 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
 
     if (hasBoth) {
         panel.dividerLine.hidden = NO;
-        panel.dividerLine.frame = NSMakeRect(padX, cursorY + 12.0, innerW, 0.5);
+        panel.dividerLine.frame = NSMakeRect(padX, cursorY + 7.0, innerW, 0.5);
         cursorY += dividerGap;
     } else {
         panel.dividerLine.hidden = YES;
@@ -997,9 +997,9 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
         panel.bodyField.stringValue = @"";
     }
 
-    // Flipped coordinates inside innerContent: top-right micro pill buttons at y = 14.
-    panel.closeButton.frame = NSMakeRect(w - 38.0, 14.0, 26.0, 26.0);
-    panel.clipButton.frame = NSMakeRect(w - 70.0, 14.0, 26.0, 26.0);
+    // Flipped coordinates inside innerContent: top-right micro pill buttons at y = 10.
+    panel.closeButton.frame = NSMakeRect(w - 34.0, 10.0, 24.0, 24.0);
+    panel.clipButton.frame = NSMakeRect(w - 62.0, 10.0, 24.0, 24.0);
 }
 
 static NSTextField *DDSkydiveMakePlatterLabel(void) {
@@ -1025,18 +1025,14 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     double ly1 = [el[@"y1"] doubleValue];
     double lx2 = [el[@"x2"] doubleValue];
     double ly2 = [el[@"y2"] doubleValue];
-    BOOL darkBg = el[@"dark_bg"] ? [el[@"dark_bg"] boolValue] : YES;
-    CGFloat radius = el[@"radius"] ? MAX(16.0, MIN(32.0, [el[@"radius"] doubleValue])) : 24.0;
-    CGFloat w = MAX(240.0, MIN(500.0, fabs(lx2 - lx1)));
+    BOOL darkBg = YES;
+    CGFloat radius = el[@"radius"] ? MAX(14.0, MIN(26.0, [el[@"radius"] doubleValue])) : 18.0;
+    CGFloat w = MAX(220.0, MIN(380.0, fabs(lx2 - lx1)));
     CGFloat topX = MIN(lx1, lx2);
     CGFloat topY = MIN(ly1, ly2);
 
-    NSColor *primaryInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.96]
-        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.94];
-    NSColor *secondaryInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.78]
-        : [NSColor colorWithSRGBRed:0.30 green:0.34 blue:0.42 alpha:0.82];
+    NSColor *primaryInk = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.98];
+    NSColor *secondaryInk = [NSColor colorWithSRGBRed:0.84 green:0.88 blue:0.94 alpha:0.84];
 
     DDSkydivePlatterPanel *panel = [[DDSkydivePlatterPanel alloc]
         initWithContentRect:DDSkydiveToAppKitRect(topX, topY, w, 96.0)
@@ -1083,13 +1079,13 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     [inner addSubview:panel.bodyField];
 
     NSButton *closeBtn = DDMakeGlassMicroButton(
-        NSMakeRect(w - 38.0, 14.0, 26.0, 26.0), @"xmark", @"关闭", primaryInk, darkBg, 0.14, panel, @selector(onCloseTapped:));
+        NSMakeRect(w - 34.0, 10.0, 24.0, 24.0), @"xmark", @"关闭", primaryInk, darkBg, 0.16, panel, @selector(onCloseTapped:));
     closeBtn.alphaValue = 0.0;
     [inner addSubview:closeBtn];
     panel.closeButton = closeBtn;
 
     NSButton *copyBtn = DDMakeGlassMicroButton(
-        NSMakeRect(w - 70.0, 14.0, 26.0, 26.0), @"doc.on.doc", @"复制", secondaryInk, darkBg, 0.12, panel, @selector(onCopyTapped:));
+        NSMakeRect(w - 62.0, 10.0, 24.0, 24.0), @"doc.on.doc", @"复制", secondaryInk, darkBg, 0.14, panel, @selector(onCopyTapped:));
     copyBtn.alphaValue = 0.0;
     [inner addSubview:copyBtn];
     panel.clipButton = copyBtn;

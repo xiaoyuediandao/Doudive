@@ -171,8 +171,8 @@ impl AudioPipeline {
     }
 
     /// Turn-segmented neural VAD for native-audio Responses API turns (OpenAI GPT-6.3 Astra &
-    /// Volcengine Doubao): runs `earshot 2.0.0` neural speech detection + `room.rs` periodicity
-    /// + `NoiseWindow` + 380ms pre-roll, while requiring `NORMAL_ONSET` (`0.012`) before neural
+    /// Volcengine Doubao): runs `earshot 2.0.0` neural speech detection, `room.rs` periodicity,
+    /// `NoiseWindow`, and 380ms pre-roll, while requiring `NORMAL_ONSET` (`0.012`) before neural
     /// speech confirmation so quiet ambient hum (`~0.004`) never pre-charges onset before a click.
     pub fn neural_utterance() -> Self {
         let pipe = Self::new();
@@ -472,11 +472,7 @@ impl AudioPipeline {
         let supported = low_gain && speech_present;
         let strict_speech = s.barge_in_strict && speech_present;
         let onset_threshold = if supported {
-            let soft_min = if s.utterance_mode {
-                0.006
-            } else {
-                minimum
-            };
+            let soft_min = if s.utterance_mode { 0.006 } else { minimum };
             (s.noise_floor * 0.8).max(soft_min)
         } else if strict_speech {
             (s.noise_floor * 3.0).clamp(0.020, 0.080)
@@ -721,7 +717,9 @@ mod tests {
         let pipe = AudioPipeline::neural_utterance();
         let quiet = [0.002f32; 320];
         for _ in 0..40 {
-            assert!(pipe.push_streaming(&quiet, false, false, false, 460).is_none());
+            assert!(pipe
+                .push_streaming(&quiet, false, false, false, 460)
+                .is_none());
         }
         let (_, heard) = pipe.speech_level();
         assert!(!heard, "quiet idle must never retain stale heard flag");

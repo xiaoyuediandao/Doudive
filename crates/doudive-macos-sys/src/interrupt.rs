@@ -453,6 +453,42 @@ impl HumanInterruptMonitor {
         pointer: bool,
         expected_epoch: u64,
     ) -> Option<Arc<AtomicBool>> {
+        self.input_flag_for_epoch_with(
+            owner,
+            pointer,
+            expected_epoch,
+            Instant::now,
+            Held::released,
+            |wait| {
+                if !wait.is_zero() {
+                    thread::sleep(wait);
+                }
+            },
+        )
+    }
+
+    fn input_flag_for_epoch_with(
+        &self,
+        owner: &Arc<AtomicBool>,
+        pointer: bool,
+        expected_epoch: u64,
+        clock: impl Fn() -> Instant + Copy,
+        released: impl Fn(Held) -> bool + Copy,
+        sleep: impl FnOnce(Duration),
+    ) -> Option<Arc<AtomicBool>> {
+        // Reconcile any missed KeyUp/MouseUp/FlagsChanged release via Quartz before
+        // acquiring the permit so a single swallowed release (e.g. global screenshot
+        // hotkey) cannot permanently lock out future actions.
+        if matches!(
+            self.check_release(pointer, clock, released),
+            Some(InputBlock::Key | InputBlock::Button | InputBlock::Modifier)
+        ) {
+            let recheck_wait = self.physical.lock().release.recheck_delay(clock());
+            if let Some(wait) = recheck_wait.filter(|w| *w <= Duration::from_millis(120)) {
+                sleep(wait);
+                let _ = self.check_release(pointer, clock, released);
+            }
+        }
         let current = self.interrupted.lock();
         if !Arc::ptr_eq(owner, &current) || owner.load(Ordering::Acquire) {
             return None;
@@ -461,7 +497,42 @@ impl HumanInterruptMonitor {
         if state.takeover_epoch != expected_epoch {
             return None;
         }
-        state.acquire(pointer, Instant::now())
+        state.acquire(pointer, clock())
+    }
+
+    /// Returns true iff `owner` is still the active task generation and has not been aborted
+    /// (Double-Esc / ManualStop / superseded by a newer turn).
+    pub fn is_owner_active(&self, owner: &Arc<AtomicBool>) -> bool {
+        let current = self.interrupted.lock();
+        Arc::ptr_eq(owner, &current) && !owner.load(Ordering::Acquire)
+    }
+
+    /// Coarse diagnostic label explaining why `input_flag_for_epoch` refused a permit.
+    pub fn diagnose_epoch_block(
+        &self,
+        owner: &Arc<AtomicBool>,
+        pointer: bool,
+        expected_epoch: u64,
+    ) -> String {
+        let current = self.interrupted.lock();
+        if !Arc::ptr_eq(owner, &current) {
+            return "owner_replaced".into();
+        }
+        if owner.load(Ordering::Acquire) {
+            return "owner_aborted".into();
+        }
+        drop(current);
+        let state = self.physical.lock();
+        if state.takeover_epoch != expected_epoch {
+            return format!(
+                "epoch_mismatch(hw={} != ticket={})",
+                state.takeover_epoch, expected_epoch
+            );
+        }
+        match state.blocker(pointer, Instant::now()) {
+            Some(reason) => format!("blocked({reason:?})"),
+            None => "none".into(),
+        }
     }
 
     /// Records a synthetic or programmatic human takeover event (used by deterministic R1 tests
@@ -1308,5 +1379,56 @@ mod tests {
             Some(InputBlock::ContextChange)
         );
         assert_eq!(state.blocker(false, now + Duration::from_millis(180)), None);
+    }
+
+    #[test]
+    fn input_flag_for_epoch_reconciles_missed_key_release_but_blocks_genuinely_held_key() {
+        use std::cell::Cell;
+
+        let m = monitor();
+        let owner = m.abort_flag();
+        let base = Instant::now();
+        {
+            let mut state = m.physical.lock();
+            state.held.keys = 1u128 << 12;
+            state.release.changed(base);
+        }
+        let epoch = m.takeover_epoch();
+
+        // 1) Genuinely held key (`released == false`) MUST stay blocked without sleeping.
+        let clock = Cell::new(base + Duration::from_millis(250));
+        let slept = Cell::new(false);
+        assert!(m
+            .input_flag_for_epoch_with(
+                &owner,
+                true,
+                epoch,
+                || clock.get(),
+                |_| false,
+                |_| slept.set(true),
+            )
+            .is_none());
+        assert!(!slept.get());
+
+        // 2) Missed KeyUp (`released == true`) reconciles via two observations and issues permit.
+        let clock2 = Cell::new(base + Duration::from_millis(500));
+        let slept_ms = Cell::new(0u128);
+        let permit = m.input_flag_for_epoch_with(
+            &owner,
+            true,
+            epoch,
+            || clock2.get(),
+            |_| true,
+            |wait| {
+                slept_ms.set(wait.as_millis());
+                clock2.set(clock2.get() + wait);
+            },
+        );
+        assert!(
+            permit.is_some(),
+            "missed KeyUp should reconcile cleanly instead of permanently locking out future turns"
+        );
+        assert!(slept_ms.get() >= 80 && slept_ms.get() <= 120);
+        assert!(m.physical.lock().held == Held::default());
     }
 }

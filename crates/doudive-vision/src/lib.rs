@@ -2,9 +2,11 @@ mod header;
 mod open_space;
 use anyhow::Result;
 pub use header::{header_boxes, panel_above, HeaderBox};
-pub use open_space::{find_open_space, sample_region_luma, OpenSpaceRect};
 use image::codecs::jpeg::JpegEncoder;
 use image::ColorType;
+pub use open_space::{
+    find_open_space, find_open_space_with_motion, sample_region_luma, OpenSpaceRect,
+};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -687,7 +689,7 @@ pub fn encode_ruled_roi_crop_jpeg(
         let text_w = digits * 12 - 2;
         let lx = px
             .saturating_sub(text_w / 2)
-            .clamp(2, out_w.saturating_sub(text_w + 2));
+            .clamp(2, out_w.saturating_sub(text_w + 2).max(2));
         draw_uint_scaled(&mut rgb, (out_w, out_h), (lx, 5), vx, 2, INK);
         vx += step_x;
     }
@@ -705,7 +707,9 @@ pub fn encode_ruled_roi_crop_jpeg(
         let digits = vy.to_string().len();
         let text_w = digits * 12 - 2;
         let lx = (PAD_L - 9).saturating_sub(text_w);
-        let ly = py.saturating_sub(7).clamp(PAD_T, out_h.saturating_sub(16));
+        let ly = py
+            .saturating_sub(7)
+            .clamp(PAD_T, out_h.saturating_sub(16).max(PAD_T));
         draw_uint_scaled(&mut rgb, (out_w, out_h), (lx, ly), vy, 2, INK);
         vy += step_y;
     }
@@ -822,6 +826,43 @@ impl FrameHub {
 
     pub fn latest(&self) -> Option<Arc<RawFrame>> {
         self.inner.read().latest.clone()
+    }
+
+    /// Computes a `160x100` per-cell temporal motion energy map (`0..=255`) from recent distinct
+    /// keyframes within `max_age`. Actively playing video regions (YouTube, Bilibili, media
+    /// players) light up strongly while static margins, letterboxes, and corners stay `0`.
+    /// Returns `None` when fewer than 2 recent frames exist or screen motion is negligible.
+    pub fn recent_motion_map(&self, max_age: Duration) -> Option<Vec<u8>> {
+        let guard = self.inner.read();
+        let now = Instant::now();
+        let recent: Vec<&RawFrame> = guard
+            .history
+            .iter()
+            .filter(|f| {
+                now.saturating_duration_since(f.received) <= max_age
+                    && f.luma_sig.len() == SIG_W * SIG_H
+            })
+            .map(|f| f.as_ref())
+            .collect();
+        if recent.len() < 2 {
+            return None;
+        }
+        let mut motion = vec![0u8; SIG_W * SIG_H];
+        for pair in recent.windows(2) {
+            let a = &pair[0].luma_sig;
+            let b = &pair[1].luma_sig;
+            for i in 0..motion.len() {
+                let d = a[i].abs_diff(b[i]);
+                if d > 12 {
+                    motion[i] = motion[i].saturating_add(d.saturating_sub(10).saturating_mul(2));
+                }
+            }
+        }
+        let active_cells = motion.iter().filter(|&&m| m > 0).count();
+        if active_cells < 64 {
+            return None;
+        }
+        Some(motion)
     }
 
     /// Returns up to `max_frames` distinct changed keyframes captured after `after_seq`

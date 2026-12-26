@@ -145,6 +145,7 @@ fn exact_label(scene: &Scene, label: &str) -> bool {
 
 /// An exact, unique control completes the Live phrase. Only the idle
 /// delay changes. Actual dispatch still needs a fresh hit and a ticket.
+#[allow(dead_code)]
 pub(crate) fn understood(rt: &DoudiveRuntime, text: &str) -> bool {
     let Some(label) = simple_label(text.trim()) else {
         return false;
@@ -334,6 +335,7 @@ impl Scene {
             && bridge::frontmost_bundle_id().as_deref() == Some(self.bundle.as_str())
     }
 
+    #[allow(dead_code)]
     fn action(&self, goal: &str, label: Option<&str>) -> Option<AgentAction> {
         if let Some(label) = label {
             let e = self.ax.instant_voice_target(label)?;
@@ -410,6 +412,7 @@ impl Scene {
         })
     }
 
+    #[allow(dead_code)]
     fn valid_hit(&self, rt: &DoudiveRuntime, action: &AgentAction) -> bool {
         if !self.current(rt) {
             return false;
@@ -483,6 +486,7 @@ pub(crate) fn prime(rt: &Arc<DoudiveRuntime>, alive: &Arc<AtomicBool>) {
 /// This handles only the literal click/scroll/key endpoint. A multi-step
 /// request, a potentially consequential label or a stale hit stays with the
 /// normal agent. An uncertain OS result is never repeated via a model retry.
+#[allow(dead_code)]
 pub(crate) async fn try_action(
     exec: &Execution,
     goal: &str,

@@ -52,7 +52,7 @@ jobs:
       - name: Sign and package
         id: package
         env:
-          REQUIRE_NOTARIZATION: "true"
+          REQUIRE_NOTARIZATION: ${{ vars.REQUIRE_NOTARIZATION }}
           DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
           DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
           APPLE_P8_BASE64: ${{ secrets.APPLE_P8_BASE64 }}

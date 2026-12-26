@@ -746,15 +746,19 @@ impl AgentAction {
             Self::RecordIntent { intent } => format!("记录目标 {intent}"),
             Self::ScreenDraw { payload_json } => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) {
-                    if let Some(headline) = v.get("elements").and_then(|e| e.as_array()).and_then(|arr| {
-                        arr.iter().find_map(|el| {
-                            el.get("title")
-                                .or_else(|| el.get("text"))
-                                .and_then(|s| s.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        })
-                    }) {
+                    if let Some(headline) =
+                        v.get("elements")
+                            .and_then(|e| e.as_array())
+                            .and_then(|arr| {
+                                arr.iter().find_map(|el| {
+                                    el.get("title")
+                                        .or_else(|| el.get("text"))
+                                        .and_then(|s| s.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })
+                            })
+                    {
                         let clipped: String = headline.chars().take(36).collect();
                         return format!("屏幕视觉展示 · {clipped}");
                     }
@@ -1354,12 +1358,18 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             anyhow::ensure!(val.is_object(), "gui_watch_screen 参数必须为 JSON 对象");
             let timeout_sec = val
                 .get("timeout_sec")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .map(|s| s.clamp(10, 600) as u64)
                 .unwrap_or(180);
             let settle_ms = val
                 .get("settle_ms")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .map(|m| m.clamp(300, 3000) as u64)
                 .unwrap_or(900);
             let reason = val

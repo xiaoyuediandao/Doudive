@@ -874,11 +874,9 @@ fn strip_target_noise(raw: &str) -> String {
         if s.to_lowercase().ends_with(suffix) && s.len() > suffix.len() {
             let cut = s.len() - suffix.len();
             if s.is_char_boundary(cut) {
-                let candidate = s[..cut]
-                    .trim()
-                    .trim_matches(|c: char| {
-                        matches!(c, '「' | '」' | '『' | '』' | '“' | '”' | '"' | '\'')
-                    });
+                let candidate = s[..cut].trim().trim_matches(|c: char| {
+                    matches!(c, '「' | '」' | '『' | '』' | '“' | '”' | '"' | '\'')
+                });
                 if !candidate.is_empty() {
                     s = candidate.to_owned();
                 }
@@ -1005,14 +1003,8 @@ pub(crate) fn resolve_ax_bounds(
         label = trimmed[first_tok.len()..].trim();
         let clean = strip_target_noise(label);
         if let Some(el) = element_by_id(Some(snap), first_tok) {
-            let near_box = dist_to_rect(
-                x,
-                y,
-                el.x1 as f64,
-                el.y1 as f64,
-                el.x2 as f64,
-                el.y2 as f64,
-            ) <= 80.0;
+            let near_box =
+                dist_to_rect(x, y, el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64) <= 80.0;
             if labels_agree(label, &el.title) || labels_agree(&clean, &el.title) || near_box {
                 return Some((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64));
             }
@@ -1030,10 +1022,11 @@ pub(crate) fn resolve_ax_bounds(
     let quoted = extract_quoted_segments(label);
     let label_low = label.to_lowercase();
 
+    type FuzzyMatchCandidate = ((f64, f64, f64, f64), u8, f64);
     // Tier 2: Exact title match (raw or suffix-stripped) within 60 norm units.
     let mut best_exact: Option<((f64, f64, f64, f64), f64)> = None;
     // Tier 3: Quoted or contained title match on interactive controls within 55 norm units.
-    let mut best_fuzzy: Option<((f64, f64, f64, f64), u8, f64)> = None;
+    let mut best_fuzzy: Option<FuzzyMatchCandidate> = None;
 
     for el in snap
         .elements
@@ -1103,10 +1096,7 @@ pub(crate) fn resolve_ax_bounds(
         }) {
             let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
             if d <= 40.0 {
-                nearby_compact.push((
-                    (el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64),
-                    d,
-                ));
+                nearby_compact.push(((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64), d));
             }
         }
         if nearby_compact.len() == 1 && nearby_compact[0].1 <= 22.0 {
@@ -1242,12 +1232,7 @@ pub(crate) fn snap_to_ax_center(
         Some(el) => is_large_container_or_editor(el) || w > 180.0 || h > 100.0,
         None => w > 180.0 || h > 100.0,
     };
-    if preserve_interior
-        && x >= x1 + 4.0
-        && x <= x2 - 4.0
-        && y >= y1 + 4.0
-        && y <= y2 - 4.0
-    {
+    if preserve_interior && x >= x1 + 4.0 && x <= x2 - 4.0 && y >= y1 + 4.0 && y <= y2 - 4.0 {
         return (x, y);
     }
     ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
@@ -1427,8 +1412,12 @@ where
             anyhow::bail!("INTERRUPTED_BY_USER");
         }
         if let Some(ctx) = &confirm.dispatch_ctx {
+            let is_os_launch = matches!(
+                action,
+                AgentAction::OpenApp { .. } | AgentAction::OpenUrl { .. }
+            );
             if ctx.ledger.takeover_epoch() != ctx.ticket.takeover_epoch
-                || ctx.interrupt.takeover_epoch() != ctx.ticket.takeover_epoch
+                || (!is_os_launch && ctx.interrupt.takeover_epoch() != ctx.ticket.takeover_epoch)
             {
                 anyhow::bail!("HUMAN_TAKEOVER: 确认期间检测到用户接管输入，已拦截旧操作");
             }
@@ -1488,6 +1477,33 @@ where
     Ok(())
 }
 
+fn acquire_dispatch_permit(
+    ctx: &WriteDispatchContext,
+    action: &AgentAction,
+) -> Result<Arc<AtomicBool>> {
+    if matches!(
+        action,
+        AgentAction::OpenApp { .. } | AgentAction::OpenUrl { .. }
+    ) {
+        anyhow::ensure!(
+            ctx.interrupt.is_owner_active(&ctx.owner_token),
+            "INTERRUPTED_BY_USER"
+        );
+        return Ok(ctx.owner_token.clone());
+    }
+    let is_ptr = is_pointer_action(action);
+    ctx.interrupt
+        .input_flag_for_epoch(&ctx.owner_token, is_ptr, ctx.ticket.takeover_epoch)
+        .ok_or_else(|| {
+            let detail = ctx.interrupt.diagnose_epoch_block(
+                &ctx.owner_token,
+                is_ptr,
+                ctx.ticket.takeover_epoch,
+            );
+            anyhow::anyhow!("HUMAN_TAKEOVER: 物理输入已被用户接管或冷却中，已拦截派发 ({detail})")
+        })
+}
+
 pub(crate) async fn dispatch_live_action_raw(
     frames: &doudive_vision::FrameHub,
     token: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1534,9 +1550,7 @@ pub(crate) async fn dispatch_live_action_raw(
         let target = Duration::from_millis(ms);
         let barge = confirm.barge_abort.as_ref();
         while start.elapsed() < target {
-            if token.load(Ordering::Acquire)
-                || barge.is_some_and(|f| f.load(Ordering::Acquire))
-            {
+            if token.load(Ordering::Acquire) || barge.is_some_and(|f| f.load(Ordering::Acquire)) {
                 anyhow::bail!("INTERRUPTED_BY_USER");
             }
             let rem = target.saturating_sub(start.elapsed());
@@ -1598,13 +1612,7 @@ pub(crate) async fn dispatch_live_action_raw(
             let inflight = ctx
                 .ledger
                 .begin_inflight_syscall(&ctx.ticket, cur_pid, cur_wid, &token)?;
-            let is_ptr = is_pointer_action(&action);
-            let permit = ctx
-                .interrupt
-                .input_flag_for_epoch(&ctx.owner_token, is_ptr, ctx.ticket.takeover_epoch)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("HUMAN_TAKEOVER: 物理输入已被用户接管或冷却中，已拦截派发")
-                })?;
+            let permit = acquire_dispatch_permit(ctx, &action)?;
             let cursor_sync: Option<doudive_macos_sys::CursorSyncFn> = match ctx.cursor_mode {
                 doudive_config::CursorMode::Secondary => {
                     Some(Arc::new(|x, y| bridge::overlay_move_cursor(x, y, true)))
@@ -1897,6 +1905,38 @@ pub(crate) async fn dispatch_live_action_raw(
                             content.chars().count()
                         ));
                     }
+                } else if should_paste_spreadsheet_tsv(effective_bundle, &content) {
+                    let tsv = normalize_tsv_for_paste(&content);
+                    if bridge::stage_clipboard_for_paste(&tsv) {
+                        let pid = front_pid.unwrap_or(0);
+                        // Never send Cmd+A + Backspace inside a spreadsheet when pasting TSV:
+                        // selecting a single cell and pressing Cmd+A selects the entire sheet!
+                        let via = ctl.paste_staged_clipboard(
+                            false,
+                            false,
+                            80,
+                            front_pid,
+                            effective_bundle,
+                            || false,
+                            || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
+                        )?;
+                        let rows = tsv.lines().count().max(1);
+                        let cols = tsv.lines().next().map_or(1, |l| l.split('\t').count());
+                        bridge::append_log(&format!(
+                            "[ACT] 电子表格 TSV 原子填充 ({sx:.0},{sy:.0}) · {rows}行×{cols}列 · {via}"
+                        ));
+                    } else {
+                        let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
+                        let prefer_keys =
+                            !cfg!(test) && front_pid.is_some_and(bridge::app_prefers_keystrokes);
+                        ctl.fill_text_live_with_keystroke_pref(
+                            &content,
+                            replace,
+                            false,
+                            front_pid,
+                            prefer_keys,
+                        )?;
+                    }
                 } else {
                     let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
                     let prefer_keys =
@@ -1947,6 +1987,8 @@ pub(crate) async fn dispatch_live_action_raw(
                         (' '..='~').contains(&c)
                             && doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some()
                     });
+                let is_spreadsheet_tsv =
+                    !is_mirror && should_paste_spreadsheet_tsv(cur_bundle.as_deref(), &content);
                 let mirror_paste_no_change = std::cell::Cell::new(false);
                 dispatch_type_text_with_pre_submit_gate(
                     &content,
@@ -1993,6 +2035,36 @@ pub(crate) async fn dispatch_live_action_raw(
                             ));
                             if !changed && !before_paste_sig.is_empty() {
                                 mirror_paste_no_change.set(true);
+                            }
+                        } else if is_spreadsheet_tsv {
+                            let tsv = normalize_tsv_for_paste(&content);
+                            if bridge::stage_clipboard_for_paste(&tsv) {
+                                let pid = front_pid.unwrap_or(0);
+                                let via = ctl.paste_staged_clipboard(
+                                    false,
+                                    false, // NEVER submit before the final pre-submit gate runs!
+                                    80,
+                                    front_pid,
+                                    cur_bundle.as_deref(),
+                                    || false,
+                                    || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
+                                )?;
+                                let rows = tsv.lines().count().max(1);
+                                let cols = tsv.lines().next().map_or(1, |l| l.split('\t').count());
+                                bridge::append_log(&format!(
+                                    "[ACT] 电子表格 TSV 原子粘贴 · {rows}行×{cols}列 · {via}"
+                                ));
+                            } else {
+                                let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
+                                let prefer_keys = !cfg!(test)
+                                    && front_pid.is_some_and(bridge::app_prefers_keystrokes);
+                                ctl.fill_text_live_with_keystroke_pref(
+                                    &content,
+                                    false,
+                                    false,
+                                    front_pid,
+                                    prefer_keys,
+                                )?;
                             }
                         } else {
                             // Always type body with submit=false first so mid-typing veto/chat-switch
@@ -2444,6 +2516,17 @@ fn preview_action(action: &AgentAction, geom: doudive_vision::DisplayGeometry) {
             );
         }
     }
+}
+
+/// Returns `true` when `content` is tab-delimited tabular text targeting a desktop
+/// spreadsheet app (Numbers / Excel / WPS / LibreOffice), where atomic TSV clipboard
+/// paste lands cleanly across rows & columns without keystroke drift or dropped tabs.
+pub(crate) fn should_paste_spreadsheet_tsv(bundle: Option<&str>, content: &str) -> bool {
+    doudive_macos_sys::is_spreadsheet_app(bundle) && content.contains('\t')
+}
+
+fn normalize_tsv_for_paste(content: &str) -> String {
+    content.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 #[cfg(test)]
@@ -3020,6 +3103,91 @@ mod tests {
         assert_eq!(
             super::snap_to_ax_center(636.0, 358.0, "空白区域，关闭浮层", Some(&snap)),
             (636.0, 358.0)
+        );
+    }
+
+    #[test]
+    fn open_app_bypasses_incidental_pointer_takeover_but_respects_hard_stop() {
+        use doudive_macos_sys::{HumanInterruptMonitor, InterruptReason};
+
+        let ledger = Arc::new(crate::task_ledger::TaskLedger::new());
+        ledger.begin_task("打开剪映专业版");
+        let interrupt = Arc::new(HumanInterruptMonitor::inert());
+        let owner_token = interrupt.abort_flag();
+        let open_act = AgentAction::OpenApp {
+            app_name: "剪映专业版".into(),
+        };
+        let click_act = AgentAction::Click {
+            x: 100.0,
+            y: 100.0,
+            target: "按钮".into(),
+        };
+        let open_ticket = ledger.prepare_write_ticket(&open_act, None, None);
+        let click_ticket = ledger.prepare_write_ticket(&click_act, None, None);
+
+        // Simulate incidental mouse movement bumping hardware takeover_epoch during model inference.
+        interrupt.record_human_takeover(InterruptReason::HumanMouseMove);
+
+        let open_ctx = super::WriteDispatchContext {
+            ledger: Arc::clone(&ledger),
+            interrupt: Arc::clone(&interrupt),
+            owner_token: Arc::clone(&owner_token),
+            text_ledger: doudive_macos_sys::input::TextLedger::default(),
+            ticket: open_ticket,
+            cursor_mode: doudive_config::CursorMode::System,
+        };
+        let click_ctx = super::WriteDispatchContext {
+            ledger: Arc::clone(&ledger),
+            interrupt: Arc::clone(&interrupt),
+            owner_token: Arc::clone(&owner_token),
+            text_ledger: doudive_macos_sys::input::TextLedger::default(),
+            ticket: click_ticket,
+            cursor_mode: doudive_config::CursorMode::System,
+        };
+
+        // OpenApp does not touch physical mouse/keyboard -> MUST succeed when not hard-stopped.
+        assert!(
+            super::acquire_dispatch_permit(&open_ctx, &open_act).is_ok(),
+            "OpenApp should not be blocked by incidental pointer motion"
+        );
+        // Physical Click MUST still be strictly blocked with HUMAN_TAKEOVER + diagnostic detail.
+        let click_err = super::acquire_dispatch_permit(&click_ctx, &click_act)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            click_err.contains("HUMAN_TAKEOVER") && click_err.contains("epoch_mismatch"),
+            "unexpected click error: {click_err}"
+        );
+
+        // Manual stop / Double-Esc MUST STILL immediately block OpenApp!
+        interrupt.trigger_manual_stop();
+        assert!(super::acquire_dispatch_permit(&open_ctx, &open_act)
+            .unwrap_err()
+            .to_string()
+            .contains("INTERRUPTED_BY_USER"));
+    }
+
+    #[test]
+    fn spreadsheet_tsv_paste_detection_and_normalization() {
+        assert!(super::should_paste_spreadsheet_tsv(
+            Some("com.apple.iWork.Numbers"),
+            "品名\t价格\t销量\t店铺\n茅台\t1699\t200万+\t自营"
+        ));
+        assert!(super::should_paste_spreadsheet_tsv(
+            Some("com.microsoft.Excel"),
+            "A\tB"
+        ));
+        assert!(!super::should_paste_spreadsheet_tsv(
+            Some("com.apple.iWork.Numbers"),
+            "单个单元格内容"
+        ));
+        assert!(!super::should_paste_spreadsheet_tsv(
+            Some("com.apple.TextEdit"),
+            "A\tB\n1\t2"
+        ));
+        assert_eq!(
+            super::normalize_tsv_for_paste("a\tb\r\n1\t2\r3\t4"),
+            "a\tb\n1\t2\n3\t4"
         );
     }
 }

@@ -31,8 +31,22 @@ fn clip_chars(s: &str, max: usize) -> String {
 
 fn extract_constraint_clauses(text: &str) -> Vec<String> {
     let markers = [
-        "不要", "别", "先不", "不用", "勿", "不能", "禁止", "不要提交", "先别", "只看",
-        "别发", "别点", "不提交", "don't", "do not", "never ",
+        "不要",
+        "别",
+        "先不",
+        "不用",
+        "勿",
+        "不能",
+        "禁止",
+        "不要提交",
+        "先别",
+        "只看",
+        "别发",
+        "别点",
+        "不提交",
+        "don't",
+        "do not",
+        "never ",
     ];
     let mut found = Vec::new();
     for seg in text.split(['，', ',', '。', ';', '；', '\n']) {
@@ -178,7 +192,13 @@ impl TaskWorkingMemory {
                 .rev()
                 .take(3)
                 .rev()
-                .map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() })
+                .map(|(k, n)| {
+                    if *n > 1 {
+                        format!("{k} ×{n}")
+                    } else {
+                        k.clone()
+                    }
+                })
                 .collect();
             return format!(
                 "[避坑提醒：以下尝试已失败或无进展，请勿重复，直接换路径] {}\n",
@@ -194,7 +214,10 @@ impl TaskWorkingMemory {
             lines.push(format!("- 中途补充/更正：{}", self.amendments.join(" → ")));
         }
         if !self.constraints.is_empty() {
-            lines.push(format!("- 必须遵守的约束/禁忌：{}", self.constraints.join("；")));
+            lines.push(format!(
+                "- 必须遵守的约束/禁忌：{}",
+                self.constraints.join("；")
+            ));
         }
         if !self.visited_locations.is_empty() {
             lines.push(format!(
@@ -212,7 +235,13 @@ impl TaskWorkingMemory {
             let fails: Vec<String> = self
                 .failed_actions
                 .iter()
-                .map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() })
+                .map(|(k, n)| {
+                    if *n > 1 {
+                        format!("{k} ×{n}")
+                    } else {
+                        k.clone()
+                    }
+                })
                 .collect();
             lines.push(format!("- 失败/无效路径（勿重复）：{}", fails.join("；")));
         }

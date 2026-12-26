@@ -1767,6 +1767,7 @@ impl TaskLedger {
 
     // A long, continuously transcribed correction is not an abandoned
     // lease. Keep the original acoustic anchor for latency measurements.
+    #[allow(dead_code)]
     pub(crate) fn speech_progress(&self, token: u64) {
         if let Some(lease) = self.inner.lock().speech_freeze_leases.get_mut(&token) {
             lease.acquired_at = Instant::now();
@@ -2041,6 +2042,7 @@ impl TaskLedger {
     }
 
     /// Recheck at the media writer, including packets queued before Stop.
+    #[allow(dead_code)]
     pub(crate) fn live_epoch_is_open(&self, epoch: u64) -> bool {
         let g = self.inner.lock();
         g.share_scope.active
@@ -2332,25 +2334,25 @@ impl TaskLedger {
             (Some(old), Some(new)) => old != new,
             _ => false,
         };
-        let is_messaging = is_messaging_bundle(
-            scene.front_bundle.as_deref().or(g.front_bundle.as_deref()),
-        ) || scene.web_messaging
-            || g.web_messaging;
-        let same_browser_window = !is_messaging
+        let is_messaging =
+            is_messaging_bundle(scene.front_bundle.as_deref().or(g.front_bundle.as_deref()))
+                || scene.web_messaging
+                || g.web_messaging;
+        let same_non_messaging_window = !is_messaging
             && !bundle_changed
             && !pid_changed
             && !win_id_changed
             && g.front_window_id.is_some()
-            && g.front_window_id == scene.window_id
-            && is_browser_bundle(scene.front_bundle.as_deref().or(g.front_bundle.as_deref()));
-        let recipient_changed = match (g.recipient_sig.as_deref(), scene.recipient_sig.as_deref()) {
-            (Some(old), Some(new)) => old != new,
-            _ => false,
-        };
+            && g.front_window_id == scene.window_id;
+        let recipient_changed = is_messaging
+            && match (g.recipient_sig.as_deref(), scene.recipient_sig.as_deref()) {
+                (Some(old), Some(new)) => old != new,
+                _ => false,
+            };
         let scene_advanced = bundle_changed
             || pid_changed
             || win_id_changed
-            || (win_changed && !same_browser_window)
+            || (win_changed && !same_non_messaging_window)
             || (is_messaging && ax_changed)
             || recipient_changed;
         if scene_advanced {
@@ -2363,9 +2365,8 @@ impl TaskLedger {
             let cleared: Vec<String> = g
                 .uncertain_posted_type_state
                 .iter()
-                .filter_map(|(fam, (_, verified_at_post))| {
-                    (verified_now > *verified_at_post).then(|| fam.clone())
-                })
+                .filter(|&(_, (_, verified_at_post))| verified_now > *verified_at_post)
+                .map(|(fam, _)| fam.clone())
                 .collect();
             for fam in cleared {
                 g.uncertain_posted_type_state.remove(&fam);
@@ -6058,21 +6059,6 @@ fn target_family_for_action(action: &AgentAction, pid: i32) -> String {
     }
 }
 
-fn is_browser_bundle(bundle: Option<&str>) -> bool {
-    let Some(b) = bundle else {
-        return false;
-    };
-    let lower = b.to_ascii_lowercase();
-    lower.contains("safari")
-        || lower.contains("google.chrome")
-        || lower.contains("thebrowser.browser")
-        || lower.contains("mozilla.firefox")
-        || lower.contains("microsoft.edgemac")
-        || lower.contains("brave.browser")
-        || lower.contains("operasoftware")
-        || lower.contains("vivaldi")
-}
-
 fn is_messaging_bundle(bundle: Option<&str>) -> bool {
     let Some(b) = bundle else {
         return false;
@@ -6492,7 +6478,13 @@ mod tests {
         });
         assert!(
             ledger
-                .authorize_write_full(&ticket, CheckStage::BeforeCommit, Some(420), Some(777), &abort)
+                .authorize_write_full(
+                    &ticket,
+                    CheckStage::BeforeCommit,
+                    Some(420),
+                    Some(777),
+                    &abort
+                )
                 .is_ok(),
             "same-window Safari page title change must not false-block ordinary browsing clicks"
         );
@@ -6510,10 +6502,183 @@ mod tests {
             focused_editable_value: None,
         });
         assert!(ledger
-            .authorize_write_full(&ticket, CheckStage::BeforeCommit, Some(420), Some(888), &abort)
+            .authorize_write_full(
+                &ticket,
+                CheckStage::BeforeCommit,
+                Some(420),
+                Some(888),
+                &abort
+            )
             .unwrap_err()
             .to_string()
             .contains("SCENE_CHANGED"));
+    }
+
+    #[test]
+    fn same_non_messaging_native_window_title_refresh_does_not_false_block() {
+        let ledger = TaskLedger::new();
+        let abort = AtomicBool::new(false);
+        ledger.begin_task("在访达里找截图并拖进剪映");
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(501),
+            front_bundle: Some("com.apple.finder".into()),
+            window_id: Some(901),
+            window_sig: 0xF001, // "Downloads"
+            ax_struct_sig: Some(0xAA01),
+            recipient_sig: None,
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        let click = AgentAction::Click {
+            x: 240.0,
+            y: 310.0,
+            target: "图片".into(),
+        };
+        let ticket = ledger.prepare_write_ticket_with_context(
+            &click,
+            Some(501),
+            Some("com.apple.finder"),
+            FocusedInputKind::Other,
+        );
+        // Navigating folder / typing search inside the SAME Finder window updates `window_sig`
+        // (title "Downloads" -> "正在搜索") while PID and `window_id` stay identical.
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(501),
+            front_bundle: Some("com.apple.finder".into()),
+            window_id: Some(901),
+            window_sig: 0xF002,
+            ax_struct_sig: Some(0xAA02),
+            recipient_sig: None,
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        assert!(
+            ledger
+                .authorize_write_full(
+                    &ticket,
+                    CheckStage::BeforeCommit,
+                    Some(501),
+                    Some(901),
+                    &abort
+                )
+                .is_ok(),
+            "same-window Finder title refresh must not false-block ordinary navigation clicks"
+        );
+
+        // Switching to a different Finder window (`window_id` changes) MUST still strictly block!
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(501),
+            front_bundle: Some("com.apple.finder".into()),
+            window_id: Some(902),
+            window_sig: 0xF003,
+            ax_struct_sig: Some(0xAA03),
+            recipient_sig: None,
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        assert!(ledger
+            .authorize_write_full(
+                &ticket,
+                CheckStage::BeforeCommit,
+                Some(501),
+                Some(902),
+                &abort
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("SCENE_CHANGED"));
+
+        // Messaging apps (WeChat) MUST STILL strictly block even on same-`window_id` title/AX refresh!
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(601),
+            front_bundle: Some("com.tencent.xinWeChat".into()),
+            window_id: Some(950),
+            window_sig: 0xC001,
+            ax_struct_sig: Some(0xBB01),
+            recipient_sig: Some("Alice".into()),
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        let chat_click = AgentAction::Click {
+            x: 500.0,
+            y: 800.0,
+            target: "输入框".into(),
+        };
+        let t_chat = ledger.prepare_write_ticket_with_context(
+            &chat_click,
+            Some(601),
+            Some("com.tencent.xinWeChat"),
+            FocusedInputKind::MessageBox,
+        );
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(601),
+            front_bundle: Some("com.tencent.xinWeChat".into()),
+            window_id: Some(950),
+            window_sig: 0xC002,
+            ax_struct_sig: Some(0xBB02),
+            recipient_sig: Some("Alice".into()),
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        assert!(ledger
+            .authorize_write_full(
+                &t_chat,
+                CheckStage::BeforeCommit,
+                Some(601),
+                Some(950),
+                &abort
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("SCENE_CHANGED"));
+
+        // Non-messaging Safari PDF reading (e.g. arXiv TOC with fluctuating top-band AXStaticText
+        // sampled as `recipient_sig`): MUST NOT trigger `SCENE_CHANGED` across scrolls!
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(701),
+            front_bundle: Some("com.apple.Safari".into()),
+            window_id: Some(980),
+            window_sig: 0xD001,
+            ax_struct_sig: Some(0xCC01),
+            recipient_sig: Some("2.4 Efficient Architectural Extensions".into()),
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        let scroll_act = AgentAction::Scroll {
+            x: 500.0,
+            y: 500.0,
+            direction: "down".into(),
+            amount: 600,
+        };
+        let t_scroll = ledger.prepare_write_ticket_with_context(
+            &scroll_act,
+            Some(701),
+            Some("com.apple.Safari"),
+            FocusedInputKind::Other,
+        );
+        ledger.observe_scene_identity(&SceneIdentity {
+            front_pid: Some(701),
+            front_bundle: Some("com.apple.Safari".into()),
+            window_id: Some(980),
+            window_sig: 0xD001,
+            ax_struct_sig: Some(0xCC02),
+            recipient_sig: Some("3 General Infrastructures".into()),
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        assert!(
+            ledger
+                .authorize_write_full(&t_scroll, CheckStage::BeforeCommit, Some(701), Some(980), &abort)
+                .is_ok(),
+            "non-messaging Safari PDF AX top-text drift must never false-block Scroll with SCENE_CHANGED"
+        );
     }
 
     #[test]
@@ -6715,7 +6880,10 @@ mod tests {
             .authorize_write(&t_blocked, CheckStage::BeforeStart, Some(777), &abort)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("SEND_BLOCKED"), "expected SEND_BLOCKED, got {err}");
+        assert!(
+            err.contains("SEND_BLOCKED"),
+            "expected SEND_BLOCKED, got {err}"
+        );
 
         // 3) Extra safety ON (`require_extra_safety = true`): native-audio stays blocked until explicit send intent.
         let strict = TaskLedger::new();

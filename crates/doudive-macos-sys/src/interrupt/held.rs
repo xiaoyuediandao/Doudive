@@ -77,6 +77,13 @@ impl ReleaseCheck {
         self.after.filter(|at| now >= *at).map(|_| self.revision)
     }
 
+    pub fn recheck_delay(&self, now: Instant) -> Option<Duration> {
+        if !self.sampled_up {
+            return None;
+        }
+        self.after.map(|at| at.saturating_duration_since(now))
+    }
+
     pub fn confirm(&mut self, revision: u64, up: bool, now: Instant) -> bool {
         // A repeat, a new press of the same key, or even another reader
         // finishing the same probe must invalidate this result.

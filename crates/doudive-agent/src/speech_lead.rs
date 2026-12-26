@@ -206,6 +206,7 @@ fn safe_early(text: &str, active: bool) -> bool {
 
 // Live packets can be 200–500 ms apart. Only shorten the network hold
 // for complete suffixes, and only after the microphone itself is quiet.
+#[allow(dead_code)]
 pub(crate) fn clear_end(text: &str) -> bool {
     let t = text.trim();
     !t.is_empty() && safe_early(t, false)
@@ -300,6 +301,7 @@ pub(crate) struct Lead {
     local_only: bool,
     started: Option<Started>,
 }
+#[allow(dead_code)]
 impl Lead {
     pub(crate) fn start() -> Self {
         Self {

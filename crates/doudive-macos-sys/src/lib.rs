@@ -10,9 +10,9 @@ pub use ax::{
     HitTarget, ReadableElement, WebPage,
 };
 pub use input::{
-    capture_display_cg, current_mouse_location, display_geometry, is_terminal_app, list_displays,
-    main_display_geometry, normalize_macos_hotkey, CursorSyncFn, InputController, StreamOpenError,
-    StreamTypeConfig, StreamTyper, DOUDIVE_EVENT_MAGIC,
+    capture_display_cg, current_mouse_location, display_geometry, is_spreadsheet_app,
+    is_terminal_app, list_displays, main_display_geometry, normalize_macos_hotkey, CursorSyncFn,
+    InputController, StreamOpenError, StreamTypeConfig, StreamTyper, DOUDIVE_EVENT_MAGIC,
 };
 pub use interrupt::{HumanInterruptMonitor, InterruptCallback, InterruptReason};
 pub use permissions::{

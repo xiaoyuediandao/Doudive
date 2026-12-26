@@ -931,7 +931,8 @@ impl ResponsesClient {
         options: InferenceOptions,
     ) -> Result<TurnCompletion> {
         let url = format!("{}/responses", self.base_url);
-        let openai_mode = options.openai_backend || is_openai_model_or_url(&self.base_url, &req.model);
+        let openai_mode =
+            options.openai_backend || is_openai_model_or_url(&self.base_url, &req.model);
         let req_speed = req.speed;
         let enable_session_cache = req.enable_session_cache;
         let mut body = build_turn_body(&self.base_url, req, options, false)?;
@@ -2391,7 +2392,10 @@ mod transport_tests {
         );
         // Credential rotation rotates the opaque session key.
         let before = client.ark_prompt_cache_key.clone();
-        client.update_credentials("https://ark.cn-beijing.volces.com/api/v3", SecretKey::new("k2"));
+        client.update_credentials(
+            "https://ark.cn-beijing.volces.com/api/v3",
+            SecretKey::new("k2"),
+        );
         assert_ne!(before, client.ark_prompt_cache_key);
     }
 

@@ -33,7 +33,8 @@ static inline NSImage *DDLiquidGlassRoundedMaskImage(CGFloat radius) {
 }
 
 // Wraps `contentView` inside genuine single-layer macOS 26/27 `NSGlassEffectView`
-// (`style = 0` Regular) with clean 9-slice `NSVisualEffectView` fallback on older macOS.
+// (`style = 0` Regular) with deep translucent obsidian tint in dark mode so white text
+// stays razor-sharp even over bright white webpages, plus clean 9-slice fallback on older macOS.
 static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
                                           CGFloat cornerRadius,
                                           BOOL interactive,
@@ -49,11 +50,21 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
             if ([glass respondsToSelector:@selector(setCornerRadius:)]) {
                 [glass setValue:@(cornerRadius) forKey:@"cornerRadius"];
             }
+            if (darkFallback && [glass respondsToSelector:@selector(setTintColor:)]) {
+                NSColor *obsidianTint = [NSColor colorWithSRGBRed:0.05 green:0.06 blue:0.09 alpha:0.85];
+                [glass setValue:obsidianTint forKey:@"tintColor"];
+            }
             if (interactive && [glass respondsToSelector:@selector(setEffectIsInteractive:)]) {
                 [glass setValue:@(YES) forKey:@"effectIsInteractive"];
             }
             contentView.frame = NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame));
             contentView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            if (darkFallback) {
+                contentView.wantsLayer = YES;
+                contentView.layer.cornerRadius = cornerRadius;
+                contentView.layer.masksToBounds = YES;
+                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.07 blue:0.10 alpha:0.72].CGColor;
+            }
             [glass setValue:contentView forKey:@"contentView"];
             return (NSView *)glass;
         } @catch (NSException *ex) {
@@ -68,6 +79,11 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
     ve.wantsLayer = YES;
     ve.layer.cornerRadius = cornerRadius;
     ve.layer.masksToBounds = YES;
+    if (darkFallback) {
+        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.07 blue:0.10 alpha:0.72].CGColor;
+        ve.layer.borderWidth = 0.5;
+        ve.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.16].CGColor;
+    }
     contentView.frame = NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame));
     contentView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [ve addSubview:contentView];
@@ -79,6 +95,10 @@ static inline void DDSetLiquidGlassCornerRadius(NSView *glassView, CGFloat corne
     if ([glassView respondsToSelector:@selector(setCornerRadius:)]) {
         @try {
             [glassView setValue:@(cornerRadius) forKey:@"cornerRadius"];
+            NSView *cv = [glassView valueForKey:@"contentView"];
+            if ([cv isKindOfClass:NSView.class] && cv.layer) {
+                cv.layer.cornerRadius = cornerRadius;
+            }
         } @catch (NSException *ex) {
             (void)ex;
         }

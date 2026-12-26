@@ -851,8 +851,10 @@ pub(super) fn search_anchor<'a>(
             {
                 return None;
             }
-            let dx = (x - x.clamp(e.x1 as f64, e.x2 as f64)).abs();
-            let dy = (y - y.clamp(e.y1 as f64, e.y2 as f64)).abs();
+            let (bx1, bx2) = (e.x1.min(e.x2) as f64, e.x1.max(e.x2) as f64);
+            let (by1, by2) = (e.y1.min(e.y2) as f64, e.y1.max(e.y2) as f64);
+            let dx = (x - x.clamp(bx1, bx2)).abs();
+            let dy = (y - y.clamp(by1, by2)).abs();
             let distance = dx.hypot(dy);
             (distance <= 88.).then_some((distance, e))
         })

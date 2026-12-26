@@ -41,11 +41,18 @@ impl OpenSpaceRect {
 /// Samples mean local luminance (`0.0..=255.0`) inside a normalized `[0, 1000]` rectangle.
 /// Returns `128.0` if `luma_sig` is empty or malformed.
 pub fn sample_region_luma(luma_sig: &[u8], x1: f64, y1: f64, x2: f64, y2: f64) -> f32 {
-    if luma_sig.len() != SIG_W * SIG_H {
+    if luma_sig.len() != SIG_W * SIG_H
+        || !x1.is_finite()
+        || !y1.is_finite()
+        || !x2.is_finite()
+        || !y2.is_finite()
+    {
         return 128.0;
     }
-    let gx1 = ((x1.min(x2).clamp(0.0, 1000.0) / 1000.0) * (SIG_W as f64)).floor() as usize;
-    let gy1 = ((y1.min(y2).clamp(0.0, 1000.0) / 1000.0) * (SIG_H as f64)).floor() as usize;
+    let gx1 = (((x1.min(x2).clamp(0.0, 1000.0) / 1000.0) * (SIG_W as f64)).floor() as usize)
+        .min(SIG_W - 1);
+    let gy1 = (((y1.min(y2).clamp(0.0, 1000.0) / 1000.0) * (SIG_H as f64)).floor() as usize)
+        .min(SIG_H - 1);
     let gx2 = (((x1.max(x2).clamp(0.0, 1000.0) / 1000.0) * (SIG_W as f64)).ceil() as usize)
         .clamp(gx1 + 1, SIG_W);
     let gy2 = (((y1.max(y2).clamp(0.0, 1000.0) / 1000.0) * (SIG_H as f64)).ceil() as usize)
@@ -53,9 +60,9 @@ pub fn sample_region_luma(luma_sig: &[u8], x1: f64, y1: f64, x2: f64, y2: f64) -
 
     let mut sum: u64 = 0;
     let mut count: u64 = 0;
-    for y in gy1.min(SIG_H - 1)..gy2 {
+    for y in gy1..gy2 {
         let row = y * SIG_W;
-        for x in gx1.min(SIG_W - 1)..gx2 {
+        for x in gx1..gx2 {
             sum += luma_sig[row + x] as u64;
             count += 1;
         }
@@ -81,12 +88,46 @@ pub fn find_open_space(
     prefer_near: Option<(f64, f64)>,
     avoid_rects: &[[f64; 4]],
 ) -> OpenSpaceRect {
-    let w_norm = req_w_norm.clamp(80.0, 720.0);
-    let h_norm = req_h_norm.clamp(44.0, 620.0);
+    find_open_space_with_motion(
+        luma_sig,
+        None,
+        req_w_norm,
+        req_h_norm,
+        prefer_near,
+        avoid_rects,
+    )
+}
 
-    // Safe viewport inset: clear of macOS menu bar & Dock.
-    const SAFE_X1: usize = 4; // 25 / 1000
-    const SAFE_X2: usize = SIG_W - 4; // 975 / 1000
+/// Peripheral-first, focal-avoiding open-space search over the `160x100` luma thumbnail plus an
+/// optional `160x100` temporal motion energy map (`FrameHub::recent_motion_map`).
+///
+/// Strongly avoids the central visual focal viewport and live playing video regions so floating
+/// platters naturally tuck into unobtrusive edges, corners, or letterbox margins rather than
+/// blocking the user's video or primary content. When `prefer_near` is supplied (e.g. an arrow
+/// pointing to a key video detail), prefers parking the card on the nearest outer edge so the
+/// curved arrow reaches in without the card occluding the subject.
+pub fn find_open_space_with_motion(
+    luma_sig: &[u8],
+    motion_map: Option<&[u8]>,
+    req_w_norm: f64,
+    req_h_norm: f64,
+    prefer_near: Option<(f64, f64)>,
+    avoid_rects: &[[f64; 4]],
+) -> OpenSpaceRect {
+    let w_norm = if req_w_norm.is_finite() {
+        req_w_norm.clamp(80.0, 620.0)
+    } else {
+        240.0
+    };
+    let h_norm = if req_h_norm.is_finite() {
+        req_h_norm.clamp(40.0, 560.0)
+    } else {
+        120.0
+    };
+
+    // Safe viewport inset: clear of macOS menu bar, top pill, & Dock while allowing crisp corners.
+    const SAFE_X1: usize = 3; // ~19 / 1000
+    const SAFE_X2: usize = SIG_W - 3; // ~981 / 1000
     const SAFE_Y1: usize = 9; // 90 / 1000 (below menu bar / top pill)
     const SAFE_Y2: usize = SIG_H - 5; // 950 / 1000 (above Dock)
 
@@ -98,10 +139,10 @@ pub fn find_open_space(
         .clamp(4.0, (SAFE_Y2 - SAFE_Y1) as f64) as usize;
 
     if luma_sig.len() != SIG_W * SIG_H {
-        // Fallback when no screen frame is captured yet: clean upper-right editorial margin.
-        let x2 = 965.0;
-        let x1 = (x2 - w_norm).max(35.0);
-        let y1 = 115.0;
+        // Fallback when no screen frame is captured yet: clean top-right peripheral corner.
+        let x2 = 978.0;
+        let x1 = (x2 - w_norm).max(24.0);
+        let y1 = 100.0;
         let y2 = (y1 + h_norm).min(940.0);
         return OpenSpaceRect {
             x1,
@@ -113,10 +154,14 @@ pub fn find_open_space(
         };
     }
 
-    // Build 2D summed-area tables (prefix sums) for local gradient energy and luma in O(SIG_W*SIG_H).
+    // Build 2D summed-area tables (prefix sums) for local gradient energy, luma, and optional
+    // temporal video motion energy in O(SIG_W*SIG_H).
     let stride = SIG_W + 1;
     let mut edge_sat = vec![0u32; (SIG_H + 1) * stride];
     let mut luma_sat = vec![0u32; (SIG_H + 1) * stride];
+    let mut motion_sat = motion_map
+        .filter(|m| m.len() == SIG_W * SIG_H)
+        .map(|_| vec![0u32; (SIG_H + 1) * stride]);
 
     for y in 0..SIG_H {
         let row = y * SIG_W;
@@ -124,6 +169,7 @@ pub fn find_open_space(
         let sat_prev = y * stride;
         let mut row_edge = 0u32;
         let mut row_luma = 0u32;
+        let mut row_motion = 0u32;
         for x in 0..SIG_W {
             let p = luma_sig[row + x];
             let dx = if x > 0 {
@@ -144,6 +190,10 @@ pub fn find_open_space(
             row_luma += p as u32;
             edge_sat[sat_row + x + 1] = edge_sat[sat_prev + x + 1] + row_edge;
             luma_sat[sat_row + x + 1] = luma_sat[sat_prev + x + 1] + row_luma;
+            if let (Some(ref mut m_sat), Some(m_buf)) = (&mut motion_sat, motion_map) {
+                row_motion += m_buf[row + x] as u32;
+                m_sat[sat_row + x + 1] = m_sat[sat_prev + x + 1] + row_motion;
+            }
         }
     }
 
@@ -159,16 +209,19 @@ pub fn find_open_space(
 
     let mut best_cost = f64::INFINITY;
     let mut best = OpenSpaceRect {
-        x1: 965.0 - w_norm,
-        y1: 115.0,
-        x2: 965.0,
-        y2: 115.0 + h_norm,
+        x1: 978.0 - w_norm,
+        y1: 100.0,
+        x2: 978.0,
+        y2: 100.0 + h_norm,
         mean_luma: 128.0,
         clutter: 1.0,
     };
 
-    // Default floating pill exclusion near top center so giant labels/platters never collide with it.
+    // Default floating pill exclusion near top center so labels/platters never collide with it.
     let pill_rect = [310.0, 0.0, 690.0, 102.0];
+    // Primary visual focal viewport (videos, articles, active workspaces) to keep unobstructed.
+    const OUTER_FOCAL: [f64; 4] = [170.0, 155.0, 830.0, 825.0];
+    const INNER_FOCAL: [f64; 4] = [250.0, 220.0, 750.0, 760.0];
 
     let mut gy = SAFE_Y1;
     while gy <= max_y {
@@ -183,8 +236,14 @@ pub fn find_open_space(
             let mean_luma = rect_sum(&luma_sat, gx, gy, gx + cw, gy + ch) as f64 / area_cells;
             let clutter = (mean_edge / 42.0).clamp(0.0, 1.0);
 
-            // Clutter dominates placement: flat empty regions score ~0..6 while dense text scores 40..120+.
-            let mut cost = mean_edge * 2.2;
+            // Clutter dominates over dense text, while motion + center-focal protection keep
+            // platters tucked cleanly into quiet peripheral margins & corners.
+            let mut cost = mean_edge * 2.0;
+
+            if let Some(ref m_sat) = motion_sat {
+                let mean_motion = rect_sum(m_sat, gx, gy, gx + cw, gy + ch) as f64 / area_cells;
+                cost += mean_motion * 5.5;
+            }
 
             // Strong penalty for overlapping the top floating pill or any caller avoid rect.
             let overlap_area = |r: &[f64; 4]| -> f64 {
@@ -204,18 +263,32 @@ pub fn find_open_space(
                 }
             }
 
+            // Central visual focal viewport avoidance (prevents landing dead-center over videos
+            // or white inboxes inside videos).
+            let outer_ov = overlap_area(&OUTER_FOCAL) / cand_area;
+            let inner_ov = overlap_area(&INNER_FOCAL) / cand_area;
+            if prefer_near.is_some() {
+                cost += outer_ov * 42.0 + inner_ov * 68.0;
+            } else {
+                cost += outer_ov * 85.0 + inner_ov * 140.0;
+            }
+
             let cx = (x1 + x2) * 0.5;
             let cy = (y1 + y2) * 0.5;
             if let Some((fx, fy)) = prefer_near {
-                // Gently pull toward the focal target so arrows stay short & natural,
-                // while still strongly preferring genuinely clean whitespace over crowded pixels.
+                // Pull toward the nearest edge/corner beside the focal target so arrows stay clean
+                // and natural while keeping the card off the target itself.
                 let dist = ((cx - fx).hypot(cy - fy)) / 1000.0;
-                cost += dist * 22.0;
+                cost += dist * 24.0;
             } else {
-                // Editorial aesthetics when no focal point is set: gently favor upper-right / upper-mid
-                // airy breathing zones over bottom-edge corners.
-                let pref_dist = ((cx - 720.0).hypot((cy - 280.0) * 1.15)) / 1000.0;
-                cost += pref_dist * 8.0;
+                // Peripheral corner preference: favor top-right / bottom-right unobtrusive corners
+                // first, followed by top-left / bottom-left when right edges are busy.
+                let d_tr = (cx - 930.0).hypot(cy - 135.0) / 1000.0;
+                let d_br = (cx - 930.0).hypot(cy - 880.0) / 1000.0 + 0.04;
+                let d_tl = (cx - 70.0).hypot(cy - 135.0) / 1000.0 + 0.09;
+                let d_bl = (cx - 70.0).hypot(cy - 880.0) / 1000.0 + 0.11;
+                let corner_dist = d_tr.min(d_br).min(d_tl).min(d_bl);
+                cost += corner_dist * 18.0;
             }
 
             if cost < best_cost {
@@ -257,8 +330,14 @@ mod tests {
             open.x1 >= 620.0,
             "should pick clean right-side empty space, got {open:?}"
         );
-        assert!(open.is_dark_bg(), "right margin is dark (luma=24): {open:?}");
-        assert!(open.clutter < 0.05, "right margin should have near-zero clutter: {open:?}");
+        assert!(
+            open.is_dark_bg(),
+            "right margin is dark (luma=24): {open:?}"
+        );
+        assert!(
+            open.clutter < 0.05,
+            "right margin should have near-zero clutter: {open:?}"
+        );
 
         // Now test bright clean left margin with cluttered right side:
         let mut bright = vec![245u8; SIG_W * SIG_H];
@@ -291,7 +370,72 @@ mod tests {
         );
         assert!(open.x2 <= 500.0, "must stay clear of avoid rect: {open:?}");
         let (cx, cy) = open.center();
-        assert!(cx < 400.0 && cy < 480.0, "should stay close to focal point: {open:?}");
+        assert!(
+            cx < 400.0 && cy < 480.0,
+            "should stay close to focal point: {open:?}"
+        );
         assert!((sample_region_luma(&sig, open.x1, open.y1, open.x2, open.y2) - 200.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn find_open_space_avoids_center_video_and_motion_regions() {
+        // Simulate watching a YouTube video: flat white content inside the center video
+        // (e.g. a Gmail demo inside the video), dark static letterbox on left/corners,
+        // and active video motion across x=[14..146], y=[16..86].
+        let mut sig = vec![245u8; SIG_W * SIG_H];
+        // Dark static left letterbox & bottom bar
+        for y in 0..SIG_H {
+            for x in 0..24 {
+                sig[y * SIG_W + x] = 8;
+            }
+        }
+        let mut motion = vec![0u8; SIG_W * SIG_H];
+        for y in 16..86 {
+            for x in 24..148 {
+                motion[y * SIG_W + x] = 120;
+            }
+        }
+        // Even WITHOUT motion (paused video), center-focal penalty keeps card out of dead center!
+        let open_paused = find_open_space_with_motion(&sig, None, 210.0, 120.0, None, &[]);
+        let (pcx, pcy) = open_paused.center();
+        let in_dead_center = pcx > 280.0 && pcx < 720.0 && pcy > 240.0 && pcy < 740.0;
+        assert!(
+            !in_dead_center,
+            "paused video card must tuck into peripheral edge/corner, got {open_paused:?}"
+        );
+
+        // WITH live video motion, card strongly dodges the playing video box!
+        let open_playing =
+            find_open_space_with_motion(&sig, Some(&motion), 210.0, 120.0, None, &[]);
+        let (mcx, mcy) = open_playing.center();
+        assert!(
+            mcx < 260.0 || mcx > 760.0 || mcy < 180.0 || mcy > 840.0,
+            "live video card must dodge moving video rectangle, got {open_playing:?}"
+        );
+    }
+
+    #[test]
+    fn sample_region_luma_never_panics_on_edge_or_non_finite_coords() {
+        let sig = vec![210u8; SIG_W * SIG_H];
+        // Exact crash repro from 20:02:12 SIGABRT: x1/y1 >= 1000.0 produced gx1=160 -> clamp(161, 160)!
+        assert!((sample_region_luma(&sig, 1000.0, 1000.0, 1000.0, 1000.0) - 210.0).abs() < 1.0);
+        assert!((sample_region_luma(&sig, 1250.0, 999.9, 1500.0, 1100.0) - 210.0).abs() < 1.0);
+        assert!((sample_region_luma(&sig, -100.0, -50.0, -10.0, 0.0) - 210.0).abs() < 1.0);
+        assert!((sample_region_luma(&sig, 800.0, 600.0, 200.0, 100.0) - 210.0).abs() < 1.0);
+        assert_eq!(
+            sample_region_luma(&sig, f64::NAN, 100.0, 200.0, 300.0),
+            128.0
+        );
+        assert_eq!(
+            sample_region_luma(&sig, 0.0, f64::INFINITY, 200.0, 300.0),
+            128.0
+        );
+        assert_eq!(
+            sample_region_luma(&sig, 0.0, 0.0, f64::NEG_INFINITY, 300.0),
+            128.0
+        );
+        // Non-finite dimensions in find_open_space_with_motion must also stay safe.
+        let rect = find_open_space_with_motion(&sig, None, f64::NAN, f64::INFINITY, None, &[]);
+        assert!(rect.x1.is_finite() && rect.x2 > rect.x1 && rect.y2 > rect.y1);
     }
 }

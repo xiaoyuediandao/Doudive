@@ -8,21 +8,20 @@
 //   preserving scroll offset, text selection, and collapse state without stealing keyboard focus.
 
 - (void)positionAnswer:(NSRect)bar {
+    (void)bar;
     NSPanel *panel = self.answerPanel;
     if (!panel) return;
     if (self.briefPersistent) {
         [self positionBriefPanelWithAnchor:self.briefAnchor ?: @"auto"];
         return;
     }
-    NSRect safe = NSInsetRect((self.floatingPanel.screen ?: NSScreen.mainScreen).visibleFrame, 12, 12);
+    // Park transient answer cards cleanly in the unobtrusive top-right peripheral corner
+    // instead of dropping dead-center over active videos or page focal content.
+    NSRect safe = NSInsetRect((self.floatingPanel.screen ?: NSScreen.mainScreen).visibleFrame, 16, 16);
     CGFloat w = NSWidth(panel.frame), h = NSHeight(panel.frame);
-    CGFloat gap = self.bar.islandMode ? 6 : (self.bar.active ? 38 : 4);
-    CGFloat x = MIN(MAX(NSMinX(safe), round(NSMidX(bar) - w / 2)), NSMaxX(safe) - w);
-    CGFloat below = NSMinY(bar) - gap - h, above = NSMaxY(bar) + gap;
-    CGFloat y = below;
-    if (y < NSMinY(safe)) y = above;
-    if (y + h > NSMaxY(safe)) y = below;
-    [panel setFrameOrigin:NSMakePoint(x, MIN(MAX(y, NSMinY(safe)), NSMaxY(safe) - h))];
+    CGFloat x = MAX(NSMinX(safe), NSMaxX(safe) - w);
+    CGFloat y = MAX(NSMinY(safe), NSMaxY(safe) - 10.0 - h);
+    [panel setFrameOrigin:NSMakePoint(round(x), round(y))];
     [self syncPillGeometryCache];
 }
 
@@ -240,10 +239,11 @@ static NSMutableAttributedString *DDStyleInlineMarkdown(NSString *line, NSFont *
         NSForegroundColorAttributeName: baseColor,
         NSParagraphStyleAttributeName: para
     };
+    NSColor *codeBgColor = [[NSColor whiteColor] colorWithAlphaComponent:0.13];
     NSDictionary *codeAttrs = @{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:MAX(11.5, baseFont.pointSize - 1.0) weight:NSFontWeightRegular],
         NSForegroundColorAttributeName: baseColor,
-        NSBackgroundColorAttributeName: [DDColor(DDControl) colorWithAlphaComponent:0.65],
+        NSBackgroundColorAttributeName: codeBgColor,
         NSParagraphStyleAttributeName: para
     };
     NSFont *boldFont = [NSFont systemFontOfSize:baseFont.pointSize weight:NSFontWeightSemibold];
@@ -694,15 +694,13 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
         self.briefHiddenByAppSwitch = NO;
     }
 
-    BOOL darkSurface = [theme isEqualToString:@"dark"]
-        ? YES
-        : ([theme isEqualToString:@"light"] ? NO : DDDark(NSApp.effectiveAppearance));
+    BOOL darkSurface = [theme isEqualToString:@"light"] ? NO : YES;
     NSAppearance *forcedApp = [NSAppearance appearanceNamed:darkSurface ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight];
     NSColor *inkColor = darkSurface
-        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.96]
+        ? [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.97]
         : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.95];
     NSColor *mutedColor = darkSurface
-        ? [NSColor colorWithSRGBRed:0.78 green:0.82 blue:0.88 alpha:0.78]
+        ? [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.80]
         : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.82];
     NSColor *warnBadgeColor = darkSurface
         ? [NSColor colorWithSRGBRed:0.98 green:0.75 blue:0.14 alpha:1.0]
@@ -745,9 +743,9 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     [self ensureBriefAppSwitchObserver];
 
     NSScreen *screen = self.floatingPanel.screen ?: NSScreen.mainScreen;
-    CGFloat width = MIN(480.0, MAX(360.0, NSWidth(screen.visibleFrame) - 40.0));
-    CGFloat padX = 24.0;
-    CGFloat padY = 20.0;
+    CGFloat width = MIN(380.0, MAX(290.0, NSWidth(screen.visibleFrame) - 40.0));
+    CGFloat padX = 18.0;
+    CGFloat padY = 14.0;
     CGFloat innerW = width - padX * 2.0;
     CGFloat contentWidth = innerW;
     NSRect inkRect = [styled boundingRectWithSize:NSMakeSize(contentWidth - 8.0, CGFLOAT_MAX)
@@ -950,15 +948,12 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
         orderedRe = [NSRegularExpression regularExpressionWithPattern:@"^(\\s*)(\\d+[\\.、])\\s*(.+)$" options:0 error:nil];
     });
 
-    NSFont *bodyFont = [NSFont systemFontOfSize:15.0 weight:NSFontWeightRegular];
-    NSFont *headingFont = [NSFont systemFontOfSize:17.0 weight:NSFontWeightSemibold];
-    NSFont *codeBlockFont = [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular];
-    BOOL darkSurface = DDDark(NSApp.effectiveAppearance);
-    NSColor *ink = darkSurface
-        ? [NSColor colorWithSRGBRed:0.96 green:0.97 blue:0.99 alpha:0.95]
-        : [NSColor colorWithSRGBRed:0.09 green:0.10 blue:0.13 alpha:0.94];
-    NSColor *accent = DDAccent();
-    NSColor *codeBg = [DDColor(DDControl) colorWithAlphaComponent:0.55];
+    NSFont *bodyFont = [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular];
+    NSFont *headingFont = [NSFont systemFontOfSize:15.5 weight:NSFontWeightSemibold];
+    NSFont *codeBlockFont = [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular];
+    NSColor *ink = [NSColor colorWithSRGBRed:0.97 green:0.98 blue:1.00 alpha:0.96];
+    NSColor *accent = [NSColor colorWithSRGBRed:0.42 green:0.70 blue:1.00 alpha:1.0];
+    NSColor *codeBg = [[NSColor whiteColor] colorWithAlphaComponent:0.11];
 
     NSMutableParagraphStyle *bodyPara = [NSMutableParagraphStyle new];
     bodyPara.lineSpacing = 5.5;
@@ -1099,24 +1094,20 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     if (self.confirmPanel.visible || !self.floatingPanel.visible) return;
     doudive_skydive_canvas_clear_text_overlays();
     NSScreen *screen = self.floatingPanel.screen ?: NSScreen.mainScreen;
-    BOOL darkSurface = DDDark(NSApp.effectiveAppearance);
-    NSColor *inkColor = darkSurface
-        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.96]
-        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.95];
-    NSColor *mutedColor = darkSurface
-        ? [NSColor colorWithSRGBRed:0.78 green:0.82 blue:0.88 alpha:0.78]
-        : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.82];
-    CGFloat width = MIN(structured ? 480.0 : 410.0, NSWidth(screen.visibleFrame) - 32.0);
-    CGFloat padX = 24.0;
-    CGFloat padY = 20.0;
+    BOOL darkSurface = YES;
+    NSColor *inkColor = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.97];
+    NSColor *mutedColor = [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.80];
+    CGFloat width = MIN(structured ? 370.0 : 320.0, NSWidth(screen.visibleFrame) - 32.0);
+    CGFloat padX = 18.0;
+    CGFloat padY = 14.0;
     CGFloat innerW = width - padX * 2.0;
     NSAttributedString *answer = [self styledAnswer:cleanText];
     NSRect ink = [answer boundingRectWithSize:NSMakeSize(innerW - 8.0, CGFLOAT_MAX)
         options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-    CGFloat textHeight = MAX(26.0, ceil(NSHeight(ink)) + 12.0);
-    CGFloat viewport = MIN(textHeight, MIN(480.0, floor(NSHeight(screen.visibleFrame) * 0.56)));
-    CGFloat totalH = MAX(64.0, ceil(padY * 2.0 + viewport));
-    CGFloat effectiveRadius = (totalH <= 72.0 && !structured) ? round(totalH * 0.5) : 24.0;
+    CGFloat textHeight = MAX(22.0, ceil(NSHeight(ink)) + 10.0);
+    CGFloat viewport = MIN(textHeight, MIN(420.0, floor(NSHeight(screen.visibleFrame) * 0.50)));
+    CGFloat totalH = MAX(52.0, ceil(padY * 2.0 + viewport));
+    CGFloat effectiveRadius = (totalH <= 60.0 && !structured) ? round(totalH * 0.5) : 18.0;
     effectiveRadius = MIN(effectiveRadius, floor(totalH * 0.5));
 
     NSRect frame = NSMakeRect(0, 0, width, totalH);

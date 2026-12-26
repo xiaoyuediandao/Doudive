@@ -160,9 +160,12 @@ fn byte_index_chars_back(s: &str, n: usize) -> usize {
 }
 
 /// Returns `true` if the foreground bundle must be excluded from speculative
-/// streaming typing (terminals and iPhone Mirroring).
+/// streaming typing (terminals, iPhone Mirroring, and spreadsheet apps where
+/// incremental chunking would split cells or drop tabs).
 pub(crate) fn is_bundle_excluded(bundle: Option<&str>) -> bool {
-    bundle == Some(SCREEN_CONTINUITY_BUNDLE) || doudive_macos_sys::is_terminal_app(bundle)
+    bundle == Some(SCREEN_CONTINUITY_BUNDLE)
+        || doudive_macos_sys::is_terminal_app(bundle)
+        || doudive_macos_sys::is_spreadsheet_app(bundle)
 }
 
 /// Outcome of finalizing a [`LiveStreamTyper`] when `ToolCallReady` arrives.
@@ -245,6 +248,12 @@ impl LiveStreamTyper {
     /// to the active worker without extra round-trips.
     pub(crate) fn feed_delta(&mut self, delta: &str) -> Option<String> {
         if self.disabled || self.paused {
+            return None;
+        }
+        // Tab-delimited / form-navigation text must take the atomic path (spreadsheet TSV paste
+        // or deterministic hardware-Tab keystrokes) rather than speculative streaming chunks.
+        if self.worker.is_none() && delta.contains('\t') {
+            self.disabled = true;
             return None;
         }
         match self.holdback.push(delta) {
@@ -671,13 +680,28 @@ mod tests {
     }
 
     #[test]
-    fn terminals_and_screen_continuity_are_excluded() {
+    fn terminals_spreadsheets_and_screen_continuity_are_excluded() {
         assert!(is_bundle_excluded(Some("com.apple.Terminal")));
         assert!(is_bundle_excluded(Some("com.googlecode.iterm2")));
         assert!(is_bundle_excluded(Some("com.apple.ScreenContinuity")));
+        assert!(is_bundle_excluded(Some("com.apple.iWork.Numbers")));
+        assert!(is_bundle_excluded(Some("com.microsoft.Excel")));
+        assert!(is_bundle_excluded(Some("com.kingsoft.wpsoffice.mac")));
+        assert!(is_bundle_excluded(Some("org.libreoffice.script")));
         assert!(!is_bundle_excluded(Some("com.apple.Notes")));
         assert!(!is_bundle_excluded(Some("com.apple.Safari")));
         assert!(!is_bundle_excluded(None));
+    }
+
+    #[test]
+    fn tab_delimited_deltas_disable_speculative_streaming_before_worker_start() {
+        let mut typer = LiveStreamTyper::new("call_tab_tsv".into());
+        assert_eq!(typer.feed_delta("品名\t价格\t销量\t店铺\n"), None);
+        assert_eq!(
+            typer.feed_delta("飞天茅台53度500ml\t1699\t已售200万+\t贵州茅台京东自营旗舰店\n"),
+            None
+        );
+        assert!(!typer.is_started());
     }
 
     #[tokio::test]

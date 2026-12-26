@@ -307,6 +307,62 @@ const TERMINAL_BUNDLES: &[&str] = &[
     "com.github.wez.wezterm",
 ];
 
+const SPREADSHEET_BUNDLES: &[&str] = &[
+    "com.apple.iWork.Numbers",
+    "com.microsoft.Excel",
+    "com.kingsoft.wpsoffice.mac",
+    "org.libreoffice.script",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeystrokeOp {
+    Unicode(Vec<u16>),
+    Tab,
+    Return,
+    ShiftReturn,
+}
+
+/// Splits text into private-CGEvent keystroke operations so `\t` ALWAYS dispatches as a real
+/// hardware Tab key (never raw `U+0009` inside `CGEventKeyboardSetUnicodeString` with keycode 0),
+/// and newlines become `Shift+Return` in web/Electron editors or hardware `Return` when paired
+/// with `\t` in native editors/forms.
+fn plan_live_keystrokes(content: &str, prefer_keystrokes: bool) -> Vec<KeystrokeOp> {
+    let has_tab = content.contains('\t');
+    let mut ops = Vec::new();
+    let mut chunk = Vec::with_capacity(MAX_UNICODE_CHUNK_UTF16);
+    let flush = |chunk: &mut Vec<u16>, ops: &mut Vec<KeystrokeOp>| {
+        if !chunk.is_empty() {
+            ops.push(KeystrokeOp::Unicode(std::mem::take(chunk)));
+        }
+    };
+    for ch in content.chars() {
+        if ch == '\r' && (prefer_keystrokes || has_tab) {
+            continue;
+        }
+        if ch == '\t' {
+            flush(&mut chunk, &mut ops);
+            ops.push(KeystrokeOp::Tab);
+            continue;
+        }
+        if ch == '\n' && prefer_keystrokes {
+            flush(&mut chunk, &mut ops);
+            ops.push(KeystrokeOp::ShiftReturn);
+            continue;
+        }
+        if ch == '\n' && has_tab {
+            flush(&mut chunk, &mut ops);
+            ops.push(KeystrokeOp::Return);
+            continue;
+        }
+        if chunk.len() + ch.len_utf16() > MAX_UNICODE_CHUNK_UTF16 {
+            flush(&mut chunk, &mut ops);
+        }
+        chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+    }
+    flush(&mut chunk, &mut ops);
+    ops
+}
+
 /// Enumerates all active macOS displays with exact logical coordinates and Retina backing scale.
 pub fn list_displays() -> Vec<DisplayGeometry> {
     let mut ids = [0u32; 16];
@@ -1308,9 +1364,10 @@ impl InputController {
         );
 
         // Quick 35ms probe for standard native AX editable focus. Skip AXValue/range rewriting
-        // when `prefer_keystrokes` is true (Chromium/Electron editors) and type directly via
-        // private-source Quartz keyboard events.
-        if !prefer_keystrokes {
+        // when `prefer_keystrokes` is true (Chromium/Electron editors) or when `content` contains
+        // `\t` (hardware Tab must move focus or insert real tab stops cleanly) and type directly
+        // via private-source Quartz keyboard events.
+        if !prefer_keystrokes && !content.contains('\t') {
             let probe_start = Instant::now();
             let mut ax_editable = false;
             while probe_start.elapsed() < Duration::from_millis(35) {
@@ -1348,48 +1405,36 @@ impl InputController {
             self.press_hotkey("backspace", None)?;
             thread::sleep(Duration::from_millis(25));
         }
-        let mut chunk = Vec::with_capacity(MAX_UNICODE_CHUNK_UTF16);
-        for ch in content.chars() {
-            if prefer_keystrokes && ch == '\r' {
-                continue;
-            }
-            if prefer_keystrokes && ch == '\n' {
-                if !chunk.is_empty() {
-                    self.check_aborted()?;
-                    if let Some(field) = crate::ax::read_focused_text(false) {
-                        anyhow::ensure!(!field.secure, "已阻止向密码框输入");
-                        anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
-                    }
-                    self.unicode_chunk(&chunk)?;
-                    chunk.clear();
-                    thread::sleep(Duration::from_millis(10));
-                }
-                self.check_aborted()?;
-                // Chromium/Electron web & chat editors ignore raw U+000A in UnicodeString;
-                // Shift+Return inserts a real soft newline without prematurely submitting.
-                self.press_hotkey("shift return", None)?;
-                thread::sleep(Duration::from_millis(12));
-                continue;
-            }
-            if chunk.len() + ch.len_utf16() > MAX_UNICODE_CHUNK_UTF16 {
-                self.check_aborted()?;
-                if let Some(field) = crate::ax::read_focused_text(false) {
-                    anyhow::ensure!(!field.secure, "已阻止向密码框输入");
-                    anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
-                }
-                self.unicode_chunk(&chunk)?;
-                chunk.clear();
-                thread::sleep(Duration::from_millis(10));
-            }
-            chunk.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
-        }
-        if !chunk.is_empty() {
+        let ops = plan_live_keystrokes(content, prefer_keystrokes);
+        for (idx, op) in ops.iter().enumerate() {
             self.check_aborted()?;
             if let Some(field) = crate::ax::read_focused_text(false) {
                 anyhow::ensure!(!field.secure, "已阻止向密码框输入");
                 anyhow::ensure!(field.pid != own_pid, "焦点仍在 Doudive，已取消输入");
             }
-            self.unicode_chunk(&chunk)?;
+            let is_last = idx + 1 == ops.len();
+            match op {
+                KeystrokeOp::Unicode(chunk) => {
+                    self.unicode_chunk(chunk)?;
+                    if !is_last {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                KeystrokeOp::Tab => {
+                    self.press_hotkey("tab", None)?;
+                    thread::sleep(Duration::from_millis(18));
+                }
+                KeystrokeOp::Return => {
+                    self.press_hotkey("return", None)?;
+                    thread::sleep(Duration::from_millis(18));
+                }
+                KeystrokeOp::ShiftReturn => {
+                    // Chromium/Electron web & chat editors ignore raw U+000A in UnicodeString;
+                    // Shift+Return inserts a real soft newline without prematurely submitting.
+                    self.press_hotkey("shift return", None)?;
+                    thread::sleep(Duration::from_millis(12));
+                }
+            }
         }
         if submit {
             self.check_aborted()?;
@@ -2388,24 +2433,30 @@ impl InputController {
         if flags == 0 {
             return self.key_pair(kc, 0, &[]);
         }
-        let (hold_ms, post_mod_ms, release_gap_ms) = if mirror {
-            (36, 24, 24)
-        } else {
-            (25, 12, 12)
-        };
+        let (hold_ms, post_mod_ms, release_gap_ms) =
+            if mirror { (36, 24, 24) } else { (25, 12, 12) };
         let src = unsafe { CGEventSourceCreate(kCGEventSourceStatePrivate) };
-        let res = self.execute_chord_with(flags, hold_ms, post_mod_ms, release_gap_ms, |step| {
-            match step {
-                ChordStep::ModDown(mod_kc, active_flags) => {
-                    self.post_modifier_flag_event(src, mod_kc, true, active_flags)
-                }
-                ChordStep::ModUp(mod_kc, remaining_flags) => {
-                    self.post_modifier_flag_event(src, mod_kc, false, remaining_flags)
-                }
-                ChordStep::PrimaryDown(key_flags) => self.post_key_event(src, kc, true, key_flags),
-                ChordStep::PrimaryUp(key_flags) => self.post_key_event(src, kc, false, key_flags),
-            }
-        });
+        let res =
+            self.execute_chord_with(
+                flags,
+                hold_ms,
+                post_mod_ms,
+                release_gap_ms,
+                |step| match step {
+                    ChordStep::ModDown(mod_kc, active_flags) => {
+                        self.post_modifier_flag_event(src, mod_kc, true, active_flags)
+                    }
+                    ChordStep::ModUp(mod_kc, remaining_flags) => {
+                        self.post_modifier_flag_event(src, mod_kc, false, remaining_flags)
+                    }
+                    ChordStep::PrimaryDown(key_flags) => {
+                        self.post_key_event(src, kc, true, key_flags)
+                    }
+                    ChordStep::PrimaryUp(key_flags) => {
+                        self.post_key_event(src, kc, false, key_flags)
+                    }
+                },
+            );
         if !src.is_null() {
             unsafe { CFRelease(src as CFTypeRef) };
         }
@@ -2738,6 +2789,15 @@ pub fn is_terminal_app(bundle_id: Option<&str>) -> bool {
     TERMINAL_BUNDLES
         .iter()
         .any(|&t| bid.eq_ignore_ascii_case(t))
+}
+
+pub fn is_spreadsheet_app(bundle_id: Option<&str>) -> bool {
+    let Some(bid) = bundle_id else {
+        return false;
+    };
+    SPREADSHEET_BUNDLES
+        .iter()
+        .any(|&s| bid.eq_ignore_ascii_case(s))
 }
 
 pub fn parse_modifier_flags(modifiers: &[String]) -> Result<CGEventFlags> {
@@ -3286,6 +3346,20 @@ impl StreamTyper {
         anyhow::ensure!(!text.contains('\0'), "输入文本无效");
         let mut chunk = Vec::with_capacity(MAX_UNICODE_CHUNK_UTF16);
         for ch in text.chars() {
+            if ch == '\t' {
+                if !chunk.is_empty() {
+                    self.check_focus()?;
+                    self.check_cancelled()?;
+                    self.ctl.unicode_chunk(&chunk)?;
+                    chunk.clear();
+                    thread::sleep(Duration::from_millis(4));
+                }
+                self.check_focus()?;
+                self.check_cancelled()?;
+                self.ctl.press_hotkey("tab", None)?;
+                thread::sleep(Duration::from_millis(18));
+                continue;
+            }
             if chunk.len() + ch.len_utf16() > MAX_UNICODE_CHUNK_UTF16 {
                 self.check_focus()?;
                 self.check_cancelled()?;
@@ -3899,7 +3973,10 @@ mod interrupted_gesture {
             Some("com.apple.ScreenContinuity")
         );
         assert_eq!(canonical_app_name("手机"), "iPhone Mirroring");
-        assert_eq!(known_bundle_id(canonical_app_name("手机")), Some("com.apple.ScreenContinuity"));
+        assert_eq!(
+            known_bundle_id(canonical_app_name("手机")),
+            Some("com.apple.ScreenContinuity")
+        );
 
         let ctl = InputController::new(Arc::new(AtomicBool::new(true)), None);
         assert!(ctl.press_key_sequence(&[], 40, None).is_err());
@@ -4187,5 +4264,50 @@ mod interrupted_gesture {
         );
         assert_eq!(ascii_char_to_hardware_chord('谢'), None);
         assert_eq!(ascii_char_to_hardware_chord('？'), None);
+    }
+
+    #[test]
+    fn spreadsheet_bundles_and_tab_keystroke_planning_work_universally() {
+        assert!(is_spreadsheet_app(Some("com.apple.iWork.Numbers")));
+        assert!(is_spreadsheet_app(Some("com.microsoft.Excel")));
+        assert!(is_spreadsheet_app(Some("com.kingsoft.wpsoffice.mac")));
+        assert!(is_spreadsheet_app(Some("org.libreoffice.script")));
+        assert!(!is_spreadsheet_app(Some("com.apple.TextEdit")));
+        assert!(!is_spreadsheet_app(None));
+
+        // Tabbed TSV in a native editor (e.g. TextEdit): `\t` -> hardware Tab, `\r\n`/`\n` -> Return.
+        let ops = plan_live_keystrokes("品名\t价格\r\n茅台\t1699", false);
+        assert_eq!(
+            ops,
+            vec![
+                KeystrokeOp::Unicode("品名".encode_utf16().collect()),
+                KeystrokeOp::Tab,
+                KeystrokeOp::Unicode("价格".encode_utf16().collect()),
+                KeystrokeOp::Return,
+                KeystrokeOp::Unicode("茅台".encode_utf16().collect()),
+                KeystrokeOp::Tab,
+                KeystrokeOp::Unicode("1699".encode_utf16().collect()),
+            ]
+        );
+
+        // Tabbed text in Electron/web editor: `\t` -> hardware Tab, `\n` -> ShiftReturn.
+        let web_ops = plan_live_keystrokes("col1\tcol2\nline2", true);
+        assert_eq!(
+            web_ops,
+            vec![
+                KeystrokeOp::Unicode("col1".encode_utf16().collect()),
+                KeystrokeOp::Tab,
+                KeystrokeOp::Unicode("col2".encode_utf16().collect()),
+                KeystrokeOp::ShiftReturn,
+                KeystrokeOp::Unicode("line2".encode_utf16().collect()),
+            ]
+        );
+
+        // Plain non-tab text stays pure chunked Unicode with zero spurious Tab/Return ops.
+        let plain_ops = plan_live_keystrokes("hello world", false);
+        assert_eq!(
+            plain_ops,
+            vec![KeystrokeOp::Unicode("hello world".encode_utf16().collect())]
+        );
     }
 }

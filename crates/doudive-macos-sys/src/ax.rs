@@ -1042,6 +1042,8 @@ impl StableIdBook {
     }
 }
 
+type MenuCacheMap = HashMap<i32, (Instant, Option<String>)>;
+
 /// Thread-safe cache of live AXUIElement handles from the latest snapshot,
 /// enabling direct Background-mode `ax_press("e12")` without moving the user's mouse!
 #[derive(Clone, Default)]
@@ -1049,7 +1051,7 @@ pub struct AxEngine {
     native_container: Option<fn(i32, &str) -> bool>,
     handles: Arc<Mutex<Arc<References>>>,
     woken_pids: Arc<Mutex<HashMap<i32, Option<Instant>>>>,
-    menu_cache: Arc<Mutex<HashMap<i32, (Instant, Option<String>)>>>,
+    menu_cache: Arc<Mutex<MenuCacheMap>>,
     stable_ids: Arc<Mutex<StableIdBook>>,
     next_id: Arc<std::sync::atomic::AtomicUsize>,
     input: Arc<std::sync::atomic::AtomicUsize>,
@@ -1362,7 +1364,12 @@ unsafe fn collect_menu_entries_recursive(
                     {
                         if let Some(sub_menu) = child_at(sub_kids, 0) {
                             collect_menu_entries_recursive(
-                                sub_menu, &full_path, depth + 1, t0, budget, entries,
+                                sub_menu,
+                                &full_path,
+                                depth + 1,
+                                t0,
+                                budget,
+                                entries,
                             );
                             descended = true;
                         }
@@ -1451,7 +1458,9 @@ unsafe fn trigger_menu_item_ax_sync(pid: i32, path: &str) -> Result<String> {
             if err == kAXErrorSuccess {
                 Ok(format!("Triggered menu \"{full}\" via AXPress"))
             } else {
-                anyhow::bail!("菜单项「{full}」触发失败 (AXError={err})，可改用快捷键或点击顶部菜单栏")
+                anyhow::bail!(
+                    "菜单项「{full}」触发失败 (AXError={err})，可改用快捷键或点击顶部菜单栏"
+                )
             }
         }
         MenuMatchResult::Disabled(full) => {
@@ -1477,7 +1486,6 @@ unsafe fn trigger_menu_item_ax_sync(pid: i32, path: &str) -> Result<String> {
 }
 
 impl AxEngine {
-
     // Sharing this set across isolated reads is important on Chromium.
     // A second enable request can restart the renderer's two-second wait.
     unsafe fn request_accessibility(&self, pid: i32, app: AXUIElementRef) -> bool {
@@ -4003,7 +4011,8 @@ unsafe fn read_app_menu_shortcuts_bounded(pid: i32, budget: Duration) -> Option<
             continue;
         };
         let mut items_out: Vec<String> = Vec::new();
-        if CFGetTypeID(mbi_kids) == CFArrayGetTypeID() && CFArrayGetCount(mbi_kids as CFArrayRef) > 0
+        if CFGetTypeID(mbi_kids) == CFArrayGetTypeID()
+            && CFArrayGetCount(mbi_kids as CFArrayRef) > 0
         {
             if let Some(menu_el) = child_at(mbi_kids, 0) {
                 if let Some(mi_arr) = copy_raw_attr(menu_el, "AXChildren") {

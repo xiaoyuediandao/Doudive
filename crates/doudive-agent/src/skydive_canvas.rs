@@ -12,10 +12,14 @@
 //!   moved windows and auto-hide when switching to unrelated apps.
 
 use doudive_bridge as bridge;
-use doudive_vision::{find_open_space, sample_region_luma, DisplayGeometry, FrameHub};
+#[cfg(test)]
+use doudive_vision::DisplayGeometry;
+use doudive_vision::{find_open_space_with_motion, sample_region_luma, FrameHub};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+const MOTION_HISTORY_WINDOW: Duration = Duration::from_secs(4);
 
 /// Outcome of applying a `screen_draw` batch to the native Skydive canvas.
 pub(crate) struct ScreenDrawOutcome {
@@ -155,9 +159,7 @@ pub(crate) fn repair_partial_json(raw: &str) -> Option<Value> {
         // Fallback: if the last unfinished token is a bare key or truncated keyword (`tru`, `12.`),
         // trim back to the previous safe comma / opening delimiter and retry.
         let cut = out.rfind([',', '{', '[']);
-        let Some(pos) = cut else {
-            return None;
-        };
+        let pos = cut?;
         let delim = out.as_bytes()[pos] as char;
         out.truncate(if delim == ',' { pos } else { pos + 1 });
         // Recompute stack for the truncated prefix.
@@ -265,29 +267,21 @@ impl ScreenDrawStreamPreview {
         }
 
         let frame = frames.latest();
-        let geom = frame
-            .as_ref()
-            .map(|f| f.geometry)
-            .unwrap_or_else(DisplayGeometry::default);
-        let luma_sig: &[u8] = frame
-            .as_ref()
-            .map(|f| f.luma_sig.as_slice())
-            .unwrap_or(&[]);
+        let geom = frame.as_ref().map(|f| f.geometry).unwrap_or_default();
+        let luma_sig: &[u8] = frame.as_ref().map(|f| f.luma_sig.as_slice()).unwrap_or(&[]);
+        let motion_map = frames.recent_motion_map(MOTION_HISTORY_WINDOW);
         let attach_window = raw
             .get("attach_window")
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let want_clear = raw.get("clear").and_then(Value::as_bool).unwrap_or(true);
 
-        let mut used_norm: Vec<[f64; 4]> = self
-            .anchors
-            .values()
-            .map(|a| a.rect_norm)
-            .collect();
+        let mut used_norm: Vec<[f64; 4]> = self.anchors.values().map(|a| a.rect_norm).collect();
         let mut resolved_elements: Vec<Value> = Vec::new();
         let mut sig = String::new();
 
         let has_spatial_pointer = has_spatial_pointer_element(arr);
+        let sibling_target = first_pointer_target(arr);
 
         for (idx, el) in arr.iter().enumerate() {
             let kind = el
@@ -318,19 +312,27 @@ impl ScreenDrawStreamPreview {
                     if should_promote_label_to_platter(text, has_spatial_pointer) {
                         let (title, body, items) = text_to_platter_fields(text);
                         let anchor = self.anchors.entry(idx).or_insert_with(|| {
-                            let (est_w, est_h) = (340.0_f64, 200.0_f64);
+                            let (est_w, est_h) = (220.0_f64, 125.0_f64);
                             let near = el
                                 .get("near_x")
                                 .and_then(Value::as_f64)
-                                .zip(el.get("near_y").and_then(Value::as_f64));
-                            let open = find_open_space(luma_sig, est_w, est_h, near, &used_norm);
+                                .zip(el.get("near_y").and_then(Value::as_f64))
+                                .or(sibling_target);
+                            let open = find_open_space_with_motion(
+                                luma_sig,
+                                motion_map.as_deref(),
+                                est_w,
+                                est_h,
+                                near,
+                                &used_norm,
+                            );
                             let rect_norm = open.as_array();
                             used_norm.push(rect_norm);
                             LockedStreamAnchor {
                                 element_id: stable_id.clone(),
                                 rect_norm,
-                                dark_bg: open.mean_luma < 140.0,
-                                max_width: 480.0,
+                                dark_bg: true,
+                                max_width: 340.0,
                             }
                         });
                         let (lx1, ly1) =
@@ -359,10 +361,7 @@ impl ScreenDrawStreamPreview {
                         resolved_elements.push(obj);
                         continue;
                     }
-                    let style = el
-                        .get("style")
-                        .and_then(Value::as_str)
-                        .unwrap_or("title2");
+                    let style = el.get("style").and_then(Value::as_str).unwrap_or("title2");
                     let size = el.get("size").and_then(Value::as_f64);
                     let emphasized = el
                         .get("emphasized")
@@ -387,20 +386,27 @@ impl ScreenDrawStreamPreview {
                                 let near = el
                                     .get("near_x")
                                     .and_then(Value::as_f64)
-                                    .zip(el.get("near_y").and_then(Value::as_f64));
-                                let open =
-                                    find_open_space(luma_sig, est_w, est_h, near, &used_norm);
+                                    .zip(el.get("near_y").and_then(Value::as_f64))
+                                    .or(sibling_target);
+                                let open = find_open_space_with_motion(
+                                    luma_sig,
+                                    motion_map.as_deref(),
+                                    est_w,
+                                    est_h,
+                                    near,
+                                    &used_norm,
+                                );
                                 (open.as_array(), open.is_dark_bg())
                             }
                         };
                         used_norm.push(rect_norm);
-                        let max_width = el
-                            .get("max_width")
-                            .and_then(Value::as_f64)
-                            .unwrap_or_else(|| {
-                                ((rect_norm[2] - rect_norm[0]) / 1000.0 * geom.logical_width)
-                                    .clamp(320.0, 820.0)
-                            });
+                        let max_width =
+                            el.get("max_width")
+                                .and_then(Value::as_f64)
+                                .unwrap_or_else(|| {
+                                    ((rect_norm[2] - rect_norm[0]) / 1000.0 * geom.logical_width)
+                                        .clamp(320.0, 820.0)
+                                });
                         LockedStreamAnchor {
                             element_id: stable_id.clone(),
                             rect_norm,
@@ -476,7 +482,7 @@ impl ScreenDrawStreamPreview {
                         .and_then(Value::as_str)
                         .unwrap_or("title1");
                     let anchor = self.anchors.entry(idx).or_insert_with(|| {
-                        let (est_w, est_h) = (340.0_f64, 240.0_f64);
+                        let (est_w, est_h) = (220.0_f64, 125.0_f64);
                         let (rect_norm, dark_bg) = match (
                             el.get("x1").and_then(Value::as_f64),
                             el.get("y1").and_then(Value::as_f64),
@@ -485,18 +491,23 @@ impl ScreenDrawStreamPreview {
                         ) {
                             (Some(x1), Some(y1), Some(x2), Some(y2)) => {
                                 let rect = [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)];
-                                let luma =
-                                    sample_region_luma(luma_sig, rect[0], rect[1], rect[2], rect[3]);
-                                (rect, luma < 140.0)
+                                (rect, true)
                             }
                             _ => {
                                 let near = el
                                     .get("near_x")
                                     .and_then(Value::as_f64)
-                                    .zip(el.get("near_y").and_then(Value::as_f64));
-                                let open =
-                                    find_open_space(luma_sig, est_w, est_h, near, &used_norm);
-                                (open.as_array(), open.mean_luma < 140.0)
+                                    .zip(el.get("near_y").and_then(Value::as_f64))
+                                    .or(sibling_target);
+                                let open = find_open_space_with_motion(
+                                    luma_sig,
+                                    motion_map.as_deref(),
+                                    est_w,
+                                    est_h,
+                                    near,
+                                    &used_norm,
+                                );
+                                (open.as_array(), true)
                             }
                         };
                         used_norm.push(rect_norm);
@@ -504,7 +515,7 @@ impl ScreenDrawStreamPreview {
                             element_id: stable_id.clone(),
                             rect_norm,
                             dark_bg,
-                            max_width: 500.0,
+                            max_width: 340.0,
                         }
                     });
                     let (lx1, ly1) = geom.norm_to_logical(anchor.rect_norm[0], anchor.rect_norm[1]);
@@ -579,6 +590,37 @@ fn strip_trailing_skydive_dot(raw: &str) -> &str {
     s
 }
 
+fn first_pointer_target(elements: &[Value]) -> Option<(f64, f64)> {
+    for el in elements {
+        let kind = el
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match kind.as_str() {
+            "arrow" | "arc" => {
+                if let (Some(tx), Some(ty)) = (
+                    el.get("to_x").and_then(Value::as_f64),
+                    el.get("to_y").and_then(Value::as_f64),
+                ) {
+                    return Some((tx, ty));
+                }
+            }
+            "circle" => {
+                if let (Some(cx), Some(cy)) = (
+                    el.get("x").and_then(Value::as_f64),
+                    el.get("y").and_then(Value::as_f64),
+                ) {
+                    return Some((cx, cy));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Returns true when the draw batch contains a directional vector pointer (`arrow`/`arc`/`circle`/`rect`/`spotlight`).
 fn has_spatial_pointer_element(elements: &[Value]) -> bool {
     elements.iter().any(|el| {
@@ -631,15 +673,8 @@ fn text_to_platter_fields(raw: &str) -> (String, String, Vec<String>) {
             return (String::new(), only.clone(), Vec::new());
         }
         if let Some(idx) = only.find(['：', ':', '。']) {
-            let split_at = idx
-                + only[idx..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            let head = only[..split_at]
-                .trim_end_matches(['：', ':', '。'])
-                .trim();
+            let split_at = idx + only[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
+            let head = only[..split_at].trim_end_matches(['：', ':', '。']).trim();
             let tail = only[split_at..].trim();
             if !head.is_empty() && head.chars().count() <= 20 && !tail.is_empty() {
                 return (head.to_owned(), tail.to_owned(), Vec::new());
@@ -657,7 +692,11 @@ fn text_to_platter_fields(raw: &str) -> (String, String, Vec<String>) {
             (first.clone(), String::new(), rest)
         }
     } else {
-        (String::new(), String::new(), lines.into_iter().take(8).collect())
+        (
+            String::new(),
+            String::new(),
+            lines.into_iter().take(8).collect(),
+        )
     }
 }
 
@@ -695,31 +734,39 @@ fn estimate_label_norm_size(text: &str, style: &str, explicit_size: Option<f64>)
     )
 }
 
-fn estimate_platter_norm_size(title: &str, subtitle: &str, body: &str, items: &[String]) -> (f64, f64) {
+fn estimate_platter_norm_size(
+    title: &str,
+    subtitle: &str,
+    body: &str,
+    items: &[String],
+) -> (f64, f64) {
     let mut chars = title.chars().count().max(subtitle.chars().count());
     for it in items {
         chars = chars.max(it.chars().count());
     }
     if !body.is_empty() {
-        chars = chars.max(body.chars().count().min(38));
+        chars = chars.max(body.chars().count().min(30));
     }
-    let w_norm = (160.0 + (chars.min(34) as f64) * 5.2).clamp(240.0, 380.0);
-    let mut h_px = 42.0;
+    let max_w = if items.len() >= 4 { 265.0 } else { 235.0 };
+    let w_norm = (145.0 + (chars.min(28) as f64) * 3.4).clamp(180.0, max_w);
+    let mut h_px = 30.0;
     if !title.is_empty() {
-        h_px += 42.0;
+        h_px += 28.0;
     }
     if !subtitle.is_empty() {
-        h_px += 26.0;
+        h_px += 18.0;
     }
     if !body.is_empty() {
-        let blines = ((body.chars().count() as f64) / 22.0).ceil().clamp(1.0, 8.0);
-        h_px += blines * 24.0 + 12.0;
+        let blines = ((body.chars().count() as f64) / 18.0)
+            .ceil()
+            .clamp(1.0, 8.0);
+        h_px += blines * 20.0 + 10.0;
     }
     for it in items.iter().take(10) {
-        let ilines = ((it.chars().count() as f64) / 22.0).ceil().clamp(1.0, 3.0);
-        h_px += ilines * 23.0 + 8.0;
+        let ilines = ((it.chars().count() as f64) / 18.0).ceil().clamp(1.0, 3.0);
+        h_px += ilines * 19.0 + 6.0;
     }
-    let h_norm = (h_px / 900.0 * 1000.0).clamp(95.0, 520.0);
+    let h_norm = (h_px / 900.0 * 1000.0).clamp(68.0, 390.0);
     (w_norm, h_norm)
 }
 
@@ -768,14 +815,9 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
 ) -> anyhow::Result<ScreenDrawOutcome> {
     let raw: Value = serde_json::from_str(payload_json)?;
     let frame = frames.latest();
-    let geom = frame
-        .as_ref()
-        .map(|f| f.geometry)
-        .unwrap_or_else(DisplayGeometry::default);
-    let luma_sig: &[u8] = frame
-        .as_ref()
-        .map(|f| f.luma_sig.as_slice())
-        .unwrap_or(&[]);
+    let geom = frame.as_ref().map(|f| f.geometry).unwrap_or_default();
+    let luma_sig: &[u8] = frame.as_ref().map(|f| f.luma_sig.as_slice()).unwrap_or(&[]);
+    let motion_map = frames.recent_motion_map(MOTION_HISTORY_WINDOW);
 
     let clear = if already_cleared_by_stream {
         false
@@ -861,6 +903,7 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
         used_norm.extend(target_avoids);
 
         let has_spatial_pointer = has_spatial_pointer_element(arr);
+        let sibling_target = first_pointer_target(arr);
 
         for (idx, el) in arr.iter().enumerate() {
             let kind = el
@@ -893,14 +936,22 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                         let (title, body, items) = text_to_platter_fields(text);
                         let (est_w, est_h) = estimate_platter_norm_size(&title, "", &body, &items);
                         let (r, dark_bg) = if let Some(anchor) = locked {
-                            (anchor.rect_norm, anchor.dark_bg)
+                            (anchor.rect_norm, true)
                         } else {
                             let near = el
                                 .get("near_x")
                                 .and_then(Value::as_f64)
-                                .zip(el.get("near_y").and_then(Value::as_f64));
-                            let open = find_open_space(luma_sig, est_w, est_h, near, &used_norm);
-                            (open.as_array(), open.mean_luma < 140.0)
+                                .zip(el.get("near_y").and_then(Value::as_f64))
+                                .or(sibling_target);
+                            let open = find_open_space_with_motion(
+                                luma_sig,
+                                motion_map.as_deref(),
+                                est_w,
+                                est_h,
+                                near,
+                                &used_norm,
+                            );
+                            (open.as_array(), true)
                         };
                         used_norm.push(r);
                         last_card_norm = Some(r);
@@ -927,12 +978,12 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                         resolved_elements.push(obj);
                         continue;
                     }
-                    let style = el
-                        .get("style")
-                        .and_then(Value::as_str)
-                        .unwrap_or("title2");
+                    let style = el.get("style").and_then(Value::as_str).unwrap_or("title2");
                     let size = el.get("size").and_then(Value::as_f64);
-                    let emphasized = el.get("emphasized").and_then(Value::as_bool).unwrap_or(false);
+                    let emphasized = el
+                        .get("emphasized")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let align = el.get("align").and_then(Value::as_str).unwrap_or("left");
                     let (est_w, est_h) = estimate_label_norm_size(text, style, size);
 
@@ -957,9 +1008,16 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                                 let near = el
                                     .get("near_x")
                                     .and_then(Value::as_f64)
-                                    .zip(el.get("near_y").and_then(Value::as_f64));
-                                let open =
-                                    find_open_space(luma_sig, est_w, est_h, near, &used_norm);
+                                    .zip(el.get("near_y").and_then(Value::as_f64))
+                                    .or(sibling_target);
+                                let open = find_open_space_with_motion(
+                                    luma_sig,
+                                    motion_map.as_deref(),
+                                    est_w,
+                                    est_h,
+                                    near,
+                                    &used_norm,
+                                );
                                 (open.x1, open.y1, open.is_dark_bg(), open.as_array())
                             }
                         }
@@ -1035,7 +1093,7 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
 
                     let (est_w, est_h) = estimate_platter_norm_size(title, subtitle, body, &items);
                     let (r, dark_bg) = if let Some(anchor) = locked {
-                        (anchor.rect_norm, anchor.dark_bg)
+                        (anchor.rect_norm, true)
                     } else {
                         match (
                             el.get("x1").and_then(Value::as_f64),
@@ -1045,18 +1103,23 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                         ) {
                             (Some(x1), Some(y1), Some(x2), Some(y2)) => {
                                 let rect = [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)];
-                                let luma =
-                                    sample_region_luma(luma_sig, rect[0], rect[1], rect[2], rect[3]);
-                                (rect, luma < 140.0)
+                                (rect, true)
                             }
                             _ => {
                                 let near = el
                                     .get("near_x")
                                     .and_then(Value::as_f64)
-                                    .zip(el.get("near_y").and_then(Value::as_f64));
-                                let open =
-                                    find_open_space(luma_sig, est_w, est_h, near, &used_norm);
-                                (open.as_array(), open.mean_luma < 140.0)
+                                    .zip(el.get("near_y").and_then(Value::as_f64))
+                                    .or(sibling_target);
+                                let open = find_open_space_with_motion(
+                                    luma_sig,
+                                    motion_map.as_deref(),
+                                    est_w,
+                                    est_h,
+                                    near,
+                                    &used_norm,
+                                );
+                                (open.as_array(), true)
                             }
                         }
                     };
@@ -1358,7 +1421,10 @@ mod tests {
                 streamed_frames += 1;
             }
         }
-        assert!(streamed_frames >= 2, "must live-stream multiple progressive updates");
+        assert!(
+            streamed_frames >= 2,
+            "must live-stream multiple progressive updates"
+        );
         assert!(preview.has_rendered());
         let (cleared, anchors) = preview.take_anchors();
         assert!(cleared);
@@ -1380,13 +1446,55 @@ mod tests {
 
     #[test]
     fn standalone_label_promotes_to_platter_and_strips_trailing_dot() {
-        assert_eq!(strip_trailing_skydive_dot("2048 保持暂停状态。 ●"), "2048 保持暂停状态。");
+        assert_eq!(
+            strip_trailing_skydive_dot("2048 保持暂停状态。 ●"),
+            "2048 保持暂停状态。"
+        );
         assert!(should_promote_label_to_platter("2048 保持暂停", false));
         assert!(!should_promote_label_to_platter("30 天后到期", true));
         assert!(should_promote_label_to_platter("第一行\n第二行", true));
-        let (title, body, items) = text_to_platter_fields("什么是 AI 机密计算平台？\n- 数据不落明文\n- 远程证明 ●");
+        let (title, body, items) =
+            text_to_platter_fields("什么是 AI 机密计算平台？\n- 数据不落明文\n- 远程证明 ●");
         assert_eq!(title, "什么是 AI 机密计算平台？");
         assert!(body.is_empty());
         assert_eq!(items, vec!["数据不落明文", "远程证明"]);
+    }
+
+    #[test]
+    fn platter_uses_compact_size_always_dark_and_parks_peripherally_on_bright_video() {
+        let frames = FrameHub::new();
+        // Simulate a bright white YouTube/Gmail video frame filling the entire screen.
+        let bgra = vec![245u8; 32 * 32 * 4];
+        frames.push_bgra(32, 32, 32 * 4, DisplayGeometry::default(), bgra);
+        let mut preview = ScreenDrawStreamPreview::new("call_vid_1".into(), None, None);
+        preview.buf.push_str(
+            r#"{"clear":true,"elements":[{"kind":"platter","title":"现在在干嘛","body":"Gmail 演示自动续写邮件正文"}]}"#,
+        );
+        assert!(preview.flush(&frames));
+        let (_, anchors) = preview.take_anchors();
+        let a = anchors.get(&0).expect("platter anchor must lock");
+        assert!(
+            a.dark_bg,
+            "platter must always render dark obsidian glass even over white video"
+        );
+        let w = a.rect_norm[2] - a.rect_norm[0];
+        assert!(
+            w <= 240.0,
+            "platter should be sleek & compact, got width {w}"
+        );
+        let cx = (a.rect_norm[0] + a.rect_norm[2]) * 0.5;
+        let cy = (a.rect_norm[1] + a.rect_norm[3]) * 0.5;
+        let dead_center = cx > 280.0 && cx < 720.0 && cy > 240.0 && cy < 740.0;
+        assert!(
+            !dead_center,
+            "platter must tuck into a peripheral corner instead of dead-center ({cx:.0},{cy:.0})"
+        );
+
+        let (ew, eh) =
+            estimate_platter_norm_size("现在在干嘛", "Gmail 演示中", "邮件正文自动续写", &[]);
+        assert!(
+            ew <= 235.0 && eh <= 220.0,
+            "compact estimate expected, got ({ew},{eh})"
+        );
     }
 }

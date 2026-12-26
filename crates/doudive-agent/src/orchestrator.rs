@@ -540,6 +540,12 @@ pub(crate) struct TestSceneOverride {
     pub(crate) focused_editable_value: Option<String>,
 }
 
+pub(crate) type NativeAudioPacket = (Vec<u8>, u64, Instant);
+pub(crate) type NativeAudioInboxSlot =
+    Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<NativeAudioPacket>)>>;
+pub(crate) type PendingStartupAudioQueue =
+    Mutex<std::collections::VecDeque<(Vec<u8>, u64, Instant, Instant)>>;
+
 pub struct DoudiveRuntime {
     #[cfg(feature = "desktop-check")]
     isolated_transport: bool,
@@ -574,8 +580,7 @@ pub struct DoudiveRuntime {
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmOpenAiRealtime>>,
     pub(crate) warm_responses_ws:
         tokio::sync::Mutex<Option<crate::openai_live_runner::WarmResponsesWs>>,
-    pub(crate) ark_warm_chain:
-        tokio::sync::Mutex<Option<crate::openai_live_runner::ArkWarmChain>>,
+    pub(crate) ark_warm_chain: tokio::sync::Mutex<Option<crate::openai_live_runner::ArkWarmChain>>,
     pub(crate) warm_ears_ws: tokio::sync::Mutex<Option<crate::openai_live_runner::WarmEarsWs>>,
     pub(crate) prewarming_openai: AtomicBool,
     /// Inbox of the running streaming agent loop: (loop id, sender). New utterances are
@@ -583,13 +588,11 @@ pub struct DoudiveRuntime {
     pub(crate) agent_inbox: Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<String>)>>,
     /// Native-audio inbox for Route A (`gpt-6.3-astra` single-hop): delivers raw 16kHz WAV
     /// utterances directly into an active flagship loop for mid-task steering/interruption.
-    pub(crate) agent_audio_inbox:
-        Mutex<Option<(u64, tokio::sync::mpsc::UnboundedSender<(Vec<u8>, u64, Instant)>)>>,
+    pub(crate) agent_audio_inbox: NativeAudioInboxSlot,
     /// Buffers follow-up native-audio utterances that arrive during the brief startup window
     /// between `start_work` and `agent_audio_inbox` registration so rapid split sentences merge
     /// cleanly instead of cancelling the first half.
-    pub(crate) pending_startup_audio:
-        Mutex<std::collections::VecDeque<(Vec<u8>, u64, Instant, Instant)>>,
+    pub(crate) pending_startup_audio: PendingStartupAudioQueue,
     /// Timestamp set ONLY while a newly spawned native-audio task is between `start_work` and
     /// `agent_audio_inbox` registration, preventing task teardown / non-audio tasks from ever
     /// swallowing a fresh utterance into `pending_startup_audio`.
@@ -618,6 +621,7 @@ pub struct DoudiveRuntime {
     #[cfg(any(test, feature = "desktop-check"))]
     pub(crate) test_live_counters:
         Mutex<Option<Arc<doudive_ark::openai_live_session::LiveMediaCounters>>>,
+    #[allow(dead_code)]
     pub(crate) test_live_session_factory: Mutex<Option<TestLiveSessionFactoryFn>>,
     pub(crate) test_action_intercept: Mutex<Option<TestActionInterceptFn>>,
     pub(crate) test_scene_override: Mutex<Option<TestSceneOverride>>,
@@ -695,10 +699,7 @@ fn model_route_summary(s: &Settings) -> String {
         return format!("OpenAI · 语音已关 · 执行 {executor} · {tier}");
     }
     if s.use_openai_native_audio() {
-        format!(
-            "OpenAI · {} · {voice_tag}",
-            s.astra_cost_mode.label()
-        )
+        format!("OpenAI · {} · {voice_tag}", s.astra_cost_mode.label())
     } else {
         format!("OpenAI · {executor} · {tier} · {voice_tag}")
     }
@@ -1871,15 +1872,16 @@ impl DoudiveRuntime {
                 if !tx.is_closed()
                     && !self.task_ledger.is_awaiting_answer()
                     && !self.task_ledger.is_paused()
+                    && tx
+                        .send((wav_bytes.clone(), duration_ms, speech_end))
+                        .is_ok()
                 {
-                    if tx.send((wav_bytes.clone(), duration_ms, speech_end)).is_ok() {
-                        bridge::append_log(&format!(
-                            "[VOICE] [Astra 原声追加] {}ms ({}KB)",
-                            duration_ms,
-                            wav_bytes.len() / 1024
-                        ));
-                        return;
-                    }
+                    bridge::append_log(&format!(
+                        "[VOICE] [Astra 原声追加] {}ms ({}KB)",
+                        duration_ms,
+                        wav_bytes.len() / 1024
+                    ));
+                    return;
                 }
             }
             let starting_fresh = self

@@ -894,6 +894,7 @@ static NSRunningApplication *DDVisibleOwner(void) {
     panel.movableByWindowBackground = YES;
     panel.hidesOnDeactivate = NO;
     panel.becomesKeyOnlyIfNeeded = YES;
+    panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
 
     DDPane *body = [[DDPane alloc] initWithFrame:rect];
@@ -927,8 +928,8 @@ static NSRunningApplication *DDVisibleOwner(void) {
         [base addSubview:btn];
         if (n) self.confirmAction = btn;
     }
-    BOOL dark = DDDark(NSApp.effectiveAppearance);
-    panel.contentView = DDMakeLiquidGlassContainer(rect, 24.0, YES, body, dark);
+    BOOL dark = YES;
+    panel.contentView = DDMakeLiquidGlassContainer(rect, 20.0, YES, body, dark);
     self.confirmPanel = panel;
 }
 

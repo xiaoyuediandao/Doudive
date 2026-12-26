@@ -148,7 +148,7 @@ pub fn screen_draw_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_draw",
-        "description": "【首选视觉回复与标注画布（统一 Apple Liquid Glass 液态玻璃风格）】在桌面呈现通透原生液态玻璃浮板、弯弧箭头/圆圈/聚光灯，并可同步用 `spoken` 简短自然语音播报。单次调用可组合多个元素：\n- `platter`（所有问答/总结/说明/短句回复的默认首选）：原生 macOS 液态毛玻璃浮板（`title` + 可选 `subtitle` / `body` / `items` 数组 + 可选 `tint`；支持 `**加粗**` 与 `[[sf:checkmark.circle.fill]]`；**省略 x1/y1/x2/y2 自动找最干净位置**，鼠标悬停浮现复制/关闭，可拖拽挪位；**禁止在末尾加 `●`**）。\n- `arc` / `arrow` / `line` / `polyline` / `circle` / `rect` / `spotlight`：弯弧指示箭头、圆圈高亮、手绘折线与聚光灯（坐标 0–1000）。\n- `label`：仅用于配合 `arc`/`arrow`/`circle` 的极短单行指向标签（≤ 12 字，勿用于多行正文回复）。\n支持 `id` 就地更新、`remove_ids` 定向移除、`clear` 清空旧画布、`attach_window`（默认 true，跟随目标窗口移动并在切应用时自动隐藏）。",
+        "description": "【首选视觉回复与标注画布（深色液态玻璃浮板 + 边缘避让不挡画面）】在桌面呈现深色黑曜石液态玻璃浮板、弯弧箭头/圆圈/聚光灯，并可同步用 `spoken` 简短自然语音播报。单次调用可组合多个元素：\n- `platter`（所有问答/陪看视频解说/总结/短句回复的默认首选）：深底白字原生液态玻璃浮板（`title` + 可选 `subtitle` / `body` / `items` 数组 + 可选 `tint`；支持 `**加粗**` 与 `[[sf:checkmark.circle.fill]]`）。**务必保持文案简短克制并省略 x1/y1/x2/y2**，系统会自动避开视频与画面中央焦点、停靠在最不占空间的边缘角落；**严禁把浮板手动坐标填在屏幕正中央，禁止在末尾加 `●`**。\n- `arc` / `arrow` / `line` / `polyline` / `circle` / `rect` / `spotlight`：需要指出视频或页面里的具体关键位置时，用弯弧箭头/圆圈从外侧浮板精准指向 `(to_x, to_y)`（坐标 0–1000），浮板留在画面边缘不挡内容。\n- `label`：仅用于配合 `arc`/`arrow`/`circle` 的极短单行指向标签（≤ 12 字，勿用于多行正文回复）。\n支持 `id` 就地更新、`remove_ids` 定向移除、`clear` 清空旧画布、`attach_window`（默认 true，跟随目标窗口移动并在切应用时自动隐藏）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -711,7 +711,10 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
     for tool in &mut tools {
         let name = tool["name"].as_str().unwrap_or_default();
         if (name.starts_with("gui_")
-            && !matches!(name, "gui_wait" | "gui_watch_screen" | "gui_zoom" | "gui_form"))
+            && !matches!(
+                name,
+                "gui_wait" | "gui_watch_screen" | "gui_zoom" | "gui_form"
+            ))
             || matches!(name, "ax_press" | "ax_set_value")
         {
             tool["parameters"]["properties"]["final"] = json!({"type":"boolean"});

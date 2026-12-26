@@ -134,8 +134,7 @@ pub fn realtime_calls_url(base_url: &str) -> String {
 pub fn build_webrtc_transcription_session_json(transcribe_model: &str) -> Value {
     let lower = transcribe_model.to_ascii_lowercase();
     let is_whisper = lower.contains("whisper");
-    let is_manual_or_live =
-        lower.contains("live-transcribe") || lower.contains("realtime-whisper");
+    let is_manual_or_live = lower.contains("live-transcribe") || lower.contains("realtime-whisper");
     let turn_detection = if is_manual_or_live {
         Value::Null
     } else {

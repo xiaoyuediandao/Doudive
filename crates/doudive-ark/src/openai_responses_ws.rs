@@ -552,15 +552,8 @@ impl OpenAiResponsesWs {
         speed: ModelSpeed,
         options: InferenceOptions,
     ) -> Result<String> {
-        self.prewarm_with_tools(
-            model,
-            mode,
-            custom_instructions,
-            Vec::new(),
-            speed,
-            options,
-        )
-        .await
+        self.prewarm_with_tools(model, mode, custom_instructions, Vec::new(), speed, options)
+            .await
     }
 
     /// Pre-warms instructions and an exact tool list (including Eco `record_intent`) with
