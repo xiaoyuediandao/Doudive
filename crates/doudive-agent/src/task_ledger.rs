@@ -859,6 +859,10 @@ struct LedgerInner {
     saved_dirty_by_scope: HashMap<String, u64>,
     bold_on_selection_gen: Option<u64>,
     failed_targets: HashMap<String, String>,
+    /// Tracks `type:{pid}` targets whose only failure was `PostedText` readback uncertainty
+    /// (`(scene_rev, verified_actions_at_rev)`) so masked password inputs do not deadlock `done()`
+    /// once a subsequent verified action advances the screen/AX tree.
+    uncertain_posted_type_state: HashMap<String, (u64, usize)>,
     frozen_typing_target: Option<String>,
     requirements: TaskRequirements,
     effects: HashMap<String, EffectStatus>,
@@ -924,6 +928,7 @@ impl Default for LedgerInner {
             saved_dirty_by_scope: HashMap::new(),
             bold_on_selection_gen: None,
             failed_targets: HashMap::new(),
+            uncertain_posted_type_state: HashMap::new(),
             frozen_typing_target: None,
             requirements: TaskRequirements::default(),
             effects: HashMap::new(),
@@ -1072,6 +1077,7 @@ impl TaskLedger {
             saved_dirty_by_scope: HashMap::new(),
             bold_on_selection_gen: None,
             failed_targets: HashMap::new(),
+            uncertain_posted_type_state: HashMap::new(),
             frozen_typing_target: None,
             requirements: reqs,
             effects: HashMap::new(),
@@ -1229,6 +1235,7 @@ impl TaskLedger {
                 TaskRequirements::default()
             };
             g.failed_targets.clear();
+            g.uncertain_posted_type_state.clear();
         } else if g.capability == TurnCapability::ExecuteAuthorized {
             update_requirements_on_amend(&mut g.requirements, merged_goal, latest);
             if explicit_execution {
@@ -2235,16 +2242,35 @@ impl TaskLedger {
             (Some(old), Some(new)) => old != new,
             _ => false,
         };
-        if bundle_changed
+        let scene_advanced = bundle_changed
             || pid_changed
             || win_id_changed
             || (win_changed && !same_browser_window)
             || (is_messaging && ax_changed)
-            || recipient_changed
-        {
+            || recipient_changed;
+        if scene_advanced {
             g.scene_rev = g.scene_rev.saturating_add(1);
             g.selection_gen = g.selection_gen.saturating_add(1);
             g.bold_on_selection_gen = None;
+        }
+        if (scene_advanced || ax_changed) && !g.uncertain_posted_type_state.is_empty() {
+            let verified_now = g.requirements.verified_actions_at_rev;
+            let cleared: Vec<String> = g
+                .uncertain_posted_type_state
+                .iter()
+                .filter_map(|(fam, (_, verified_at_post))| {
+                    (verified_now > *verified_at_post).then(|| fam.clone())
+                })
+                .collect();
+            for fam in cleared {
+                g.uncertain_posted_type_state.remove(&fam);
+                if g.failed_targets
+                    .get(&fam)
+                    .is_some_and(|e| e.contains("文字已发出，未能核实完整输入"))
+                {
+                    g.failed_targets.remove(&fam);
+                }
+            }
         }
         // R2: Switching conversation/recipient immediately revokes any bound SendGrant!
         if recipient_changed || win_id_changed || bundle_changed || pid_changed {
@@ -3725,6 +3751,7 @@ impl TaskLedger {
                     return;
                 }
                 g.failed_targets.remove(&ticket.target_family);
+                g.uncertain_posted_type_state.remove(&ticket.target_family);
                 g.requirements.verified_actions_at_rev =
                     g.requirements.verified_actions_at_rev.saturating_add(1);
                 if ticket.is_send_action {
@@ -3767,6 +3794,16 @@ impl TaskLedger {
             Err(err_msg) => {
                 g.failed_targets
                     .insert(ticket.target_family.clone(), err_msg.to_owned());
+                if ticket.target_family.starts_with("type:")
+                    && err_msg.contains("文字已发出，未能核实完整输入")
+                {
+                    let sr = g.scene_rev;
+                    let va = g.requirements.verified_actions_at_rev;
+                    g.uncertain_posted_type_state
+                        .insert(ticket.target_family.clone(), (sr, va));
+                } else {
+                    g.uncertain_posted_type_state.remove(&ticket.target_family);
+                }
                 if !matches!(
                     g.effects.get(&ticket.effect_id),
                     Some(EffectStatus::Unknown(_))
@@ -4171,6 +4208,16 @@ impl TaskLedger {
     pub fn clear_open_app_failures(&self) {
         let mut g = self.inner.lock();
         g.failed_targets.retain(|k, _| !k.starts_with("open_app:"));
+        g.requirements.expected_open_app = None;
+    }
+
+    /// Clears stale transient UI failure locks (`open_app:*`, `type:*`, `ui:*`, `hotkey:*`,
+    /// `scroll:*`) when the user pivots via a new mid-task audio utterance, while strictly
+    /// preserving `word_edit:*` document verification locks.
+    pub fn clear_transient_ui_failures_for_audio_pivot(&self) {
+        let mut g = self.inner.lock();
+        g.failed_targets.retain(|k, _| k.starts_with("word_edit:"));
+        g.uncertain_posted_type_state.clear();
         g.requirements.expected_open_app = None;
     }
 
@@ -5888,7 +5935,8 @@ fn target_family_for_action(action: &AgentAction, pid: i32) -> String {
         AgentAction::WordDocEdit { target, .. } => format!("word_edit:{target}"),
         AgentAction::TypeText { .. }
         | AgentAction::Fill { .. }
-        | AgentAction::AxSetValue { .. } => format!("type:{pid}"),
+        | AgentAction::AxSetValue { .. }
+        | AgentAction::KeySequence { .. } => format!("type:{pid}"),
         AgentAction::Scroll { .. } => format!("scroll:{pid}"),
         AgentAction::OpenApp { app_name } => format!("open_app:{}", app_name.to_ascii_lowercase()),
         AgentAction::Hotkey { keys, .. } => format!("hotkey:{pid}:{}", keys.to_ascii_lowercase()),

@@ -106,6 +106,7 @@ pub struct ResponsesTurnRequest {
 #[derive(Clone)]
 pub struct ResponsesClient {
     credential_epoch: std::sync::Arc<()>,
+    ark_prompt_cache_key: String,
     http: Client,
     base_url: String,
     api_key: SecretKey,
@@ -794,6 +795,7 @@ impl ResponsesClient {
             .context("build reqwest HTTP/2 client")?;
         Ok(Self {
             credential_epoch: Default::default(),
+            ark_prompt_cache_key: format!("ddv_{}", uuid::Uuid::new_v4().simple()),
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
@@ -828,6 +830,7 @@ impl ResponsesClient {
 
     pub fn update_credentials(&mut self, base_url: impl Into<String>, api_key: SecretKey) {
         self.credential_epoch = Default::default();
+        self.ark_prompt_cache_key = format!("ddv_{}", uuid::Uuid::new_v4().simple());
         self.base_url = base_url.into().trim_end_matches('/').to_string();
         self.api_key = api_key;
         CACHE_SERVICE_DENIED.store(false, Ordering::Relaxed);
@@ -928,10 +931,13 @@ impl ResponsesClient {
         options: InferenceOptions,
     ) -> Result<TurnCompletion> {
         let url = format!("{}/responses", self.base_url);
-        let openai_mode = is_openai_model_or_url(&self.base_url, &req.model);
+        let openai_mode = options.openai_backend || is_openai_model_or_url(&self.base_url, &req.model);
         let req_speed = req.speed;
         let enable_session_cache = req.enable_session_cache;
         let mut body = build_turn_body(&self.base_url, req, options, false)?;
+        if !openai_mode && enable_session_cache && !self.ark_prompt_cache_key.is_empty() {
+            body["prompt_cache_key"] = Value::String(self.ark_prompt_cache_key.clone());
+        }
         let use_explicit_cache = !openai_mode
             && should_send_explicit_cache(enable_session_cache, explicit_cache_requested());
         if use_explicit_cache {
@@ -2264,6 +2270,10 @@ mod transport_tests {
                         .get("previous_response_id")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    parsed
+                        .get("prompt_cache_key")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                 ));
                 let sse = format!(
                     "data: {}\n\n",
@@ -2317,13 +2327,32 @@ mod transport_tests {
         assert_eq!(r2.response_id.as_deref(), Some("resp_1"));
 
         let recorded = server_task.await.unwrap();
-        assert_eq!(
-            recorded,
-            vec![
-                (Some(true), false, None),
-                (Some(true), false, Some("resp_0".into())),
-            ]
+        assert_eq!(recorded.len(), 2);
+        let key0 = recorded[0]
+            .3
+            .as_deref()
+            .expect("Ark session must send prompt_cache_key");
+        assert!(
+            key0.starts_with("ddv_") && key0.len() > 8,
+            "prompt_cache_key must be opaque session id: {key0}"
         );
+        assert_eq!(
+            recorded[1].3.as_deref(),
+            Some(key0),
+            "consecutive Ark turns must share identical prompt_cache_key for KV worker affinity"
+        );
+        assert_eq!(
+            (recorded[0].0, recorded[0].1, recorded[0].2.as_deref()),
+            (Some(true), false, None)
+        );
+        assert_eq!(
+            (recorded[1].0, recorded[1].1, recorded[1].2.as_deref()),
+            (Some(true), false, Some("resp_0"))
+        );
+        // Credential rotation rotates the opaque session key.
+        let before = client.ark_prompt_cache_key.clone();
+        client.update_credentials("https://ark.cn-beijing.volces.com/api/v3", SecretKey::new("k2"));
+        assert_ne!(before, client.ark_prompt_cache_key);
     }
 
     #[tokio::test]

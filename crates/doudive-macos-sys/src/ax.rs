@@ -966,6 +966,7 @@ pub struct AxEngine {
     native_container: Option<fn(i32, &str) -> bool>,
     handles: Arc<Mutex<Arc<References>>>,
     woken_pids: Arc<Mutex<HashMap<i32, Option<Instant>>>>,
+    menu_cache: Arc<Mutex<HashMap<i32, (Instant, Option<String>)>>>,
     next_id: Arc<std::sync::atomic::AtomicUsize>,
     input: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1036,6 +1037,34 @@ impl AxEngine {
     pub fn with_native_container(mut self, check: fn(i32, &str) -> bool) -> Self {
         self.native_container = Some(check);
         self
+    }
+
+    /// Reads and caches (20s per PID) a compact, privacy-safe summary of the frontmost macOS
+    /// application's live `AXMenuBar` commands and exact `gui_hotkey` shortcuts (e.g.
+    /// `显示: 主屏幕(cmd+1), App 切换器(cmd+2), 放大(cmd+plus)`).
+    ///
+    /// Completely app-agnostic (zero hardcoded app rules): gives any VLM immediate visibility into
+    /// native macOS commands & keyboard shortcuts for any app, including zero-AX / mirrored windows.
+    pub fn menu_shortcuts_summary(&self, pid: i32) -> Option<String> {
+        if pid <= 0 {
+            return None;
+        }
+        const MENU_CACHE_TTL: Duration = Duration::from_secs(20);
+        {
+            let cache = self.menu_cache.lock();
+            if let Some((at, cached)) = cache.get(&pid) {
+                if at.elapsed() < MENU_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        let summary = unsafe { read_app_menu_shortcuts_bounded(pid, Duration::from_millis(45)) };
+        let mut cache = self.menu_cache.lock();
+        if cache.len() > 24 {
+            cache.retain(|_, (at, _)| at.elapsed() < MENU_CACHE_TTL);
+        }
+        cache.insert(pid, (Instant::now(), summary.clone()));
+        summary
     }
 
     // Sharing this set across isolated reads is important on Chromium.
@@ -1110,6 +1139,7 @@ impl AxEngine {
             native_container: self.native_container,
             handles: Default::default(),
             woken_pids: self.woken_pids.clone(),
+            menu_cache: self.menu_cache.clone(),
             next_id: self.next_id.clone(),
             input: self.input.clone(),
         }
@@ -3451,6 +3481,188 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Decodes macOS `AXMenuItemCmdChar` + `AXMenuItemCmdModifiers` (`HIToolbox` bitmask:
+/// bit 0 = Shift, bit 1 = Option, bit 2 = Control, bit 3 = No-Command) into `gui_hotkey` syntax.
+pub(crate) fn format_ax_menu_hotkey(cmd_char: &str, mods: i64) -> Option<String> {
+    let mut chars = cmd_char.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let key = match ch {
+        '+' => "plus".to_string(),
+        '-' => "minus".to_string(),
+        ' ' => "space".to_string(),
+        '\t' => "tab".to_string(),
+        '\r' | '\n' => "return".to_string(),
+        '\u{1b}' => "escape".to_string(),
+        c if c.is_control() || (c as u32) >= 0xF700 => return None,
+        c => c.to_ascii_lowercase().to_string(),
+    };
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if (mods & 4) != 0 {
+        parts.push("ctrl");
+    }
+    if (mods & 2) != 0 {
+        parts.push("opt");
+    }
+    if (mods & 1) != 0 {
+        parts.push("shift");
+    }
+    if (mods & 8) == 0 {
+        parts.push("cmd");
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(&key);
+    Some(parts.join("+"))
+}
+
+fn is_boilerplate_menu_hotkey(hotkey: &str) -> bool {
+    matches!(
+        hotkey,
+        "cmd+c"
+            | "cmd+v"
+            | "cmd+x"
+            | "cmd+a"
+            | "cmd+z"
+            | "shift+cmd+z"
+            | "cmd+q"
+            | "cmd+h"
+            | "opt+cmd+h"
+            | "cmd+m"
+            | "cmd+,"
+            | "cmd+?"
+            | "ctrl+cmd+space"
+    )
+}
+
+fn is_safe_menu_item_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() || t.chars().count() > 22 {
+        return false;
+    }
+    // Skip dynamic selection-bound menu items that embed filenames/quotes (e.g. Finder
+    // `使用“xxx.pptx”新建文件夹`) so user filenames never leak into menu summaries.
+    if t.contains('“') || t.contains('”') || t.contains('"') || t.contains('\n') {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    !matches!(
+        low.rsplit('.').next(),
+        Some("docx" | "doc" | "pdf" | "pptx" | "xlsx" | "key" | "pages" | "png" | "jpg")
+    )
+}
+
+/// Reads level-1 enabled menu items that carry keyboard shortcuts directly from `AXMenuBar`
+/// (never descending into submenus like `Open Recent`), bounded by `budget`.
+unsafe fn read_app_menu_shortcuts_bounded(pid: i32, budget: Duration) -> Option<String> {
+    let t0 = Instant::now();
+    let app_el = AXUIElementCreateApplication(pid);
+    if app_el.is_null() {
+        return None;
+    }
+    let _app_guard = RetainedAx(app_el);
+    AXUIElementSetMessagingTimeout(app_el, 0.045);
+
+    let bar = copy_ax_attr(app_el, "AXMenuBar").map(RetainedAx)?;
+    let bar_kids = copy_raw_attr(bar.0, "AXChildren")?;
+    if CFGetTypeID(bar_kids) != CFArrayGetTypeID() {
+        CFRelease(bar_kids);
+        return None;
+    }
+    let bar_count = CFArrayGetCount(bar_kids as CFArrayRef).min(12);
+    let mut sections: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    const MAX_TOTAL_CHARS: usize = 480;
+
+    // Skip index 0 (the system Apple `` menu).
+    for i in 1..bar_count {
+        if t0.elapsed() >= budget || total_chars >= MAX_TOTAL_CHARS {
+            break;
+        }
+        let Some(mbi) = child_at(bar_kids, i) else {
+            continue;
+        };
+        let menu_title = copy_string_attr(mbi, "AXTitle").unwrap_or_default();
+        let menu_title = menu_title.trim();
+        if menu_title.is_empty()
+            || matches!(
+                menu_title.to_ascii_lowercase().as_str(),
+                "apple" | "help" | "帮助"
+            )
+        {
+            continue;
+        }
+        // Each AXMenuBarItem owns a single AXMenu child containing its top-level AXMenuItems.
+        let Some(mbi_kids) = copy_raw_attr(mbi, "AXChildren") else {
+            continue;
+        };
+        let mut items_out: Vec<String> = Vec::new();
+        if CFGetTypeID(mbi_kids) == CFArrayGetTypeID() && CFArrayGetCount(mbi_kids as CFArrayRef) > 0
+        {
+            if let Some(menu_el) = child_at(mbi_kids, 0) {
+                if let Some(mi_arr) = copy_raw_attr(menu_el, "AXChildren") {
+                    if CFGetTypeID(mi_arr) == CFArrayGetTypeID() {
+                        let mi_count = CFArrayGetCount(mi_arr as CFArrayRef).min(40);
+                        for j in 0..mi_count {
+                            if t0.elapsed() >= budget || items_out.len() >= 10 {
+                                break;
+                            }
+                            let Some(mi) = child_at(mi_arr, j) else {
+                                continue;
+                            };
+                            if copy_bool_attr(mi, "AXEnabled") == Some(false) {
+                                continue;
+                            }
+                            let Some(cmd_char) = copy_string_attr(mi, "AXMenuItemCmdChar") else {
+                                continue;
+                            };
+                            if cmd_char.is_empty() {
+                                continue;
+                            }
+                            let mods = copy_int_attr(mi, "AXMenuItemCmdModifiers").unwrap_or(0);
+                            let Some(hk) = format_ax_menu_hotkey(&cmd_char, mods) else {
+                                continue;
+                            };
+                            if is_boilerplate_menu_hotkey(&hk) {
+                                continue;
+                            }
+                            let title = copy_string_attr(mi, "AXTitle").unwrap_or_default();
+                            let title = title.trim();
+                            if !is_safe_menu_item_title(title) {
+                                continue;
+                            }
+                            let entry = format!("{title}({hk})");
+                            if !items_out.contains(&entry) {
+                                items_out.push(entry);
+                            }
+                        }
+                    }
+                    CFRelease(mi_arr);
+                }
+            }
+        }
+        CFRelease(mbi_kids);
+        if !items_out.is_empty() {
+            let sec = format!("{menu_title}: {}", items_out.join(", "));
+            total_chars += sec.chars().count() + 3;
+            sections.push(sec);
+        }
+    }
+    CFRelease(bar_kids);
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "[应用菜单与快捷键（可用 gui_hotkey 直接触发）] {}",
+            truncate(&sections.join(" | "), MAX_TOTAL_CHARS)
+        ))
+    }
+}
+
 unsafe fn title_from_label_element(el: AXUIElementRef) -> String {
     // Follow HTML `<label for=...>` via AXTitleUIElement when direct title/description is empty.
     if let Some(label) = copy_ax_attr(el, "AXTitleUIElement").map(RetainedAx) {
@@ -5244,5 +5456,26 @@ mod click_target_tests {
         // Occluded / disabled element is ignored
         s.elements[0].occluded = true;
         assert!(s.instant_voice_target("系统设置").is_none());
+    }
+
+    #[test]
+    fn ax_menu_hotkey_decoder_and_privacy_filter() {
+        // Apple AXMenuItemCmdModifiers: 0 = Cmd, 1 = Shift+Cmd, 2 = Opt+Cmd, 4 = Ctrl+Cmd, 8 = no Cmd.
+        assert_eq!(format_ax_menu_hotkey("1", 0).as_deref(), Some("cmd+1"));
+        assert_eq!(format_ax_menu_hotkey("2", 0).as_deref(), Some("cmd+2"));
+        assert_eq!(format_ax_menu_hotkey("+", 0).as_deref(), Some("cmd+plus"));
+        assert_eq!(format_ax_menu_hotkey("-", 0).as_deref(), Some("cmd+minus"));
+        assert_eq!(format_ax_menu_hotkey("0", 0).as_deref(), Some("cmd+0"));
+        assert_eq!(
+            format_ax_menu_hotkey("N", 1).as_deref(),
+            Some("shift+cmd+n")
+        );
+        assert_eq!(format_ax_menu_hotkey("1", 8), None);
+        assert!(is_boilerplate_menu_hotkey("cmd+c"));
+        assert!(!is_boilerplate_menu_hotkey("cmd+1"));
+        assert!(!is_boilerplate_menu_hotkey("cmd+plus"));
+        assert!(is_safe_menu_item_title("主屏幕"));
+        assert!(is_safe_menu_item_title("App 切换器"));
+        assert!(!is_safe_menu_item_title("使用“机密合同.docx”新建文件夹"));
     }
 }

@@ -61,9 +61,70 @@ const ECO_FOLLOWUP_MODEL: &str = "gpt-6.2-sol";
 /// Compact AX context cap for Eco mode to reduce uncached per-step input tokens.
 const ECO_MAX_AX_CONTEXT_CHARS: usize = 1500;
 
-/// Cross-turn conversation chain token ceiling before starting a clean chain (leaves headroom
-/// under `FLAGSHIP_MAX_CHAIN_INPUT_TOKENS` so a multi-step follow-up can run comfortably).
-const CROSS_TURN_MAX_CHAIN_INPUT_TOKENS: u64 = 42_000;
+/// Cross-turn conversation chain token ceiling before starting a clean chain (keeps chains
+/// crisp and avoids $0.17+ single-step cache-eviction spikes while leaving ample headroom).
+const CROSS_TURN_MAX_CHAIN_INPUT_TOKENS: u64 = 20_000;
+
+/// Volcengine Ark multimodal requests carrying `input_audio` fall back to the static prefix
+/// cache (~4.6K tokens) on the server side, so dragging 30–50K of stale screenshots across
+/// unrelated tasks doubles TTFT, quintuples cost, and dilutes `2.1-lite` attention.
+const ARK_CROSS_TURN_MAX_CHAIN_TOKENS: u64 = 14_000;
+const ARK_CROSS_TURN_MAX_TTL: Duration = Duration::from_secs(90);
+const ARK_MAX_CHAIN_INPUT_TOKENS: u64 = 24_000;
+const VOLC_ESCALATE_COOLDOWN_STEPS: usize = 4;
+const VOLC_ESCALATE_MAX_PER_TASK: usize = 2;
+const FULL_MEDIUM_EFFORT_COOLDOWN_STEPS: usize = 2;
+const ECO_RESCUE_COOLDOWN_STEPS: usize = 5;
+const ECO_RESCUE_MAX_PER_TASK: usize = 1;
+
+#[inline]
+fn max_chain_input_tokens_for_backend(is_volcengine: bool) -> u64 {
+    if is_volcengine {
+        ARK_MAX_CHAIN_INPUT_TOKENS
+    } else {
+        FLAGSHIP_MAX_CHAIN_INPUT_TOKENS
+    }
+}
+
+#[inline]
+fn should_track_oscillation_action(action: &AgentAction) -> bool {
+    !matches!(action, AgentAction::Scroll { .. })
+}
+
+#[inline]
+fn is_progress_tolerant_repeat_action(action: &AgentAction) -> bool {
+    matches!(
+        action,
+        AgentAction::Hotkey { .. }
+            | AgentAction::KeySequence { .. }
+            | AgentAction::KeyHold { .. }
+            | AgentAction::TypeText { .. }
+    )
+}
+
+fn should_volc_escalate_evolving(
+    is_volcengine: bool,
+    adaptive_recovery: bool,
+    oscillating: bool,
+    step: usize,
+    primary_model: &str,
+    base_url: &str,
+    last_escalate_step: Option<usize>,
+    escalate_count: usize,
+) -> bool {
+    if !is_volcengine
+        || !adaptive_recovery
+        || !oscillating
+        || step < 3
+        || primary_model.contains("evolving")
+        || base_url.trim_end_matches('/') != doudive_config::DEFAULT_ARK_BASE_URL
+        || escalate_count >= VOLC_ESCALATE_MAX_PER_TASK
+    {
+        return false;
+    }
+    last_escalate_step
+        .is_none_or(|prev| step.saturating_sub(prev) >= VOLC_ESCALATE_COOLDOWN_STEPS)
+}
 
 /// Tracks the current total chain context length from Responses API `usage.input_tokens`.
 /// Note: `usage.input_tokens` on Responses API is ALREADY the total chain context size (not a delta),
@@ -114,6 +175,13 @@ fn diagnose_uninstalled_app(app_name: &str) -> Option<String> {
         }
         "powerpoint" | "microsoft powerpoint" => {
             aliases.push("microsoft powerpoint".into());
+        }
+        "iphone镜像" | "iphone 镜像" | "手机镜像" | "手机" | "iphone mirroring" | "iphone" => {
+            aliases.extend([
+                "iphone mirroring".into(),
+                "iphone镜像".into(),
+                "iphone 镜像".into(),
+            ]);
         }
         _ => {}
     }
@@ -232,9 +300,35 @@ impl ArkWarmChain {
     fn fresh(&self, base_url: &str, model: &str) -> bool {
         self.base_url == base_url
             && self.model == model
-            && self.last_used.elapsed() < WARM_SESSION_TTL
-            && self.input_tokens < CROSS_TURN_MAX_CHAIN_INPUT_TOKENS
+            && self.last_used.elapsed() < ARK_CROSS_TURN_MAX_TTL
+            && self.input_tokens < ARK_CROSS_TURN_MAX_CHAIN_TOKENS
     }
+}
+
+async fn save_or_reset_ark_warm_chain(
+    exec: &Execution,
+    base_url: &str,
+    primary_model: &str,
+    step_model: &str,
+    response_id: Option<String>,
+    pending_outputs: Vec<(String, String)>,
+    input_tokens: u64,
+) {
+    let mut slot = exec.ark_warm_chain.lock().await;
+    if step_model == primary_model && input_tokens < ARK_CROSS_TURN_MAX_CHAIN_TOKENS {
+        if let Some(resp_id) = response_id {
+            *slot = Some(ArkWarmChain {
+                base_url: base_url.to_owned(),
+                model: step_model.to_owned(),
+                response_id: resp_id,
+                pending_outputs,
+                input_tokens,
+                last_used: Instant::now(),
+            });
+            return;
+        }
+    }
+    *slot = None;
 }
 
 /// Extracts the single-line `[意图] ...` handoff summary emitted by `gpt-6.3-astra` during Step 1
@@ -275,9 +369,10 @@ fn strip_eco_intent_lines(text: &str) -> String {
         .to_owned()
 }
 
-/// Context token budget before rebasing a `previous_response_id` chain (tracks current chain
-/// context length from `usage.input_tokens`, allowing 15–25+ unbroken steps with high KV cache hit).
-const FLAGSHIP_MAX_CHAIN_INPUT_TOKENS: u64 = 56_000;
+/// Context token budget before rebasing a `previous_response_id` chain (with single-image
+/// 1280p/low adaptive vision, 32K comfortably holds 15–20+ unbroken steps with high KV cache
+/// hit while preventing $0.17+ cache-eviction spikes and stale-screenshot attention drift).
+const FLAGSHIP_MAX_CHAIN_INPUT_TOKENS: u64 = 32_000;
 
 /// Pause idle Live Video uplink after 20s with no running task or speech activity (R10).
 const LIVE_VIDEO_IDLE_PAUSE: Duration = Duration::from_secs(20);
@@ -392,7 +487,8 @@ fn build_astra_custom_instructions(user_custom: &str, eco_mode: bool) -> String 
         "{DOUDIVE_IDENTITY_RULE}\n\
     【Doudive · 屏幕真人助手准则】\n\
     1. 像靠谱的真人同事一样听懂并落地：你直接听取用户原声语音并实时看到桌面画面与 `[AX_TREE]`，支持连续多轮自然对话。\n\
-       - 【行动优先，一做到底 & 连贯组合动作】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台；打开明确网址直接用 `gui_open_url`（勿拆成点地址栏→输入→回车三步）；对确定且安全的小连招（例如“点击搜索框 + 输入关键词并回车”）尽量在**同一轮连续返回多个工具调用**，彻底避免机械的“截一张图只点一下”；仅在页面会大跳转或控件位置不确定时单步核验。同一方法两次无进展立刻换路径或 `gui_zoom` 看细节。\n\
+       - 【行动优先，一做到底 & 连贯组合动作】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台（用户要打开手机/iPhone 镜像时直调 `gui_open_app(\"iPhone Mirroring\")`）；打开明确网址直接用 `gui_open_url`（勿拆成点地址栏→输入→回车三步）；对确定且安全的小连招（例如“点击搜索框 + 输入关键词并回车”）尽量在**同一轮连续返回多个工具调用**，彻底避免机械的“截一张图只点一下”；仅在页面会大跳转或控件位置不确定时单步核验。\n\
+       - 【通用 OS 菜单探索原则（拒绝盲猜撞墙）】上下文中的 `[应用菜单与快捷键]` 实时列出了当前前台 Mac 应用的全部原生菜单命令与精确快捷键（如 `主屏幕(cmd+1)`、`放大(cmd+plus)`）。凡遇到画面里找不到返回/主页/切换/缩放/功能入口、或同一操作 1~2 次无进展时，**严禁盲猜快捷键或死磕原地点击**，立刻先对照 `[应用菜单与快捷键]` 直接调用对应 `gui_hotkey(...)` 破局，必要时 `gui_zoom` 看细节。\n\
        - 【尊重边界与否定词】严格听清语音里的否定词（「先别点」「别发」「只帮我看看」「等我确认」），遇到同名歧义、关键选择缺失或必须本人登录/支付时，用 `ask_user` 问清楚（不要塞进 `done`）。\n\
        - 【过滤杂音】若原声只是咳嗽、键盘声、环境噪音或旁人无关闲聊，静默调用 `done(summary=\"\")`，不画屏不出声。\n\
     2. 【统一液态玻璃视觉展示（Apple Liquid Glass Platter 优先）】\n\
@@ -440,13 +536,86 @@ fn build_flagship_inference_options(
     }
 }
 
+/// Zero-OCR-regression adaptive vision detail policy for OpenAI `gpt-6.3-astra` & `gpt-6.2-sol`:
+/// - Controlled probes show `1280p detail="low"` hits `1.1px` grounding (-78% vision tokens,
+///   -250..400ms TTFT) but misreads tiny 10px web digits, whereas single-image `1280p detail="high"`
+///   achieves 100% small-text OCR + `1.1px` grounding without needing `focus_crop`.
+/// - Always keep `detail="high"` on Step 1, zero-AX screens, manual zoom, oscillation recovery,
+///   read-only/article turns, and steps right after a page/window navigation or scroll; switch to
+///   fast `detail="low"` on same-window AX-backed continuation steps (`Wait`, `KeySequence`,
+///   `TypeText`, `Hotkey`, `FocusInput`, or Eco same-page clicks).
+fn openai_vision_detail(
+    eco_mode: bool,
+    step: usize,
+    is_zero_ax_visual: bool,
+    has_manual_zoom: bool,
+    oscillating: bool,
+    is_read_only_or_article: bool,
+    prev_step_changed_view: bool,
+    last_step_same_page_continuation: bool,
+) -> &'static str {
+    if step <= 1
+        || is_zero_ax_visual
+        || has_manual_zoom
+        || oscillating
+        || is_read_only_or_article
+        || prev_step_changed_view
+    {
+        return "high";
+    }
+    if last_step_same_page_continuation || eco_mode {
+        "low"
+    } else {
+        "high"
+    }
+}
+
+/// Eco mode stage-2 deadlock rescue: borrows ONE single `gpt-6.3-astra (effort=low, Standard)`
+/// step ONLY when `gpt-6.2-sol` already tried `effort="medium"` on an oscillation step and is
+/// STILL oscillating without progress (max 1/task, 5-step cooldown).
+#[allow(clippy::too_many_arguments)]
+fn should_eco_rescue_astra(
+    is_volcengine: bool,
+    eco_mode: bool,
+    adaptive_recovery: bool,
+    incoming_audio: bool,
+    has_handoff_goal: bool,
+    oscillating: bool,
+    eco_sol_tried_medium: bool,
+    step: usize,
+    last_rescue_step: Option<usize>,
+    rescue_count: usize,
+) -> bool {
+    if is_volcengine
+        || !eco_mode
+        || !adaptive_recovery
+        || incoming_audio
+        || !has_handoff_goal
+        || !oscillating
+        || !eco_sol_tried_medium
+        || step < 3
+        || rescue_count >= ECO_RESCUE_MAX_PER_TASK
+    {
+        return false;
+    }
+    if let Some(last) = last_rescue_step {
+        if step.saturating_sub(last) <= ECO_RESCUE_COOLDOWN_STEPS {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn adaptive_flagship_reasoning_effort(
     settings: &Settings,
     step_model: &str,
     goal: &str,
     oscillating: bool,
     has_bound_docs: bool,
+    front_is_word: bool,
     step: usize,
+    last_full_medium_step: Option<usize>,
 ) -> Option<&'static str> {
     if settings.model_speed == ModelSpeed::Deep
         || !step_model.to_ascii_lowercase().starts_with("gpt-6")
@@ -465,20 +634,98 @@ fn adaptive_flagship_reasoning_effort(
         }
         return (oscillating || step >= 10).then_some("low");
     }
+    // 6.3 Full mode: stay snappy at `low` on routine clicks/waits/navigation; selectively unlock
+    // `medium` on (1) active Word document editing/inspection, (2) Step 1 decomposition of complex
+    // multi-doc / cross-app goals, or (3) genuine oscillation/retry recovery with a 2-step cooldown.
+    let active_word_context = has_bound_docs || front_is_word;
     let gl = goal.to_ascii_lowercase();
-    let complex_word = has_bound_docs
-        || gl.contains("word")
-        || gl.contains("docx")
-        || goal.contains("修订稿")
-        || goal.contains("编制说明")
-        || goal.contains("标书");
-    let cross_app = (goal.contains("微信")
-        && (complex_word || goal.contains("文档") || goal.contains("附件")))
-        || goal.contains("两份");
-    if complex_word || cross_app || oscillating {
+    let complex_initial_plan = step <= 1
+        && (gl.contains("word")
+            || gl.contains("docx")
+            || goal.contains("修订稿")
+            || goal.contains("编制说明")
+            || goal.contains("标书")
+            || goal.contains("两份")
+            || (goal.contains("微信") && (goal.contains("文档") || goal.contains("附件"))));
+    let oscillation_ready = oscillating
+        && last_full_medium_step
+            .is_none_or(|last| step.saturating_sub(last) > FULL_MEDIUM_EFFORT_COOLDOWN_STEPS);
+    if active_word_context || complex_initial_plan || oscillation_ready {
         Some("medium")
     } else {
         None
+    }
+}
+
+/// Persists the optimal warm OpenAI Responses WebSocket at the end of a turn or `ask_user` pause:
+/// - In Eco mode, when a task completes on `gpt-6.2-sol`, promotes the background prewarmed
+///   `gpt-6.3-astra` standby socket (or asynchronously prewarms one) so the next voice turn hits
+///   a 0ms prewarmed `gpt-6.3-astra` session instead of mismatching and cold-starting.
+/// - On normal Full/audio turns, preserves the active WS + `previous_response_id` chain when live,
+///   or promotes the prewarmed `standby` WS if the active stream had to abort (e.g. `ask_user` timeout).
+#[allow(clippy::too_many_arguments)]
+async fn save_openai_warm_ws_after_turn(
+    exec: &Execution,
+    settings: &Settings,
+    ws_disabled: bool,
+    ws_api_key: &SecretKey,
+    primary_model: &str,
+    step_model: &str,
+    ws_conn: Option<OpenAiResponsesWs>,
+    standby: Option<WarmResponsesWs>,
+    last_used_ws: bool,
+    response_id: Option<String>,
+    chain_outputs: Vec<(String, String)>,
+    next_tokens: u64,
+) {
+    let eco_finished_on_followup = settings.is_astra_eco_mode() && step_model != primary_model;
+    if eco_finished_on_followup {
+        if let Some(prewarmed_astra) =
+            standby.filter(|w| w.fresh(&settings.openai_base_url) && w.model == primary_model)
+        {
+            *exec.warm_responses_ws.lock().await = Some(prewarmed_astra);
+            return;
+        }
+        if settings.enable_session_cache && !ws_disabled && !ws_api_key.is_empty() {
+            let warm_rt = exec.runtime_arc();
+            let warm_key = ws_api_key.clone();
+            let warm_settings = settings.clone();
+            tokio::spawn(async move {
+                ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+            });
+        }
+        return;
+    }
+    if let Some(ws) = ws_conn {
+        let mut warm = exec.warm_responses_ws.lock().await;
+        if settings.use_openai_native_audio() && settings.enable_session_cache && last_used_ws {
+            *warm = Some(WarmResponsesWs::ready_with_chain(
+                settings.openai_base_url.clone(),
+                step_model.to_owned(),
+                ws,
+                response_id,
+                chain_outputs,
+                next_tokens,
+            ));
+        } else {
+            *warm = Some(WarmResponsesWs::ready(
+                settings.openai_base_url.clone(),
+                ws,
+            ));
+        }
+        return;
+    }
+    if let Some(prewarmed) = standby.filter(|w| w.fresh(&settings.openai_base_url)) {
+        *exec.warm_responses_ws.lock().await = Some(prewarmed);
+        return;
+    }
+    if settings.enable_session_cache && !ws_disabled && !ws_api_key.is_empty() {
+        let warm_rt = exec.runtime_arc();
+        let warm_key = ws_api_key.clone();
+        let warm_settings = settings.clone();
+        tokio::spawn(async move {
+            ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
+        });
     }
 }
 
@@ -2153,8 +2400,43 @@ async fn capture_live_desktop_snapshot(
         live_ax,
         AdaptiveJpegProfile::for_rtt_ms(rtt_ms),
         enable_ax,
+        true,
     )
     .await
+}
+
+/// Selects the single-image capture resolution and vision detail for Volcengine Ark models.
+/// Empirically verified on `doubao-seed-2-1-lite` (`ep-fast`):
+/// - Attaching a 2nd cropped `focus_crop` image poisons single-image `[0..1000]` grounding by up
+///   to 101px (the model outputs crop-local ratios instead of global desktop coordinates).
+/// - Zero-AX / `iPhone Mirroring` windows achieve 1.4px average error (0.0px on 14px icons) using
+///   ONE crisp `1440px / q82` whole-desktop image with `detail="high"` (~1,860 tok — fewer tokens
+///   and 150ms faster than `1080p low + focus_crop`).
+/// - Normal AX-backed desktop windows stay at `1080px / q76` + `detail="low"` (1.9px + AX snap).
+#[inline]
+fn volcengine_vision_profile_and_detail(
+    speed: ModelSpeed,
+    is_zero_ax_visual: bool,
+    has_manual_zoom: bool,
+    oscillating: bool,
+) -> (AdaptiveJpegProfile, &'static str) {
+    if is_zero_ax_visual || has_manual_zoom || oscillating || speed != ModelSpeed::Fastest {
+        (
+            AdaptiveJpegProfile {
+                max_width: 1440,
+                quality: 82,
+            },
+            "high",
+        )
+    } else {
+        (
+            AdaptiveJpegProfile {
+                max_width: 1080,
+                quality: 76,
+            },
+            "low",
+        )
+    }
 }
 
 /// Captures ONE fresh desktop JPEG with an explicit size/quality profile and bounded AX tree.
@@ -2163,6 +2445,7 @@ async fn capture_live_desktop_snapshot_with_profile(
     live_ax: &Arc<AxEngine>,
     profile: AdaptiveJpegProfile,
     enable_ax: bool,
+    include_focus_crop: bool,
 ) -> Option<LiveSnapshot> {
     let frame = match frames.latest() {
         Some(f) => f,
@@ -2208,11 +2491,19 @@ async fn capture_live_desktop_snapshot_with_profile(
             .as_ref()
             .map(|app| format!("[当前前台应用: {app}]"));
 
-        let combine = |body: Option<String>, mouse_line: Option<String>| -> Option<String> {
-            let mut lines: Vec<String> = Vec::with_capacity(3);
+        let combine = |body: Option<String>,
+                       mouse_line: Option<String>,
+                       menu_line: Option<String>|
+         -> Option<String> {
+            let mut lines: Vec<String> = Vec::with_capacity(4);
             if let Some(apps) = apps_line.as_deref() {
                 if !apps.trim().is_empty() {
                     lines.push(apps.to_owned());
+                }
+            }
+            if let Some(menu) = menu_line {
+                if !menu.trim().is_empty() {
+                    lines.push(menu);
                 }
             }
             if let Some(m) = mouse_line {
@@ -2229,7 +2520,7 @@ async fn capture_live_desktop_snapshot_with_profile(
         if !enable_ax {
             let mouse_line = format_mouse_context(geom, mouse_pos, None);
             return AxCaptureMeta {
-                ax_text: combine(fallback_label, mouse_line),
+                ax_text: combine(fallback_label, mouse_line, None),
                 ax_snap: None,
                 front_bundle,
                 front_name,
@@ -2239,7 +2530,7 @@ async fn capture_live_desktop_snapshot_with_profile(
         let Some((pid, app)) = front.filter(|(pid, _)| *pid != own_pid) else {
             let mouse_line = format_mouse_context(geom, mouse_pos, None);
             return AxCaptureMeta {
-                ax_text: combine(fallback_label, mouse_line),
+                ax_text: combine(fallback_label, mouse_line, None),
                 ax_snap: None,
                 front_bundle,
                 front_name,
@@ -2248,15 +2539,16 @@ async fn capture_live_desktop_snapshot_with_profile(
         };
         let snap =
             ax_engine.capture_frontmost_bounded(Some(pid), Some(&app), geom, 64, LIVE_AX_BUDGET_MS);
+        let menu_line = ax_engine.menu_shortcuts_summary(pid);
         let mouse_line = format_mouse_context(geom, mouse_pos, Some(&snap));
         let mut text = snap.to_prompt_text(48);
         if text.chars().count() > MAX_AX_CONTEXT_CHARS {
             text = text.chars().take(MAX_AX_CONTEXT_CHARS).collect();
         }
         let ax_text = if text.trim().is_empty() {
-            combine(fallback_label, mouse_line)
+            combine(fallback_label, mouse_line, menu_line)
         } else {
-            combine(Some(text), mouse_line)
+            combine(Some(text), mouse_line, menu_line)
         };
         AxCaptureMeta {
             ax_text,
@@ -2268,7 +2560,7 @@ async fn capture_live_desktop_snapshot_with_profile(
     });
 
     let (jpeg_res, ax_res) = tokio::join!(jpeg_fut, ax_fut);
-    let jpeg = jpeg_res.ok()?.ok()?;
+    let mut jpeg = jpeg_res.ok()?.ok()?;
     let AxCaptureMeta {
         ax_text,
         ax_snap,
@@ -2280,10 +2572,22 @@ async fn capture_live_desktop_snapshot_with_profile(
     let is_zero_ax_visual = front_bundle.as_deref() == Some("com.apple.ScreenContinuity")
         || ax_snap.as_ref().is_none_or(|s| s.elements.len() <= 2);
 
-    // For compact zero-AX windows (e.g. iPhone Mirroring occupying ~15% of a Retina desktop,
-    // mobile emulators, floating games), automatically attach a crisp native-Retina close-up
-    // framed by external global [0..1000] ruler ticks so small controls are readable & clickable.
-    let focus_crop = if is_zero_ax_visual {
+    // When `focus_crop` is disabled (Volcengine Ark single-image grounding) and a zero-AX /
+    // iPhone Mirroring window is frontmost, upgrade the single whole-desktop JPEG to 1440px/q82
+    // so tiny icons stay razor-sharp without multi-image coordinate confusion (~4ms from cached frame).
+    if !include_focus_crop && is_zero_ax_visual && profile.max_width < 1440 {
+        let frame_hi = frame.clone();
+        if let Ok(Ok(hi_jpeg)) =
+            tokio::task::spawn_blocking(move || frame_hi.jpeg(1440, 82)).await
+        {
+            jpeg = hi_jpeg;
+        }
+    }
+
+    // For compact zero-AX windows on OpenAI models (e.g. iPhone Mirroring occupying ~15% of a
+    // Retina desktop, mobile emulators, floating games), attach a crisp native-Retina close-up
+    // framed by external global [0..1000] ruler ticks when `include_focus_crop` is enabled.
+    let focus_crop = if include_focus_crop && is_zero_ax_visual {
         if let Some((wx, wy, ww, wh)) = win_rect {
             let dx1 = geom.origin_x;
             let dy1 = geom.origin_y;
@@ -2413,6 +2717,7 @@ impl WarmResponsesWs {
             && !matches!(&self.socket,StandbySocket::Ready(ws) if ws.closed())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn opening(handle: &tokio::runtime::Handle, key: SecretKey, base_url: String) -> Self {
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         let url = base_url.clone();
@@ -5972,8 +6277,14 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     let mut resume_banner = trusted_resume.then(|| goal.to_owned());
     let mut eco_handoff_goal: Option<String> =
         (eco_mode && initial_audio_wav.is_none()).then(|| base_goal.to_owned());
+    let mut eco_sol_tried_medium = false;
+    let mut last_eco_rescue_step: Option<usize> = None;
+    let mut eco_rescue_count: usize = 0;
+    let mut last_full_medium_step: Option<usize> = None;
     let mut active_chain_model: Option<String> = None;
-    let mut last_step_was_passive = false;
+    let mut last_step_same_page_continuation = false;
+    let mut last_step_navigated_view = true;
+    let mut prev_view_identity: Option<(Option<i32>, Option<u32>, Option<String>)> = None;
     let mut prev_response_id: Option<String> = None;
     let mut pending_outputs: Vec<(String, String)> = Vec::new();
     let mut cumulative_chain_input_tokens: u64 = 0;
@@ -5981,6 +6292,8 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     let mut action_history: Vec<String> = Vec::new();
     let mut recent_osc_keys: VecDeque<String> = VecDeque::with_capacity(6);
     let mut click_history = ClickHistory::default();
+    let mut last_volc_escalate_step: Option<usize> = None;
+    let mut volc_escalate_count: usize = 0;
     let mut scroll_watch = crate::orchestrator::desktop::scroll::Watch::default();
     let mut pending_zoom_crop: Option<(Vec<u8>, String, u64)> = None;
     let mut empty_text_nudges: usize = 0;
@@ -6082,10 +6395,17 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             remember_actions(exec, &action_history);
             anyhow::bail!("INTERRUPTED_BY_USER");
         }
-        // R9: Token-budgeted & share-epoch-bounded WS chain retention (NO fixed 8-step reset!).
+        // R9: Token-budgeted & share-epoch-bounded chain retention (Ark uses tighter visual
+        // compaction because server-side KV cache resets to static prefix on `input_audio` turns).
         let share_epoch_now = exec.task_ledger.share_epoch();
         let share_changed = share_epoch_now != chain_share_epoch;
-        if cumulative_chain_input_tokens > FLAGSHIP_MAX_CHAIN_INPUT_TOKENS || share_changed {
+        let chain_token_limit = max_chain_input_tokens_for_backend(is_volcengine);
+        if cumulative_chain_input_tokens > chain_token_limit || share_changed {
+            if cumulative_chain_input_tokens > chain_token_limit {
+                bridge::append_log(&format!(
+                    "[NET] 上下文达 {cumulative_chain_input_tokens} tok（阈值 {chain_token_limit}），携带工作记忆无损压缩续接"
+                ));
+            }
             prev_response_id = None;
             pending_outputs.clear();
             cumulative_chain_input_tokens = 0;
@@ -6181,11 +6501,18 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 let s = if document_only {
                     article_snap
                 } else {
-                    capture_live_desktop_snapshot(
+                    // Single-image `1280p/q80` (`include_focus_crop=false`; zero-AX / iPhone
+                    // Mirroring auto-upgrades to `1440p/q82`), saving ~1,050 tokens & ~300ms
+                    // at identical 1.1px precision and 100% small-text OCR.
+                    capture_live_desktop_snapshot_with_profile(
                         &exec.frames,
                         &exec.live_ax,
-                        250,
+                        AdaptiveJpegProfile {
+                            max_width: 1280,
+                            quality: 80,
+                        },
                         settings.enable_ax_tree,
+                        false,
                     )
                     .await
                 };
@@ -6250,10 +6577,11 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                             "[WARN] Responses WS 暂时未就绪（{err}），本步回退 HTTP 流式并后台重连 WS"
                         ));
                         if settings.enable_session_cache && !ws_api_key.is_empty() {
-                            standby = Some(WarmResponsesWs::opening(
+                            standby = Some(WarmResponsesWs::opening_prewarmed(
                                 &exec.rt_handle,
                                 ws_api_key.clone(),
-                                settings.openai_base_url.clone(),
+                                settings,
+                                custom_instructions.clone(),
                             ));
                         }
                     }
@@ -6270,29 +6598,32 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             let t0 = Instant::now();
             let snap = if document_only {
                 article_snap
-            } else if is_volcengine
-                && settings.model_speed == ModelSpeed::Fastest
-                && pending_zoom_crop.is_none()
-                && !is_action_oscillating(&recent_osc_keys)
-            {
-                // Volcengine Seed Evolving / 2.1-Lite / 2.2-Turbo achieve 0–2px grounding at 1080px
-                // with `detail="low"` while cutting vision prefill tokens and TTFT by ~45%.
+            } else if is_volcengine {
+                let is_mirror_front = !cfg!(test)
+                    && bridge::frontmost_bundle_id().as_deref()
+                        == Some("com.apple.ScreenContinuity");
+                let (profile, _) = volcengine_vision_profile_and_detail(
+                    settings.model_speed,
+                    is_mirror_front,
+                    pending_zoom_crop.is_some(),
+                    is_action_oscillating(&recent_osc_keys) || click_history.revisited(),
+                );
+                // Volcengine Ark models use single-image `[0..1000]` grounding (`include_focus_crop=false`):
+                // 1080p/q76 on AX-backed desktop windows, auto-upgraded to 1440p/q82 on zero-AX /
+                // iPhone Mirroring windows so tiny controls hit ~1.4px accuracy with zero crop offset.
                 capture_live_desktop_snapshot_with_profile(
                     &exec.frames,
                     &exec.live_ax,
-                    AdaptiveJpegProfile {
-                        max_width: 1080,
-                        quality: 76,
-                    },
+                    profile,
                     settings.enable_ax_tree,
+                    false,
                 )
                 .await
-            } else if !is_volcengine
-                && pending_zoom_crop.is_none()
-                && !is_action_oscillating(&recent_osc_keys)
-            {
-                // Crisp 1280px/q80 upload for OpenAI `6.3-astra` / `6.2-sol`: preserves 12px UI
-                // readability while cutting trans-Pacific base64 payload size by ~25%.
+            } else if !is_volcengine {
+                // Single-image `1280p/q80` (`include_focus_crop=false`; zero-AX / iPhone
+                // Mirroring auto-upgrades to `1440p/q82`) for OpenAI `6.3-astra` & `6.2-sol`:
+                // saves ~1,050 redundant `focus_crop` tokens & ~300ms with identical 1.1px
+                // precision and 100% small-text OCR.
                 capture_live_desktop_snapshot_with_profile(
                     &exec.frames,
                     &exec.live_ax,
@@ -6301,6 +6632,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         quality: 80,
                     },
                     settings.enable_ax_tree,
+                    false,
                 )
                 .await
             } else {
@@ -6315,8 +6647,9 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             (0, snap, t0.elapsed().as_millis() as i64)
         };
         // Dual hot-standby Responses WebSocket pool: while `ws_conn` actively serves Step N,
-        // keep ONE virgin standby socket open in the background so any mid-stream abort or
-        // weak-network reset claims a 0ms socket on Step N+1 instead of stalling 1.5-2.0s!
+        // keep ONE prewarmed (`generate: false`) `gpt-6.3-astra` standby socket open in the
+        // background so mid-stream voice interrupts, weak-network resets, `ask_user` timeouts,
+        // and Eco next-turn voice activations all claim a 0ms prewarmed socket!
         if !ws_disabled
             && ws_conn.is_some()
             && standby.is_none()
@@ -6325,10 +6658,11 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             && settings.openai_base_url.trim_end_matches('/')
                 == doudive_config::DEFAULT_OPENAI_BASE_URL
         {
-            standby = Some(WarmResponsesWs::opening(
+            standby = Some(WarmResponsesWs::opening_prewarmed(
                 &exec.rt_handle,
                 ws_api_key.clone(),
-                settings.openai_base_url.clone(),
+                settings,
+                custom_instructions.clone(),
             ));
         }
 
@@ -6478,25 +6812,46 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             .as_ref()
             .is_some_and(|(_, _, ep)| *ep == egress_epoch_now);
         // Adaptive vision detail:
-        // - Volcengine Doubao in Fastest mode uses `detail="low"` (verified 0–2px precision at
-        //   1080px, ~45% faster TTFT) and upgrades to `"high"` on manual zoom or oscillation.
+        // - Volcengine Doubao uses single-image grounding (no `focus_crop`): `detail="high"`
+        //   (1440px) on zero-AX / iPhone Mirroring windows, zoom, or oscillation (~1.4px error),
+        //   and `detail="low"` (1080px) on AX-backed desktop windows (~1.9px + AX snap).
         // - OpenAI Eco mode drops to `detail="low"` on consecutive passive scroll/wait steps while
         //   keeping crisp `detail="high"` for Step 1, clicks, and recovery.
-        let detail = if is_volcengine
-            && settings.model_speed == ModelSpeed::Fastest
-            && !has_manual_zoom
-            && !oscillating
-        {
-            "low"
-        } else if !is_volcengine
-            && step > 1
-            && last_step_was_passive
-            && !has_manual_zoom
-            && !oscillating
-        {
-            "low"
+        let is_zero_ax_visual = snap.as_ref().is_some_and(|s| s.is_zero_ax_visual);
+        let cur_web_title = ax_now_ref
+            .and_then(|a| a.web.as_ref())
+            .map(|w| format!("{}|{}", w.origin, w.title));
+        let cur_view_identity = (front_pid_now, front_wid_now, cur_web_title);
+        let view_identity_changed = prev_view_identity
+            .as_ref()
+            .is_none_or(|prev| prev != &cur_view_identity);
+        let prev_step_changed_view = last_step_navigated_view || view_identity_changed;
+        let cap_for_detail = exec.task_ledger.current_capability();
+        let is_read_only_or_article = matches!(
+            cap_for_detail,
+            crate::task_ledger::TurnCapability::ReadOnlyPage
+                | crate::task_ledger::TurnCapability::InspectOnly
+                | crate::task_ledger::TurnCapability::GuideOnly
+        );
+        let detail = if is_volcengine {
+            volcengine_vision_profile_and_detail(
+                settings.model_speed,
+                is_zero_ax_visual,
+                has_manual_zoom,
+                oscillating,
+            )
+            .1
         } else {
-            "high"
+            openai_vision_detail(
+                eco_mode,
+                step,
+                is_zero_ax_visual,
+                has_manual_zoom,
+                oscillating,
+                is_read_only_or_article,
+                prev_step_changed_view,
+                last_step_same_page_continuation,
+            )
         };
         if let Some((crop_bytes, crop_note, crop_epoch)) = pending_zoom_crop.take() {
             if crop_epoch == egress_epoch_now
@@ -6521,7 +6876,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 bytes: (*s.jpeg).clone(),
                 detail: detail.into(),
             });
-            if !has_manual_zoom {
+            if !has_manual_zoom && !is_volcengine {
                 if let Some((focus_bytes, focus_note)) = &s.focus_crop {
                     parts.push(MultimodalPart::ImageJpeg {
                         bytes: (**focus_bytes).clone(),
@@ -6568,18 +6923,41 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         //   once Step 1 extracts intent via `record_intent` (or on pure typed goals), Steps 2..N hand off
         //   to `gpt-6.2-sol` Standard ($2/$10).
         let incoming_audio = pending_audio_update.is_some() || initial_audio_wav.is_some();
-        let volc_escalate_evolving = is_volcengine
-            && settings.adaptive_recovery
-            && oscillating
-            && step > 1
-            && !primary_model.contains("evolving")
-            && settings.base_url.trim_end_matches('/') == doudive_config::DEFAULT_ARK_BASE_URL;
+        let volc_escalate_evolving = should_volc_escalate_evolving(
+            is_volcengine,
+            settings.adaptive_recovery,
+            oscillating,
+            step,
+            &primary_model,
+            &settings.base_url,
+            last_volc_escalate_step,
+            volc_escalate_count,
+        );
+        let eco_rescue_astra = should_eco_rescue_astra(
+            is_volcengine,
+            eco_mode,
+            settings.adaptive_recovery,
+            incoming_audio,
+            eco_handoff_goal.is_some(),
+            oscillating,
+            eco_sol_tried_medium,
+            step,
+            last_eco_rescue_step,
+            eco_rescue_count,
+        );
         let step_model: String = if volc_escalate_evolving {
             bridge::append_log(&format!(
-                "[RECOVERY] 检测到第 {step} 步连续震荡，本步自动升档 {} 破局",
-                doudive_config::RECOVERY_MODEL
+                "[RECOVERY] 检测到第 {step} 步无进展震荡，本步单次升档 {} 破局（第 {}/{VOLC_ESCALATE_MAX_PER_TASK} 次，随后冷却回切极速档）",
+                doudive_config::RECOVERY_MODEL,
+                volc_escalate_count + 1
             ));
             doudive_config::RECOVERY_MODEL.to_owned()
+        } else if eco_rescue_astra {
+            bridge::append_log(&format!(
+                "[ECO-RESCUE] 6.2-Sol medium 仍持续震荡，第 {step} 步单次借调 {primary_model} (Standard) 破局（第 {}/{ECO_RESCUE_MAX_PER_TASK} 次，完成后立即回切 6.2-Sol）",
+                eco_rescue_count + 1
+            ));
+            primary_model.clone()
         } else if !is_volcengine && eco_mode && !incoming_audio && eco_handoff_goal.is_some() {
             ECO_FOLLOWUP_MODEL.to_owned()
         } else {
@@ -6639,10 +7017,19 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 step_has_native_audio = true;
             } else if prev_response_id.is_none() {
                 if !prior_audio_wavs.is_empty() {
-                    for seg in &prior_audio_wavs {
-                        parts.push(MultimodalPart::AudioWav { bytes: seg.clone() });
+                    if step > 1 {
+                        if let Some(latest_wav) = prior_audio_wavs.last() {
+                            parts.push(MultimodalPart::AudioWav {
+                                bytes: latest_wav.clone(),
+                            });
+                            step_has_native_audio = true;
+                        }
+                    } else {
+                        for seg in &prior_audio_wavs {
+                            parts.push(MultimodalPart::AudioWav { bytes: seg.clone() });
+                        }
+                        step_has_native_audio = true;
                     }
-                    step_has_native_audio = true;
                 } else if let Some(wav_bytes) = original_audio_wav.as_ref() {
                     parts.push(MultimodalPart::AudioWav {
                         bytes: wav_bytes.clone(),
@@ -6688,9 +7075,15 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             if let Some(resumed_txt) = resume_banner.take() {
                 prompt.push_str(&format!("{resumed_txt}\n"));
             } else if step_has_native_audio && step_audio_interrupt_ms.is_none() {
-                prompt.push_str(
-                    "[原声语音指令] 请直接听取本轮附带的用户语音，结合当前桌面截图与控件立即执行对应操作（严格遵守否定词如「先别点/不要发」）；若语音是提问、讲解或屏幕指路，优先用 `screen_draw`（统一使用 `platter` 液态玻璃浮板 + 简短自然口语 `spoken`，勿加 `●`）回复；若仅为无关环境噪音或咳嗽请静默调用 done(summary=\"\")。\n",
-                );
+                if step > 1 {
+                    prompt.push_str(
+                        "[长程任务中途压缩续接] 附带音频为本任务较早的用户语音背景，请务必先对照下方「长程工作记忆」「本任务最近已执行步骤」与当前最新画面，只推进尚未完成的部分，严禁重复已经完成过的关闭/滚动/点击动作；若目标已达成，直接调用 done(summary=\"\")。\n",
+                    );
+                } else {
+                    prompt.push_str(
+                        "[原声语音指令] 请直接听取本轮附带的用户语音，结合当前桌面截图与控件立即执行对应操作（严格遵守否定词如「先别点/不要发」）；若语音是提问、讲解或屏幕指路，优先用 `screen_draw`（统一使用 `platter` 液态玻璃浮板 + 简短自然口语 `spoken`，勿加 `●`）回复；若仅为无关环境噪音或咳嗽请静默调用 done(summary=\"\")。\n",
+                    );
+                }
                 let checkpoint = exec.task_ledger.build_stateless_checkpoint();
                 if !checkpoint.is_empty() && step > 1 {
                     prompt.push_str(&checkpoint);
@@ -6795,9 +7188,18 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 prompt_injected_updates.join("；")
             ));
         }
+        if eco_mode
+            && step > 1
+            && eco_handoff_goal.is_none()
+            && doudive_config::is_openai_native_audio_model(&step_model)
+        {
+            prompt.push_str(
+                "[极简接力提示] 本步请与操作并行调用一次 `record_intent(intent=\"完整还原用户原声目标与全部否定约束\")`，以便后续步骤切入低费模型继续执行。\n",
+            );
+        }
         if oscillating {
             prompt.push_str(
-                "[自检提醒] 最近几步出现重复或往返操作。请先仔细核对最新特写画面与外框全局坐标刻度，确认输入框内容和正确按钮坐标后再操作，切勿重复点偏或反复退出重进。\n",
+                "[自检提醒] 最近几步出现重复或往返操作。请先仔细对照当前画面、输入框内容及 `[应用菜单与快捷键]`，改用原生菜单快捷键或换路径破局，必要时用 `gui_zoom` 放大核实坐标，切勿原地重复无效点击。\n",
             );
         }
         // The user's hand can move before the final transcript or first model
@@ -6990,13 +7392,18 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             turn_capability.allows_os_mutation() || article.is_some(),
         );
         let has_bound_docs = !exec.task_ledger.bound_word_documents().is_empty();
+        let front_is_word = front_bundle_now
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("com.microsoft.Word"));
         let adaptive_effort = adaptive_flagship_reasoning_effort(
             settings,
             &step_model,
             &current_goal,
             oscillating || retries > 0,
             has_bound_docs,
+            front_is_word,
             step,
+            last_full_medium_step,
         );
         let mut opts = build_flagship_inference_options(settings, turn_capability, adaptive_effort);
         if is_volcengine {
@@ -7050,7 +7457,10 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         if settings.enable_auto_memory && memory_relevant {
             context_tools.push(doudive_ark::tools::memory_tool_schema());
         }
-        if eco_mode && step_has_native_audio {
+        if eco_mode
+            && eco_handoff_goal.is_none()
+            && doudive_config::is_openai_native_audio_model(&step_model)
+        {
             context_tools.push(doudive_ark::tools::record_intent_tool_schema());
         }
 
@@ -7150,6 +7560,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 .task_ledger
                 .allows_streaming_type(front_bundle_now.as_deref(), &current_goal);
         let turn_front_pid = front_pid_now;
+        let mut step_osc_candidates: Vec<(String, bool)> = Vec::new();
         let mut active_stream_typer: Option<(
             crate::stream_typing::LiveStreamTyper,
             crate::task_ledger::WriteTicket,
@@ -7230,9 +7641,16 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                                 }
                             }
                             pending_audio_update = Some((wav_bytes, dur_ms, speech_end));
-                            // Clear stale failed `open_app:*` locks so pivoting via voice from a
-                            // missing app (e.g. Feishu) to another app (e.g. WeChat) never deadlocks done().
-                            exec.task_ledger.clear_open_app_failures();
+                            // Clear stale transient UI failure locks (open_app/type/ui/hotkey/scroll),
+                            // old oscillation history, and prior Eco handoff goal on voice pivot,
+                            // while preserving `word_edit:*` document verification locks.
+                            exec.task_ledger.clear_transient_ui_failures_for_audio_pivot();
+                            recent_osc_keys.clear();
+                            click_history.record(None);
+                            if eco_mode {
+                                eco_handoff_goal = None;
+                                eco_sol_tried_medium = false;
+                            }
                             skip_reason = "audio_interrupt";
                             abandon_stream = true;
                             stream_task.abort();
@@ -7785,10 +8203,10 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                                 click_history.record(None);
                                 executed += 1;
                                 total_actions += 1;
-                                recent_osc_keys.push_back(action_oscillation_key(&inv.action));
-                                while recent_osc_keys.len() > 6 {
-                                    recent_osc_keys.pop_front();
-                                }
+                                step_osc_candidates.push((
+                                    action_oscillation_key(&inv.action),
+                                    is_progress_tolerant_repeat_action(&inv.action),
+                                ));
                                 action_history.push(desc);
                                 step_outputs.push((inv.call_id, msg));
                                 continue;
@@ -8070,7 +8488,10 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     *slot = None;
                     apply_ask_user_json(exec, kind, question, options_json)
                 };
-                drain_until = Some(tokio::time::Instant::now() + Duration::from_millis(16));
+                // Allow `response.completed` (~30-100ms) to arrive so the active WS and its
+                // `previous_response_id` chain stay intact across the user's answer (eliminating
+                // ~589ms cold reconnects after `ask_user`).
+                drain_until = Some(tokio::time::Instant::now() + Duration::from_millis(260));
                 paused_for_ask_user = true;
                 truncate_batch_after_wait = true;
                 finished_proof = None;
@@ -8913,9 +9334,11 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     }
                 }
                 executed += 1;
-                recent_osc_keys.push_back(action_oscillation_key(&inv.action));
-                while recent_osc_keys.len() > 6 {
-                    recent_osc_keys.pop_front();
+                if should_track_oscillation_action(&inv.action) {
+                    step_osc_candidates.push((
+                        action_oscillation_key(&inv.action),
+                        is_progress_tolerant_repeat_action(&inv.action),
+                    ));
                 }
             }
             match res {
@@ -9043,6 +9466,23 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         if abandon_stream {
             remember_actions(exec, &action_history);
             if paused_for_ask_user {
+                if !is_volcengine {
+                    save_openai_warm_ws_after_turn(
+                        exec,
+                        settings,
+                        ws_disabled,
+                        &ws_api_key,
+                        &primary_model,
+                        &step_model,
+                        ws_conn.take(),
+                        standby.take(),
+                        last_used_ws,
+                        None,
+                        Vec::new(),
+                        0,
+                    )
+                    .await;
+                }
                 return Ok(());
             }
             exec.task_ledger.mark_all_sent_corrections_fallback();
@@ -9073,6 +9513,28 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 // and no successor claimed it, immediately revert it to FallbackNextTurn so it
                 // never blocks subsequent `done()` commits!
                 exec.task_ledger.mark_all_sent_corrections_fallback();
+                // Commit escalation cooldown & reset oscillation only when the recovery model
+                // actually completed a turn (never consume quota when aborted by voice interrupt).
+                if volc_escalate_evolving {
+                    last_volc_escalate_step = Some(step);
+                    volc_escalate_count += 1;
+                    recent_osc_keys.clear();
+                    click_history.record(None);
+                }
+                if eco_rescue_astra {
+                    last_eco_rescue_step = Some(step);
+                    eco_rescue_count += 1;
+                    eco_sol_tried_medium = false;
+                    recent_osc_keys.clear();
+                    click_history.record(None);
+                } else if eco_mode
+                    && step_model == ECO_FOLLOWUP_MODEL
+                    && adaptive_effort == Some("medium")
+                {
+                    eco_sol_tried_medium = true;
+                } else if !is_volcengine && !eco_mode && adaptive_effort == Some("medium") {
+                    last_full_medium_step = Some(step);
+                }
                 comp
             }
             failed => {
@@ -9120,15 +9582,27 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 bridge::append_log(&format!("[ECO] 首跳识别意图：{intent}"));
             }
         }
-        last_step_was_passive = !comp.tool_calls.is_empty()
+        last_step_same_page_continuation = !comp.tool_calls.is_empty()
             && comp.tool_calls.iter().all(|tc| {
                 matches!(
                     tc.action,
-                    AgentAction::Scroll { .. }
-                        | AgentAction::Wait { .. }
+                    AgentAction::Wait { .. }
+                        | AgentAction::TypeText { .. }
+                        | AgentAction::KeySequence { .. }
+                        | AgentAction::KeyHold { .. }
+                        | AgentAction::Hotkey { .. }
                         | AgentAction::ZoomRegion { .. }
                 )
             });
+        last_step_navigated_view = comp.tool_calls.iter().any(|tc| {
+            matches!(
+                tc.action,
+                AgentAction::OpenUrl { .. }
+                    | AgentAction::OpenApp { .. }
+                    | AgentAction::Scroll { .. }
+            )
+        });
+        prev_view_identity = Some(cur_view_identity);
         let cost_telemetry = if is_volcengine {
             let step_micro_cny = estimate_volcengine_step_micro_cny(
                 &step_model,
@@ -9269,7 +9743,9 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 "火山豆包"
             }
         } else if eco_mode {
-            if step_model == ECO_FOLLOWUP_MODEL {
+            if eco_rescue_astra {
+                "极简(6.3 破局)"
+            } else if step_model == ECO_FOLLOWUP_MODEL {
                 "极简(6.2-Sol接力)"
             } else {
                 "极简(6.3 Std)"
@@ -9298,48 +9774,42 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         if paused_for_ask_user {
             remember_actions(exec, &action_history);
             if is_volcengine && settings.enable_session_cache {
-                if let Some(resp_id) = comp.response_id.clone() {
-                    let next_tokens = next_chain_context_tokens(
-                        cumulative_chain_input_tokens,
-                        comp.usage.input_tokens,
-                    );
-                    let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
-                    *exec.ark_warm_chain.lock().await = Some(ArkWarmChain {
-                        base_url: settings.base_url.clone(),
-                        model: step_model.clone(),
-                        response_id: resp_id,
-                        pending_outputs: chain_out,
-                        input_tokens: next_tokens,
-                        last_used: Instant::now(),
-                    });
-                }
-            } else if let Some(ws) = ws_conn.take() {
-                let mut warm = exec.warm_responses_ws.lock().await;
-                if settings.use_openai_native_audio() && settings.enable_session_cache && last_used_ws
-                {
-                    let next_tokens = next_chain_context_tokens(
-                        cumulative_chain_input_tokens,
-                        comp.usage.input_tokens,
-                    );
-                    let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
-                    *warm = Some(WarmResponsesWs::ready_with_chain(
-                        settings.openai_base_url.clone(),
-                        step_model.clone(),
-                        ws,
-                        comp.response_id.clone(),
-                        chain_out,
-                        next_tokens,
-                    ));
-                } else {
-                    *warm = Some(WarmResponsesWs::ready(settings.openai_base_url.clone(), ws));
-                }
-            } else if settings.enable_session_cache && !ws_disabled && !ws_api_key.is_empty() {
-                let warm_rt = exec.runtime_arc();
-                let warm_key = ws_api_key.clone();
-                let warm_settings = settings.clone();
-                tokio::spawn(async move {
-                    ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
-                });
+                let next_tokens = next_chain_context_tokens(
+                    cumulative_chain_input_tokens,
+                    comp.usage.input_tokens,
+                );
+                let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                save_or_reset_ark_warm_chain(
+                    exec,
+                    &settings.base_url,
+                    &primary_model,
+                    &step_model,
+                    comp.response_id.clone(),
+                    chain_out,
+                    next_tokens,
+                )
+                .await;
+            } else if !is_volcengine {
+                let next_tokens = next_chain_context_tokens(
+                    cumulative_chain_input_tokens,
+                    comp.usage.input_tokens,
+                );
+                let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                save_openai_warm_ws_after_turn(
+                    exec,
+                    settings,
+                    ws_disabled,
+                    &ws_api_key,
+                    &primary_model,
+                    &step_model,
+                    ws_conn.take(),
+                    standby.take(),
+                    last_used_ws,
+                    comp.response_id.clone(),
+                    chain_out,
+                    next_tokens,
+                )
+                .await;
             }
             return Ok(());
         }
@@ -9438,56 +9908,42 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         }
                         remember_actions(exec, &action_history);
                         if is_volcengine && settings.enable_session_cache {
-                            if let Some(resp_id) = comp.response_id.clone() {
-                                let next_tokens = next_chain_context_tokens(
-                                    cumulative_chain_input_tokens,
-                                    comp.usage.input_tokens,
-                                );
-                                let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
-                                *exec.ark_warm_chain.lock().await = Some(ArkWarmChain {
-                                    base_url: settings.base_url.clone(),
-                                    model: step_model.clone(),
-                                    response_id: resp_id,
-                                    pending_outputs: chain_out,
-                                    input_tokens: next_tokens,
-                                    last_used: Instant::now(),
-                                });
-                            }
-                        } else if let Some(ws) = ws_conn.take() {
-                            let mut warm = exec.warm_responses_ws.lock().await;
-                            if settings.use_openai_native_audio()
-                                && settings.enable_session_cache
-                                && last_used_ws
-                            {
-                                let next_tokens = next_chain_context_tokens(
-                                    cumulative_chain_input_tokens,
-                                    comp.usage.input_tokens,
-                                );
-                                let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
-                                *warm = Some(WarmResponsesWs::ready_with_chain(
-                                    settings.openai_base_url.clone(),
-                                    step_model.clone(),
-                                    ws,
-                                    comp.response_id.clone(),
-                                    chain_out,
-                                    next_tokens,
-                                ));
-                            } else {
-                                *warm = Some(WarmResponsesWs::ready(
-                                    settings.openai_base_url.clone(),
-                                    ws,
-                                ));
-                            }
-                        } else if settings.enable_session_cache
-                            && !ws_disabled
-                            && !ws_api_key.is_empty()
-                        {
-                            let warm_rt = exec.runtime_arc();
-                            let warm_key = ws_api_key.clone();
-                            let warm_settings = settings.clone();
-                            tokio::spawn(async move {
-                                ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
-                            });
+                            let next_tokens = next_chain_context_tokens(
+                                cumulative_chain_input_tokens,
+                                comp.usage.input_tokens,
+                            );
+                            let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                            save_or_reset_ark_warm_chain(
+                                exec,
+                                &settings.base_url,
+                                &primary_model,
+                                &step_model,
+                                comp.response_id.clone(),
+                                chain_out,
+                                next_tokens,
+                            )
+                            .await;
+                        } else if !is_volcengine {
+                            let next_tokens = next_chain_context_tokens(
+                                cumulative_chain_input_tokens,
+                                comp.usage.input_tokens,
+                            );
+                            let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                            save_openai_warm_ws_after_turn(
+                                exec,
+                                settings,
+                                ws_disabled,
+                                &ws_api_key,
+                                &primary_model,
+                                &step_model,
+                                ws_conn.take(),
+                                standby.take(),
+                                last_used_ws,
+                                comp.response_id.clone(),
+                                chain_out,
+                                next_tokens,
+                            )
+                            .await;
                         }
                         return Ok(());
                     }
@@ -9607,55 +10063,41 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         remember(exec, format!("Doudive：{txt}"));
                         remember_actions(exec, &action_history);
                         if is_volcengine && settings.enable_session_cache {
-                            if let Some(resp_id) = comp.response_id.clone() {
-                                let next_tokens = next_chain_context_tokens(
-                                    cumulative_chain_input_tokens,
-                                    comp.usage.input_tokens,
-                                );
-                                let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
-                                *exec.ark_warm_chain.lock().await = Some(ArkWarmChain {
-                                    base_url: settings.base_url.clone(),
-                                    model: step_model.clone(),
-                                    response_id: resp_id,
-                                    pending_outputs: chain_out,
-                                    input_tokens: next_tokens,
-                                    last_used: Instant::now(),
-                                });
-                            }
-                        } else if let Some(ws) = ws_conn.take() {
-                            let mut warm = exec.warm_responses_ws.lock().await;
-                            if settings.use_openai_native_audio()
-                                && settings.enable_session_cache
-                                && last_used_ws
-                            {
-                                let next_tokens = next_chain_context_tokens(
-                                    cumulative_chain_input_tokens,
-                                    comp.usage.input_tokens,
-                                );
-                                *warm = Some(WarmResponsesWs::ready_with_chain(
-                                    settings.openai_base_url.clone(),
-                                    step_model.clone(),
-                                    ws,
-                                    comp.response_id.clone(),
-                                    Vec::new(),
-                                    next_tokens,
-                                ));
-                            } else {
-                                *warm = Some(WarmResponsesWs::ready(
-                                    settings.openai_base_url.clone(),
-                                    ws,
-                                ));
-                            }
-                        } else if settings.enable_session_cache
-                            && !ws_disabled
-                            && !ws_api_key.is_empty()
-                        {
-                            let warm_rt = exec.runtime_arc();
-                            let warm_key = ws_api_key.clone();
-                            let warm_settings = settings.clone();
-                            tokio::spawn(async move {
-                                ensure_warm_responses_ws(&warm_rt, &warm_key, &warm_settings).await;
-                            });
+                            let next_tokens = next_chain_context_tokens(
+                                cumulative_chain_input_tokens,
+                                comp.usage.input_tokens,
+                            );
+                            let chain_out = build_chain_outputs(&comp.tool_calls, step_outputs);
+                            save_or_reset_ark_warm_chain(
+                                exec,
+                                &settings.base_url,
+                                &primary_model,
+                                &step_model,
+                                comp.response_id.clone(),
+                                chain_out,
+                                next_tokens,
+                            )
+                            .await;
+                        } else if !is_volcengine {
+                            let next_tokens = next_chain_context_tokens(
+                                cumulative_chain_input_tokens,
+                                comp.usage.input_tokens,
+                            );
+                            save_openai_warm_ws_after_turn(
+                                exec,
+                                settings,
+                                ws_disabled,
+                                &ws_api_key,
+                                &primary_model,
+                                &step_model,
+                                ws_conn.take(),
+                                standby.take(),
+                                last_used_ws,
+                                comp.response_id.clone(),
+                                Vec::new(),
+                                next_tokens,
+                            )
+                            .await;
                         }
                         return Ok(());
                     }
@@ -9704,6 +10146,30 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 let _ = exec.frames.wait_for_settle(&before_sig, 16, 32, 140).await;
             }
             previous_settle_ms = settle_start.elapsed().as_millis() as i64;
+        }
+        if !step_osc_candidates.is_empty() {
+            let window_progressed = host_front_pid() != front_pid_now
+                || host_front_window_id() != front_wid_now;
+            let visual_progressed = !before_sig.is_empty()
+                && exec.frames.latest().is_some_and(|f| {
+                    let (g, t) = luma_change_metrics(&before_sig, &f.luma_sig);
+                    is_significant_change(g, t)
+                });
+            let step_made_progress = window_progressed || visual_progressed;
+            for (key, tolerant_on_progress) in step_osc_candidates {
+                if tolerant_on_progress && step_made_progress {
+                    // Repeated hotkeys/typing that visibly advanced the screen (e.g. closing tabs
+                    // with `cmd+w` one by one) are forward progress, not stuck oscillation.
+                    if recent_osc_keys.back().map(String::as_str) == Some(key.as_str()) {
+                        recent_osc_keys.pop_back();
+                    }
+                    continue;
+                }
+                recent_osc_keys.push_back(key);
+                while recent_osc_keys.len() > 6 {
+                    recent_osc_keys.pop_front();
+                }
+            }
         }
         bridge::set_status(PillStatusCode::Thinking, "Working · 核对画面");
     }
@@ -11507,33 +11973,61 @@ mod tests {
             estimate_openai_step_micro_usd("gpt-6.1-terra", Some("default"), false, &usage),
             6_869
         );
-        // Eco mode locks 6.3-astra to `low` (returns None even when oscillating), while Full escalates!
+        // Eco mode locks 6.3-astra to `low` (returns None even when oscillating), while Full escalates selectively!
         let mut s_eco = Settings::default();
         s_eco.live_backend = doudive_config::LiveBackendKind::OpenAi;
         s_eco.openai_model = "gpt-6.3-astra".into();
         s_eco.astra_cost_mode = doudive_config::AstraCostMode::Eco;
         assert_eq!(
-            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.3-astra", "改Word文档", true, true, 1),
+            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.3-astra", "改Word文档", true, true, true, 1, None),
             None
         );
         // Eco 2.0 follow-up `gpt-6.2-sol` runs at default `low` normally and escalates to `medium` only when oscillating:
         assert_eq!(
-            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.2-sol", "查文档", false, false, 3),
+            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.2-sol", "查文档", false, false, false, 3, None),
             None
         );
         assert_eq!(
-            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.2-sol", "查文档", true, false, 3),
+            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.2-sol", "查文档", true, false, false, 3, None),
             Some("medium")
         );
         // Legacy Terra escalates to `low` on stall/oscillation:
         assert_eq!(
-            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.1-terra", "查文档", true, false, 12),
+            adaptive_flagship_reasoning_effort(&s_eco, "gpt-6.1-terra", "查文档", true, false, false, 12, None),
             Some("low")
         );
         let mut s_full = s_eco.clone();
         s_full.astra_cost_mode = doudive_config::AstraCostMode::Full;
+        // Full mode: Step 1 complex Word goal or active Word context -> `medium`
         assert_eq!(
-            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "改Word文档", true, true, 1),
+            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "改Word文档", false, false, false, 1, None),
+            Some("medium")
+        );
+        // Full mode: Step 3 non-Word routine step on a goal mentioning "Word" -> stays snappy `low`!
+        assert_eq!(
+            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "改Word文档", false, false, false, 3, None),
+            None
+        );
+        // Full mode: Step 3 when Word is actually frontmost or bound -> `medium`
+        assert_eq!(
+            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "改Word文档", false, false, true, 3, None),
+            Some("medium")
+        );
+        // Full mode: Oscillation escalates to `medium`, then cools down for 2 steps before escalating again
+        assert_eq!(
+            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "打开微信", true, false, false, 4, None),
+            Some("medium")
+        );
+        assert_eq!(
+            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "打开微信", true, false, false, 5, Some(4)),
+            None
+        );
+        assert_eq!(
+            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "打开微信", true, false, false, 6, Some(4)),
+            None
+        );
+        assert_eq!(
+            adaptive_flagship_reasoning_effort(&s_full, "gpt-6.3-astra", "打开微信", true, false, false, 7, Some(4)),
             Some("medium")
         );
         // Doubao-Seed-Evolving & 2.2-turbo official RMB pricing check (¥3/¥0.15/¥45/¥15):
@@ -11659,6 +12153,157 @@ mod tests {
         assert!(
             ledger.check_done_evidence().is_ok(),
             "clearing stale open_app:* failure must unblock done() after pivoting to WeChat"
+        );
+    }
+
+    #[test]
+    fn ark_sliding_compaction_oscillation_cooldown_and_zombie_type_lock_recovery() {
+        // 1) Backend-specific chain budgets: Ark compacts tightly (14k cross-turn, 24k in-task),
+        //    while OpenAI persistent WS keeps 20k cross-turn / 32k in-task healthy chain continuity.
+        assert_eq!(max_chain_input_tokens_for_backend(true), 24_000);
+        assert_eq!(max_chain_input_tokens_for_backend(false), 32_000);
+        let warm_ok = ArkWarmChain {
+            base_url: doudive_config::DEFAULT_ARK_BASE_URL.into(),
+            model: "ep-test".into(),
+            response_id: "resp_1".into(),
+            pending_outputs: vec![],
+            input_tokens: 13_999,
+            last_used: Instant::now(),
+        };
+        assert!(warm_ok.fresh(doudive_config::DEFAULT_ARK_BASE_URL, "ep-test"));
+        let warm_bloated = ArkWarmChain {
+            input_tokens: 14_000,
+            ..warm_ok
+        };
+        assert!(
+            !warm_bloated.fresh(doudive_config::DEFAULT_ARK_BASE_URL, "ep-test"),
+            "ArkWarmChain >= 14k tokens must reset cleanly at task boundary"
+        );
+
+        // 2) Normal scrolling is never tracked as oscillation; hotkeys tolerate forward progress.
+        assert!(!should_track_oscillation_action(&AgentAction::Scroll {
+            direction: "down".into(),
+            amount: 800,
+            x: 500.0,
+            y: 500.0,
+        }));
+        assert!(is_progress_tolerant_repeat_action(&AgentAction::Hotkey {
+            keys: "cmd+w".into(),
+            description: "close tab".into(),
+        }));
+
+        // 3) `should_volc_escalate_evolving` requires step >= 3, 4-step cooldown, max 2/task.
+        let url = doudive_config::DEFAULT_ARK_BASE_URL;
+        assert!(!should_volc_escalate_evolving(true, true, true, 2, "ep-fast", url, None, 0));
+        assert!(should_volc_escalate_evolving(true, true, true, 3, "ep-fast", url, None, 0));
+        // Cooldown blocks consecutive steps (4, 5, 6) after escalating at step 3!
+        assert!(!should_volc_escalate_evolving(true, true, true, 4, "ep-fast", url, Some(3), 1));
+        assert!(!should_volc_escalate_evolving(true, true, true, 6, "ep-fast", url, Some(3), 1));
+        assert!(should_volc_escalate_evolving(true, true, true, 7, "ep-fast", url, Some(3), 1));
+        // Per-task cap (2) stops endless ping-pong.
+        assert!(!should_volc_escalate_evolving(true, true, true, 12, "ep-fast", url, Some(7), 2));
+
+        // 4) `KeySequence` recovery clears same-PID `type:{pid}` failure lock immediately.
+        let ledger = crate::task_ledger::TaskLedger::new();
+        let _ = ledger.begin_task_with_mode("输入支付密码并确认", OperatingMode::Live);
+        let type_act = AgentAction::TypeText {
+            content: "123456".into(),
+            submit: false,
+        };
+        let t_type = ledger.prepare_write_ticket(&type_act, Some(4044), None);
+        ledger.record_write_outcome(
+            &t_type,
+            "输入「6 字」",
+            Err("文字已发出，未能核实完整输入，未重发或回车。请核对后继续"),
+        );
+        assert!(ledger.check_done_evidence().is_err());
+        let keyseq_act = AgentAction::KeySequence {
+            keys: vec!["1".into(), "0".into(), "2".into(), "5".into()],
+            interval_ms: 45,
+            description: "输入密码".into(),
+        };
+        let t_ks = ledger.prepare_write_ticket(&keyseq_act, Some(4044), None);
+        ledger.record_write_outcome(&t_ks, "连续按键 1→0→2→5", Ok("Sent key sequence"));
+        assert!(
+            ledger.check_done_evidence().is_ok(),
+            "KeySequence recovery on same PID must clear type:{{pid}} failure lock"
+        );
+
+        // 5) Audio pivot clears stale transient UI locks (`type:*`) while preserving `word_edit:*`.
+        let ledger2 = crate::task_ledger::TaskLedger::new();
+        let _ = ledger2.begin_task_with_mode("付款然后看电池", OperatingMode::Live);
+        let t_type2 = ledger2.prepare_write_ticket(&type_act, Some(4044), None);
+        ledger2.record_write_outcome(
+            &t_type2,
+            "输入「6 字」",
+            Err("文字已发出，未能核实完整输入，未重发或回车。请核对后继续"),
+        );
+        let t_click_ok = ledger2.prepare_write_ticket(
+            &AgentAction::Click {
+                x: 480.0,
+                y: 600.0,
+                target: "确认付款".into(),
+            },
+            Some(4044),
+            None,
+        );
+        ledger2.record_write_outcome(&t_click_ok, "点击 确认付款", Ok("Clicked"));
+        // Even before audio pivot, transitioning the page/AX tree after a subsequent verified click
+        // clears the uncertain `PostedText` readback lock!
+        ledger2.observe_scene_identity(&crate::task_ledger::SceneIdentity {
+            front_pid: Some(4044),
+            front_bundle: Some("com.google.Chrome".into()),
+            window_id: Some(10),
+            window_sig: 100,
+            ax_struct_sig: Some(1),
+            recipient_sig: None,
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        ledger2.observe_scene_identity(&crate::task_ledger::SceneIdentity {
+            front_pid: Some(4044),
+            front_bundle: Some("com.google.Chrome".into()),
+            window_id: Some(10),
+            window_sig: 100,
+            ax_struct_sig: Some(2),
+            recipient_sig: None,
+            web_messaging: false,
+            focus_ambiguous: false,
+            focused_editable_value: None,
+        });
+        assert!(
+            ledger2.check_done_evidence().is_ok(),
+            "verified click + AX page transition must clear stale PostedText uncertainty"
+        );
+
+        // Hard failure on type:* is NOT cleared by AX change alone, ONLY by audio pivot or same-family recovery.
+        let t_hard = ledger2.prepare_write_ticket(&type_act, Some(4044), None);
+        ledger2.record_write_outcome(&t_hard, "输入失败", Err("AX focus denied"));
+        let word_act = AgentAction::WordDocEdit {
+            target: "doc1".into(),
+            edits_json: "[]".into(),
+        };
+        let t_word = ledger2.prepare_write_ticket(&word_act, Some(5000), None);
+        ledger2.record_write_outcome(&t_word, "改写 Word", Err("write error"));
+        ledger2.clear_transient_ui_failures_for_audio_pivot();
+        let err_msg = ledger2
+            .check_done_evidence()
+            .expect_err("word_edit:* lock must survive audio pivot");
+        assert!(err_msg.contains("word_edit:doc1"), "got: {err_msg}");
+
+        // 6) Volcengine Ark single-image grounding upgrades zero-AX / iPhone Mirroring to 1440p high
+        //    and keeps AX-backed desktop windows at 1080p low; iPhone Mirroring aliases are recognized.
+        let (p_ax, d_ax) =
+            volcengine_vision_profile_and_detail(ModelSpeed::Fastest, false, false, false);
+        assert_eq!((p_ax.max_width, d_ax), (1080, "low"));
+        let (p_mirror, d_mirror) =
+            volcengine_vision_profile_and_detail(ModelSpeed::Fastest, true, false, false);
+        assert_eq!((p_mirror.max_width, d_mirror), (1440, "high"));
+        assert!(
+            diagnose_uninstalled_app("iPhone镜像").is_none()
+                || !std::path::Path::new("/System/Applications/iPhone Mirroring.app").exists(),
+            "installed iPhone Mirroring must never be misdiagnosed as uninstalled"
         );
     }
 
@@ -12118,5 +12763,103 @@ mod tests {
             "Astra Turn 2 must emit screen_draw tool call, got tools={t2_tools:?} text={:?}",
             comp2.full_text
         );
+    }
+
+    #[test]
+    fn openai_adaptive_vision_detail_preserves_ocr_and_cuts_same_page_tokens() {
+        // Step 1 always stays `high` (fresh user request may ask to read small text).
+        assert_eq!(
+            openai_vision_detail(false, 1, false, false, false, false, false, true),
+            "high"
+        );
+        assert_eq!(
+            openai_vision_detail(true, 1, false, false, false, false, false, true),
+            "high"
+        );
+        // Zero-AX screens (iPhone Mirroring / canvas / games), zoom, oscillation, read-only,
+        // and newly navigated/scrolled views ALWAYS stay `high` so OCR & precision never drop.
+        assert_eq!(
+            openai_vision_detail(true, 3, true, false, false, false, false, true),
+            "high"
+        );
+        assert_eq!(
+            openai_vision_detail(true, 3, false, true, false, false, false, true),
+            "high"
+        );
+        assert_eq!(
+            openai_vision_detail(true, 3, false, false, true, false, false, true),
+            "high"
+        );
+        assert_eq!(
+            openai_vision_detail(true, 3, false, false, false, true, false, true),
+            "high"
+        );
+        assert_eq!(
+            openai_vision_detail(true, 3, false, false, false, false, true, true),
+            "high"
+        );
+        // Same-page AX-backed continuation (`Wait` / `TypeText` / `KeySequence` / `Hotkey`):
+        // BOTH Full and Eco drop to fast `low` (-78% vision tokens, -250..400ms TTFT).
+        assert_eq!(
+            openai_vision_detail(false, 2, false, false, false, false, false, true),
+            "low"
+        );
+        assert_eq!(
+            openai_vision_detail(true, 2, false, false, false, false, false, true),
+            "low"
+        );
+        // Same-page AX-backed `Click` without view change: Full stays `high` (may open small modal),
+        // Eco drops to `low` (AX tree already carries text; view change would flip back to `high`).
+        assert_eq!(
+            openai_vision_detail(false, 2, false, false, false, false, false, false),
+            "high"
+        );
+        assert_eq!(
+            openai_vision_detail(true, 2, false, false, false, false, false, false),
+            "low"
+        );
+    }
+
+    #[test]
+    fn eco_two_stage_deadlock_rescue_and_chain_limits_behave_safely() {
+        // Stage 1: before `6.2-sol` has tried `medium`, do NOT rescue with `6.3-astra`.
+        assert!(!should_eco_rescue_astra(
+            false, true, true, false, true, true, false, 4, None, 0
+        ));
+        // Stage 2: once `6.2-sol (medium)` already ran and task is STILL oscillating -> rescue!
+        assert!(should_eco_rescue_astra(
+            false, true, true, false, true, true, true, 5, None, 0
+        ));
+        // Never rescue on Volcengine, non-Eco Full mode, incoming audio, missing handoff, or step < 3.
+        assert!(!should_eco_rescue_astra(
+            true, true, true, false, true, true, true, 5, None, 0
+        ));
+        assert!(!should_eco_rescue_astra(
+            false, false, true, false, true, true, true, 5, None, 0
+        ));
+        assert!(!should_eco_rescue_astra(
+            false, true, true, true, true, true, true, 5, None, 0
+        ));
+        assert!(!should_eco_rescue_astra(
+            false, true, true, false, false, true, true, 5, None, 0
+        ));
+        assert!(!should_eco_rescue_astra(
+            false, true, true, false, true, true, true, 2, None, 0
+        ));
+        // Hard cap: max 1 rescue per task & 5-step cooldown.
+        assert!(!should_eco_rescue_astra(
+            false, true, true, false, true, true, true, 12, Some(5), 1
+        ));
+        assert!(!should_eco_rescue_astra(
+            false, true, true, false, true, true, true, 10, Some(5), 0
+        ));
+        assert!(should_eco_rescue_astra(
+            false, true, true, false, true, true, true, 11, Some(5), 0
+        ));
+        // Healthy OpenAI context bounds prevent $0.17+ cache eviction spikes while holding 15+ steps.
+        assert_eq!(CROSS_TURN_MAX_CHAIN_INPUT_TOKENS, 20_000);
+        assert_eq!(FLAGSHIP_MAX_CHAIN_INPUT_TOKENS, 32_000);
+        assert_eq!(max_chain_input_tokens_for_backend(false), 32_000);
+        assert_eq!(max_chain_input_tokens_for_backend(true), 24_000);
     }
 }

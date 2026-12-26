@@ -69,7 +69,11 @@ impl TaskWorkingMemory {
 
     pub(crate) fn set_objective(&mut self, goal: &str) {
         let trimmed = goal.trim();
-        if trimmed.is_empty() || trimmed.starts_with('[') {
+        if trimmed.is_empty()
+            || trimmed.starts_with('[')
+            || trimmed.starts_with("原声语音指令")
+            || trimmed.starts_with("原声回复")
+        {
             return;
         }
         self.primary_objective = clip_chars(trimmed, MAX_OBJECTIVE_CHARS);
@@ -264,5 +268,19 @@ mod tests {
         // Recent steps capped at 12 (steps 4..=15 preserved).
         assert_eq!(mem.recent_steps.len(), 12);
         assert!(rebased.contains("第15步"));
+    }
+
+    #[test]
+    fn ignores_native_audio_placeholder_labels_in_primary_objective() {
+        let mut mem = TaskWorkingMemory::new("原声语音指令（1520ms）");
+        assert!(mem.primary_objective.is_empty());
+        mem.set_objective("原声回复（980ms）");
+        assert!(mem.primary_objective.is_empty());
+        mem.record_location("Chrome · 商品详情");
+        mem.record_finding("支付成功");
+        let rendered = mem.render_for_prompt(true);
+        assert!(!rendered.contains("原声语音指令"));
+        assert!(rendered.contains("Chrome · 商品详情"));
+        assert!(rendered.contains("支付成功"));
     }
 }

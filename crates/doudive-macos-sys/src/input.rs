@@ -2445,7 +2445,9 @@ impl InputController {
             !trimmed.is_empty() && !trimmed.starts_with('-') && !trimmed.contains('/'),
             "无效的应用名"
         );
-        let args = match known_bundle_id(trimmed) {
+        let args = match known_bundle_id(trimmed)
+            .or_else(|| known_bundle_id(canonical_app_name(trimmed)))
+        {
             Some(id) => ["-b", id],
             None => ["-a", canonical_app_name(trimmed)],
         };
@@ -2490,6 +2492,9 @@ pub fn known_bundle_id(name: &str) -> Option<&'static str> {
         "word" | "microsoft word" => "com.microsoft.Word",
         "excel" | "microsoft excel" => "com.microsoft.Excel",
         "powerpoint" | "microsoft powerpoint" => "com.microsoft.Powerpoint",
+        "iphone镜像" | "iphone 镜像" | "手机镜像" | "iphone mirroring" | "screencontinuity" => {
+            "com.apple.ScreenContinuity"
+        }
         _ => return None,
     };
     Some(id)
@@ -2512,6 +2517,8 @@ pub(crate) fn canonical_app_name(name: &str) -> &str {
         "信息" => "Messages",
         "音乐" => "Music",
         "地图" => "Maps",
+        "iPhone镜像" | "iPhone 镜像" | "iphone镜像" | "iphone 镜像" | "手机镜像" | "手机"
+        | "iPhone" | "iphone" => "iPhone Mirroring",
         other => other,
     }
 }
@@ -2626,7 +2633,8 @@ fn parse_hotkey_chord(
 }
 
 pub fn normalize_macos_hotkey(raw: &str, frontmost_bundle_id: Option<&str>) -> String {
-    let tokens: Vec<String> = raw
+    let pre = raw
+        .trim()
         .replace('⌘', "cmd ")
         .replace('⇧', "shift ")
         .replace('⌥', "alt ")
@@ -2634,7 +2642,18 @@ pub fn normalize_macos_hotkey(raw: &str, frontmost_bundle_id: Option<&str>) -> S
         .replace('←', " left ")
         .replace('→', " right ")
         .replace('↑', " up ")
-        .replace('↓', " down ")
+        .replace('↓', " down ");
+    // Preserve a literal `+` primary key (e.g. `cmd++`, `⌘+`, `cmd +`, `+`) before splitting on `+`.
+    let pre = if pre.trim() == "+" {
+        "plus".to_string()
+    } else if let Some(prefix) = pre.strip_suffix("++") {
+        format!("{prefix} plus")
+    } else if let Some(prefix) = pre.strip_suffix('+') {
+        format!("{prefix} plus")
+    } else {
+        pre
+    };
+    let tokens: Vec<String> = pre
         .replace('+', " ")
         .split_whitespace()
         .map(|s| normalize_key_alias(&s.to_lowercase()))
@@ -3637,6 +3656,37 @@ mod interrupted_gesture {
         assert_eq!(normalize_macos_hotkey("cmd+arrow_down", None), "cmd down");
         assert_eq!(normalize_macos_hotkey("↑", None), "up");
         assert_eq!(normalize_macos_hotkey("cmd -", None), "cmd -");
+        assert_eq!(normalize_macos_hotkey("cmd++", None), "cmd =");
+        assert_eq!(normalize_macos_hotkey("⌘+", None), "cmd =");
+        assert_eq!(normalize_macos_hotkey("cmd +", None), "cmd =");
+        assert_eq!(normalize_macos_hotkey("cmd+plus", None), "cmd =");
+        assert_eq!(normalize_macos_hotkey("cmd+=", None), "cmd =");
+        assert_eq!(
+            parse_hotkey_chord("cmd++", Some("com.apple.ScreenContinuity")).unwrap(),
+            (24, kCGEventFlagMaskCommand)
+        );
+        assert_eq!(
+            parse_hotkey_chord("⌘+", Some("com.apple.ScreenContinuity")).unwrap(),
+            (24, kCGEventFlagMaskCommand)
+        );
+        assert_eq!(
+            known_bundle_id("iPhone镜像"),
+            Some("com.apple.ScreenContinuity")
+        );
+        assert_eq!(
+            known_bundle_id("iPhone 镜像"),
+            Some("com.apple.ScreenContinuity")
+        );
+        assert_eq!(
+            known_bundle_id("手机镜像"),
+            Some("com.apple.ScreenContinuity")
+        );
+        assert_eq!(
+            known_bundle_id("iPhone Mirroring"),
+            Some("com.apple.ScreenContinuity")
+        );
+        assert_eq!(canonical_app_name("手机"), "iPhone Mirroring");
+        assert_eq!(known_bundle_id(canonical_app_name("手机")), Some("com.apple.ScreenContinuity"));
 
         let ctl = InputController::new(Arc::new(AtomicBool::new(true)), None);
         assert!(ctl.press_key_sequence(&[], 40, None).is_err());
