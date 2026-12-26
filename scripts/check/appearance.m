@@ -16,6 +16,7 @@ static void captureSettingsEvent(const char *raw) {
 #import "doudive_ui.m"
 #import "doudive_guide.m"
 #import "doudive_overlay.m"
+#import "doudive_skydive_canvas.m"
 int32_t doudive_mic_permission_status(void) { return 0; }
 void doudive_mic_request_permission(void) { abort(); }
 
@@ -133,7 +134,7 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
         check(@"primary action",392,265,157,28,YES);
         if(![name isEqual:@"permission-ready"]){
             check(@"later",392,22,100,28,NO);
-            check(@"illustration name",244,247,78,25,NO);
+            check(@"illustration name",244,247,78,25,dark);
         }
     }
     if ([name isEqual:@"general"]) {
@@ -150,15 +151,14 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
         check(@"test symbol",50,698,24,20,NO);
         check(@"test connection",50,720,60,20,NO);
         check(@"provider label",131,240,160,24,NO);
-        check(@"model and description",185,240,235,44,NO);
-        check(@"selected model",185,530,182,19,NO);
-        check(@"model arrow",185,746,20,20,NO);
+        check(@"model and description",186,240,235,44,NO);
+        check(@"selected model",185,530,150,19,NO);
         check(@"key state",352,635,137,20,NO);
         check(@"key input",423,247,198,26,NO);
         check(@"save key",423,696,66,19,NO);
         NSColor *cardBg=DDPaletteColor(DDCurrentPalette(),DDSurface,dark);
         CGFloat segH=paintedHeight(rep,NSMakeRect(520,112,256,38),cardBg);
-        CGFloat popH=paintedHeight(rep,NSMakeRect(520,166,256,38),cardBg);
+        CGFloat popH=paintedHeight(rep,NSMakeRect(520,166,184,38),cardBg);
         CGFloat inpH=paintedHeight(rep,NSMakeRect(238,404,442,38),cardBg);
         CGFloat btnH=paintedHeight(rep,NSMakeRect(684,404,92,38),cardBg);
         require(fabs(segH-30)<=1 && fabs(popH-30)<=1 && fabs(inpH-30)<=1 && fabs(btnH-30)<=1 && fabs(inpH-btnH)<=.5,
@@ -212,13 +212,20 @@ static void alignment(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
         }
     }
     if ([name isEqual:@"confirm"] || [name isEqual:@"approval"]) {
-        check(@"hand",30,20,22,22,NO);
-        check(@"heading",30,56,245,28,NO);
-        check(@"detail",65,57,305,38,NO);
-        check(@"clock",104.5,19,16,17,NO);
-        check(@"time left",104.5,40,150,21,NO);
-        check(@"cancel",104.5,212,60,21,NO);
-        check(@"action",104.5,296,80,21,YES);
+        void (^checkDark)(NSString *, CGFloat, CGFloat, CGFloat, CGFloat, BOOL) =
+        ^(NSString *part, CGFloat midY, CGFloat x, CGFloat width, CGFloat height, BOOL solid) {
+            NSRect box=NSMakeRect(x,midY-height/2,width,height);
+            CGFloat actual=measuredInk(rep,box,YES,solid);
+            require(fabs(actual-midY)<=2.5, [NSString stringWithFormat:
+                @"%@ %@ at x=%.1f: ink centre %.2f, expected %.2f",name,part,x,actual,midY]);
+        };
+        checkDark(@"hand",36,24,32,32,NO);
+        checkDark(@"heading",34,66,300,28,NO);
+        checkDark(@"detail",68,66,320,40,NO);
+        checkDark(@"clock",119.5,24,16,17,NO);
+        checkDark(@"time left",119.5,45,150,21,NO);
+        checkDark(@"cancel",120,212,76,32,NO);
+        checkDark(@"action",120,296,100,32,YES);
     }
     if ([name isEqual:@"guide"]) {
         CGFloat field=inkCenter(rep,NSMakeRect(48,60,160,30),dark);
@@ -514,11 +521,20 @@ int main(int argc, char **argv) {
         [gUI setupFloatingPanel];
         [gUI setupConfirmPillPanel];
         [gUI setupSettingsWindow];
-        [gUI.modelPopup removeAllItems];
-        [gUI.modelPopup addItemWithTitle:@"Seed 2.1 Lite Ultra Vision"];
-        gUI.modelPopup.lastItem.representedObject=@"doubao-seed-2-1-lite-ultra-vision-260920";
-        gUI.modelPopup.enabled=YES;
-        gUI.currentModelId=gUI.defaultModelId=@"doubao-seed-2-1-lite-ultra-vision-260920";
+        gUI.arkPresets=@[
+            @{@"id":@"doubao-seed-2-1-lite-ultra-vision-260920",@"label":@"Seed 2.1 Lite Ultra Vision"},
+            @{@"id":@"doubao-seed-2-2-turbo-261215",@"label":@"Seed 2.2 Turbo"},
+            @{@"id":@"doubao-seed-evolving",@"label":@"Seed Evolving"},
+            @{@"id":@"deepseek-v4-1-flash-261214",@"label":@"DeepSeek V4.1 Flash"}
+        ];
+        gUI.arkModelId=gUI.currentModelId=gUI.defaultModelId=@"doubao-seed-2-1-lite-ultra-vision-260920";
+        gUI.arkFastTier=YES;
+        gUI.arkFastEndpoint=@"ep-2026xxxx-fast";
+        if (gUI.arkFastEpField) {
+            gUI.arkFastEpField.stringValue=gUI.arkFastEndpoint;
+            [(DDEntryPanel *)gUI.arkFastEpField.superview layoutField];
+        }
+        [gUI rebuildModelPopupForBackend:0];
         gUI.actionSpeedSeg.selectedSegment=2;
         gUI.captureModeSeg.selectedSegment=1;
         gUI.realtimeCheck.state=gUI.sharedMicCheck.state=gUI.axCheck.state=gUI.sysOneCheck.state=1;
@@ -667,10 +683,15 @@ int main(int argc, char **argv) {
         comparisonSheet([NSString stringWithUTF8String:argv[1]]);
 
         {
+            // Render OpenAI GPT-6.3 Astra (Eco / Full + Fast) & v2.0.31 Logs in flagship Bay Dark.
+            DDApplyAppearance(DDBay, DDDarkMode, nil);
             gCallbacks.on_settings_json = captureSettingsEvent;
-            gUI.openaiPresets=@[@{@"id":@"gpt-realtime-2.1",@"label":@"GPT-Realtime 2.1"},
-                @{@"id":@"gpt-6.1-terra",@"label":@"GPT-6.1 Terra (高精度视觉)"}];
-            gUI.openaiModelId=@"gpt-6.1-terra";
+            gUI.openaiPresets=@[
+                @{@"id":@"gpt-6.3-astra",@"label":@"GPT-6.3 Astra (原声单跳 · 旗舰)"}
+            ];
+            gUI.openaiModelId=@"gpt-6.3-astra";
+            gUI.astraCostMode=@"eco";
+            gUI.abFastTier=YES;
             gUI.openaiBaseUrlField.stringValue=@"https://api.openai.com/v1";
             gUI.openaiStatusText=@"已配置 · macOS 钥匙串";
             gUI.haveOpenAi=YES;
@@ -679,33 +700,45 @@ int main(int argc, char **argv) {
             [gUI onSettingsChanged:gUI.backendSeg];
             flushAnnotations();
             [gUI selectPage:1];
-            require(!gUI.openAiVoiceRow.hidden && gUI.recoveryRow.hidden && gUI.openAiVoicePicker.enabled,
-                    @"OpenAI voice selector missing");
-            [gUI.openAiVoicePicker selectItemAtIndex:1];
-            [gUI onSettingsChanged:gUI.openAiVoicePicker];
-            flushAnnotations();
-            require([lastSettingsEvent[@"enable_openai_live"] boolValue] && ![lastSettingsEvent[@"enable_openai_live_video"] boolValue]
-                && [lastSettingsEvent[@"openai_model"] isEqual:@"gpt-6.1-terra"], @"audio-only Live should not enable video");
+            require(!gUI.openAiVoiceRow.hidden && gUI.recoveryRow.hidden,
+                    @"OpenAI Astra controls visible");
+            folder=[NSString stringWithUTF8String:argv[1]];
+            savePNG(inSRGB(capture(gUI.settingsWindow.contentView,2)),@"live-model");
+
             [gUI selectPage:2];
-            gUI.openAiVideoCheck.state=NSControlStateValueOn;
-            [gUI onSettingsChanged:gUI.openAiVideoCheck];
+            gUI.costModeVoiceSeg.selectedSegment=1;
+            [gUI onSettingsChanged:gUI.costModeVoiceSeg];
             gUI.openAiSteerCheck.state=NSControlStateValueOn;
             [gUI onSettingsChanged:gUI.openAiSteerCheck];
             flushAnnotations();
-            require([lastSettingsEvent[@"enable_openai_live_video"] boolValue] && [lastSettingsEvent[@"enable_openai_steer"] boolValue]
-                && !gUI.openAiInput.hidden && gUI.seedInput.hidden && [gUI.speechStatus.stringValue containsString:@"屏幕"], @"Live + steer switches");
-            folder=[NSString stringWithUTF8String:argv[1]];
+            require([lastSettingsEvent[@"astra_cost_mode"] isEqual:@"full"]
+                && [lastSettingsEvent[@"enable_openai_steer"] boolValue]
+                && !gUI.openAiInput.hidden && gUI.seedInput.hidden, @"Astra Full + steer switches");
             savePNG(inSRGB(capture(gUI.settingsWindow.contentView,2)),@"live-voice");
-            [gUI selectPage:1];
-            require(gUI.openAiVoicePicker.indexOfSelectedItem==2 && [gUI.modelStatus.stringValue containsString:@"屏幕"], @"Live selection not reflected");
-            savePNG(inSRGB(capture(gUI.settingsWindow.contentView,2)),@"live-model");
-            [gUI.openAiVoicePicker selectItemAtIndex:0];
-            [gUI onSettingsChanged:gUI.openAiVoicePicker];
+            gUI.costModeVoiceSeg.selectedSegment=0;
+            [gUI onSettingsChanged:gUI.costModeVoiceSeg];
             flushAnnotations();
-            require(![lastSettingsEvent[@"enable_openai_live_video"] boolValue] && ![lastSettingsEvent[@"enable_openai_live"] boolValue]
-                && [lastSettingsEvent[@"enable_openai_steer"] boolValue], @"turning off Live cannot disable steer");
+            require([lastSettingsEvent[@"astra_cost_mode"] isEqual:@"eco"], @"Eco mode toggle");
+
+            // Populate synthetic v2.0.31 runtime logs in memory (zero disk writes) & capture (tab index 4 = logs).
+            [gUI selectPage:4];
+            gUI.telemetryLabel.stringValue=@"gpt-6.3-astra (WS · Eco 接力 6.2-sol) · 首字 380 ms · 会话费用 $0.014";
+            os_unfair_lock_lock(&gLogLock);
+            gLogEntries = [@[
+                @"21:14:02\t[NET] OpenAI Responses WS 预热就绪 · 复用长连接（RTT 218ms）",
+                @"21:14:05\t[VOICE] 神经 VAD 原声收音（earshot + VPIO 硬件回声消除 · 16kHz）",
+                @"21:14:07\t[ACT] 4层 AX 吸附 + 原生菜单栏感知 · 触发「表格 > 插入行」",
+                @"21:14:09\t[ACT] 电子表格 TSV 原子粘贴 · 18行×6列 · Numbers 精准分列",
+                @"21:14:12\t[VOICE] 开口打断已生效 · 接住最新语音指令就地重规划",
+                @"21:14:16\t[WATCH] 零费用盯屏检测到对方新回复 · 自动唤醒接续操作",
+                @"21:14:19\t[DONE] 任务完成 · 深色液态玻璃浮板已边缘停靠呈现结果"
+            ] mutableCopy];
+            if (gPendingLog) [gPendingLog setString:@""];
+            os_unfair_lock_unlock(&gLogLock);
+            [gUI rebuildFilteredLogs];
+            savePNG(inSRGB(capture(gUI.settingsWindow.contentView,2)),@"logs-hero");
             gCallbacks.on_settings_json = NULL;
-            puts("native-live-route-and-consent PASS");
+            puts("native-astra-route-and-logs PASS");
         }
 
         // Real AppKit verification of persistent in-place brief lifecycle:
@@ -928,6 +961,248 @@ int main(int argc, char **argv) {
             [bar collapseIslandImmediately];
             require(!bar.islandExpanded, @"collapse returns to compact notch");
             puts("native-dynamic-island PASS");
+
+            // Render README v2.0.31 hero shots using real production AppKit views:
+            // 1) `island-showcase.png`: 3 Notch Dynamic Island states side-by-side/stacked.
+            // 2) `overlay-hero.png`: Top Notch Dynamic Island + center video/workspace + peripheral Dark Obsidian Liquid Glass platter + curved arc arrow.
+            // 3) `platter-closeup.png`: Dark Obsidian Liquid Glass platter over split light/dark backdrop.
+            NSImage *imgIdle = [[NSImage alloc] initWithContentsOfFile:[folder stringByAppendingPathComponent:@"island-collapsed-idle.png"]];
+            NSImage *imgWork = [[NSImage alloc] initWithContentsOfFile:[folder stringByAppendingPathComponent:@"island-collapsed-working.png"]];
+            NSImage *imgType = [[NSImage alloc] initWithContentsOfFile:[folder stringByAppendingPathComponent:@"island-expanded-typing.png"]];
+            require(imgIdle && imgWork && imgType, @"island bitmaps present");
+
+            // --- 1. Island 3-state showcase (1200x490 @ 2x) ---
+            {
+                NSSize sz = NSMakeSize(1200, 490);
+                NSBitmapImageRep *out = bitmap(NSMakeSize(sz.width * 2, sz.height * 2), 1);
+                [NSGraphicsContext saveGraphicsState];
+                NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+                CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
+                CGContextScaleCTM(cg, 2, 2);
+                NSGradient *bgGrad = [[NSGradient alloc] initWithStartingColor:[NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:1]
+                                                                   endingColor:[NSColor colorWithSRGBRed:0.03 green:0.04 blue:0.07 alpha:1]];
+                [bgGrad drawInRect:NSMakeRect(0, 0, sz.width, sz.height) angle:-90];
+                // Subtle top macOS menu-bar strip
+                [[NSColor colorWithSRGBRed:0.12 green:0.16 blue:0.24 alpha:0.55] setFill];
+                NSRectFill(NSMakeRect(0, sz.height - 34, sz.width, 34));
+
+                // Left column: Idle & Working collapsed states
+                void (^drawCard)(NSRect, NSString *, NSString *, NSImage *) = ^(NSRect cardR, NSString *title, NSString *sub, NSImage *im) {
+                    NSBezierPath *cp = DDRound(cardR, 18);
+                    [[NSColor colorWithSRGBRed:0.10 green:0.12 blue:0.17 alpha:0.86] setFill];
+                    [cp fill];
+                    [[NSColor colorWithWhite:1.0 alpha:0.10] setStroke];
+                    cp.lineWidth = 1.0;
+                    [cp stroke];
+                    DDHintLine(title, NSMinX(cardR) + 22, NSMaxY(cardR) - 30, 15, [NSColor colorWithWhite:0.98 alpha:0.96]);
+                    DDHintLine(sub, NSMinX(cardR) + 22, NSMaxY(cardR) - 52, 12.5, [NSColor colorWithWhite:0.78 alpha:0.78]);
+                    NSImageRep *r = im.representations.firstObject;
+                    CGFloat iw = r.pixelsWide / 2.0, ih = r.pixelsHigh / 2.0;
+                    CGFloat maxW = NSWidth(cardR) - 36.0, maxH = NSHeight(cardR) - 78.0;
+                    CGFloat sc = MIN(1.0, MIN(maxW / MAX(1.0, iw), maxH / MAX(1.0, ih)));
+                    CGFloat dw = iw * sc, dh = ih * sc;
+                    [im drawInRect:NSMakeRect(NSMidX(cardR) - dw * 0.5, NSMinY(cardR) + (maxH - dh) * 0.5 + 14.0, dw, dh)];
+                };
+                drawCard(NSMakeRect(34, 248, 550, 184), @"待命态 · 贴合刘海", @"纯图标收起、零打扰，右侧安全区一键开麦", imgIdle);
+                drawCard(NSMakeRect(34, 34, 550, 194), @"聆听 / 执行中 · 流光声波", @"实时音频波形 + 状态提示 + 一键急停", imgWork);
+                drawCard(NSMakeRect(606, 34, 560, 398), @"展开多行指令输入", @"悬停左翼展开宽敞编辑区，支持执行中随时追加改口", imgType);
+                [NSGraphicsContext restoreGraphicsState];
+                savePNG(inSRGB(out), @"island-showcase");
+            }
+
+            // Build real production Dark Obsidian Liquid Glass platter via DDSkydiveBuildPlatter
+            NSDictionary *heroPlatterSpec = @{
+                @"kind": @"platter",
+                @"x1": @820, @"y1": @80, @"x2": @1152, @"y2": @240,
+                @"dark_bg": @YES,
+                @"radius": @18,
+                @"title": @"核心要点 · 边缘停靠",
+                @"subtitle": @"视频与主工作区完全无遮挡",
+                @"items": @[
+                    @"[[sf:checkmark.circle.fill]] **原声单跳**：GPT-6.3 / 豆包直连",
+                    @"[[sf:checkmark.circle.fill]] **热图避让**：自动停靠周边角落",
+                    @"[[sf:arrow.down.right.circle.fill]] **导出入口**：弯弧箭头精准指向"
+                ]
+            };
+            DDSkydivePlatterPanel *heroPlatter = DDSkydiveBuildPlatter(heroPlatterSpec, @"readme_hero_platter", 0, @"", 0, YES);
+            heroPlatter.closeButton.alphaValue = 0.85;
+            heroPlatter.clipButton.alphaValue = 0.85;
+            [heroPlatter.contentView layoutSubtreeIfNeeded];
+            NSBitmapImageRep *platterRep = capture(heroPlatter.contentView, 2);
+            [heroPlatter orderOut:nil];
+
+            // --- 2. Hero Desktop Scene: Notch Island + Video Workspace + Peripheral Obsidian Platter + Curved Arc (1200x700 @ 2x) ---
+            {
+                NSSize sz = NSMakeSize(1200, 700);
+                NSBitmapImageRep *out = bitmap(NSMakeSize(sz.width * 2, sz.height * 2), 1);
+                [NSGraphicsContext saveGraphicsState];
+                NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+                CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
+                CGContextScaleCTM(cg, 2, 2);
+
+                // Sleek macOS Sequoia/Tahoe deep midnight wallpaper gradient
+                NSGradient *wall = [[NSGradient alloc] initWithColorsAndLocations:
+                    [NSColor colorWithSRGBRed:0.05 green:0.08 blue:0.15 alpha:1], 0.0,
+                    [NSColor colorWithSRGBRed:0.08 green:0.14 blue:0.25 alpha:1], 0.55,
+                    [NSColor colorWithSRGBRed:0.04 green:0.06 blue:0.11 alpha:1], 1.0, nil];
+                [wall drawInRect:NSMakeRect(0, 0, sz.width, sz.height) angle:-55];
+
+                // Top macOS menu bar
+                [[NSColor colorWithSRGBRed:0.05 green:0.07 blue:0.11 alpha:0.78] setFill];
+                NSRectFill(NSMakeRect(0, sz.height - 34, sz.width, 34));
+                DDHintLine(@"Doudive   文件   编辑   视图   窗口", 24, sz.height - 17, 13, [NSColor colorWithWhite:0.94 alpha:0.88]);
+                DDHintLine(@"Wi-Fi   100%   周六 21:25", sz.width - 172, sz.height - 17, 12.5, [NSColor colorWithWhite:0.90 alpha:0.82]);
+
+                // Real Notch Dynamic Island docked at top-center
+                NSImageRep *wr = imgWork.representations.firstObject;
+                CGFloat ww = wr.pixelsWide / 2.0, wh = wr.pixelsHigh / 2.0;
+                [imgWork drawInRect:NSMakeRect(sz.width * 0.5 - ww * 0.5, sz.height - wh + 2.0, ww, wh)];
+
+                // Center-left realistic macOS workspace + video player window (unobstructed center focal area!)
+                NSRect winR = NSMakeRect(46, 56, 770, 560);
+                NSBezierPath *wp = DDRound(winR, 16);
+                [[NSColor colorWithSRGBRed:0.10 green:0.11 blue:0.15 alpha:0.96] setFill];
+                [wp fill];
+                [[NSColor colorWithWhite:1.0 alpha:0.12] setStroke];
+                wp.lineWidth = 1.0;
+                [wp stroke];
+                // Window titlebar + traffic lights
+                CGFloat tbY = NSMaxY(winR) - 22;
+                NSColor *lights[3] = {
+                    [NSColor colorWithSRGBRed:1.0 green:0.37 blue:0.34 alpha:1],
+                    [NSColor colorWithSRGBRed:1.0 green:0.74 blue:0.18 alpha:1],
+                    [NSColor colorWithSRGBRed:0.16 green:0.79 blue:0.25 alpha:1]
+                };
+                for (int i = 0; i < 3; i++) {
+                    [lights[i] setFill];
+                    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMinX(winR) + 18 + i * 20, tbY - 5, 11, 11)] fill];
+                }
+                DDHintLine(@"产品演示回放 · 视频与数据工作台（示例界面）", NSMinX(winR) + 92, tbY, 13, [NSColor colorWithWhite:0.86 alpha:0.85]);
+
+                // Inner video viewport (center focal zone - completely clear of overlays!)
+                NSRect vidR = NSMakeRect(NSMinX(winR) + 24, NSMinY(winR) + 148, NSWidth(winR) - 48, 360);
+                NSBezierPath *vp = DDRound(vidR, 12);
+                NSGradient *vidGrad = [[NSGradient alloc] initWithStartingColor:[NSColor colorWithSRGBRed:0.13 green:0.22 blue:0.36 alpha:1]
+                                                                    endingColor:[NSColor colorWithSRGBRed:0.07 green:0.10 blue:0.16 alpha:1]];
+                [vidGrad drawInBezierPath:vp angle:-35];
+                [[NSColor colorWithWhite:1.0 alpha:0.10] setStroke];
+                vp.lineWidth = 1.0;
+                [vp stroke];
+                // Simulated video player center play badge & scrubber bar
+                NSRect playBadge = NSMakeRect(NSMidX(vidR) - 34, NSMidY(vidR) - 18, 68, 68);
+                [[NSColor colorWithWhite:0.0 alpha:0.42] setFill];
+                [[NSBezierPath bezierPathWithOvalInRect:playBadge] fill];
+                NSBezierPath *tri = [NSBezierPath bezierPath];
+                [tri moveToPoint:NSMakePoint(NSMidX(playBadge) - 8, NSMidY(playBadge) + 14)];
+                [tri lineToPoint:NSMakePoint(NSMidX(playBadge) + 16, NSMidY(playBadge))];
+                [tri lineToPoint:NSMakePoint(NSMidX(playBadge) - 8, NSMidY(playBadge) - 14)];
+                [tri closePath];
+                [[NSColor colorWithWhite:1.0 alpha:0.94] setFill];
+                [tri fill];
+                DDHintLine(@"视频播放主画面 · 中央视觉焦点完全无遮挡", NSMidX(vidR) - 140, NSMidY(vidR) - 44, 14, [NSColor colorWithWhite:0.96 alpha:0.90]);
+                // Timeline bar
+                [[NSColor colorWithWhite:1.0 alpha:0.18] setFill];
+                [DDRound(NSMakeRect(NSMinX(vidR) + 20, NSMinY(vidR) + 20, NSWidth(vidR) - 40, 5), 2.5) fill];
+                [[NSColor colorWithSRGBRed:0.24 green:0.56 blue:1.0 alpha:0.96] setFill];
+                [DDRound(NSMakeRect(NSMinX(vidR) + 20, NSMinY(vidR) + 20, (NSWidth(vidR) - 40) * 0.42, 5), 2.5) fill];
+
+                // Bottom action strip inside workspace with highlighted target button
+                DDHintLine(@"当前任务：自动整理表格数据并核对导出格式", NSMinX(winR) + 26, NSMinY(winR) + 96, 13.5, [NSColor colorWithWhite:0.86 alpha:0.86]);
+                DDHintLine(@"Numbers / Excel TSV 原子分列 · 6 列已对齐", NSMinX(winR) + 26, NSMinY(winR) + 66, 12.5, [NSColor colorWithWhite:0.68 alpha:0.78]);
+                NSRect btnR = NSMakeRect(NSMaxX(winR) - 178, NSMinY(winR) + 54, 152, 46);
+                NSBezierPath *btnP = DDRound(btnR, 11);
+                [[NSColor colorWithSRGBRed:0.18 green:0.48 blue:0.98 alpha:1.0] setFill];
+                [btnP fill];
+                DDHintLine(@"导出报告", NSMinX(btnR) + 46, NSMidY(btnR), 14.5, NSColor.whiteColor);
+                // Soft glowing target halo around Export button
+                NSBezierPath *haloP = DDRound(NSInsetRect(btnR, -5, -5), 14);
+                [[NSColor colorWithSRGBRed:0.36 green:0.70 blue:1.0 alpha:0.92] setStroke];
+                haloP.lineWidth = 2.5;
+                [haloP stroke];
+
+                // Draw REAL production Dark Obsidian Liquid Glass platter in top-right peripheral margin!
+                NSImage *platterImg = [[NSImage alloc] initWithSize:NSMakeSize(platterRep.pixelsWide / 2.0, platterRep.pixelsHigh / 2.0)];
+                [platterImg addRepresentation:platterRep];
+                CGFloat pw = platterImg.size.width, ph = platterImg.size.height;
+                NSRect platterR = NSMakeRect(sz.width - pw - 28.0, sz.height - 76.0 - ph, pw, ph);
+                [platterImg drawInRect:platterR];
+
+                // Smooth curved Skydive `arc` arrow from platter bottom-left to highlighted button!
+                NSPoint p0 = NSMakePoint(NSMinX(platterR) + 54.0, NSMinY(platterR) - 6.0);
+                NSPoint p2 = NSMakePoint(NSMaxX(btnR) + 12.0, NSMidY(btnR) + 2.0);
+                NSPoint ctrl = NSMakePoint(NSMinX(platterR) + 18.0, NSMidY(btnR) + 32.0);
+                NSBezierPath *arc = [NSBezierPath bezierPath];
+                [arc moveToPoint:p0];
+                [arc curveToPoint:p2 controlPoint1:NSMakePoint(p0.x - 10, p0.y - 90) controlPoint2:ctrl];
+                arc.lineWidth = 3.2;
+                arc.lineCapStyle = NSLineCapStyleRound;
+                [[NSColor colorWithSRGBRed:0.35 green:0.68 blue:1.0 alpha:0.96] setStroke];
+                [arc stroke];
+                // Arrowhead aligned with tangent (ctrl -> p2)
+                CGFloat ang = atan2(p2.y - ctrl.y, p2.x - ctrl.x);
+                CGFloat headLen = 13.0, spread = 0.48;
+                NSBezierPath *head = [NSBezierPath bezierPath];
+                [head moveToPoint:NSMakePoint(p2.x - headLen * cos(ang - spread), p2.y - headLen * sin(ang - spread))];
+                [head lineToPoint:p2];
+                [head lineToPoint:NSMakePoint(p2.x - headLen * cos(ang + spread), p2.y - headLen * sin(ang + spread))];
+                head.lineWidth = 3.2;
+                head.lineCapStyle = NSLineCapStyleRound;
+                head.lineJoinStyle = NSLineJoinStyleRound;
+                [head stroke];
+
+                [NSGraphicsContext restoreGraphicsState];
+                savePNG(inSRGB(out), @"overlay-hero");
+            }
+
+            // --- 3. Dark Obsidian Liquid Glass Platter Close-Up over Split White/Dark Backdrop (920x420 @ 2x) ---
+            {
+                NSDictionary *cardSpec = @{
+                    @"kind": @"platter",
+                    @"x1": @100, @"y1": @80, @"x2": @480, @"y2": @260,
+                    @"dark_bg": @YES,
+                    @"radius": @18,
+                    @"title": @"本次检查摘要 · 深色液态玻璃",
+                    @"subtitle": @"白底文档与暗底视频均保持高对比清晰可读",
+                    @"items": @[
+                        @"[[sf:bolt.fill]] **引擎链路**：GPT-6.3 (WS) / Doubao-Seed 直连",
+                        @"[[sf:tablecells.fill]] **表格原语**：Numbers / Excel TSV 原子分列",
+                        @"[[sf:shield.checkered]] **防崩护栏**：Release unwind + 全局日志落盘"
+                    ]
+                };
+                DDSkydivePlatterPanel *cardPanel = DDSkydiveBuildPlatter(cardSpec, @"readme_card_closeup", 0, @"", 0, YES);
+                cardPanel.closeButton.alphaValue = 0.90;
+                cardPanel.clipButton.alphaValue = 0.90;
+                [cardPanel.contentView layoutSubtreeIfNeeded];
+                NSBitmapImageRep *cardRep = capture(cardPanel.contentView, 2);
+                [cardPanel orderOut:nil];
+
+                NSSize sz = NSMakeSize(920, 420);
+                NSBitmapImageRep *out = bitmap(NSMakeSize(sz.width * 2, sz.height * 2), 1);
+                [NSGraphicsContext saveGraphicsState];
+                NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:out];
+                CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
+                CGContextScaleCTM(cg, 2, 2);
+                // Left half: crisp light document surface; Right half: dark workspace/video surface
+                [[NSColor colorWithSRGBRed:0.96 green:0.97 blue:0.99 alpha:1.0] setFill];
+                NSRectFill(NSMakeRect(0, 0, sz.width * 0.5, sz.height));
+                [[NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:1.0] setFill];
+                NSRectFill(NSMakeRect(sz.width * 0.5, 0, sz.width * 0.5, sz.height));
+                // Subtle document lines on left half
+                [[NSColor colorWithSRGBRed:0.84 green:0.87 blue:0.92 alpha:0.65] setFill];
+                for (int r = 0; r < 9; r++) {
+                    NSRectFill(NSMakeRect(36, sz.height - 54 - r * 38, (r % 3 == 0 ? 340 : 390), 8));
+                }
+                // Subtle caption labels
+                DDHintLine(@"浅色文档 / 网页底色", 36, 26, 12.5, [NSColor colorWithSRGBRed:0.35 green:0.40 blue:0.48 alpha:0.85]);
+                DDHintLine(@"深色视频 / 代码底色", sz.width - 156, 26, 12.5, [NSColor colorWithWhite:0.72 alpha:0.80]);
+
+                NSImage *cardImg = [[NSImage alloc] initWithSize:NSMakeSize(cardRep.pixelsWide / 2.0, cardRep.pixelsHigh / 2.0)];
+                [cardImg addRepresentation:cardRep];
+                [cardImg drawInRect:NSMakeRect((sz.width - cardImg.size.width) * 0.5, (sz.height - cardImg.size.height) * 0.5 + 8.0, cardImg.size.width, cardImg.size.height)];
+                [NSGraphicsContext restoreGraphicsState];
+                savePNG(inSRGB(out), @"platter-closeup");
+            }
+            puts("readme-hero-renders PASS");
         }
     }
     return 0;

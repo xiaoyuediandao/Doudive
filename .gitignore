@@ -41,6 +41,7 @@ __pycache__/
 !/docs/screenshots/install.png
 !/docs/screenshots/runtime-answer-card.webp
 !/docs/screenshots/runtime-checklist.webp
+!/docs/screenshots/runtime-island.webp
 !/docs/screenshots/runtime-question.webp
 !/docs/screenshots/runtime-logs.webp
 !/docs/screenshots/runtime-models-openai.webp
@@ -52,6 +53,7 @@ __pycache__/
 /docs/appearance/bay-dark/*
 !/docs/appearance/bay-dark/appearance.webp
 !/docs/appearance/bay-dark/confirm.webp
+!/docs/appearance/bay-dark/memory.webp
 !/docs/appearance/bay-dark/models.webp
 !/docs/appearance/bay-dark/privacy.webp
 !/docs/appearance/bay-dark/voice.webp

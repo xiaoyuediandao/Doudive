@@ -280,7 +280,7 @@
     self.openaiBaseUrlLabel=DDText(key,@"Base URL",NSMakeRect(20,46,76,22),12,NSFontWeightMedium,DDMuted());
     self.openaiBaseUrlField=[self entry:@"https://api.openai.com/v1" label:@"OpenAI Base URL" in:key frame:NSMakeRect(104,42,448,30) secret:NO];
     self.openaiBaseUrlField.action=@selector(onSettingsChanged:);
-    self.arkFastEpField=[self entry:@"填写已开通 Fast 的 EP（如 ep-20261226093058-jwlqk）" label:@"火山方舟 Fast EP 接入点" in:key frame:NSMakeRect(104,42,448,30) secret:NO];
+    self.arkFastEpField=[self entry:@"填写已开通 Fast 的 EP（如 ep-2026xxxx-fast）" label:@"火山方舟 Fast EP 接入点" in:key frame:NSMakeRect(104,42,448,30) secret:NO];
     self.arkFastEpField.action=@selector(onSettingsChanged:);
     self.apiKeyField=(NSSecureTextField*)[self entry:@"输入新的方舟 API Key" label:@"模型密钥" in:key frame:NSMakeRect(20,78,438,30) secret:YES];
     self.apiKeyField.action=@selector(onSaveKeyClicked:);
@@ -364,7 +364,7 @@
     DDDivider(safety,58);
     self.sysOneCheck=[self toggle:@"额外的安全检查" detail:@"开启后发送消息与可疑操作前强制二次确认；关闭时按语音指令直接执行（密码框与破坏性命令仍受保护）" in:safety y:58 rowHeight:58];
     DDDivider(safety,116);
-    self.docCheck=[self toggle:@"编辑 Word 副本" detail:@"按指令将相关段落交给模型编辑，修订稿保存在原目录" in:safety y:116 rowHeight:58];
+    self.docCheck=[self toggle:@"编辑 Word 副本和新建 Excel 表格" detail:@"按指令将段落交给模型编辑，或将京东商品整理成新表格存入下载目录" in:safety y:116 rowHeight:58];
     DDWrap(page,@"执行时发送画面和相关文字，开启语音还会发送原声。快速模式可在说话时将筛选要求和列名发给方舟。请避开敏感内容。",NSMakeRect(32,512,572,34),11.5);
 }
 

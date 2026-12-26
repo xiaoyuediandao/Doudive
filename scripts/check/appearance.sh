@@ -44,6 +44,10 @@ if [[ "${1:-}" == --export ]]; then
         if [[ "$view" == live-model ]]; then name=models-openai; fi
         cwebp -quiet -lossless -metadata icc "$out/$view.png" -o "docs/screenshots/runtime-$name.webp"
     done
+    cwebp -quiet -lossless -metadata icc "$out/logs-hero.png" -o "docs/screenshots/runtime-logs.webp"
+    cwebp -quiet -lossless -metadata icc "$out/overlay-hero.png" -o "docs/screenshots/runtime-overlay.webp"
+    cwebp -quiet -lossless -metadata icc "$out/island-showcase.png" -o "docs/screenshots/runtime-island.webp"
+    cwebp -quiet -lossless -metadata icc "$out/platter-closeup.png" -o "docs/screenshots/runtime-answer-card.webp"
     mkdir -p docs/appearance/{bay,jade,dusk,sunset}-{light,dark}
     printf '%s\0' "$out"/{bay,jade,dusk,sunset}-{light,dark}/*.png | xargs -0 -n1 -P6 bash -c '
         f="${1#target/appearance/}"
