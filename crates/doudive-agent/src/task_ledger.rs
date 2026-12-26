@@ -865,6 +865,9 @@ struct LedgerInner {
     draft_digest: Option<u64>,
     attachment_digest: Option<String>,
     send_grant: Option<SendGrant>,
+    /// Explicit user send-hold veto ("先别发"/"暂不发送"/"保留草稿") that persists across
+    /// subsequent native-audio follow-ups until the user explicitly authorizes sending.
+    send_hold_vetoed: bool,
     dirty_gen: u64,
     selection_gen: u64,
     saved_at_dirty_gen: Option<u64>,
@@ -934,6 +937,7 @@ impl Default for LedgerInner {
             draft_digest: None,
             attachment_digest: None,
             send_grant: None,
+            send_hold_vetoed: false,
             dirty_gen: 0,
             selection_gen: 0,
             saved_at_dirty_gen: None,
@@ -1042,6 +1046,7 @@ impl TaskLedger {
         let share_scope = g.share_scope.clone();
         let takeover_epoch = g.takeover_epoch;
         let trimmed_goal = goal.trim().to_owned();
+        let send_hold_vetoed = contains_send_hold(&trimmed_goal);
         let prohibitions = extract_prohibitions(&trimmed_goal);
         *g = LedgerInner {
             session_gen,
@@ -1084,6 +1089,7 @@ impl TaskLedger {
                 consumed: false,
                 native_audio_unrestricted: false,
             }),
+            send_hold_vetoed,
             dirty_gen: 1,
             selection_gen: 1,
             saved_at_dirty_gen: None,
@@ -1576,7 +1582,10 @@ impl TaskLedger {
         if g.task_id == 0 || g.capability != TurnCapability::ExecuteAuthorized {
             return;
         }
-        if require_extra_safety || contains_send_hold(&g.goal) {
+        if contains_send_hold(&g.goal) {
+            g.send_hold_vetoed = true;
+        }
+        if require_extra_safety || g.send_hold_vetoed {
             if g.send_grant
                 .as_ref()
                 .is_some_and(|sg| sg.native_audio_unrestricted)
@@ -1601,9 +1610,9 @@ impl TaskLedger {
     /// Synchronizes an intent string extracted from native audio (e.g. via Eco `record_intent` or
     /// `[意图]`):
     /// - Any explicit send-hold / veto (`"暂不发送"`, `"不发送"`, `"别发"`, `"先看看"`, `"保留草稿"`)
-    ///   IMMEDIATELY revokes `send_grant` even when "额外的安全检查" is OFF!
-    /// - Otherwise, when `!require_extra_safety` or when explicit send authorization is present,
-    ///   keeps/grants send authorization cleanly without stranding follow-up steps in `SEND_BLOCKED`.
+    ///   IMMEDIATELY sets `send_hold_vetoed = true` and revokes `send_grant` even when
+    ///   "额外的安全检查" is OFF, persisting across subsequent audio clauses!
+    /// - Explicit send authorization clears `send_hold_vetoed` and grants send permission.
     pub fn sync_extracted_intent(&self, intent: &str, require_extra_safety: bool) {
         let trimmed = intent.trim();
         if trimmed.is_empty() {
@@ -1614,11 +1623,13 @@ impl TaskLedger {
             return;
         }
         if contains_send_hold(trimmed) {
+            g.send_hold_vetoed = true;
             g.send_grant = None;
             g.requirements.needs_send_delivery = false;
             return;
         }
         if contains_explicit_send(trimmed) {
+            g.send_hold_vetoed = false;
             g.send_grant = Some(SendGrant {
                 granted_at_rev: g.intent_rev,
                 bound_window_sig: None,
@@ -1628,7 +1639,7 @@ impl TaskLedger {
                 consumed: false,
                 native_audio_unrestricted: !require_extra_safety,
             });
-        } else if !require_extra_safety && g.send_grant.is_none() {
+        } else if !require_extra_safety && !g.send_hold_vetoed && g.send_grant.is_none() {
             g.send_grant = Some(SendGrant {
                 granted_at_rev: g.intent_rev,
                 bound_window_sig: None,
@@ -6135,26 +6146,29 @@ pub fn is_outbound_send_action_ext(
 ) -> bool {
     let in_chat = is_messaging_bundle(front_bundle) || web_messaging;
     let is_submit_key = |raw: &str| {
-        let k = raw.to_ascii_lowercase().replace(' ', "");
-        matches!(
-            k.as_str(),
-            "return"
-                | "enter"
-                | "kp_enter"
-                | "numpadenter"
-                | "cmd+return"
-                | "command+return"
-                | "cmd+enter"
-                | "command+enter"
-                | "ctrl+return"
-                | "control+return"
-                | "ctrl+enter"
-                | "control+enter"
-                | "shift+return"
-                | "shift+enter"
-                | "alt+return"
-                | "option+return"
-        )
+        let normalized = raw
+            .replace('⌘', "cmd+")
+            .replace('⌃', "ctrl+")
+            .replace('⇧', "shift+")
+            .replace('⌥', "alt+")
+            .to_ascii_lowercase();
+        let parts: Vec<&str> = normalized
+            .split(|c: char| c.is_whitespace() || c == '+' || c == '-')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some(&last) = parts.last() else {
+            return false;
+        };
+        let is_enter = matches!(last, "return" | "enter" | "kp_enter" | "numpadenter");
+        if !is_enter {
+            return false;
+        }
+        parts[..parts.len() - 1].iter().all(|&m| {
+            matches!(
+                m,
+                "cmd" | "command" | "ctrl" | "control" | "shift" | "alt" | "option"
+            )
+        })
     };
     let is_unlabelled_bottom_right_send = |x: f64, y: f64, target: &str| -> bool {
         if !in_chat || x < 760.0 || y < 760.0 {
@@ -6173,10 +6187,14 @@ pub fn is_outbound_send_action_ext(
             is_send_button_label(target) || is_unlabelled_bottom_right_send(*x, *y, target)
         }
         AgentAction::AxPress { target, .. } => is_send_button_label(target),
+        AgentAction::MenuClick { path } if in_chat => {
+            let leaf = path.rsplit('>').next().unwrap_or(path).trim();
+            is_send_button_label(leaf)
+        }
         AgentAction::TypeText { submit: true, .. } if in_chat => {
             focused_input != FocusedInputKind::SearchBox
         }
-        AgentAction::Hotkey { keys, .. } if in_chat => {
+        AgentAction::Hotkey { keys, .. } | AgentAction::KeyHold { keys, .. } if in_chat => {
             is_submit_key(keys) && focused_input != FocusedInputKind::SearchBox
         }
         AgentAction::KeySequence { keys, .. } if in_chat => {

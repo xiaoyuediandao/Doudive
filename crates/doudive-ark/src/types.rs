@@ -180,7 +180,7 @@ impl CallIssue {
             Self::Fields => "本步未执行。重新核对该工具的必填字段、字段名和类型。看当前控件，只申请一步，勿重放。",
             Self::Revision => "本次修订未执行。使用 gui_edit 时，field 只能用列出的控件 id。changes 每项给出原文 find 和不同的 replacement，两者只含同一行文字。工具要求 selection 时按原始条件填 order 和 rank，只给原词和新词。其他修订保留用于唯一定位的上下文。不要发送空行、换行、整份正文或键盘输入。",
             Self::Plan => "本批未执行。gui_plan 只接受 2 到 12 个互不重复的目标。若某个控件要用多次或需要逐步判断，按眼前的控件和实际进度只申请下一步，不要移除必要的重复项，也不要重放已完成的项。",
-            Self::Validation => "本步未执行。参数未通过工具约束。检查数量、范围与组合，缩小到满足原要求的一步，不可绕过限制或重放。",
+            Self::Validation => "本步未执行。参数未通过工具约束（例如缺少非空 elements/path/tip/content、坐标超界或图形 kind 非法）。检查必填字段与约束后只修正这一步，不可绕过限制或重放。",
         }
     }
 }
@@ -1345,8 +1345,13 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             AgentAction::MenuClick { path }
         }
         "gui_watch_screen" => {
-            let val: serde_json::Value =
-                serde_json::from_str(args_json).unwrap_or_else(|_| serde_json::json!({}));
+            let trimmed = args_json.trim();
+            let val: serde_json::Value = if trimmed.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(trimmed)?
+            };
+            anyhow::ensure!(val.is_object(), "gui_watch_screen 参数必须为 JSON 对象");
             let timeout_sec = val
                 .get("timeout_sec")
                 .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))

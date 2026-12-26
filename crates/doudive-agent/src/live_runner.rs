@@ -1803,9 +1803,10 @@ pub(crate) async fn dispatch_live_action_raw(
                 let is_mirror =
                     hit_mirror || bundle.as_deref() == Some("com.apple.ScreenContinuity");
                 let is_mirror_ascii = is_mirror
-                    && content
-                        .chars()
-                        .all(|c| doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some());
+                    && content.chars().all(|c| {
+                        (' '..='~').contains(&c)
+                            && doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some()
+                    });
                 // Pre-stage macOS pasteboard BEFORE clicking into iPhone Mirroring so Apple
                 // Universal Clipboard propagates to iOS in parallel with window focus & tap settle.
                 let mut staged_at =
@@ -1837,9 +1838,10 @@ pub(crate) async fn dispatch_live_action_raw(
                     None
                 });
                 let mirror_ascii_now = mirror_now
-                    && content
-                        .chars()
-                        .all(|c| doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some());
+                    && content.chars().all(|c| {
+                        (' '..='~').contains(&c)
+                            && doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some()
+                    });
                 if mirror_ascii_now {
                     let n = ctl.press_ascii_hardware_keys(
                         &content,
@@ -1941,9 +1943,10 @@ pub(crate) async fn dispatch_live_action_raw(
                 let cur_bundle = bridge::frontmost_bundle_id();
                 let is_mirror = cur_bundle.as_deref() == Some("com.apple.ScreenContinuity");
                 let is_mirror_ascii = is_mirror
-                    && content
-                        .chars()
-                        .all(|c| doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some());
+                    && content.chars().all(|c| {
+                        (' '..='~').contains(&c)
+                            && doudive_macos_sys::input::ascii_char_to_hardware_chord(c).is_some()
+                    });
                 let mirror_paste_no_change = std::cell::Cell::new(false);
                 dispatch_type_text_with_pre_submit_gate(
                     &content,
@@ -2009,6 +2012,12 @@ pub(crate) async fn dispatch_live_action_raw(
                         Ok(())
                     },
                     || {
+                        if barge_abort
+                            .as_ref()
+                            .is_some_and(|b| b.load(Ordering::Acquire))
+                        {
+                            anyhow::bail!("SPEECH_BARGE_ABORTED");
+                        }
                         if mirror_paste_no_change.get() {
                             Ok(())
                         } else {

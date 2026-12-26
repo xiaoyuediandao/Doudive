@@ -434,7 +434,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "annotate_callout",
-            "description": "首选屏幕指引与标注工具（Skydive 风格「悬浮 Tips 气泡 + 自动避让动态指示箭头」）：只需提供目标中心 (x, y)（0–1000）与简短 tip 文案，系统自动避开控件摆放 Tips 并用带白边动态箭头指向目标。若 target 带 AX_TREE 编号（如 'e12 保存'）会自动精确吸附控件外框；多点讲解可设 step_number=1,2,3 一次发多个；要手把手教用户分步操作时设 wait_for_user=true，系统会等待用户完成该步并自动进入下一步！",
+            "description": "仅用于手把手分步教学（wait_for_user=true 等待用户逐步跟做）的单点悬浮指引气泡。普通屏幕问答、结论说明与静态指路请统一使用 screen_draw（支持实时流式液态玻璃浮板 + 弧线箭头），无需再用本工具。",
             "parameters": {
                 "type": "object",
                 "properties": {
