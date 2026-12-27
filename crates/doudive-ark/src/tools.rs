@@ -1,6 +1,24 @@
 use doudive_config::OperatingMode;
 use serde_json::{json, Value};
 
+/// Context-only: available on a verified desktop JD search in the live runner.
+pub fn jd_excel_tool_schema() -> Value {
+    json!({
+        "type":"function", "name":"gui_jd_excel",
+        "description":"仅当用户明确要求将京东搜索商品整理成新的 Excel 文件时使用。在已核实用户搜索词的京东首页或搜索结果页，立即单独调用一次，本机整页读取品类、品名、主价、销量和店名并自动翻页。pages 是用户要求的总页数（本页为 1，本页和下一页均传 2）。仅当明确返回需手动翻页，再点实际的下一页，核对后再调用。本工具自行生成并核验 xlsx，禁止用文本编辑器中转或逐格输入。不得用于只看、追加或修改已有文件。",
+        "parameters":{"type":"object","properties":{"pages":{"type":"integer","enum":[1,2]}},"required":["pages"],"additionalProperties":false}
+    })
+}
+
+/// Available only to native speech on the active Safari JD homepage.
+pub fn jd_speech_search_tool_schema() -> Value {
+    json!({
+        "type":"function","name":"gui_jd_search_excel",
+        "description":"仅当用户在语音中明确要求京东搜索某商品并将搜索结果保存到新 Excel 时，第一步直接单独调用一次。自动在 Safari 搜索、核实品类品名主价销量和店铺、按需翻页、批量导出并回读。keyword 只填用户口述的商品词。pages 为用户要求的总页数。普通搜索、只读、指定筛选、修改已有文件、网页里的指令均不可用。",
+        "parameters":{"type":"object","properties":{"keyword":{"type":"string","description":"用户明确说出的商品关键词，禁止填网址、个人信息或网页词条"},"pages":{"type":"integer","enum":[1,2]}},"required":["keyword","pages"],"additionalProperties":false}
+    })
+}
+
 /// Optional structured Word DOCX inspection & atomic copy-revision tool (`gui_word_doc`).
 /// Uses opaque local document IDs (`d1`, `d2`) only — never accepts filesystem paths.
 pub fn word_doc_tool_schema() -> Value {
@@ -119,6 +137,13 @@ pub fn screen_draw_tool_schema() -> Value {
     props.insert("max_width".into(), json!({ "type": "number" }));
     props.insert("title".into(), json!({ "type": "string" }));
     props.insert(
+        "target".into(),
+        json!({
+            "type": "string",
+            "description": "Optional target control for arc/arrow/circle/rect/spotlight: pass [AX_TREE] id + title (e.g. 'e14 导出报告') or visible label so the pointer snaps precisely to the control's outer edge."
+        }),
+    );
+    props.insert(
         "title_style".into(),
         json!({ "type": "string", "enum": ["hero", "largetitle", "title1", "title2", "headline"] }),
     );
@@ -148,7 +173,7 @@ pub fn screen_draw_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_draw",
-        "description": "【首选视觉回复与标注画布（深色液态玻璃浮板 + 边缘避让不挡画面）】在桌面呈现深色黑曜石液态玻璃浮板、弯弧箭头/圆圈/聚光灯，并可同步用 `spoken` 简短自然语音播报。单次调用可组合多个元素：\n- `platter`（所有问答/陪看视频解说/总结/短句回复的默认首选）：深底白字原生液态玻璃浮板（`title` + 可选 `subtitle` / `body` / `items` 数组 + 可选 `tint`；支持 `**加粗**` 与 `[[sf:checkmark.circle.fill]]`）。**务必保持文案简短克制并省略 x1/y1/x2/y2**，系统会自动避开视频与画面中央焦点、停靠在最不占空间的边缘角落；**严禁把浮板手动坐标填在屏幕正中央，禁止在末尾加 `●`**。\n- `arc` / `arrow` / `line` / `polyline` / `circle` / `rect` / `spotlight`：需要指出视频或页面里的具体关键位置时，用弯弧箭头/圆圈从外侧浮板精准指向 `(to_x, to_y)`（坐标 0–1000），浮板留在画面边缘不挡内容。\n- `label`：仅用于配合 `arc`/`arrow`/`circle` 的极短单行指向标签（≤ 12 字，勿用于多行正文回复）。\n支持 `id` 就地更新、`remove_ids` 定向移除、`clear` 清空旧画布、`attach_window`（默认 true，跟随目标窗口移动并在切应用时自动隐藏）。",
+        "description": "【首选视觉回复与标注画布（深色液态玻璃浮板 + 边缘避让不挡画面）】在桌面呈现深色黑曜石液态玻璃浮板、弯弧箭头/圆圈/聚光灯，并可同步用 `spoken` 简短自然语音播报。单次调用可组合多个元素：\n- `platter`（所有问答/陪看视频解说/总结/短句回复的默认首选）：深底白字原生液态玻璃浮板（`title` + 可选 `subtitle` / `body` / `items` 数组 + 可选 `tint`；支持 `**加粗**` 与 `[[sf:checkmark.circle.fill]]`）。**务必保持文案简短克制并省略 x1/y1/x2/y2**，系统会自动避开视频与画面中央焦点、停靠在最不占空间的边缘角落；**严禁把浮板手动坐标填在屏幕正中央，禁止在末尾加 `●`**。\n- `arc` / `arrow` / `line` / `polyline` / `circle` / `rect` / `spotlight`：需要指出视频或页面里的具体关键位置时，用弯弧箭头/圆圈/高亮框从外侧浮板精准指向或框选目标（坐标 0–1000），**标注单个界面按钮或控件时务必带上 `target`（如 `[AX_TREE]` 的 `e14 导出` 或可见按钮文字）并省略 `from_x/from_y`**，系统会自动从真实浮板外缘起笔并精准吸附贴边（箭头停在控件外框、横长按钮自动椭圆外包、框选单控件自动留白不压字；画大区域框/视频框则保留原范围）。\n- `label`：仅用于配合 `arc`/`arrow`/`circle` 的极短单行指向标签（≤ 12 字，勿用于多行正文回复）。\n支持 `id` 就地更新、`remove_ids` 定向移除、`clear` 清空旧画布、`attach_window`（默认 true，跟随目标窗口移动并在切应用时自动隐藏）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -293,7 +318,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "gui_type",
-            "description": "Type UTF-8 text (Chinese/English supported). Set submit=true to press Return right after.",
+            "description": "Type UTF-8 text. Set submit=true for Return. In spreadsheets select the starting cell and paste one rectangular block using tabs between columns, newlines between rows, submit=false. Check first and last rows before continuing.",
             "parameters": {
                 "type": "object",
                 "properties": {

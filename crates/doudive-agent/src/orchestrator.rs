@@ -10029,11 +10029,13 @@ impl Execution {
                 } else {
                     bridge::frontmost_bundle_id()
                 };
-                let out = crate::skydive_canvas::apply_screen_draw(
+                let ax_snap = self.observation.lock().clone();
+                let out = crate::skydive_canvas::apply_screen_draw_with_ax(
                     &self.frames,
                     payload_json,
                     front_wid,
                     front_bundle.as_deref(),
+                    ax_snap.as_ref(),
                 )?;
                 if let Some(spoken) = &out.spoken {
                     self.speak_reply_if_enabled(spoken);
@@ -10052,8 +10054,15 @@ impl Execution {
                 label,
             } => {
                 bridge::set_status(PillStatusCode::Guiding, &format!("教学标注: {label}"));
-                let (lx, ly) = geom.norm_to_logical(*x, *y);
-                bridge::overlay_add_circle(lx, ly, *radius, label);
+                let ax_snap = self.observation.lock().clone();
+                let (lx, ly, r) = crate::live_runner::resolve_legacy_circle(
+                    geom,
+                    *x,
+                    *y,
+                    *radius,
+                    ax_snap.as_ref(),
+                );
+                bridge::overlay_add_circle(lx, ly, r, label);
                 Ok((
                     "Circle annotation displayed".into(),
                     false,
@@ -10069,8 +10078,15 @@ impl Execution {
                 label,
             } => {
                 bridge::set_status(PillStatusCode::Guiding, &format!("教学标注: {label}"));
-                let (lx1, ly1) = geom.norm_to_logical(*x1, *y1);
-                let (lx2, ly2) = geom.norm_to_logical(*x2, *y2);
+                let ax_snap = self.observation.lock().clone();
+                let (lx1, ly1, lx2, ly2) = crate::live_runner::resolve_legacy_box(
+                    geom,
+                    *x1,
+                    *y1,
+                    *x2,
+                    *y2,
+                    ax_snap.as_ref(),
+                );
                 bridge::overlay_add_box(lx1, ly1, lx2, ly2, label, false);
                 Ok(("Box annotation displayed".into(), false, false, sys_one_ms))
             }
@@ -10115,8 +10131,16 @@ impl Execution {
                 label,
             } => {
                 bridge::set_status(PillStatusCode::Guiding, &format!("教学指引: {label}"));
-                let (lx1, ly1) = geom.norm_to_logical(*from_x, *from_y);
-                let (lx2, ly2) = geom.norm_to_logical(*to_x, *to_y);
+                let ax_snap = self.observation.lock().clone();
+                let (lx1, ly1, lx2, ly2) = crate::live_runner::resolve_legacy_arrow(
+                    geom,
+                    *from_x,
+                    *from_y,
+                    *to_x,
+                    *to_y,
+                    label,
+                    ax_snap.as_ref(),
+                );
                 bridge::overlay_add_arrow(lx1, ly1, lx2, ly2, label);
                 Ok((
                     "Arrow annotation displayed".into(),
@@ -10133,8 +10157,15 @@ impl Execution {
                 label,
             } => {
                 bridge::set_status(PillStatusCode::Guiding, &format!("聚光灯指引: {label}"));
-                let (lx1, ly1) = geom.norm_to_logical(*x1, *y1);
-                let (lx2, ly2) = geom.norm_to_logical(*x2, *y2);
+                let ax_snap = self.observation.lock().clone();
+                let (lx1, ly1, lx2, ly2) = crate::live_runner::resolve_legacy_box(
+                    geom,
+                    *x1,
+                    *y1,
+                    *x2,
+                    *y2,
+                    ax_snap.as_ref(),
+                );
                 bridge::overlay_add_spotlight(lx1, ly1, lx2, ly2, label);
                 Ok((
                     "Spotlight annotation displayed".into(),
@@ -11069,6 +11100,7 @@ impl Execution {
                 .await?;
                 Ok((format!("Opened app {app_name}"), false, true, sys_one_ms))
             }
+            AgentAction::JdExcel { .. } => anyhow::bail!("只允许从已绑定的京东搜索结果导出"),
             AgentAction::WordDocInspect {
                 target,
                 query,

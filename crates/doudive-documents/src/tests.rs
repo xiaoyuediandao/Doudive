@@ -20,6 +20,117 @@ fn p(s: &str) -> String {
     format!("<w:p><w:r><w:t>{s}</w:t></w:r></w:p>")
 }
 struct Work(PathBuf);
+
+#[test]
+fn new_product_workbook_is_private_no_clobber_and_cancellable_before_publish() {
+    let work = Work::new();
+    let directory = work.0.join("Downloads");
+    fs::create_dir(&directory).unwrap();
+    let original = directory.join("京东商品-2026-12-26.xlsx");
+    fs::write(&original, b"untouched").unwrap();
+    let products: Vec<_> = (0..120)
+        .map(|n| products::Product {
+            page: if n < 60 { 1 } else { 2 },
+            category: "咖啡".into(),
+            name: format!("咖啡豆 {n}"),
+            price_fen: 12345 + n,
+            price_label: "页面标价".into(),
+            shop: "店铺".into(),
+            sales: "已售500+".into(),
+            note: String::new(),
+        })
+        .collect();
+    let date = "2026-12-26";
+    let calls = std::cell::Cell::new(0);
+    assert!(products::publish_at(&work.0, &products, date, None, || {
+        calls.set(calls.get() + 1);
+        calls.get() >= 5
+    })
+    .is_err());
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    assert!(products::publish_at(&work.0, &products, "../invalid", None, || false).is_err());
+    let new = products::publish_at(&work.0, &products, date, None, || false).unwrap();
+    assert_eq!(new, directory.join("京东商品-2026-12-26（2）.xlsx"));
+    assert_eq!(new.metadata().unwrap().mode() & 0o077, 0);
+    assert_eq!(fs::read(original).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+    let mut sheet = String::new();
+    ZipArchive::new(fs::File::open(new).unwrap())
+        .unwrap()
+        .by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut sheet)
+        .unwrap();
+    assert!(sheet.contains(r#"<autoFilter ref="A3:I123""#));
+    assert!(sheet.contains("咖啡豆 119"));
+}
+#[test]
+fn workbook_creation_retries_name_races_without_overwriting_files_or_symlinks() {
+    let work = Work::new();
+    let dir = work.0.join("Downloads");
+    fs::create_dir(&dir).unwrap();
+    let first = dir.join("京东商品-2026-12-27.xlsx");
+    let second = dir.join("京东商品-2026-12-27（2）.xlsx");
+    let last = dir.join("京东商品-2026-12-27（3）.xlsx");
+    let target = work.0.join("absent");
+    let recorded = std::cell::RefCell::new(Vec::new());
+    let path = publish_download(
+        &work.0,
+        b"verified output",
+        "京东商品",
+        "xlsx",
+        "2026-12-27",
+        || false,
+        |candidate| {
+            // The last check already found this name free. Simulate a
+            // concurrent creator while the task ledger records its intent.
+            recorded.borrow_mut().push(candidate.to_owned());
+            if candidate == first {
+                fs::write(candidate, b"user file")?;
+            } else if candidate == second {
+                std::os::unix::fs::symlink(&target, candidate)?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(path, last);
+    assert_eq!(fs::read(&first).unwrap(), b"user file");
+    assert_eq!(fs::read_link(&second).unwrap(), target);
+    assert!(!target.exists());
+    assert_eq!(fs::read(&last).unwrap(), b"verified output");
+    assert_eq!(recorded.into_inner(), [first, second, last]);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+}
+
+#[test]
+fn changed_staging_file_is_neither_published_nor_deleted() {
+    let work = Work::new();
+    let saved = work.0.join("saved.xlsx");
+    let replacement = std::cell::RefCell::new(None);
+    let err = publish_new(
+        &work.0,
+        b"original",
+        || false,
+        |_| "saved.xlsx".into(),
+        || Ok(()),
+        |_| {
+            let staged = fs::read_dir(&work.0)?.next().unwrap()?.path();
+            fs::remove_file(&staged)?;
+            fs::write(&staged, b"replacement")?;
+            replacement.replace(Some(staged));
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("临时文件已变化"));
+    assert!(!saved.exists());
+    assert_eq!(
+        fs::read(replacement.into_inner().unwrap()).unwrap(),
+        b"replacement"
+    );
+}
+
 impl Work {
     fn new() -> Self {
         let path =

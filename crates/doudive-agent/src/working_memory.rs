@@ -96,6 +96,16 @@ impl TaskWorkingMemory {
         }
     }
 
+    /// Eco handoff may contain only the latest clause ("整理好一点").
+    /// Keep the initial object, scope and earlier restrictions available.
+    pub(crate) fn record_spoken_goal(&mut self, goal: &str) {
+        if self.primary_objective.is_empty() {
+            self.set_objective(goal);
+        } else if self.primary_objective != goal.trim() {
+            self.record_amendment(goal);
+        }
+    }
+
     pub(crate) fn record_amendment(&mut self, update: &str) {
         let clean = clip_chars(update, 180);
         if clean.is_empty() {

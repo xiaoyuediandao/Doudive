@@ -1480,7 +1480,7 @@ impl InputController {
         frontmost_pid: Option<i32>,
         bundle: Option<&str>,
         menu_select_all: impl FnOnce() -> bool,
-        menu_paste: impl FnOnce() -> bool,
+        menu_paste: impl FnOnce() -> Result<bool>,
     ) -> Result<String> {
         self.ensure_input()?;
         self.check_aborted()?;
@@ -1512,7 +1512,8 @@ impl InputController {
             self.press_hotkey("backspace", bundle)?;
             thread::sleep(Duration::from_millis(45));
         }
-        let via_menu = menu_paste();
+        // A rejected destination/clipboard check must not trigger Cmd+V.
+        let via_menu = menu_paste()?;
         if !via_menu {
             self.press_hotkey("cmd v", bundle)?;
         }

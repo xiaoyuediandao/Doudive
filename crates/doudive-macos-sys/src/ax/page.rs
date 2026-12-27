@@ -1,6 +1,8 @@
 //! Keep a local reference to the observed document. A browser can keep the
 //! same process, window and coordinates across unrelated page transitions.
 use super::*;
+pub(super) mod jd;
+pub(super) mod list;
 
 pub struct Document {
     area: RetainedAx,
@@ -98,6 +100,34 @@ impl Document {
             && unsafe { CFEqual(self.area.0 as _, other.area.0 as _) }
     }
 
+    /// The path, query and tracking parameters never leave this process.
+    pub fn is_jd_search(&self) -> bool {
+        jd_query(&self.location).is_some()
+    }
+
+    pub fn is_jd_home(&self) -> bool {
+        self.location.origin().ascii_serialization() == "https://www.jd.com"
+            && self.location.username().is_empty()
+            && self.location.password().is_none()
+            && self.location.path() == "/"
+            && self.location.fragment().is_none()
+    }
+
+    pub fn jd_keyword_matches(&self, term: &str) -> bool {
+        self.is_jd_search()
+            && self
+                .location
+                .query_pairs()
+                .any(|(k, v)| k == "keyword" && v.trim() == term)
+    }
+
+    /// A new result page may have a different WebArea and pagination
+    /// parameters. Keep the same browser window, search and filters.
+    pub fn same_jd_search(&self, other: &Self) -> bool {
+        self.same_window_handle(other.pid, other.window.0)
+            && jd_query(&self.location).is_some_and(|q| Some(q) == jd_query(&other.location))
+    }
+
     pub(super) fn same_window_handle(&self, pid: i32, window: AXUIElementRef) -> bool {
         self.pid == pid && unsafe { CFEqual(self.window.0 as _, window as _) }
     }
@@ -112,18 +142,23 @@ impl Document {
     }
 
     fn current_page(&self, strict: bool) -> bool {
+        self.verify_page(strict, false)
+    }
+
+    fn verify_page(&self, strict: bool, require_hit: bool) -> bool {
         // Only a missing reply gets a second attempt. A successful read of
         // a different window or URL invalidates all coordinates at once.
-        match self.check_current(false, strict) {
+        match self.check_current(false, strict, require_hit) {
             Some(v) => v,
             None => {
                 std::thread::sleep(Duration::from_millis(25));
-                self.check_current(true, strict).unwrap_or(false)
+                self.check_current(true, strict, require_hit)
+                    .unwrap_or(false)
             }
         }
     }
 
-    fn check_current(&self, retry: bool, strict: bool) -> Option<bool> {
+    fn check_current(&self, retry: bool, strict: bool, require_hit: bool) -> Option<bool> {
         unsafe {
             let app = RetainedAx(AXUIElementCreateApplication(self.pid));
             if app.0.is_null() {
@@ -132,7 +167,8 @@ impl Document {
             let timeout = if retry { 0.140 } else { 0.035 };
             AXUIElementSetMessagingTimeout(app.0, timeout);
             let window = RetainedAx(copy_ax_attr(app.0, "AXFocusedWindow")?);
-            let must_hit = strict && self.is_help_article();
+            let must_hit = require_hit
+                || strict && (self.is_help_article() || self.is_jd_search() || self.is_jd_home());
             if !CFEqual(window.0 as _, self.window.0 as _)
                 && (must_hit || !FocusWindow::attached_dialog_of(self.pid, window.0, self.window.0))
             {
@@ -211,9 +247,16 @@ impl Document {
     /// Stronger than a process/window check. In particular, do not scroll a
     /// prompt, the browser toolbar or another tab at the same URL.
     pub fn article_hit(&self, x: f64, y: f64) -> bool {
+        self.is_help_article() && self.reading_hit(x, y)
+    }
+
+    pub fn jd_grid_hit(&self, x: f64, y: f64) -> bool {
+        self.is_jd_search() && self.reading_hit(x, y)
+    }
+
+    fn reading_hit(&self, x: f64, y: f64) -> bool {
         let (l, t, r, b) = self.viewport;
-        if !self.is_help_article()
-            || !(l..r).contains(&x)
+        if !(l..r).contains(&x)
             || !(t..b).contains(&y)
             || !self.original_tab()
             || crate::hit_test(x, y).is_none_or(|hit| hit.pid != self.pid)
@@ -421,6 +464,62 @@ impl Document {
             reader.done()
         );
         (reader.text, reader.links.unwrap_or_default())
+    }
+}
+
+fn jd_query(url: &url::Url) -> Option<Vec<(String, String)>> {
+    if url.scheme() != "https"
+        || url.domain() != Some("search.jd.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url
+            .path()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case("/search")
+    {
+        return None;
+    }
+    let mut filters = Vec::new();
+    let mut keyword = false;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "keyword" if !keyword && !value.trim().is_empty() => keyword = true,
+            "keyword" => return None,
+            "ev" | "sort" | "psort" | "cid2" | "cid3" | "brand" | "price" | "area" | "stock" => {}
+            _ => continue,
+        }
+        filters.push((key.into_owned(), value.into_owned()));
+    }
+    filters.sort_unstable();
+    keyword.then_some(filters)
+}
+
+#[test]
+fn jd_result_scope_checks_site_keyword_and_filters_without_exposing_urls() {
+    let query = |s: &str| jd_query(&url::Url::parse(s).unwrap());
+    let first = query("https://search.jd.com/Search?keyword=红茶&ev=1&pvid=ab");
+    assert!(first.is_some());
+    assert_eq!(
+        first,
+        query("https://search.jd.com/Search?ev=1&page=3&keyword=红茶&pvid=c")
+    );
+    for other in [
+        "https://search.jd.com/Search?keyword=绿茶&ev=1",
+        "https://search.jd.com/Search?keyword=红茶&ev=2",
+    ] {
+        assert_ne!(first, query(other));
+    }
+    for bad in [
+        "http://search.jd.com/Search?keyword=x",
+        "https://search.jd.com.invalid/Search?keyword=x",
+        "https://user@search.jd.com/Search?keyword=x",
+        "https://search.jd.com:8888/Search?keyword=x",
+        "https://search.jd.com/login?keyword=x",
+        "https://search.jd.com/Search?keyword=x&keyword=y",
+        "https://search.jd.com/Search?keyword=",
+    ] {
+        assert!(query(bad).is_none());
     }
 }
 

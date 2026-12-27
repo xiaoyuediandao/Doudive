@@ -700,7 +700,8 @@ static CGRect DDOverlayBox(CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y2, CGFlo
 static void DDAddBox(CGRect frame, NSString *label, BOOL dashed) {
     CAShapeLayer *box = [CAShapeLayer layer];
     box.frame = frame;
-    CGPathRef p = CGPathCreateWithRoundedRect(box.bounds, 10, 10, NULL);
+    CGFloat r = MIN(10.0, floor(MIN(CGRectGetWidth(box.bounds), CGRectGetHeight(box.bounds)) * 0.5));
+    CGPathRef p = CGPathCreateWithRoundedRect(box.bounds, r, r, NULL);
     box.path = p;
     CGPathRelease(p);
     box.lineWidth = 2.6;
@@ -781,11 +782,12 @@ uint64_t doudive_overlay_add_callout(double lx1, double ly1, double lx2, double 
 
         if (spotlight) {
             CGRect cutout = CGRectInset(target, -4, -4);
+            CGFloat sr = MIN(12.0, floor(MIN(CGRectGetWidth(cutout), CGRectGetHeight(cutout)) * 0.5));
             CAShapeLayer *dim = [CAShapeLayer layer];
             dim.frame = gOverlayView.bounds;
             CGMutablePathRef sp = CGPathCreateMutable();
             CGPathAddRect(sp, NULL, gOverlayView.bounds);
-            CGPathAddRoundedRect(sp, NULL, cutout, 12, 12);
+            CGPathAddRoundedRect(sp, NULL, cutout, sr, sr);
             dim.path = sp;
             CGPathRelease(sp);
             dim.name = @"spotlight";
@@ -806,7 +808,7 @@ uint64_t doudive_overlay_add_callout(double lx1, double ly1, double lx2, double 
             BOOL circle = (style == 2 || style == 3)
                 && CGRectGetWidth(target) < 1.65 * CGRectGetHeight(target)
                 && CGRectGetHeight(target) < 1.65 * CGRectGetWidth(target);
-            CGFloat corner = MIN(14.0, CGRectGetHeight(target) * 0.35);
+            CGFloat corner = MIN(14.0, floor(MIN(CGRectGetWidth(target), CGRectGetHeight(target)) * 0.35));
             CGRect outlineRect = circle ? CGRectInset(target, -4, -4) : target;
             CGPathRef tp = circle
                 ? CGPathCreateWithEllipseInRect(CGRectMake(0, 0, outlineRect.size.width, outlineRect.size.height), NULL)

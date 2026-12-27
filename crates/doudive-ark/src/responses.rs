@@ -2670,6 +2670,72 @@ mod transport_tests {
     }
 
     #[test]
+    fn jd_excel_is_opt_in_and_absent_from_read_only_and_inspection_tools() {
+        for (openai_backend, base, model) in [
+            (
+                true,
+                doudive_config::DEFAULT_OPENAI_BASE_URL,
+                "gpt-6.3-astra",
+            ),
+            (
+                false,
+                doudive_config::DEFAULT_ARK_BASE_URL,
+                "doubao-seed-evolving",
+            ),
+        ] {
+            for (offer, read_only, inspect_only) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, false),
+                (true, false, true),
+            ] {
+                let req = ResponsesTurnRequest {
+                    model: model.into(),
+                    mode: OperatingMode::Live,
+                    speed: ModelSpeed::Fastest,
+                    custom_instructions: "整理表格".into(),
+                    context_tools: offer
+                        .then(crate::tools::jd_excel_tool_schema)
+                        .into_iter()
+                        .collect(),
+                    read_only,
+                    revision_only: false,
+                    review_viewport: false,
+                    allow_zoom: true,
+                    previous_response_id: None,
+                    enable_session_cache: false,
+                    tool_outputs: vec![],
+                    parts: vec![MultimodalPart::Text("本页商品整理到Excel".into())],
+                    max_output_tokens: Some(512),
+                };
+                let opts = InferenceOptions {
+                    openai_backend,
+                    inspect_only,
+                    skydive_compact_tools: true,
+                    ..Default::default()
+                };
+                let body = build_turn_body(base, req, opts, openai_backend).unwrap();
+                let tools: Vec<_> = body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|t| t["name"] == "gui_jd_excel")
+                    .collect();
+                assert_eq!(
+                    tools.len(),
+                    usize::from(offer && !read_only && !inspect_only)
+                );
+                if let Some(t) = tools.first() {
+                    let params = &t["parameters"];
+                    assert_eq!(params["additionalProperties"], false);
+                    assert_eq!(params["required"], json!(["pages"]));
+                    assert_eq!(params["properties"]["pages"]["enum"], json!([1, 2]));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn skydive_compact_tools_prunes_redundant_legacy_tools_and_keeps_core_set() {
         let req = ResponsesTurnRequest {
             model: "doubao-seed-evolving".into(),

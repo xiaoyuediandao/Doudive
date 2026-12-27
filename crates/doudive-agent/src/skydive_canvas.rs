@@ -600,10 +600,7 @@ fn first_pointer_target(elements: &[Value]) -> Option<(f64, f64)> {
             .to_ascii_lowercase();
         match kind.as_str() {
             "arrow" | "arc" => {
-                if let (Some(tx), Some(ty)) = (
-                    el.get("to_x").and_then(Value::as_f64),
-                    el.get("to_y").and_then(Value::as_f64),
-                ) {
+                if let Some((tx, ty)) = pointer_target_coords(el) {
                     return Some((tx, ty));
                 }
             }
@@ -615,10 +612,100 @@ fn first_pointer_target(elements: &[Value]) -> Option<(f64, f64)> {
                     return Some((cx, cy));
                 }
             }
+            "rect" | "spotlight" => {
+                if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                    el.get("x1").and_then(Value::as_f64),
+                    el.get("y1").and_then(Value::as_f64),
+                    el.get("x2").and_then(Value::as_f64),
+                    el.get("y2").and_then(Value::as_f64),
+                ) {
+                    return Some(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
+                }
+                if let (Some(x), Some(y)) = (
+                    el.get("x").and_then(Value::as_f64),
+                    el.get("y").and_then(Value::as_f64),
+                ) {
+                    return Some((x, y));
+                }
+            }
             _ => {}
         }
     }
     None
+}
+
+fn rects_overlap_norm(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+type CircleTargetNorm = (f64, f64, Option<(f64, f64, f64, f64)>);
+
+fn resolve_circle_target_norm(
+    el: &Value,
+    target_lbl: Option<&str>,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> Option<CircleTargetNorm> {
+    if let (Some(cx), Some(cy)) = (
+        el.get("x").and_then(Value::as_f64),
+        el.get("y").and_then(Value::as_f64),
+    ) {
+        let snapped =
+            crate::live_runner::resolve_ax_bounds_for_pointer(cx, cy, target_lbl, ax_snap);
+        return Some((cx, cy, snapped));
+    }
+    let b = crate::live_runner::resolve_ax_bounds_by_id_only(target_lbl, ax_snap)?;
+    Some(((b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5, Some(b)))
+}
+
+fn resolve_rect_target_norm(
+    el: &Value,
+    target_lbl: Option<&str>,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> Option<([f64; 4], bool)> {
+    if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+        el.get("x1").and_then(Value::as_f64),
+        el.get("y1").and_then(Value::as_f64),
+        el.get("x2").and_then(Value::as_f64),
+        el.get("y2").and_then(Value::as_f64),
+    ) {
+        if let Some((ax1, ay1, ax2, ay2)) =
+            crate::live_runner::resolve_ax_bounds_for_box(x1, y1, x2, y2, target_lbl, ax_snap)
+        {
+            return Some((
+                [ax1.min(ax2), ay1.min(ay2), ax1.max(ax2), ay1.max(ay2)],
+                true,
+            ));
+        }
+        return Some(([x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)], false));
+    }
+    if let (Some(x), Some(y)) = (
+        el.get("x").and_then(Value::as_f64),
+        el.get("y").and_then(Value::as_f64),
+    ) {
+        if let Some((ax1, ay1, ax2, ay2)) =
+            crate::live_runner::resolve_ax_bounds_for_pointer(x, y, target_lbl, ax_snap)
+        {
+            return Some((
+                [ax1.min(ax2), ay1.min(ay2), ax1.max(ax2), ay1.max(ay2)],
+                true,
+            ));
+        }
+        return Some((
+            [
+                (x - 32.0).max(0.0),
+                (y - 22.0).max(0.0),
+                (x + 32.0).min(1000.0),
+                (y + 22.0).min(1000.0),
+            ],
+            false,
+        ));
+    }
+    let (ax1, ay1, ax2, ay2) =
+        crate::live_runner::resolve_ax_bounds_by_id_only(target_lbl, ax_snap)?;
+    Some((
+        [ax1.min(ax2), ay1.min(ay2), ax1.max(ax2), ay1.max(ay2)],
+        true,
+    ))
 }
 
 /// Returns true when the draw batch contains a directional vector pointer (`arrow`/`arc`/`circle`/`rect`/`spotlight`).
@@ -734,11 +821,22 @@ fn estimate_label_norm_size(text: &str, style: &str, explicit_size: Option<f64>)
     )
 }
 
+#[cfg(test)]
 fn estimate_platter_norm_size(
     title: &str,
     subtitle: &str,
     body: &str,
     items: &[String],
+) -> (f64, f64) {
+    estimate_platter_norm_size_for_height(title, subtitle, body, items, 900.0)
+}
+
+fn estimate_platter_norm_size_for_height(
+    title: &str,
+    subtitle: &str,
+    body: &str,
+    items: &[String],
+    logical_height: f64,
 ) -> (f64, f64) {
     let mut chars = title.chars().count().max(subtitle.chars().count());
     for it in items {
@@ -766,12 +864,13 @@ fn estimate_platter_norm_size(
         let ilines = ((it.chars().count() as f64) / 18.0).ceil().clamp(1.0, 3.0);
         h_px += ilines * 19.0 + 6.0;
     }
-    let h_norm = (h_px / 900.0 * 1000.0).clamp(68.0, 390.0);
+    let ref_h = logical_height.max(600.0);
+    let h_norm = (h_px / ref_h * 1000.0).clamp(56.0, 390.0);
     (w_norm, h_norm)
 }
 
-/// Computes the point on a normalized `[x1, y1, x2, y2]` box edge closest to `(tx, ty)`.
-fn box_edge_toward(r: [f64; 4], tx: f64, ty: f64) -> (f64, f64) {
+/// Computes the point on a `[x1, y1, x2, y2]` box edge closest to `(tx, ty)`.
+pub(crate) fn box_edge_toward(r: [f64; 4], tx: f64, ty: f64) -> (f64, f64) {
     let cx = (r[0] + r[2]) * 0.5;
     let cy = (r[1] + r[3]) * 0.5;
     let w = (r[2] - r[0]).max(1.0);
@@ -783,6 +882,17 @@ fn box_edge_toward(r: [f64; 4], tx: f64, ty: f64) -> (f64, f64) {
         return (cx, cy);
     }
     (cx + dx / (2.0 * scale), cy + dy / (2.0 * scale))
+}
+
+fn pointer_target_coords(el: &Value) -> Option<(f64, f64)> {
+    el.get("to_x")
+        .and_then(Value::as_f64)
+        .zip(el.get("to_y").and_then(Value::as_f64))
+        .or_else(|| {
+            el.get("x")
+                .and_then(Value::as_f64)
+                .zip(el.get("y").and_then(Value::as_f64))
+        })
 }
 
 /// Resolves a model `screen_draw` payload against the live desktop frame and pushes it
@@ -798,21 +908,69 @@ pub(crate) fn apply_screen_draw(
         payload_json,
         front_window_id,
         front_bundle,
+        None,
         false,
         None,
     )
 }
 
-/// Finalizes a `screen_draw` payload while optionally reusing locked streaming anchors so
-/// live-typed labels and Liquid Glass platters settle in place with zero position jump or flicker.
+/// Resolves a model `screen_draw` payload with live AX target snapping for arrows/circles/rects.
+pub(crate) fn apply_screen_draw_with_ax(
+    frames: &FrameHub,
+    payload_json: &str,
+    front_window_id: Option<u32>,
+    front_bundle: Option<&str>,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> anyhow::Result<ScreenDrawOutcome> {
+    apply_screen_draw_with_stream_anchors(
+        frames,
+        payload_json,
+        front_window_id,
+        front_bundle,
+        ax_snap,
+        false,
+        None,
+    )
+}
+
+/// Finalizes a `screen_draw` payload while optionally reusing locked streaming anchors and snapping
+/// pointer tips (`arc`/`arrow`/`circle`/`rect`/`spotlight`) onto verified `[AX_TREE]` controls.
 pub(crate) fn apply_screen_draw_with_stream_anchors(
     frames: &FrameHub,
     payload_json: &str,
     front_window_id: Option<u32>,
     front_bundle: Option<&str>,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
     already_cleared_by_stream: bool,
     locked_anchors: Option<&HashMap<usize, LockedStreamAnchor>>,
 ) -> anyhow::Result<ScreenDrawOutcome> {
+    let (payload, spoken, memory_summary, rendered_count) = resolve_screen_draw_payload(
+        frames,
+        payload_json,
+        front_window_id,
+        front_bundle,
+        ax_snap,
+        already_cleared_by_stream,
+        locked_anchors,
+    )?;
+    let receipt = bridge::skydive_canvas_apply_json(&payload.to_string());
+    Ok(ScreenDrawOutcome {
+        receipt,
+        spoken,
+        memory_summary,
+        rendered_count,
+    })
+}
+
+fn resolve_screen_draw_payload(
+    frames: &FrameHub,
+    payload_json: &str,
+    front_window_id: Option<u32>,
+    front_bundle: Option<&str>,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+    already_cleared_by_stream: bool,
+    locked_anchors: Option<&HashMap<usize, LockedStreamAnchor>>,
+) -> anyhow::Result<(Value, Option<String>, String, usize)> {
     let raw: Value = serde_json::from_str(payload_json)?;
     let frame = frames.latest();
     let geom = frame.as_ref().map(|f| f.geometry).unwrap_or_default();
@@ -841,70 +999,112 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
         .map(str::to_owned);
 
     let mut used_norm: Vec<[f64; 4]> = Vec::new();
-    let mut last_card_norm: Option<[f64; 4]> = None;
+    let mut placed_cards: Vec<(String, [f64; 4])> = Vec::new();
     let mut resolved_elements: Vec<Value> = Vec::new();
     let mut summary_parts: Vec<String> = Vec::new();
 
     if let Some(arr) = raw.get("elements").and_then(Value::as_array) {
-        // First pass: collect explicit target points/shapes as soft avoid areas so auto-placed
-        // giant labels & platters NEVER land on top of the buttons they are pointing to!
+        // Pass 0: collect explicit (AX-snapped when possible) target shapes as soft avoid areas so
+        // auto-placed platters/labels NEVER land on top of the buttons they are pointing to.
         let mut target_avoids: Vec<[f64; 4]> = Vec::new();
+        let mut sibling_target: Option<(f64, f64)> = None;
         for el in arr {
             let kind = el
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("")
+                .trim()
                 .to_ascii_lowercase();
+            let target_lbl = el.get("target").and_then(Value::as_str);
             match kind.as_str() {
                 "circle" => {
-                    if let (Some(cx), Some(cy)) = (
-                        el.get("x").and_then(Value::as_f64),
-                        el.get("y").and_then(Value::as_f64),
-                    ) {
-                        target_avoids.push([
-                            (cx - 55.0).max(0.0),
-                            (cy - 55.0).max(0.0),
-                            (cx + 55.0).min(1000.0),
-                            (cy + 55.0).min(1000.0),
-                        ]);
+                    if let Some((cx, cy, snapped)) =
+                        resolve_circle_target_norm(el, target_lbl, ax_snap)
+                    {
+                        if let Some((x1, y1, x2, y2)) = snapped {
+                            sibling_target.get_or_insert(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
+                            target_avoids.push([
+                                (x1.min(x2) - 24.0).max(0.0),
+                                (y1.min(y2) - 24.0).max(0.0),
+                                (x1.max(x2) + 24.0).min(1000.0),
+                                (y1.max(y2) + 24.0).min(1000.0),
+                            ]);
+                        } else {
+                            sibling_target.get_or_insert((cx, cy));
+                            target_avoids.push([
+                                (cx - 55.0).max(0.0),
+                                (cy - 55.0).max(0.0),
+                                (cx + 55.0).min(1000.0),
+                                (cy + 55.0).min(1000.0),
+                            ]);
+                        }
                     }
                 }
                 "rect" | "spotlight" => {
-                    if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
-                        el.get("x1").and_then(Value::as_f64),
-                        el.get("y1").and_then(Value::as_f64),
-                        el.get("x2").and_then(Value::as_f64),
-                        el.get("y2").and_then(Value::as_f64),
-                    ) {
+                    if let Some(([rx1, ry1, rx2, ry2], _)) =
+                        resolve_rect_target_norm(el, target_lbl, ax_snap)
+                    {
+                        sibling_target.get_or_insert(((rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5));
                         target_avoids.push([
-                            x1.min(x2) - 16.0,
-                            y1.min(y2) - 16.0,
-                            x1.max(x2) + 16.0,
-                            y1.max(y2) + 16.0,
+                            (rx1 - 16.0).max(0.0),
+                            (ry1 - 16.0).max(0.0),
+                            (rx2 + 16.0).min(1000.0),
+                            (ry2 + 16.0).min(1000.0),
                         ]);
                     }
                 }
                 "arrow" | "arc" => {
-                    if let (Some(tx), Some(ty)) = (
-                        el.get("to_x").and_then(Value::as_f64),
-                        el.get("to_y").and_then(Value::as_f64),
-                    ) {
-                        target_avoids.push([
-                            (tx - 45.0).max(0.0),
-                            (ty - 45.0).max(0.0),
-                            (tx + 45.0).min(1000.0),
-                            (ty + 45.0).min(1000.0),
-                        ]);
+                    let target_hit = pointer_target_coords(el)
+                        .map(|(tx, ty)| {
+                            (
+                                tx,
+                                ty,
+                                crate::live_runner::resolve_ax_bounds_for_pointer(
+                                    tx, ty, target_lbl, ax_snap,
+                                ),
+                            )
+                        })
+                        .or_else(|| {
+                            crate::live_runner::resolve_ax_bounds_by_id_only(target_lbl, ax_snap)
+                                .map(|b| ((b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5, Some(b)))
+                        });
+                    if let Some((tx, ty, snapped)) = target_hit {
+                        if let Some((x1, y1, x2, y2)) = snapped {
+                            sibling_target.get_or_insert(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
+                            target_avoids.push([
+                                (x1.min(x2) - 24.0).max(0.0),
+                                (y1.min(y2) - 24.0).max(0.0),
+                                (x1.max(x2) + 24.0).min(1000.0),
+                                (y1.max(y2) + 24.0).min(1000.0),
+                            ]);
+                        } else {
+                            sibling_target.get_or_insert((tx, ty));
+                            target_avoids.push([
+                                (tx - 45.0).max(0.0),
+                                (ty - 45.0).max(0.0),
+                                (tx + 45.0).min(1000.0),
+                                (ty + 45.0).min(1000.0),
+                            ]);
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        used_norm.extend(target_avoids);
+        used_norm.extend(target_avoids.iter().copied());
+        let anchor_clear = |anchor: &LockedStreamAnchor| {
+            !target_avoids
+                .iter()
+                .any(|av| rects_overlap_norm(anchor.rect_norm, *av))
+        };
 
         let has_spatial_pointer = has_spatial_pointer_element(arr);
-        let sibling_target = first_pointer_target(arr);
+        if sibling_target.is_none() {
+            sibling_target = first_pointer_target(arr);
+        }
 
+        // Pass 1: resolve all `label` and `platter` cards FIRST so arrows/arcs always have a
+        // rendered `from_element_id` regardless of JSON element ordering.
         for (idx, el) in arr.iter().enumerate() {
             let kind = el
                 .get("kind")
@@ -912,14 +1112,18 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
+            if !matches!(kind.as_str(), "label" | "platter") {
+                continue;
+            }
             let locked = locked_anchors.and_then(|m| m.get(&idx));
-            let id = el
+            let card_id = el
                 .get("id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .or_else(|| locked.map(|a| a.element_id.clone()));
+                .or_else(|| locked.map(|a| a.element_id.clone()))
+                .unwrap_or_else(|| format!("sky_card_{idx}"));
 
             match kind.as_str() {
                 "label" => {
@@ -934,8 +1138,15 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                     }
                     if should_promote_label_to_platter(text, has_spatial_pointer) {
                         let (title, body, items) = text_to_platter_fields(text);
-                        let (est_w, est_h) = estimate_platter_norm_size(&title, "", &body, &items);
-                        let (r, dark_bg) = if let Some(anchor) = locked {
+                        let (est_w, est_h) = estimate_platter_norm_size_for_height(
+                            &title,
+                            "",
+                            &body,
+                            &items,
+                            geom.logical_height,
+                        );
+                        let (r, dark_bg) = if let Some(anchor) = locked.filter(|a| anchor_clear(a))
+                        {
                             (anchor.rect_norm, true)
                         } else {
                             let near = el
@@ -954,10 +1165,11 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                             (open.as_array(), true)
                         };
                         used_norm.push(r);
-                        last_card_norm = Some(r);
+                        placed_cards.push((card_id.clone(), r));
                         let (lx1, ly1) = geom.norm_to_logical(r[0], r[1]);
                         let (lx2, ly2) = geom.norm_to_logical(r[2], r[3]);
-                        let mut obj = json!({
+                        let obj = json!({
+                            "id": card_id,
                             "kind": "platter",
                             "x1": lx1,
                             "y1": ly1,
@@ -971,9 +1183,6 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                             "dark_bg": dark_bg,
                             "streaming": false,
                         });
-                        if let Some(eid) = id {
-                            obj["id"] = json!(eid);
-                        }
                         summary_parts.push(text.chars().take(48).collect());
                         resolved_elements.push(obj);
                         continue;
@@ -987,43 +1196,44 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                     let align = el.get("align").and_then(Value::as_str).unwrap_or("left");
                     let (est_w, est_h) = estimate_label_norm_size(text, style, size);
 
-                    let (nx, ny, dark_bg, rect_norm) = if let Some(anchor) = locked {
-                        (
-                            anchor.rect_norm[0],
-                            anchor.rect_norm[1],
-                            anchor.dark_bg,
-                            anchor.rect_norm,
-                        )
-                    } else {
-                        match (
-                            el.get("x").and_then(Value::as_f64),
-                            el.get("y").and_then(Value::as_f64),
-                        ) {
-                            (Some(x), Some(y)) => {
-                                let r = [x, y, (x + est_w).min(980.0), (y + est_h).min(960.0)];
-                                let luma = sample_region_luma(luma_sig, r[0], r[1], r[2], r[3]);
-                                (x, y, luma < 132.0, r)
+                    let (nx, ny, dark_bg, rect_norm) =
+                        if let Some(anchor) = locked.filter(|a| anchor_clear(a)) {
+                            (
+                                anchor.rect_norm[0],
+                                anchor.rect_norm[1],
+                                anchor.dark_bg,
+                                anchor.rect_norm,
+                            )
+                        } else {
+                            match (
+                                el.get("x").and_then(Value::as_f64),
+                                el.get("y").and_then(Value::as_f64),
+                            ) {
+                                (Some(x), Some(y)) => {
+                                    let r = [x, y, (x + est_w).min(980.0), (y + est_h).min(960.0)];
+                                    let luma = sample_region_luma(luma_sig, r[0], r[1], r[2], r[3]);
+                                    (x, y, luma < 132.0, r)
+                                }
+                                _ => {
+                                    let near = el
+                                        .get("near_x")
+                                        .and_then(Value::as_f64)
+                                        .zip(el.get("near_y").and_then(Value::as_f64))
+                                        .or(sibling_target);
+                                    let open = find_open_space_with_motion(
+                                        luma_sig,
+                                        motion_map.as_deref(),
+                                        est_w,
+                                        est_h,
+                                        near,
+                                        &used_norm,
+                                    );
+                                    (open.x1, open.y1, open.is_dark_bg(), open.as_array())
+                                }
                             }
-                            _ => {
-                                let near = el
-                                    .get("near_x")
-                                    .and_then(Value::as_f64)
-                                    .zip(el.get("near_y").and_then(Value::as_f64))
-                                    .or(sibling_target);
-                                let open = find_open_space_with_motion(
-                                    luma_sig,
-                                    motion_map.as_deref(),
-                                    est_w,
-                                    est_h,
-                                    near,
-                                    &used_norm,
-                                );
-                                (open.x1, open.y1, open.is_dark_bg(), open.as_array())
-                            }
-                        }
-                    };
+                        };
                     used_norm.push(rect_norm);
-                    last_card_norm = Some(rect_norm);
+                    placed_cards.push((card_id.clone(), rect_norm));
                     let (lx, ly) = geom.norm_to_logical(nx, ny);
                     let max_width = locked
                         .map(|a| a.max_width)
@@ -1033,6 +1243,7 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                                 .clamp(260.0, 880.0)
                         });
                     let mut obj = json!({
+                        "id": card_id,
                         "kind": "label",
                         "x": lx,
                         "y": ly,
@@ -1049,9 +1260,6 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                     }
                     if let Some(col) = el.get("color").and_then(Value::as_str) {
                         obj["color"] = json!(col);
-                    }
-                    if let Some(eid) = id {
-                        obj["id"] = json!(eid);
                     }
                     summary_parts.push(text.chars().take(48).collect());
                     resolved_elements.push(obj);
@@ -1091,8 +1299,14 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                         })
                         .unwrap_or_default();
 
-                    let (est_w, est_h) = estimate_platter_norm_size(title, subtitle, body, &items);
-                    let (r, dark_bg) = if let Some(anchor) = locked {
+                    let (est_w, est_h) = estimate_platter_norm_size_for_height(
+                        title,
+                        subtitle,
+                        body,
+                        &items,
+                        geom.logical_height,
+                    );
+                    let (r, dark_bg) = if let Some(anchor) = locked.filter(|a| anchor_clear(a)) {
                         (anchor.rect_norm, true)
                     } else {
                         match (
@@ -1124,10 +1338,11 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                         }
                     };
                     used_norm.push(r);
-                    last_card_norm = Some(r);
+                    placed_cards.push((card_id.clone(), r));
                     let (lx1, ly1) = geom.norm_to_logical(r[0], r[1]);
                     let (lx2, ly2) = geom.norm_to_logical(r[2], r[3]);
                     let mut obj = json!({
+                        "id": card_id,
                         "kind": "platter",
                         "x1": lx1,
                         "y1": ly1,
@@ -1147,9 +1362,6 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                     if let Some(rad) = el.get("radius").and_then(Value::as_f64) {
                         obj["radius"] = json!(rad);
                     }
-                    if let Some(eid) = id {
-                        obj["id"] = json!(eid);
-                    }
                     if !title.is_empty() {
                         summary_parts.push(title.chars().take(48).collect());
                     } else if !body.is_empty() {
@@ -1157,27 +1369,90 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                     }
                     resolved_elements.push(obj);
                 }
+                _ => {}
+            }
+        }
+
+        // Pass 2: resolve all spatial vectors & highlighters (`arc`, `arrow`, `line`, `polyline`,
+        // `circle`, `rect`, `spotlight`) with 4-tier AX snapping and exact real-card edge binding.
+        for (idx, el) in arr.iter().enumerate() {
+            let kind = el
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(kind.as_str(), "label" | "platter") {
+                continue;
+            }
+            let locked = locked_anchors.and_then(|m| m.get(&idx));
+            let id = el
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| locked.map(|a| a.element_id.clone()));
+            let target_lbl = el.get("target").and_then(Value::as_str);
+
+            match kind.as_str() {
                 "arrow" | "arc" | "line" => {
-                    let Some((tx, ty)) = el
-                        .get("to_x")
-                        .and_then(Value::as_f64)
-                        .zip(el.get("to_y").and_then(Value::as_f64))
-                    else {
-                        continue;
-                    };
-                    let (fx, fy) = match (
+                    let (raw_tx, raw_ty, snapped_box) =
+                        if let Some((tx, ty)) = pointer_target_coords(el) {
+                            let sb = if kind != "line" {
+                                crate::live_runner::resolve_ax_bounds_for_pointer(
+                                    tx, ty, target_lbl, ax_snap,
+                                )
+                            } else {
+                                None
+                            };
+                            (tx, ty, sb)
+                        } else if kind != "line" {
+                            let Some(b) = crate::live_runner::resolve_ax_bounds_by_id_only(
+                                target_lbl, ax_snap,
+                            ) else {
+                                continue;
+                            };
+                            ((b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5, Some(b))
+                        } else {
+                            continue;
+                        };
+                    let (tx, ty, target_rect_logical) =
+                        if let Some((ax1, ay1, ax2, ay2)) = snapped_box {
+                            let (lx1, ly1) = geom.norm_to_logical(ax1, ay1);
+                            let (lx2, ly2) = geom.norm_to_logical(ax2, ay2);
+                            let lbox = [lx1.min(lx2), ly1.min(ly2), lx1.max(lx2), ly1.max(ly2)];
+                            (((ax1 + ax2) * 0.5), ((ay1 + ay2) * 0.5), Some(lbox))
+                        } else {
+                            (raw_tx, raw_ty, None)
+                        };
+
+                    let (fx, fy, from_element_id) = match (
                         el.get("from_x").and_then(Value::as_f64),
                         el.get("from_y").and_then(Value::as_f64),
                     ) {
-                        (Some(x), Some(y)) => (x, y),
-                        // Auto-connect from the nearest edge of the just-placed open-space label/platter!
-                        _ => match last_card_norm {
-                            Some(card) => box_edge_toward(card, tx, ty),
-                            None => continue,
-                        },
+                        (Some(x), Some(y)) => (x, y, None),
+                        // Auto-connect to the nearest placed platter/label (order-independent!).
+                        _ => {
+                            let nearest = placed_cards.iter().min_by(|(_, a), (_, b)| {
+                                let da = ((a[0] + a[2]) * 0.5 - tx).hypot((a[1] + a[3]) * 0.5 - ty);
+                                let db = ((b[0] + b[2]) * 0.5 - tx).hypot((b[1] + b[3]) * 0.5 - ty);
+                                da.total_cmp(&db)
+                            });
+                            let Some((cid, card)) = nearest else {
+                                continue;
+                            };
+                            let (ex, ey) = box_edge_toward(*card, tx, ty);
+                            (ex, ey, Some(cid.clone()))
+                        }
                     };
                     let (lfx, lfy) = geom.norm_to_logical(fx, fy);
-                    let (ltx, lty) = geom.norm_to_logical(tx, ty);
+                    let (ltx, lty) = if let Some(tbox) = target_rect_logical {
+                        let padded = [tbox[0] - 5.0, tbox[1] - 5.0, tbox[2] + 5.0, tbox[3] + 5.0];
+                        box_edge_toward(padded, lfx, lfy)
+                    } else {
+                        geom.norm_to_logical(tx, ty)
+                    };
                     let mut obj = json!({
                         "kind": kind,
                         "from_x": lfx,
@@ -1185,8 +1460,16 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                         "to_x": ltx,
                         "to_y": lty,
                     });
+                    if let Some(cid) = from_element_id {
+                        obj["from_element_id"] = json!(cid);
+                    }
+                    if let Some(tbox) = target_rect_logical {
+                        obj["target_rect"] = json!(tbox);
+                    }
                     if let Some(b) = el.get("bend").and_then(Value::as_f64) {
-                        obj["bend"] = json!(b);
+                        if b.is_finite() {
+                            obj["bend"] = json!(b.clamp(-0.36, 0.36));
+                        }
                     }
                     if let Some(a) = el.get("arrow").and_then(Value::as_bool) {
                         obj["arrow"] = json!(a);
@@ -1237,21 +1520,55 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                     resolved_elements.push(obj);
                 }
                 "circle" => {
-                    let Some((nx, ny)) = el
-                        .get("x")
-                        .and_then(Value::as_f64)
-                        .zip(el.get("y").and_then(Value::as_f64))
+                    let Some((raw_nx, raw_ny, snapped_box)) =
+                        resolve_circle_target_norm(el, target_lbl, ax_snap)
                     else {
                         continue;
                     };
-                    let (lx, ly) = geom.norm_to_logical(nx, ny);
-                    let radius = el.get("radius").and_then(Value::as_f64).unwrap_or(36.0);
-                    let mut obj = json!({
-                        "kind": "circle",
-                        "x": lx,
-                        "y": ly,
-                        "radius": radius,
-                    });
+                    let explicit_r = el
+                        .get("radius")
+                        .and_then(Value::as_f64)
+                        .filter(|r| r.is_finite() && *r > 0.0);
+                    let mut obj = if let Some((ax1, ay1, ax2, ay2)) = snapped_box {
+                        let (lx1, ly1) = geom.norm_to_logical(ax1, ay1);
+                        let (lx2, ly2) = geom.norm_to_logical(ax2, ay2);
+                        let w = (lx2 - lx1).abs();
+                        let h = (ly2 - ly1).abs();
+                        let cx = (lx1 + lx2) * 0.5;
+                        let cy = (ly1 + ly2) * 0.5;
+                        let elongated = w > h * 1.55 || h > w * 1.55;
+                        let (rx, ry, radius) = if elongated {
+                            let rx = (w * 0.5 + 10.0).clamp(22.0, 220.0);
+                            let ry = (h * 0.5 + 8.0).clamp(18.0, 120.0);
+                            (rx, ry, rx.max(ry))
+                        } else {
+                            let auto_r = (w.hypot(h) * 0.5 + 7.0).clamp(18.0, 140.0);
+                            let r = explicit_r
+                                .map(|req| req.max(auto_r))
+                                .unwrap_or(auto_r)
+                                .clamp(18.0, 180.0);
+                            (r, r, r)
+                        };
+                        json!({
+                            "kind": "circle",
+                            "x": cx,
+                            "y": cy,
+                            "radius": radius,
+                            "rx": rx,
+                            "ry": ry,
+                            "ax_snapped": true,
+                        })
+                    } else {
+                        let (lx, ly) = geom.norm_to_logical(raw_nx, raw_ny);
+                        let radius = explicit_r.unwrap_or(36.0).clamp(14.0, 220.0);
+                        json!({
+                            "kind": "circle",
+                            "x": lx,
+                            "y": ly,
+                            "radius": radius,
+                            "ax_snapped": false,
+                        })
+                    };
                     if let Some(col) = el.get("color").and_then(Value::as_str) {
                         obj["color"] = json!(col);
                     }
@@ -1267,22 +1584,20 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
                     resolved_elements.push(obj);
                 }
                 "rect" | "spotlight" => {
-                    let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
-                        el.get("x1").and_then(Value::as_f64),
-                        el.get("y1").and_then(Value::as_f64),
-                        el.get("x2").and_then(Value::as_f64),
-                        el.get("y2").and_then(Value::as_f64),
-                    ) else {
+                    let Some(([rx1, ry1, rx2, ry2], ax_snapped)) =
+                        resolve_rect_target_norm(el, target_lbl, ax_snap)
+                    else {
                         continue;
                     };
-                    let (lx1, ly1) = geom.norm_to_logical(x1, y1);
-                    let (lx2, ly2) = geom.norm_to_logical(x2, y2);
+                    let (lx1, ly1) = geom.norm_to_logical(rx1, ry1);
+                    let (lx2, ly2) = geom.norm_to_logical(rx2, ry2);
                     let mut obj = json!({
                         "kind": kind,
                         "x1": lx1,
                         "y1": ly1,
                         "x2": lx2,
                         "y2": ly2,
+                        "ax_snapped": ax_snapped,
                     });
                     if let Some(col) = el.get("color").and_then(Value::as_str) {
                         obj["color"] = json!(col);
@@ -1318,7 +1633,6 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
         "display_height": geom.logical_height,
         "elements": resolved_elements,
     });
-    let receipt = bridge::skydive_canvas_apply_json(&payload.to_string());
     let memory_summary = if !summary_parts.is_empty() {
         summary_parts.join("；")
     } else if let Some(s) = &spoken {
@@ -1328,12 +1642,7 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
     } else {
         format!("屏幕绘制 {rendered_count} 项视觉元素")
     };
-    Ok(ScreenDrawOutcome {
-        receipt,
-        spoken,
-        memory_summary,
-        rendered_count,
-    })
+    Ok((payload, spoken, memory_summary, rendered_count))
 }
 
 /// Renders a concise `done(summary)` or plain-text answer inside the unified Apple Liquid Glass
@@ -1436,6 +1745,7 @@ mod tests {
             full,
             None,
             None,
+            None,
             cleared,
             Some(&anchors),
         )
@@ -1496,5 +1806,526 @@ mod tests {
             ew <= 235.0 && eh <= 220.0,
             "compact estimate expected, got ({ew},{eh})"
         );
+    }
+
+    #[test]
+    fn arc_snaps_to_ax_control_edge_survives_reversed_order_and_clamps_bend() {
+        let frames = FrameHub::new();
+        let geom = DisplayGeometry {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 2000.0,
+            logical_height: 1000.0,
+            scale_factor: 2.0,
+        };
+        frames.push_bgra(32, 32, 32 * 4, geom, vec![220u8; 32 * 32 * 4]);
+
+        let ax_snap = doudive_macos_sys::AxSnapshot {
+            app_name: "Safari".into(),
+            app_pid: 42,
+            incomplete: false,
+            elapsed_ms: 1.0,
+            web: None,
+            document: None,
+            elements: vec![doudive_macos_sys::ReadableElement {
+                id: "e14".into(),
+                role: "AXButton".into(),
+                title: "低延迟(Fast)推理".into(),
+                value: String::new(),
+                x1: 150,
+                y1: 840,
+                x2: 270,
+                y2: 900,
+                cx: 210,
+                cy: 870,
+                focused: false,
+                enabled: true,
+                occluded: false,
+                checked: None,
+            }],
+        };
+
+        // Reversed order: `arc` listed BEFORE `platter`, drifted `to_y` (795 vs real 870),
+        // explicit `target`, omitted `from_x/from_y`, and runaway `bend: 42.0`!
+        let input = json!({
+            "clear": true,
+            "elements": [
+                { "id": "a1", "kind": "arc", "to_x": 205, "to_y": 795, "target": "e14 低延迟(Fast)推理", "bend": 42.0 },
+                { "id": "p1", "kind": "platter", "title": "就在这", "body": "红框里的开关" }
+            ]
+        });
+        let (payload, _, _, count) = resolve_screen_draw_payload(
+            &frames,
+            &input.to_string(),
+            None,
+            None,
+            Some(&ax_snap),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(count, 2, "arc before platter must never be dropped");
+        let els = payload["elements"].as_array().unwrap();
+        assert_eq!(
+            els[0]["kind"], "platter",
+            "platter must be emitted before arc"
+        );
+        assert_eq!(els[1]["kind"], "arc");
+        assert_eq!(els[1]["from_element_id"], "p1");
+        assert_eq!(els[1]["bend"], 0.36, "runaway bend must clamp to 0.36");
+
+        // Target rect must match e14's exact logical bounds [300, 840, 540, 900]
+        let trect = els[1]["target_rect"].as_array().unwrap();
+        assert!((trect[0].as_f64().unwrap() - 300.0).abs() < 0.1);
+        assert!((trect[1].as_f64().unwrap() - 840.0).abs() < 0.1);
+        assert!((trect[2].as_f64().unwrap() - 540.0).abs() < 0.1);
+        assert!((trect[3].as_f64().unwrap() - 900.0).abs() < 0.1);
+
+        // Arrow tip must land on the outer padded edge of e14 (not inside button text and not at drifted y=795!)
+        let tx = els[1]["to_x"].as_f64().unwrap();
+        let ty = els[1]["to_y"].as_f64().unwrap();
+        let on_outer_pad = (294.5..=545.5).contains(&tx) && (834.5..=905.5).contains(&ty);
+        let inside_inner = tx > 301.0 && tx < 539.0 && ty > 841.0 && ty < 899.0;
+        assert!(
+            on_outer_pad && !inside_inner,
+            "arrow tip ({tx:.1},{ty:.1}) must rest cleanly on e14 outer edge"
+        );
+    }
+
+    #[test]
+    fn pointer_without_target_rescues_isolated_button_but_preserves_video_coordinates() {
+        let frames = FrameHub::new();
+        let geom = DisplayGeometry {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1000.0,
+            logical_height: 1000.0,
+            scale_factor: 2.0,
+        };
+        frames.push_bgra(32, 32, 32 * 4, geom, vec![40u8; 32 * 32 * 4]);
+
+        let ax_snap = doudive_macos_sys::AxSnapshot {
+            app_name: "Browser".into(),
+            app_pid: 99,
+            incomplete: false,
+            elapsed_ms: 1.0,
+            web: None,
+            document: None,
+            elements: vec![
+                doudive_macos_sys::ReadableElement {
+                    id: "e1".into(),
+                    role: "AXButton".into(),
+                    title: "导出".into(),
+                    value: String::new(),
+                    x1: 700,
+                    y1: 800,
+                    x2: 780,
+                    y2: 840,
+                    cx: 740,
+                    cy: 820,
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                },
+                // Large container (e.g. video player surface) must NEVER hijack visual points.
+                doudive_macos_sys::ReadableElement {
+                    id: "e2".into(),
+                    role: "AXButton".into(),
+                    title: "视频画布".into(),
+                    value: String::new(),
+                    x1: 100,
+                    y1: 150,
+                    x2: 600,
+                    y2: 550,
+                    cx: 350,
+                    cy: 350,
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                },
+            ],
+        };
+
+        // 1) Near-miss (20 units above isolated button e1) with NO `target` -> rescues cleanly!
+        let near_btn = json!({
+            "elements": [
+                { "kind": "platter", "title": "提示", "body": "点这里" },
+                { "kind": "arrow", "x": 740, "y": 780 }
+            ]
+        });
+        let (p1, _, _, c1) = resolve_screen_draw_payload(
+            &frames,
+            &near_btn.to_string(),
+            None,
+            None,
+            Some(&ax_snap),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(c1, 2);
+        let arrow1 = &p1["elements"][1];
+        assert!(
+            arrow1["target_rect"].is_array(),
+            "isolated compact button near-miss must snap even when target is omitted"
+        );
+
+        // 2) Point inside a large video player surface with NO `target` -> keeps exact (240, 290)!
+        let on_video = json!({
+            "elements": [
+                { "kind": "platter", "title": "看这里", "body": "画面细节" },
+                { "kind": "arc", "to_x": 240, "to_y": 290 }
+            ]
+        });
+        let (p2, _, _, _) = resolve_screen_draw_payload(
+            &frames,
+            &on_video.to_string(),
+            None,
+            None,
+            Some(&ax_snap),
+            false,
+            None,
+        )
+        .unwrap();
+        let arc2 = &p2["elements"][1];
+        assert!(arc2["target_rect"].is_null());
+        assert!((arc2["to_x"].as_f64().unwrap() - 240.0).abs() < 0.1);
+        assert!((arc2["to_y"].as_f64().unwrap() - 290.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn circle_snaps_wide_button_to_snug_oval_and_supports_id_only_target() {
+        let frames = FrameHub::new();
+        let geom = DisplayGeometry {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1000.0,
+            logical_height: 1000.0,
+            scale_factor: 2.0,
+        };
+        frames.push_bgra(32, 32, 32 * 4, geom, vec![220u8; 32 * 32 * 4]);
+
+        let ax_snap = doudive_macos_sys::AxSnapshot {
+            app_name: "Safari".into(),
+            app_pid: 42,
+            incomplete: false,
+            elapsed_ms: 1.0,
+            web: None,
+            document: None,
+            elements: vec![
+                doudive_macos_sys::ReadableElement {
+                    id: "e14".into(),
+                    role: "AXButton".into(),
+                    title: "低延迟(Fast)推理".into(),
+                    value: String::new(),
+                    x1: 200,
+                    y1: 500,
+                    x2: 340,
+                    y2: 528,
+                    cx: 270,
+                    cy: 514,
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                },
+                doudive_macos_sys::ReadableElement {
+                    id: "e15".into(),
+                    role: "AXButton".into(),
+                    title: "关闭".into(),
+                    value: String::new(),
+                    x1: 800,
+                    y1: 100,
+                    x2: 824,
+                    y2: 124,
+                    cx: 812,
+                    cy: 112,
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                },
+            ],
+        };
+
+        // 1) Wide 140x28 button circled with undersized radius=15 -> must emit snug oval rx=80, ry=22!
+        let input = json!({
+            "elements": [
+                { "kind": "circle", "x": 260, "y": 495, "radius": 15, "target": "e14 低延迟(Fast)推理" },
+                { "kind": "circle", "target": "e15" }
+            ]
+        });
+        let (payload, _, _, count) = resolve_screen_draw_payload(
+            &frames,
+            &input.to_string(),
+            None,
+            None,
+            Some(&ax_snap),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+
+        let c1 = &payload["elements"][0];
+        assert_eq!(c1["ax_snapped"], true);
+        assert!((c1["x"].as_f64().unwrap() - 270.0).abs() < 0.1);
+        assert!((c1["y"].as_f64().unwrap() - 514.0).abs() < 0.1);
+        let rx = c1["rx"].as_f64().unwrap();
+        let ry = c1["ry"].as_f64().unwrap();
+        assert!(
+            rx >= 78.0 && ry <= 26.0 && rx > ry * 2.5,
+            "wide button must fit snug oval instead of giant or clipped circle: rx={rx}, ry={ry}"
+        );
+
+        // 2) ID-only compact square icon without x/y -> exact center and crisp circle!
+        let c2 = &payload["elements"][1];
+        assert_eq!(c2["ax_snapped"], true);
+        assert!((c2["x"].as_f64().unwrap() - 812.0).abs() < 0.1);
+        assert!((c2["y"].as_f64().unwrap() - 112.0).abs() < 0.1);
+        assert!((c2["rx"].as_f64().unwrap() - c2["ry"].as_f64().unwrap()).abs() < 0.1);
+        assert!(c2["rx"].as_f64().unwrap() >= 22.0);
+    }
+
+    #[test]
+    fn rect_and_spotlight_snap_single_control_but_preserve_large_and_multi_button_boxes() {
+        let frames = FrameHub::new();
+        let geom = DisplayGeometry {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1000.0,
+            logical_height: 1000.0,
+            scale_factor: 2.0,
+        };
+        frames.push_bgra(32, 32, 32 * 4, geom, vec![220u8; 32 * 32 * 4]);
+
+        let ax_snap = doudive_macos_sys::AxSnapshot {
+            app_name: "App".into(),
+            app_pid: 7,
+            incomplete: false,
+            elapsed_ms: 1.0,
+            web: None,
+            document: None,
+            elements: vec![
+                doudive_macos_sys::ReadableElement {
+                    id: "e1".into(),
+                    role: "AXButton".into(),
+                    title: "导出".into(),
+                    value: String::new(),
+                    x1: 150,
+                    y1: 840,
+                    x2: 270,
+                    y2: 880,
+                    cx: 210,
+                    cy: 860,
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                },
+                doudive_macos_sys::ReadableElement {
+                    id: "e2".into(),
+                    role: "AXButton".into(),
+                    title: "左按钮".into(),
+                    value: String::new(),
+                    x1: 110,
+                    y1: 44,
+                    x2: 170,
+                    y2: 72,
+                    cx: 140,
+                    cy: 58,
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                },
+                doudive_macos_sys::ReadableElement {
+                    id: "e3".into(),
+                    role: "AXButton".into(),
+                    title: "右按钮".into(),
+                    value: String::new(),
+                    x1: 180,
+                    y1: 44,
+                    x2: 240,
+                    y2: 72,
+                    cx: 210,
+                    cy: 58,
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                },
+                // Button sitting near the middle of a large video/chart region
+                doudive_macos_sys::ReadableElement {
+                    id: "e4".into(),
+                    role: "AXButton".into(),
+                    title: "播放".into(),
+                    value: String::new(),
+                    x1: 330,
+                    y1: 330,
+                    x2: 370,
+                    y2: 370,
+                    cx: 350,
+                    cy: 350,
+                    focused: false,
+                    enabled: true,
+                    occluded: false,
+                    checked: None,
+                },
+            ],
+        };
+
+        let input = json!({
+            "elements": [
+                // 1) Drifted single-button box without target -> snaps to e1
+                { "kind": "rect", "x1": 140, "y1": 824, "x2": 265, "y2": 864 },
+                // 2) (x, y) + target fallback without x1..y2 -> snaps to e1
+                { "kind": "rect", "x": 205, "y": 850, "target": "e1 导出" },
+                // 3) Multi-button toolbar box spanning e2 + e3 -> MUST stay [100, 40, 250, 76]
+                { "kind": "rect", "x1": 100, "y1": 40, "x2": 250, "y2": 76 },
+                // 4) Large region spotlight containing e4 -> MUST stay [100, 150, 600, 550]
+                { "kind": "spotlight", "x1": 100, "y1": 150, "x2": 600, "y2": 550 }
+            ]
+        });
+        let (payload, _, _, count) = resolve_screen_draw_payload(
+            &frames,
+            &input.to_string(),
+            None,
+            None,
+            Some(&ax_snap),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(count, 4);
+        let els = payload["elements"].as_array().unwrap();
+
+        // 1) Drifted box snapped cleanly to e1 [150, 840, 270, 880]
+        assert_eq!(els[0]["ax_snapped"], true);
+        assert!((els[0]["x1"].as_f64().unwrap() - 150.0).abs() < 0.1);
+        assert!((els[0]["y1"].as_f64().unwrap() - 840.0).abs() < 0.1);
+        assert!((els[0]["x2"].as_f64().unwrap() - 270.0).abs() < 0.1);
+        assert!((els[0]["y2"].as_f64().unwrap() - 880.0).abs() < 0.1);
+
+        // 2) (x, y) + target fallback resolved to e1
+        assert_eq!(els[1]["ax_snapped"], true);
+        assert!((els[1]["x1"].as_f64().unwrap() - 150.0).abs() < 0.1);
+        assert!((els[1]["y2"].as_f64().unwrap() - 880.0).abs() < 0.1);
+
+        // 3) Multi-button box preserved intact
+        assert_eq!(els[2]["ax_snapped"], false);
+        assert!((els[2]["x1"].as_f64().unwrap() - 100.0).abs() < 0.1);
+        assert!((els[2]["x2"].as_f64().unwrap() - 250.0).abs() < 0.1);
+
+        // 4) Large spotlight preserved intact (not collapsed onto inner play button e4!)
+        assert_eq!(els[3]["ax_snapped"], false);
+        assert!((els[3]["x1"].as_f64().unwrap() - 100.0).abs() < 0.1);
+        assert!((els[3]["y1"].as_f64().unwrap() - 150.0).abs() < 0.1);
+        assert!((els[3]["x2"].as_f64().unwrap() - 600.0).abs() < 0.1);
+        assert!((els[3]["y2"].as_f64().unwrap() - 550.0).abs() < 0.1);
+
+        // 5) Legacy box/circle/arrow shared resolvers match same safety guarantees
+        let (lx1, ly1, lx2, ly2) = crate::live_runner::resolve_legacy_box(
+            geom,
+            140.0,
+            824.0,
+            265.0,
+            864.0,
+            Some(&ax_snap),
+        );
+        assert!((lx1 - 146.0).abs() < 0.1 && (ly1 - 836.0).abs() < 0.1);
+        assert!((lx2 - 274.0).abs() < 0.1 && (ly2 - 884.0).abs() < 0.1);
+        let (px1, _, px2, _) = crate::live_runner::resolve_legacy_box(
+            geom,
+            100.0,
+            150.0,
+            600.0,
+            550.0,
+            Some(&ax_snap),
+        );
+        assert!((px1 - 100.0).abs() < 0.1 && (px2 - 600.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn streaming_locked_platter_relocates_only_when_colliding_with_late_target() {
+        let frames = FrameHub::new();
+        let geom = DisplayGeometry {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1000.0,
+            logical_height: 1000.0,
+            scale_factor: 2.0,
+        };
+        frames.push_bgra(32, 32, 32 * 4, geom, vec![235u8; 32 * 32 * 4]);
+
+        let input = json!({
+            "elements": [
+                { "id": "p1", "kind": "platter", "title": "提示", "body": "重点在这里" },
+                { "kind": "circle", "x": 180, "y": 140 }
+            ]
+        });
+
+        // Case A: locked streaming anchor sits directly on top of (180, 140) -> MUST step aside!
+        let mut colliding = HashMap::new();
+        colliding.insert(
+            0usize,
+            LockedStreamAnchor {
+                element_id: "p1".into(),
+                rect_norm: [80.0, 70.0, 300.0, 200.0],
+                dark_bg: true,
+                max_width: 340.0,
+            },
+        );
+        let (p_moved, _, _, _) = resolve_screen_draw_payload(
+            &frames,
+            &input.to_string(),
+            None,
+            None,
+            None,
+            true,
+            Some(&colliding),
+        )
+        .unwrap();
+        let moved_platter = &p_moved["elements"][0];
+        let mx1 = moved_platter["x1"].as_f64().unwrap();
+        let my1 = moved_platter["y1"].as_f64().unwrap();
+        let mx2 = moved_platter["x2"].as_f64().unwrap();
+        let my2 = moved_platter["y2"].as_f64().unwrap();
+        assert!(
+            !rects_overlap_norm([mx1, my1, mx2, my2], [125.0, 85.0, 235.0, 195.0]),
+            "colliding streaming platter must relocate clear of late circle target: [{mx1},{my1},{mx2},{my2}]"
+        );
+
+        // Case B: locked streaming anchor is already clear in top-right -> MUST keep zero-jump position!
+        let mut clear = HashMap::new();
+        clear.insert(
+            0usize,
+            LockedStreamAnchor {
+                element_id: "p1".into(),
+                rect_norm: [750.0, 40.0, 970.0, 165.0],
+                dark_bg: true,
+                max_width: 340.0,
+            },
+        );
+        let (p_kept, _, _, _) = resolve_screen_draw_payload(
+            &frames,
+            &input.to_string(),
+            None,
+            None,
+            None,
+            true,
+            Some(&clear),
+        )
+        .unwrap();
+        let kept_platter = &p_kept["elements"][0];
+        assert!((kept_platter["x1"].as_f64().unwrap() - 750.0).abs() < 0.1);
+        assert!((kept_platter["y1"].as_f64().unwrap() - 40.0).abs() < 0.1);
     }
 }

@@ -14,7 +14,7 @@ use crate::live_runner::{
     effective_step_budget, is_pointer_action, live_wait_ms, sleep_abortable_ms, LiveConfirmGate,
 };
 use crate::orchestrator::{is_streaming_stop, DoudiveRuntime, Execution};
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(test)]
 use doudive_ark::openai_webrtc;
 use doudive_ark::responses::InferenceOptions;
@@ -41,6 +41,47 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// Task-local microphone history for stateless retries, model changes and
+/// chain compaction. Bound the middle clauses by count and PCM duration.
+/// Always keep the user's root request and most recent correction intact.
+#[derive(Default)]
+struct VoiceContext {
+    clips: Vec<Vec<u8>>,
+    acknowledged: usize,
+}
+
+impl VoiceContext {
+    fn push(&mut self, wav: Vec<u8>) {
+        const MAX_CLIPS: usize = 6;
+        const BUDGET: usize = 45 * 16_000 * 2;
+        self.clips.push(wav);
+        while self.clips.len() > 2
+            && (self.clips.len() > MAX_CLIPS
+                || self.clips.iter().map(Vec::len).sum::<usize>() > BUDGET)
+        {
+            self.clips.remove(1);
+            if self.acknowledged > 1 {
+                self.acknowledged -= 1;
+            }
+        }
+    }
+
+    fn acknowledge(&mut self) {
+        self.acknowledged = self.clips.len();
+    }
+
+    fn attach(&self, parts: &mut Vec<MultimodalPart>, warm: bool) -> bool {
+        let start = if warm { self.acknowledged } else { 0 };
+        parts.extend(
+            self.clips[start..]
+                .iter()
+                .cloned()
+                .map(|bytes| MultimodalPart::AudioWav { bytes }),
+        );
+        start < self.clips.len()
+    }
+}
 
 /// Fallback ears when live transcription is unavailable: server-VAD turns + transcription.
 const STREAMING_EARS_MODEL: &str = "gpt-realtime-2.1-mini";
@@ -496,7 +537,7 @@ fn build_astra_custom_instructions(user_custom: &str, eco_mode: bool) -> String 
        - 【行动优先，一做到底 & 连贯组合动作】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台（用户要打开手机/iPhone 镜像时直调 `gui_open_app(\"iPhone Mirroring\")`）；打开明确网址直接用 `gui_open_url`（勿拆成点地址栏→输入→回车三步）；对确定且安全的小连招（例如“点击搜索框 / `gui_hotkey(\"cmd l\")` 聚焦地址栏 + `gui_type(content, submit=true)` 直接输入并回车”）尽量在**同一轮连续返回多个工具调用**，**严禁把“输入文字”和“单独按 Return”拆成两轮**，彻底避免机械的“截一张图只点一下”；仅在页面会大跳转或控件位置不确定时单步核验。\n\
        - 【通用 OS 菜单探索原则（拒绝盲猜撞墙）】上下文中的 `[应用菜单与快捷键]` 实时列出了当前前台 Mac 应用的全部原生菜单命令与精确快捷键（如 `主屏幕(cmd+1)`、`放大(cmd+plus)`）。凡遇到画面里找不到返回/主页/切换/缩放/功能入口、或同一操作 1~2 次无进展时，**严禁盲猜快捷键或死磕原地点击**，立刻先对照 `[应用菜单与快捷键]`：带括号快捷键的直接用 `gui_hotkey(...)`，无快捷键或深层菜单命令直接用 `gui_menu_click(\"菜单 > 子项\")` 触发，必要时 `gui_zoom` 看细节。\n\
        - 【零费用盯屏值守（严禁假答应后结束）】凡用户要求「盯着画面 / 等对方回复后继续聊 / 等编译、下载或页面刷新完成后处理 / 持续值守」，**必须调用 `gui_watch_screen(timeout_sec, settle_ms, reason)` 进入零费用事件监听**（可先在同一轮调用 `screen_draw` 简短告知用户正在守候，紧接着调用 `gui_watch_screen`）；**严禁口头画一句「收到，我盯着」然后调用 `done` 退出！** 画面出现有效新消息时系统会自动唤醒你并附最新画面，超时未变可再次调用 `gui_watch_screen` 续守，直到达成目标或用户叫停。\n\
-       - 【交付前目视自检 & 果断推倒重来】批量写入或粘贴结构化内容（表格/表单/文档）后，必须目视下一帧截图核对排版是否整齐、字段有无挤格错列或截断；若发现写乱了，先果断撤销或清空（如 `Cmd+Z` 或 `Cmd+A` + `Delete`）重新写干净，确认画面无误后再保存或汇报完成。\n\
+       - 【整理表格】沿用用户指定的范围和列名。优先用本轮提供且匹配的批量导出工具。直接在表格内输入时选中起始单元格，用制表符分列、换行分行，一次提交多行，避免逐格输入和文本编辑器中转。核对首尾行、列与保存回执。错位时只修正自己刚写入的区域，禁止全选清空。\n\
        - 【尊重边界、果断落地与减少打扰】严格听清语音里的否定词（「先别点」「别发」「只帮我看看」「等我确认」）；但只要用户目标清晰且未要求确认，就一气呵成直接办完，绝不动辄弹 `ask_user` 打断用户。遇到同名歧义、必须本人登录/支付或系统级限制时再用 `ask_user` 说明。若工具提示 iPhone 镜像剪贴板粘贴未生效，优先轻点/长按当前输入框尝试点击 iOS 原生「粘贴」气泡；若仍被 iOS 跨设备粘贴权限拦截且电脑端有同名应用，优先建议或切电脑端完成，或一次性提醒用户开启 iPhone「从其他 App 粘贴 → 允许」。\n\
        - 【过滤杂音】若原声只是咳嗽、键盘声、环境噪音或旁人无关闲聊，静默调用 `done(summary=\"\")`，不画屏不出声。\n\
     2. 【统一深色液态玻璃浮板（边缘停靠、绝不挡焦点）】\n\
@@ -6555,9 +6596,10 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     };
     let (audio_inbox_tx, mut audio_inbox) = mpsc::unbounded_channel::<(Vec<u8>, u64, Instant)>();
     let mut audio_inbox_open = true;
-    let first_audio_wav: Option<Vec<u8>> = initial_audio_wav.clone();
-    let mut original_audio_wav: Option<Vec<u8>> = initial_audio_wav.clone();
-    let mut prior_audio_wavs: Vec<Vec<u8>> = initial_audio_wav.iter().cloned().collect();
+    let mut voice_context = VoiceContext::default();
+    if let Some(wav) = &initial_audio_wav {
+        voice_context.push(wav.clone());
+    }
     let mut pending_audio_update: Option<(Vec<u8>, u64, Instant)> = None;
     {
         // Strict lock order matching `deliver_native_audio_utterance`:
@@ -6568,14 +6610,9 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         let mut startup_q = exec.pending_startup_audio.lock();
         while let Some((wav, dur_ms, _speech_end, queued_at)) = startup_q.pop_front() {
             if queued_at.elapsed() < Duration::from_secs(6) {
-                prior_audio_wavs.push(wav.clone());
-                if prior_audio_wavs.len() > 2 {
-                    let excess = prior_audio_wavs.len() - 2;
-                    prior_audio_wavs.drain(..excess);
-                }
-                original_audio_wav = Some(wav);
+                voice_context.push(wav);
                 bridge::append_log(&format!(
-                    "[VOICE] [Astra 合并启动期续说] {dur_ms}ms（已合入首步双段音频）"
+                    "[VOICE] [Astra 合并启动期续说] {dur_ms}ms（已合入首步音频）"
                 ));
             }
         }
@@ -6676,6 +6713,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     });
 
     let mut current_goal = base_goal.to_owned();
+    let mut jd_session = crate::jd_export::Session::default();
     let mut working_memory = crate::working_memory::TaskWorkingMemory::new(base_goal);
     let mut resume_banner = trusted_resume.then(|| goal.to_owned());
     let mut eco_handoff_goal: Option<String> =
@@ -7438,81 +7476,26 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             cumulative_chain_input_tokens = 0;
         }
 
-        // Native audio attachment (only for audio-capable models like `gpt-6.3-astra`):
-        // - Mid-task voice interruption on warm WS: PRESERVES `prev_response_id` when on same model.
-        // - Stateless rebase: attaches saved WAV segments (up to 2) so split sentences are never lost.
-        let mut step_audio_interrupt_ms: Option<u64> = None;
+        // On a warm chain send only new speech. A restart needs the sequence:
+        // the object, requested columns and scope may be separate utterances.
+        let mut step_audio_interrupt_ms = None;
         let mut step_has_native_audio = false;
         if step_supports_audio {
             if let Some((wav_bytes, dur_ms, _at)) = pending_audio_update.take() {
-                prior_audio_wavs.push(wav_bytes.clone());
-                if prior_audio_wavs.len() > 2 {
-                    let excess = prior_audio_wavs.len() - 2;
-                    prior_audio_wavs.drain(..excess);
-                }
-                original_audio_wav = Some(wav_bytes.clone());
-                if prev_response_id.is_some() && (ws_conn.is_some() || is_volcengine) {
-                    parts.push(MultimodalPart::AudioWav { bytes: wav_bytes });
-                } else {
-                    for seg in &prior_audio_wavs {
-                        parts.push(MultimodalPart::AudioWav { bytes: seg.clone() });
-                    }
-                }
+                voice_context.push(wav_bytes);
                 step_audio_interrupt_ms = Some(dur_ms);
-                step_has_native_audio = true;
-            } else if let Some(wav_bytes) = initial_audio_wav.take() {
-                // Also fold any rapid follow-up clause that arrived during Step 1 snapshot capture
-                // so split sentences are heard in full on the very first model turn.
+                step_has_native_audio =
+                    voice_context.attach(&mut parts, prev_response_id.is_some());
+                jd_session.interrupt();
+            } else if initial_audio_wav.take().is_some() {
                 while let Ok((extra_wav, extra_ms, _)) = audio_inbox.try_recv() {
-                    prior_audio_wavs.push(extra_wav.clone());
-                    if prior_audio_wavs.len() > 2 {
-                        let excess = prior_audio_wavs.len() - 2;
-                        prior_audio_wavs.drain(..excess);
-                    }
-                    original_audio_wav = Some(extra_wav);
+                    voice_context.push(extra_wav);
                     bridge::append_log(&format!("[VOICE] [Astra 首步合并续说] {extra_ms}ms"));
                 }
-                if prior_audio_wavs.len() > 1 {
-                    for seg in &prior_audio_wavs {
-                        parts.push(MultimodalPart::AudioWav { bytes: seg.clone() });
-                    }
-                } else {
-                    parts.push(MultimodalPart::AudioWav { bytes: wav_bytes });
-                }
-                step_has_native_audio = true;
-            } else if prev_response_id.is_none() {
-                if !prior_audio_wavs.is_empty() {
-                    if step > 1 {
-                        // Preserve the task's original first spoken instruction alongside the
-                        // latest follow-up clause when rebasing across model switches or 24K
-                        // compaction so prohibitions and root objectives are never forgotten.
-                        let latest_wav = prior_audio_wavs.last();
-                        if let Some(first_wav) = first_audio_wav.as_ref() {
-                            parts.push(MultimodalPart::AudioWav {
-                                bytes: first_wav.clone(),
-                            });
-                            if let Some(lw) = latest_wav {
-                                if lw != first_wav {
-                                    parts.push(MultimodalPart::AudioWav { bytes: lw.clone() });
-                                }
-                            }
-                            step_has_native_audio = true;
-                        } else if let Some(lw) = latest_wav {
-                            parts.push(MultimodalPart::AudioWav { bytes: lw.clone() });
-                            step_has_native_audio = true;
-                        }
-                    } else {
-                        for seg in &prior_audio_wavs {
-                            parts.push(MultimodalPart::AudioWav { bytes: seg.clone() });
-                        }
-                        step_has_native_audio = true;
-                    }
-                } else if let Some(wav_bytes) = original_audio_wav.as_ref() {
-                    parts.push(MultimodalPart::AudioWav {
-                        bytes: wav_bytes.clone(),
-                    });
-                    step_has_native_audio = true;
-                }
+                step_has_native_audio = voice_context.attach(&mut parts, false);
+            } else {
+                step_has_native_audio =
+                    voice_context.attach(&mut parts, prev_response_id.is_some());
             }
         }
 
@@ -7533,7 +7516,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         let mut prompt = String::new();
         if let Some(dur_ms) = step_audio_interrupt_ms {
             prompt.push_str(&format!(
-                "[用户刚刚主动说出新的语音指令（{dur_ms}ms），请认真听取附带音频并立即优先回应/执行最新要求：若用户在提问、打招呼、叫停或改变指令，请直接用 screen_draw 回应、执行新动作或调用 done(summary=\"\") 停止，切勿忽略用户语音机械重复上一步（尤其是 gui_watch_screen）；仅当音频明确不含任何人类说话、纯属咳嗽或背景杂音时才继续原任务。]\n"
+                "[用户刚刚主动说出新的语音指令（{dur_ms}ms），多段语音按时间顺序排列，最后一段是本次新指令。保留与新指令相容的对象、范围和列名，优先回应/执行最新要求：若用户在提问、打招呼、叫停或改变指令，请直接用 screen_draw 回应、执行新动作或调用 done(summary=\"\") 停止，切勿忽略用户语音机械重复上一步（尤其是 gui_watch_screen）；仅当音频明确不含任何人类说话、纯属咳嗽或背景杂音时才继续原任务。]\n"
             ));
         }
         if step > 1 {
@@ -7883,9 +7866,55 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 "\n请核实这篇文章并直接回答。可以在本篇内自己纵向滚动核实，不让用户代操作。\n",
             );
         }
-        parts.push(MultimodalPart::Text(prompt));
-
         let turn_capability = exec.task_ledger.current_capability();
+        jd_session.bind_intent(response_ids.0, response_ids.1, egress_epoch_now);
+        let ax_now_ref = snap.as_ref().and_then(|s| s.ax_snap.as_deref());
+        let mut jd_scope = if settings.enable_ax_tree
+            && settings.enable_document_edits
+            && settings.operating_mode == OperatingMode::Live
+            && turn_capability == crate::task_ledger::TurnCapability::ExecuteAuthorized
+            && !require_confirmation
+            && article.is_none()
+            && bound_point.is_none()
+            && !crate::page_read::fixed_view(&effective_pref)
+            && !crate::safety::ask_each(&current_goal)
+            && front_bundle_now
+                .as_deref()
+                .is_some_and(crate::page_read::browser)
+            && front_wid_now.is_some()
+            && ax_now_ref.is_some_and(|ax| Some(ax.app_pid) == front_pid_now)
+        {
+            jd_session.offer(
+                ax_now_ref,
+                &exec.task_ledger.current_goal(),
+                !voice_context.clips.is_empty(),
+                eco_handoff_goal.as_ref().map(|_| &working_memory),
+            )
+        } else {
+            None
+        };
+        // A fully parsed, first-turn typed order needs no model round trip.
+        // Keep the same action dispatcher, barge-in checks, write ticket and
+        // file receipt. The grammar cannot create a scope or an AX binding.
+        let local_export = jd_scope.and_then(|scope| {
+            if step == 1
+                && !is_voice_turn
+                && !trusted_resume
+                && !step_has_native_audio
+                && voice_context.clips.is_empty()
+                && user_updates.is_empty()
+                && current_goal == base_goal
+                && exec.task_ledger.current_goal() == base_goal
+                && front_bundle_now.as_deref() == Some("com.apple.Safari")
+            {
+                jd_session.direct_export(base_goal, scope, &effective_pref)
+            } else {
+                None
+            }
+        });
+        let local_jd = local_export.is_some();
+        jd_session.hint(jd_scope, &mut prompt);
+        parts.push(MultimodalPart::Text(prompt));
         exec.interrupt.observe_execution(
             &exec.token,
             turn_capability.allows_os_mutation() || article.is_some(),
@@ -7928,6 +7957,9 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             || opts.read_article
             || retry_navigation == Some(response_ids.1);
         let mut context_tools = Vec::new();
+        if jd_scope.is_some() {
+            context_tools.push(jd_session.tool_schema());
+        }
         let word_relevant = !opts.skydive_compact_tools || {
             let gl = current_goal.to_ascii_lowercase();
             let front_word = front_bundle_now
@@ -8004,7 +8036,29 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 .then_some(steer_tx);
         // Dropping this step on stop or link loss also cancels the network request.
         let mut streams = tokio::task::JoinSet::new();
-        let stream_task = if let Some(mut ws) = ws_conn.take() {
+        let stream_task = if let Some(invocation) = local_export {
+            drop(steer_rx);
+            steer_tx_opt = None;
+            last_used_ws = false;
+            bridge::append_log("[ROUTE] 京东标准导表 · 本机解析文字指令，直接执行");
+            streams.spawn(async move {
+                let _ = ev_tx.send(StreamEvent::ToolCallReady(invocation.clone()));
+                // This is a plan only. No provider response, text answer,
+                // network usage or completion proof is created here.
+                (
+                    Ok(doudive_ark::TurnCompletion {
+                        tool_calls: vec![invocation],
+                        response_id: None,
+                        service_tier: None,
+                        full_text: String::new(),
+                        usage: Default::default(),
+                        ttft_ms: 0.,
+                        total_ms: 0.,
+                    }),
+                    None,
+                )
+            })
+        } else if let Some(mut ws) = ws_conn.take() {
             last_used_ws = true;
             let s_rx = (settings.enable_openai_steer && !steer_unsupported).then_some(steer_rx);
             streams.spawn(async move {
@@ -8055,6 +8109,8 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         let mut cleared_overlay_for_annotations = false;
         let ax_snap_for_step = snap.as_ref().and_then(|s| s.ax_snap.clone());
         let stream_type_allowed = article.is_none()
+            && jd_scope.is_none()
+            && !jd_session.pending()
             && bound_point.is_none()
             && crate::stream_typing::global_stream_typing_enabled()
             && settings.operating_mode == OperatingMode::Live
@@ -8388,7 +8444,8 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     continue;
                 }
                 StreamEvent::ScreenDrawDelta { call_id, delta } => {
-                    if !superseded_by_steer
+                    if !jd_session.needs_receipt(jd_scope)
+                        && !superseded_by_steer
                         && !saw_done_in_batch
                         && !exec.task_ledger.is_speech_frozen()
                         && !exec
@@ -8867,12 +8924,40 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 continue;
             }
 
+            if jd_session.blocks_manual_output(jd_scope, &inv.action) {
+                step_outputs.push((
+                    inv.call_id,
+                    "等待实际文件回执。请使用 gui_jd_excel 批量生成并回读文件，遇验证请暂停。"
+                        .into(),
+                ));
+                continue;
+            }
+            if let AgentAction::JdExcel {
+                pages,
+                spoken_keyword,
+            } = &inv.action
+            {
+                truncate_batch_after_wait = true;
+                if !jd_session.accepts(&inv.name, spoken_keyword.as_deref())
+                    || executed != 0
+                    || require_confirmation
+                    || !jd_scope.is_some_and(|scope| scope.permits(*pages))
+                    || exec.task_ledger.current_ids() != response_ids
+                {
+                    step_outputs.push((
+                        inv.call_id,
+                        "BLOCKED: 需要用户授权的页数、当前京东搜索页和单独一次调用。".into(),
+                    ));
+                    continue;
+                }
+            }
             if let AgentAction::RecordIntent { intent } = &inv.action {
                 let cleaned = intent.trim();
                 if !cleaned.is_empty() {
                     eco_handoff_goal = Some(cleaned.to_owned());
                     current_goal = cleaned.to_owned();
-                    working_memory.set_objective(cleaned);
+                    working_memory.record_spoken_goal(cleaned);
+                    jd_scope = jd_scope.and_then(|scope| scope.narrowed(Some(&working_memory)));
                     exec.task_ledger
                         .sync_extracted_intent(cleaned, settings.enable_system_one_probe);
                     remember(exec, format!("用户意图：{cleaned}"));
@@ -8897,6 +8982,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     payload_json,
                     front_wid_now,
                     front_bundle_now.as_deref(),
+                    ax_snap_for_step.as_deref(),
                     stream_cleared,
                     stream_anchors.as_ref(),
                 ) {
@@ -9016,6 +9102,14 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             if let AgentAction::Done { summary } = &inv.action {
                 skip_reason = "done";
                 saw_done_in_batch = true;
+                if jd_session.needs_receipt(jd_scope) {
+                    finished_proof = None;
+                    step_outputs.push((
+                        inv.call_id,
+                        "未收到已保存的文件回执。请先核对进度，继续采集，遇到登录或验证请用 ask_user 说明具体阻碍。".into(),
+                    ));
+                    continue;
+                }
                 if let Some(gate) = walkthrough_gate.as_ref() {
                     if !gate.finished(ax_snap_for_step.as_deref(), front_wid_now) {
                         let reason = format!(
@@ -9044,7 +9138,13 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 );
                 match obs_res.and_then(|()| exec.task_ledger.evaluate_completion()) {
                     Ok(proof) => {
-                        finished_proof = Some((summary.trim().to_owned(), proof));
+                        finished_proof = Some((
+                            jd_session
+                                .receipt()
+                                .unwrap_or_else(|| summary.trim())
+                                .to_owned(),
+                            proof,
+                        ));
                         step_outputs.push((
                             inv.call_id,
                             "Done proposal accepted for final check.".into(),
@@ -9941,6 +10041,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             let is_speech_interruptible = matches!(
                 inv.action,
                 AgentAction::KeySequence { .. }
+                    | AgentAction::JdExcel { .. }
                     | AgentAction::KeyHold { .. }
                     | AgentAction::Wait { .. }
                     | AgentAction::LongPress { .. }
@@ -10000,15 +10101,40 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     Err(e) => Err(e),
                 }
             } else {
-                let dispatch_fut = dispatch_live_action_raw(
-                    &exec.frames,
-                    exec.token.clone(),
-                    &inv.action,
-                    settings.action_speed,
-                    settings.operating_mode,
-                    ax_snap_for_step.clone(),
-                    confirm_gate,
-                );
+                let dispatch_fut = async {
+                    if matches!(inv.action, AgentAction::JdExcel { .. }) {
+                        crate::live_runner::enforce_live_action_guard_with(
+                            &inv.action,
+                            settings.operating_mode,
+                            &exec.token,
+                            &confirm_gate,
+                            host_front_pid,
+                            || exec.frames.latest().map(|f| f.luma_sig.clone()),
+                        )
+                        .await?;
+                        jd_session
+                            .run(
+                                exec.runtime_arc(),
+                                &confirm_gate,
+                                ax_snap_for_step.as_deref(),
+                                jd_scope.context("最新语音未授权本次导出")?,
+                                &inv.action,
+                                || !inbox.is_empty(),
+                            )
+                            .await
+                    } else {
+                        dispatch_live_action_raw(
+                            &exec.frames,
+                            exec.token.clone(),
+                            &inv.action,
+                            settings.action_speed,
+                            settings.operating_mode,
+                            ax_snap_for_step.clone(),
+                            confirm_gate,
+                        )
+                        .await
+                    }
+                };
                 tokio::pin!(dispatch_fut);
                 let mut captured_audio: Option<(Vec<u8>, u64, Instant)> = None;
                 let out = loop {
@@ -10051,6 +10177,18 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 out
             };
             drop(_barge_guard);
+            // Record a completed atomic save even if the next utterance
+            // arrived between publication and returning from the worker.
+            // The first page has no file receipt and cannot be cached.
+            let export = matches!(inv.action, AgentAction::JdExcel { .. });
+            if export && res.is_ok() {
+                if let (Some(ticket), Some(receipt)) = (write_ticket.as_ref(), jd_session.receipt())
+                {
+                    exec.task_ledger
+                        .record_write_outcome(ticket, &desc, Ok(receipt));
+                    working_memory.record_finding(receipt);
+                }
+            }
             if mid_action_voice_barge {
                 if res.is_ok() && inv.action.is_mutating_os_action() {
                     executed += 1;
@@ -10183,6 +10321,23 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     || err_str.contains("FOCUS_CHANGED");
                 if is_gate_block {
                     bridge::append_log(&format!("[WARN] 最终派发门禁拦截: {err_str}"));
+                    // A new scene cannot authorize replaying a multi-page
+                    // export, especially after a pager action may have run.
+                    if export
+                        && (err_str.contains("SCENE_CHANGED")
+                            || err_str.contains("SCENE_UNVERIFIED")
+                            || err_str.contains("FOCUS_CHANGED"))
+                        && inbox.is_empty()
+                        && pending_audio_update.is_none()
+                        && exec.task_ledger.current_ids() == response_ids
+                    {
+                        stream_task.abort();
+                        remember_actions(exec, &action_history);
+                        let reason = "京东页面已变化，已暂停导出，请确认当前页。";
+                        exec.task_ledger.mark_paused(reason);
+                        bridge::set_status(PillStatusCode::Executing, reason);
+                        return Ok(());
+                    }
                     step_outputs.push((inv.call_id, format!("BLOCKED: {err_str}")));
                     truncate_batch_after_wait = true;
                     continue;
@@ -10314,7 +10469,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             }
             match res {
                 Ok(msg) => {
-                    if let Some(t) = write_ticket.as_ref() {
+                    if let Some(t) = write_ticket.as_ref().filter(|_| !export) {
                         exec.task_ledger.record_write_outcome(t, &desc, Ok(&msg));
                     }
                     if is_overlay_annotation(&inv.action) {
@@ -10367,6 +10522,21 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 Err(err) => {
                     bridge::append_log(&format!("[WARN] 动作失败: {err}"));
                     working_memory.record_failure(&desc, &err.to_string());
+                    if export
+                        && inbox.is_empty()
+                        && pending_audio_update.is_none()
+                        && exec.task_ledger.current_ids() == response_ids
+                    {
+                        // The local reader already waited for late cards. Never
+                        // turn one incomplete page into repeated paid scans or
+                        // a fallback to typing fabricated cells in another app.
+                        stream_task.abort();
+                        remember_actions(exec, &action_history);
+                        let reason = format!("京东导出已暂停，{err}");
+                        exec.task_ledger.mark_paused(&reason);
+                        bridge::set_status(PillStatusCode::Executing, &reason);
+                        return Ok(());
+                    }
                     let extra_diag = if !cfg!(test) {
                         if let AgentAction::OpenApp { app_name } = &inv.action {
                             if let Some(hint) = diagnose_uninstalled_app(app_name) {
@@ -10597,12 +10767,18 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             }
         };
         retries = 0;
+        // An aborted Ark request may roll back to an earlier response ID.
+        // Mark audio delivered only after the corresponding turn completed.
+        if step_has_native_audio {
+            voice_context.acknowledge();
+        }
         // Eco mode zero-overhead intent extraction: capture `[意图]` from audio step so Steps 2..N
         // can hand off cleanly to `gpt-6.1-terra` Standard ($1/$5) with complete semantic context.
         if eco_mode && step_has_native_audio {
             if let Some(intent) = extract_eco_handoff_intent(&comp.full_text) {
                 eco_handoff_goal = Some(intent.clone());
                 current_goal = intent.clone();
+                working_memory.record_spoken_goal(&intent);
                 exec.task_ledger
                     .sync_extracted_intent(&intent, settings.enable_system_one_probe);
                 remember(exec, format!("用户意图：{intent}"));
@@ -10632,7 +10808,9 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             )
         });
         prev_view_identity = Some(cur_view_identity);
-        let cost_telemetry = if is_volcengine {
+        let cost_telemetry = if local_jd {
+            ("local=1".to_owned(), "本机导表".to_owned())
+        } else if is_volcengine {
             let step_micro_cny = estimate_volcengine_step_micro_cny(
                 &step_model,
                 &settings.active_model,
@@ -10713,92 +10891,99 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         };
         // Times measured from step entry and transport times overlap. A
         // zoom / wait / done can have a tool timestamp but no OS dispatch.
-        bridge::append_log(&format!(
-            "[AB-PERF] mode={ab_route_tag} model={step_model} tier={tier_label} task={task_id} step={step} ws={} detail={detail} connect_ms={connect_ms} snap_ms={snapshot_ms} ttft_ms={:.0} tool_ms={first_tool_ms} dispatch_ms={first_dispatch_ms} total_ms={:.0} vad_to_tool_ms={vad_to_tool_ms} vad_to_action_ms={vad_to_action_ms} in_tok={} cached_tok={} out_tok={} reason_tok={} {} executed={executed} skip_reason={skip_reason}",
-            last_used_ws as u8,
-            comp.ttft_ms,
-            comp.total_ms,
-            comp.usage.input_tokens,
-            comp.usage.cached_tokens,
-            comp.usage.output_tokens,
-            comp.usage.reasoning_tokens,
-            cost_telemetry.0
-        ));
-        bridge::append_log(&format!(
-            "[PERF] task={task_id} rev={} step={step} ws={} connect_ms={connect_ms} snapshot_ms={snapshot_ms} ttft_ms={:.0} first_tool_ms={first_tool_ms} first_dispatch_ms={first_dispatch_ms} speech_hold_ms={speech_hold_ms} stream_ms={:.0} executed={executed}",
-            active_response_intent_rev, last_used_ws as u8, comp.ttft_ms, comp.total_ms
-        ));
-        record_step(&[
-            ("step", step as i64),
-            ("standby_or_reused", had_socket as i64),
-            ("ws", last_used_ws as i64),
-            ("connect_ms", connect_ms),
-            ("snapshot_ms", snapshot_ms),
-            (
-                "previous_settle_ms",
-                std::mem::take(&mut previous_settle_ms),
-            ),
-            ("ttft_ms", comp.ttft_ms.round() as i64),
-            ("first_tool_ms", first_tool_ms),
-            ("first_dispatch_ms", first_dispatch_ms),
-            ("speech_hold_ms", speech_hold_ms),
-            ("stream_ms", comp.total_ms.round() as i64),
-            ("input_tokens", comp.usage.input_tokens as i64),
-            ("cached_tokens", comp.usage.cached_tokens as i64),
-            (
-                "speed_raised",
-                (effective_speed != settings.model_speed) as i64,
-            ),
-            ("effort_code", effort_code),
-            (
-                "priority_requested",
-                settings.effective_openai_priority_tier() as i64,
-            ),
-            ("actual_tier_code", actual_tier_code),
-            ("zoom", pending_zoom_crop.is_some() as i64),
-            ("loading_ms", loading_elapsed_ms),
-            ("calls", comp.tool_calls.len() as i64),
-        ]);
-        let route_short = if is_volcengine {
-            if step_fast_tier {
-                "豆包Fast(EP)"
-            } else if step_model.contains("evolving") {
-                "豆包Evolving"
-            } else if step_model.contains("2-2-turbo") {
-                "豆包2.2Turbo"
-            } else if step_model.contains("2-1-lite") {
-                "豆包2.1极速"
-            } else {
-                "火山豆包"
-            }
-        } else if eco_mode {
-            if eco_rescue_astra {
-                "极简(6.3 破局)"
-            } else if step_model == ECO_FOLLOWUP_MODEL {
-                "极简(6.2-Sol接力)"
-            } else {
-                "极简(6.3 Std)"
-            }
-        } else if settings.use_openai_native_audio() {
-            if settings.effective_openai_priority_tier() {
-                "满血(6.3 Fast)"
-            } else {
-                "满血(6.3 Std)"
-            }
+        if local_jd {
+            bridge::set_telemetry("京东 · 本机导表 · 本步无模型调用");
+            bridge::append_log(&format!(
+                "[PERF] 京东本机调度 · 模型请求 0 次 · 观察 {snapshot_ms}ms · 首次执行 {first_dispatch_ms}ms"
+            ));
         } else {
-            "Flagship"
-        };
-        let e2e_part = if vad_to_action_ms >= 0 {
-            format!(" · 端到端 {vad_to_action_ms}ms")
-        } else if vad_to_tool_ms >= 0 {
-            format!(" · 停声→工具 {vad_to_tool_ms}ms")
-        } else {
-            String::new()
-        };
-        bridge::set_telemetry(&format!(
-            "{route_short} · 步{step} · 首包 {:.0}ms{e2e_part} · {}",
-            comp.ttft_ms, cost_telemetry.1
-        ));
+            bridge::append_log(&format!(
+                "[AB-PERF] mode={ab_route_tag} model={step_model} tier={tier_label} task={task_id} step={step} ws={} detail={detail} connect_ms={connect_ms} snap_ms={snapshot_ms} ttft_ms={:.0} tool_ms={first_tool_ms} dispatch_ms={first_dispatch_ms} total_ms={:.0} vad_to_tool_ms={vad_to_tool_ms} vad_to_action_ms={vad_to_action_ms} in_tok={} cached_tok={} out_tok={} reason_tok={} {} executed={executed} skip_reason={skip_reason}",
+                last_used_ws as u8,
+                comp.ttft_ms,
+                comp.total_ms,
+                comp.usage.input_tokens,
+                comp.usage.cached_tokens,
+                comp.usage.output_tokens,
+                comp.usage.reasoning_tokens,
+                cost_telemetry.0
+            ));
+            bridge::append_log(&format!(
+                "[PERF] task={task_id} rev={} step={step} ws={} connect_ms={connect_ms} snapshot_ms={snapshot_ms} ttft_ms={:.0} first_tool_ms={first_tool_ms} first_dispatch_ms={first_dispatch_ms} speech_hold_ms={speech_hold_ms} stream_ms={:.0} executed={executed}",
+                active_response_intent_rev, last_used_ws as u8, comp.ttft_ms, comp.total_ms
+            ));
+            record_step(&[
+                ("step", step as i64),
+                ("standby_or_reused", had_socket as i64),
+                ("ws", last_used_ws as i64),
+                ("connect_ms", connect_ms),
+                ("snapshot_ms", snapshot_ms),
+                (
+                    "previous_settle_ms",
+                    std::mem::take(&mut previous_settle_ms),
+                ),
+                ("ttft_ms", comp.ttft_ms.round() as i64),
+                ("first_tool_ms", first_tool_ms),
+                ("first_dispatch_ms", first_dispatch_ms),
+                ("speech_hold_ms", speech_hold_ms),
+                ("stream_ms", comp.total_ms.round() as i64),
+                ("input_tokens", comp.usage.input_tokens as i64),
+                ("cached_tokens", comp.usage.cached_tokens as i64),
+                (
+                    "speed_raised",
+                    (effective_speed != settings.model_speed) as i64,
+                ),
+                ("effort_code", effort_code),
+                (
+                    "priority_requested",
+                    settings.effective_openai_priority_tier() as i64,
+                ),
+                ("actual_tier_code", actual_tier_code),
+                ("zoom", pending_zoom_crop.is_some() as i64),
+                ("loading_ms", loading_elapsed_ms),
+                ("calls", comp.tool_calls.len() as i64),
+            ]);
+            let route_short = if is_volcengine {
+                if step_fast_tier {
+                    "豆包Fast(EP)"
+                } else if step_model.contains("evolving") {
+                    "豆包Evolving"
+                } else if step_model.contains("2-2-turbo") {
+                    "豆包2.2Turbo"
+                } else if step_model.contains("2-1-lite") {
+                    "豆包2.1极速"
+                } else {
+                    "火山豆包"
+                }
+            } else if eco_mode {
+                if eco_rescue_astra {
+                    "极简(6.3 破局)"
+                } else if step_model == ECO_FOLLOWUP_MODEL {
+                    "极简(6.2-Sol接力)"
+                } else {
+                    "极简(6.3 Std)"
+                }
+            } else if settings.use_openai_native_audio() {
+                if settings.effective_openai_priority_tier() {
+                    "满血(6.3 Fast)"
+                } else {
+                    "满血(6.3 Std)"
+                }
+            } else {
+                "Flagship"
+            };
+            let e2e_part = if vad_to_action_ms >= 0 {
+                format!(" · 端到端 {vad_to_action_ms}ms")
+            } else if vad_to_tool_ms >= 0 {
+                format!(" · 停声→工具 {vad_to_tool_ms}ms")
+            } else {
+                String::new()
+            };
+            bridge::set_telemetry(&format!(
+                "{route_short} · 步{step} · 首包 {:.0}ms{e2e_part} · {}",
+                comp.ttft_ms, cost_telemetry.1
+            ));
+        }
 
         if paused_for_ask_user {
             remember_actions(exec, &action_history);
@@ -10861,6 +11046,51 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 .ok()
                 .map(|p| (String::new(), p));
         }
+        // The verified workbook already is the answer. Do not send more
+        // screenshots for a model-generated success drawing or summary.
+        if finished_proof.is_none()
+            && exec.task_ledger.current_ids() == response_ids
+            && executed > 0
+            && !abandon_stream
+            && ![
+                "再发",
+                "发送",
+                "转发",
+                "然后打开",
+                "导出后",
+                "完成后",
+                "分析一下",
+                "比较一下",
+                "发到",
+                "邮件",
+            ]
+            .iter()
+            .any(|s| current_goal.contains(s))
+        {
+            if let Some(receipt) = jd_session.receipt() {
+                finished_proof = exec
+                    .task_ledger
+                    .evaluate_completion()
+                    .ok()
+                    .map(|proof| (receipt.to_owned(), proof));
+            }
+        }
+        // An opaque voice label can look like Q&A to the text-only
+        // fallback. Once a scan starts, plain model prose cannot prove
+        // completion. On a verified save report the local receipt.
+        if finished_proof.is_none()
+            && step_outputs.is_empty()
+            && exec.task_ledger.current_ids() == response_ids
+            && !strip_eco_intent_lines(&comp.full_text).trim().is_empty()
+        {
+            if let Some(receipt) = jd_session.receipt() {
+                finished_proof = exec
+                    .task_ledger
+                    .evaluate_completion()
+                    .ok()
+                    .map(|proof| (receipt.to_owned(), proof));
+            }
+        }
         if let Some((summary, proof)) = finished_proof {
             let reply = if summary.is_empty() && !presented_brief_in_turn {
                 strip_eco_intent_lines(&comp.full_text)
@@ -10879,7 +11109,8 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         | crate::task_ledger::TurnCapability::InspectOnly
                         | crate::task_ledger::TurnCapability::GuideOnly
                 ) || (total_actions == 0 && presented_brief_in_turn);
-                let show_reply = !reply.is_empty() && !presented_brief_in_turn;
+                let show_reply = !reply.is_empty()
+                    && (!presented_brief_in_turn || jd_session.receipt() == Some(reply.as_str()));
                 let use_skydive_native_reply = settings.use_unified_native_audio();
                 if show_reply
                     && !use_skydive_native_reply
@@ -10941,6 +11172,9 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                             ));
                         }
                         remember_actions(exec, &action_history);
+                        if local_jd {
+                            return Ok(());
+                        }
                         if is_volcengine && settings.enable_session_cache {
                             let next_tokens = next_chain_context_tokens(
                                 cumulative_chain_input_tokens,
@@ -11037,6 +11271,8 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         | crate::task_ledger::TurnCapability::GuideOnly
                 )
                 || !crate::task_ledger::is_operational_task(&current_goal))
+                && !jd_session.needs_receipt(jd_scope)
+                && jd_session.receipt().is_none()
                 && exec.task_ledger.check_done_evidence().is_ok();
             if !txt.is_empty()
                 && inbox.is_empty()
@@ -11541,6 +11777,52 @@ pub(crate) async fn run_loopback_ears(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separated_voice_clauses_survive_reconnect_and_do_not_replay_on_warm_turns() {
+        let mut voice = VoiceContext::default();
+        let mut memory = crate::working_memory::TaskWorkingMemory::new("原声语音指令（1600ms）");
+        let goals = [
+            "打开京东",
+            "搜索茅台飞天",
+            "这一页和下一页的品名、价格、销售情况、店铺写到 Excel，别下单",
+            "给我整理好",
+        ];
+        for (i, g) in goals.iter().enumerate() {
+            voice.push(doudive_audio::encode_wav_16k_mono(&[i as i16; 80]));
+            memory.record_spoken_goal(g);
+            if i == 1 {
+                voice.acknowledge();
+            }
+        }
+        let replay = |ctx: &VoiceContext, warm| {
+            let mut parts = vec![];
+            assert!(ctx.attach(&mut parts, warm));
+            parts
+                .into_iter()
+                .map(|part| match part {
+                    MultimodalPart::AudioWav { bytes } => bytes[44],
+                    _ => panic!("expected only audio"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(replay(&voice, false), vec![0, 1, 2, 3]);
+        assert_eq!(replay(&voice, true), vec![2, 3]);
+        voice.acknowledge();
+        assert!(!voice.attach(&mut vec![], true));
+        voice.push(doudive_audio::encode_wav_16k_mono(&[4; 80]));
+        assert_eq!(replay(&voice, true), vec![4]);
+        let handoff = memory.render_for_prompt(true);
+        for goal in goals {
+            assert!(handoff.contains(goal));
+        }
+        for i in 5..10 {
+            voice.push(doudive_audio::encode_wav_16k_mono(&[i; 80]));
+        }
+        assert_eq!(replay(&voice, false), vec![0, 5, 6, 7, 8, 9]);
+        voice.push(doudive_audio::encode_wav_16k_mono(&vec![10; 46 * 16_000]));
+        assert_eq!(replay(&voice, false), vec![0, 10]);
+    }
 
     fn put_test_frame(hub: &FrameHub, value: u8) {
         hub.push_bgra(

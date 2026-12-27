@@ -13,6 +13,7 @@ extern "C" {
         width: u32,
         height: u32,
         stride: u32,
+        dense_report: bool,
         observer: Observer,
         context: *mut c_void,
     ) -> bool;
@@ -54,6 +55,7 @@ pub struct ScreenLine {
 }
 
 struct Lines {
+    limit: usize,
     min_confidence: f32,
     normalized: [f64; 4],
     entries: Vec<ScreenLine>,
@@ -70,7 +72,7 @@ extern "C" fn observed(
 ) {
     if label.is_null()
         || context.is_null()
-        || !(0.5..=1.).contains(&confidence)
+        || !(0.3..=1.).contains(&confidence)
         || ![left, top, right, bottom].iter().all(|p| p.is_finite())
         || right <= left
         || bottom <= top
@@ -80,7 +82,7 @@ extern "C" fn observed(
     // SAFETY: the observer is called inline, one result at a time. The
     // NSString and the caller's Lines remain live for the whole callback.
     let out = unsafe { &mut *context.cast::<Lines>() };
-    if confidence < out.min_confidence || out.entries.len() >= 96 {
+    if confidence < out.min_confidence || out.entries.len() >= out.limit {
         return;
     }
     let Ok(text) = unsafe { CStr::from_ptr(label) }.to_str() else {
@@ -114,6 +116,14 @@ extern "C" fn observed(
 }
 
 fn crop(frame: &RawFrame, bounds: [i32; 4]) -> Option<([u32; 4], Vec<u8>)> {
+    crop_region(frame, bounds, Reading::Controls)
+}
+
+fn crop_region(
+    frame: &RawFrame,
+    bounds: [i32; 4],
+    reading: Reading,
+) -> Option<([u32; 4], Vec<u8>)> {
     let (w, h, stride) = (frame.width, frame.height, frame.bytes_per_row as usize);
     if w == 0
         || h == 0
@@ -129,7 +139,16 @@ fn crop(frame: &RawFrame, bounds: [i32; 4]) -> Option<([u32; 4], Vec<u8>)> {
     let (x, y, x2, y2) = (px(l, w), px(t, h), px(r, w), px(b, h));
     let width = x2.checked_sub(x)?;
     let height = y2.checked_sub(y)?;
-    if !(32..=4096).contains(&width) || !(14..=4096).contains(&height) {
+    // The entire browser may span a 5K or 6K display. Keep the 4K
+    // limit for control targeting and bound the dense crop to 96 MB.
+    let limit = match reading {
+        Reading::Controls => 4096,
+        Reading::Report => 6144,
+    };
+    if !(32..=limit).contains(&width)
+        || !(14..=limit).contains(&height)
+        || width * height > 24_000_000
+    {
         return None;
     }
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
@@ -146,7 +165,20 @@ fn crop(frame: &RawFrame, bounds: [i32; 4]) -> Option<([u32; 4], Vec<u8>)> {
 /// Weak lines may only rank already authorized, exact user labels.
 pub fn screen_text(frame: &RawFrame, bounds: [i32; 4]) -> Option<Vec<ScreenLine>> {
     let ([x, y, w, h], pixels) = crop(frame, bounds)?;
-    recognize(frame, [x, y, w, h], &pixels, 0.30)
+    recognize(frame, [x, y, w, h], &pixels, Reading::Controls)
+}
+
+#[derive(Clone, Copy)]
+enum Reading {
+    Controls,
+    Report,
+}
+
+/// Dense commodity grids can contain several hundred lines. Low-confidence
+/// readings are unverified data only and must never supply an input target.
+pub fn product_text(frame: &RawFrame, bounds: [i32; 4]) -> Option<Vec<ScreenLine>> {
+    let (rect, pixels) = crop_region(frame, bounds, Reading::Report)?;
+    recognize(frame, rect, &pixels, Reading::Report)
 }
 
 // An inline triangle can merge with the last character and make Vision
@@ -225,20 +257,25 @@ pub fn menu_text(frame: &RawFrame, bounds: [i32; 4]) -> Option<Vec<ScreenLine>> 
         pixels.truncate(kept * h as usize);
         // Vision can report 0.50 for an exact mixed CJK-number label.
         // Only the already chosen option can be compared to this line.
-        return recognize(frame, [x, y, end as u32, h], &pixels, 0.50);
+        return recognize(frame, [x, y, end as u32, h], &pixels, Reading::Controls);
     }
-    recognize(frame, [x, y, w, h], &pixels, 0.50)
+    recognize(frame, [x, y, w, h], &pixels, Reading::Controls)
 }
 
 fn recognize(
     frame: &RawFrame,
     [x, y, w, h]: [u32; 4],
     pixels: &[u8],
-    min_confidence: f32,
+    reading: Reading,
 ) -> Option<Vec<ScreenLine>> {
+    let (min_confidence, limit) = match reading {
+        Reading::Controls => (0.50, 96),
+        Reading::Report => (0.30, 512),
+    };
     let sx = 1000. / f64::from(frame.width);
     let sy = 1000. / f64::from(frame.height);
     let mut out = Lines {
+        limit,
         min_confidence,
         normalized: [x as f64 * sx, y as f64 * sy, w as f64 * sx, h as f64 * sy],
         entries: Vec::new(),
@@ -251,6 +288,7 @@ fn recognize(
             w,
             h,
             w * 4,
+            matches!(reading, Reading::Report),
             observed,
             (&mut out as *mut Lines).cast(),
         )
@@ -275,6 +313,23 @@ mod tests {
         assert!(!bytes.contains(&35));
         assert!(crop(&frame, [500, 500, 0, 0]).is_none());
     }
+    #[test]
+    fn dense_reports_allow_a_wide_display_without_relaxing_control_bounds() {
+        let width = 5120;
+        let height = 32;
+        let stride = width * 4 + 8;
+        let mut pixels = vec![0; (stride * height) as usize];
+        pixels[4 * 5119] = 21;
+        let frame =
+            RawFrame::from_bgra(1, width, height, stride, DisplayGeometry::default(), pixels);
+        let bounds = [0, 0, 1000, 1000];
+        assert!(crop(&frame, bounds).is_none());
+        let (rect, bytes) = crop_region(&frame, bounds, Reading::Report).unwrap();
+        assert_eq!(rect, [0, 0, width, height]);
+        assert_eq!(bytes[4 * 5119], 21);
+        assert_eq!(bytes.len(), (width * height * 4) as usize);
+    }
+
     #[test]
     fn menu_triangle_must_be_separate_and_filled() {
         let mut pixels = vec![255u8; 210 * 50 * 4];
@@ -303,6 +358,7 @@ mod tests {
     #[test]
     fn line_boxes_return_to_display_space() {
         let mut out = Lines {
+            limit: 96,
             min_confidence: 0.55,
             normalized: [200., 120., 400., 800.],
             entries: Vec::new(),

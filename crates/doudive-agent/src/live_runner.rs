@@ -1107,6 +1107,283 @@ pub(crate) fn resolve_ax_bounds(
     None
 }
 
+/// Resolves a pointer/annotation target (`arc`, `arrow`, `circle`, `rect`, `spotlight`) to its
+/// verified normalized `[x1, y1, x2, y2]` AX bounding box:
+/// - When `target` is provided, delegates to the full 4-tier [`resolve_ax_bounds`] matcher.
+/// - When `target` is omitted or unmatched, rescues points inside a compact clickable AX control
+///   (`<= 180x80`) or cleanly beside a single isolated compact control (`<= 120x65`, distance
+///   `<= 28` norm units, unique within `46`), while never hijacking points aimed at videos or blank
+///   canvas regions.
+pub(crate) fn resolve_ax_bounds_for_pointer(
+    x: f64,
+    y: f64,
+    target: Option<&str>,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> Option<(f64, f64, f64, f64)> {
+    let snap = ax_snap?;
+    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(bounds) = resolve_ax_bounds(x, y, t, Some(snap)) {
+            return Some(bounds);
+        }
+    }
+    let mut best_inside: Option<((f64, f64, f64, f64), f64)> = None;
+    for el in snap.elements.iter().filter(|e| {
+        e.enabled
+            && !e.occluded
+            && is_clickable_control_role(&e.role)
+            && (e.x2 - e.x1).abs() <= 180
+            && (e.y2 - e.y1).abs() <= 80
+            && x >= e.x1 as f64
+            && x <= e.x2 as f64
+            && y >= e.y1 as f64
+            && y <= e.y2 as f64
+    }) {
+        let area = ((el.x2 - el.x1).abs() as f64) * ((el.y2 - el.y1).abs() as f64);
+        if best_inside.is_none_or(|(_, a)| area < a) {
+            best_inside = Some((
+                (el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64),
+                area,
+            ));
+        }
+    }
+    if let Some((bounds, _)) = best_inside {
+        return Some(bounds);
+    }
+    let mut nearby: Vec<((f64, f64, f64, f64), f64)> = Vec::new();
+    for el in snap.elements.iter().filter(|e| {
+        e.enabled
+            && !e.occluded
+            && is_clickable_control_role(&e.role)
+            && (e.x2 - e.x1).abs() <= 120
+            && (e.y2 - e.y1).abs() <= 65
+    }) {
+        let d = dist_to_rect(x, y, el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64);
+        if d <= 46.0 {
+            nearby.push(((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64), d));
+        }
+    }
+    if nearby.len() == 1 && nearby[0].1 <= 28.0 {
+        return Some(nearby[0].0);
+    }
+    None
+}
+
+/// Resolves a target string by explicit `eNNN` ID (or unique exact visible title) without requiring
+/// raw coordinates, used as a safe fallback when a model omits `x/y` or `x1..y2` on `screen_draw`.
+pub(crate) fn resolve_ax_bounds_by_id_only(
+    target: Option<&str>,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> Option<(f64, f64, f64, f64)> {
+    let snap = ax_snap?;
+    let trimmed = target?.trim();
+    if trimmed.is_empty() || is_blank_area_target(trimmed) {
+        return None;
+    }
+    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+    if first_tok.starts_with('e')
+        && first_tok.len() >= 2
+        && first_tok[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        let label = trimmed[first_tok.len()..].trim();
+        let clean = strip_target_noise(label);
+        if let Some(el) = element_by_id(Some(snap), first_tok) {
+            if label.is_empty() || labels_agree(label, &el.title) || labels_agree(&clean, &el.title)
+            {
+                return Some((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64));
+            }
+        }
+        if label.is_empty() {
+            return None;
+        }
+    }
+    let clean = strip_target_noise(trimmed);
+    let mut matches: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for el in snap
+        .elements
+        .iter()
+        .filter(|e| e.enabled && !e.occluded && e.role != "AXStaticText")
+    {
+        let title = el.title.trim();
+        if !title.is_empty()
+            && (title.eq_ignore_ascii_case(trimmed) || title.eq_ignore_ascii_case(&clean))
+        {
+            matches.push((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64));
+            if matches.len() > 1 {
+                return None;
+            }
+        }
+    }
+    matches.into_iter().next()
+}
+
+/// Resolves a rectangular annotation (`rect`, `spotlight`, `annotate_box`, `annotate_spotlight`)
+/// to its verified AX bounding box when targeting a single control, while strictly preserving
+/// intentionally drawn panels, charts, video regions, or multi-button toolbar boxes:
+/// - Explicit `target`: resolves via [`resolve_ax_bounds`] / [`resolve_ax_bounds_by_id_only`].
+/// - Omitted `target`: snaps ONLY when the drawn box is single-control sized (`<= 200x100`),
+///   does not enclose multiple sibling clickable controls, and matches a single scale-compatible
+///   compact clickable control (or one clearly dominant control with IoU >= 0.45).
+pub(crate) fn resolve_ax_bounds_for_box(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    target: Option<&str>,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> Option<(f64, f64, f64, f64)> {
+    let snap = ax_snap?;
+    let (bx1, by1, bx2, by2) = (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
+    let bw = (bx2 - bx1).max(1.0);
+    let bh = (by2 - by1).max(1.0);
+    let cx = (bx1 + bx2) * 0.5;
+    let cy = (by1 + by2) * 0.5;
+
+    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(bounds) = resolve_ax_bounds(cx, cy, t, Some(snap))
+            .or_else(|| resolve_ax_bounds_by_id_only(Some(t), Some(snap)))
+        {
+            return Some(bounds);
+        }
+    }
+
+    // Never collapse an intentionally large section/panel/video box onto a single inner button.
+    if bw > 200.0 || bh > 100.0 {
+        return None;
+    }
+
+    type BoxCandidate = ((f64, f64, f64, f64), f64, f64);
+    let mut centers_inside = 0usize;
+    let mut candidates: Vec<BoxCandidate> = Vec::new();
+    for el in snap.elements.iter().filter(|e| {
+        e.enabled
+            && !e.occluded
+            && is_clickable_control_role(&e.role)
+            && (e.x2 - e.x1).abs() <= 220
+            && (e.y2 - e.y1).abs() <= 90
+    }) {
+        let (ex1, ey1, ex2, ey2) = (
+            (el.x1.min(el.x2)) as f64,
+            (el.y1.min(el.y2)) as f64,
+            (el.x1.max(el.x2)) as f64,
+            (el.y1.max(el.y2)) as f64,
+        );
+        let cw = (ex2 - ex1).max(1.0);
+        let ch = (ey2 - ey1).max(1.0);
+        let ecx = (ex1 + ex2) * 0.5;
+        let ecy = (ey1 + ey2) * 0.5;
+
+        if ecx >= bx1 - 4.0 && ecx <= bx2 + 4.0 && ecy >= by1 - 4.0 && ecy <= by2 + 4.0 {
+            centers_inside += 1;
+            if centers_inside >= 2 {
+                return None;
+            }
+        }
+
+        let iw = (bx2.min(ex2) - bx1.max(ex1)).max(0.0);
+        let ih = (by2.min(ey2) - by1.max(ey1)).max(0.0);
+        let inter = iw * ih;
+        let union = (bw * bh + cw * ch - inter).max(1.0);
+        let iou = inter / union;
+        let d_center = dist_to_rect(cx, cy, ex1, ey1, ex2, ey2);
+
+        let w_compat = (bw <= 90.0 && cw <= 110.0) || (cw >= bw * 0.35 && cw <= bw * 2.5);
+        let h_compat = (bh <= 55.0 && ch <= 65.0) || (ch >= bh * 0.35 && ch <= bh * 2.5);
+        if w_compat && h_compat && (iou >= 0.15 || d_center <= 22.0) {
+            candidates.push(((ex1, ey1, ex2, ey2), iou, d_center));
+        }
+    }
+
+    if candidates.len() == 1 {
+        return Some(candidates[0].0);
+    }
+    if candidates.len() > 1 {
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
+        if candidates[0].1 >= 0.45 && candidates[0].1 >= candidates[1].1 * 1.8 {
+            return Some(candidates[0].0);
+        }
+    }
+    None
+}
+
+/// Shared AX-snapped logical `(cx, cy, radius)` resolver for `AnnotateCircle` across both
+/// `live_runner` and `orchestrator`. Uses coordinate-only safe snapping (ignoring long caption
+/// text) and ensures snapped circles enclose the matched control cleanly.
+pub(crate) fn resolve_legacy_circle(
+    geom: doudive_vision::DisplayGeometry,
+    x: f64,
+    y: f64,
+    radius: f64,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> (f64, f64, f64) {
+    if let Some((nx1, ny1, nx2, ny2)) = resolve_ax_bounds_for_pointer(x, y, None, ax_snap) {
+        let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
+        let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
+        let min_enclosing = ((lx2 - lx1).hypot(ly2 - ly1) * 0.5 + 6.0).clamp(18.0, 120.0);
+        return (
+            (lx1 + lx2) * 0.5,
+            (ly1 + ly2) * 0.5,
+            radius.max(min_enclosing).clamp(18.0, 140.0),
+        );
+    }
+    let (lx, ly) = geom.norm_to_logical(x, y);
+    (lx, ly, radius)
+}
+
+/// Shared AX-snapped logical `(x1, y1, x2, y2)` resolver for `AnnotateBox` and
+/// `AnnotateSpotlight` across both `live_runner` and `orchestrator`.
+pub(crate) fn resolve_legacy_box(
+    geom: doudive_vision::DisplayGeometry,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> (f64, f64, f64, f64) {
+    if let Some((nx1, ny1, nx2, ny2)) = resolve_ax_bounds_for_box(x1, y1, x2, y2, None, ax_snap) {
+        let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
+        let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
+        let (l, r, t, b) = (lx1.min(lx2), lx1.max(lx2), ly1.min(ly2), ly1.max(ly2));
+        return (l - 4.0, t - 4.0, r + 4.0, b + 4.0);
+    }
+    let (a, b) = geom.norm_to_logical(x1, y1);
+    let (c, d) = geom.norm_to_logical(x2, y2);
+    (a, b, c, d)
+}
+
+/// Shared AX-snapped logical `(from_x, from_y, to_x, to_y)` resolver for `AnnotateArrow` across
+/// both `live_runner` and `orchestrator`, stopping 5pt outside any matched control boundary.
+pub(crate) fn resolve_legacy_arrow(
+    geom: doudive_vision::DisplayGeometry,
+    from_x: f64,
+    from_y: f64,
+    to_x: f64,
+    to_y: f64,
+    label: &str,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> (f64, f64, f64, f64) {
+    let (a, b) = geom.norm_to_logical(from_x, from_y);
+    let short_target = {
+        let t = label.trim();
+        (!t.is_empty() && t.chars().count() <= 24).then_some(t)
+    };
+    let (c, d) = if let Some((nx1, ny1, nx2, ny2)) =
+        resolve_ax_bounds_for_pointer(to_x, to_y, short_target, ax_snap)
+    {
+        let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
+        let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
+        let box_pad = [
+            lx1.min(lx2) - 5.0,
+            ly1.min(ly2) - 5.0,
+            lx1.max(lx2) + 5.0,
+            ly1.max(ly2) + 5.0,
+        ];
+        crate::skydive_canvas::box_edge_toward(box_pad, a, b)
+    } else {
+        geom.norm_to_logical(to_x, to_y)
+    };
+    (a, b, c, d)
+}
+
 /// Snaps a drag start point ONLY onto compact draggable controls (`<= 140x90` norm units and not
 /// a document/text/web container) so dragging across a Word paragraph or large text area keeps its
 /// exact start coordinates instead of jumping to the center of the whole page.
@@ -1258,7 +1535,8 @@ pub(crate) fn callout_logical_rect(
     target: &str,
     ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
 ) -> ([f64; 4], (f64, f64)) {
-    if let Some((nx1, ny1, nx2, ny2)) = resolve_ax_bounds(x, y, target, ax_snap) {
+    let target_opt = (!target.trim().is_empty()).then_some(target);
+    if let Some((nx1, ny1, nx2, ny2)) = resolve_ax_bounds_for_pointer(x, y, target_opt, ax_snap) {
         let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
         let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
         let l = lx1.min(lx2);
@@ -1513,6 +1791,9 @@ pub(crate) async fn dispatch_live_action_raw(
     ax_snap: Option<std::sync::Arc<doudive_macos_sys::AxSnapshot>>,
     confirm: LiveConfirmGate,
 ) -> Result<String> {
+    if matches!(action, AgentAction::JdExcel { .. }) {
+        anyhow::bail!("需要在已核验的京东商品采集会话中执行");
+    }
     enforce_live_action_guard_with(
         action,
         mode,
@@ -1563,7 +1844,7 @@ pub(crate) async fn dispatch_live_action_raw(
             "WatchScreen ({reason}) should be handled by the live event loop"
         ));
     }
-    if let Some((out, ticket)) = draw_overlay_action(&action, geom, ax_snap.as_deref()) {
+    if let Some((out, ticket)) = draw_overlay_action(&action, frames, geom, ax_snap.as_deref()) {
         if let Some(ticket) = ticket {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
             while !bridge::annotation_mounted(ticket) {
@@ -1884,7 +2165,7 @@ pub(crate) async fn dispatch_live_action_raw(
                         front_pid,
                         effective_bundle,
                         || pid > 0 && bridge::trigger_menu_cmd(pid, 'A'),
-                        || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
+                        || Ok(pid > 0 && bridge::trigger_menu_cmd(pid, 'V')),
                     )?;
                     std::thread::sleep(Duration::from_millis(160));
                     let changed = !before_paste_sig.is_empty()
@@ -1906,37 +2187,7 @@ pub(crate) async fn dispatch_live_action_raw(
                         ));
                     }
                 } else if should_paste_spreadsheet_tsv(effective_bundle, &content) {
-                    let tsv = normalize_tsv_for_paste(&content);
-                    if bridge::stage_clipboard_for_paste(&tsv) {
-                        let pid = front_pid.unwrap_or(0);
-                        // Never send Cmd+A + Backspace inside a spreadsheet when pasting TSV:
-                        // selecting a single cell and pressing Cmd+A selects the entire sheet!
-                        let via = ctl.paste_staged_clipboard(
-                            false,
-                            false,
-                            80,
-                            front_pid,
-                            effective_bundle,
-                            || false,
-                            || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
-                        )?;
-                        let rows = tsv.lines().count().max(1);
-                        let cols = tsv.lines().next().map_or(1, |l| l.split('\t').count());
-                        bridge::append_log(&format!(
-                            "[ACT] 电子表格 TSV 原子填充 ({sx:.0},{sy:.0}) · {rows}行×{cols}列 · {via}"
-                        ));
-                    } else {
-                        let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
-                        let prefer_keys =
-                            !cfg!(test) && front_pid.is_some_and(bridge::app_prefers_keystrokes);
-                        ctl.fill_text_live_with_keystroke_pref(
-                            &content,
-                            replace,
-                            false,
-                            front_pid,
-                            prefer_keys,
-                        )?;
-                    }
+                    return paste_sheet(&ctl,front_pid,effective_bundle,&content);
                 } else {
                     let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
                     let prefer_keys =
@@ -1990,6 +2241,7 @@ pub(crate) async fn dispatch_live_action_raw(
                 let is_spreadsheet_tsv =
                     !is_mirror && should_paste_spreadsheet_tsv(cur_bundle.as_deref(), &content);
                 let mirror_paste_no_change = std::cell::Cell::new(false);
+                let mut table_receipt = None;
                 dispatch_type_text_with_pre_submit_gate(
                     &content,
                     submit,
@@ -2019,7 +2271,7 @@ pub(crate) async fn dispatch_live_action_raw(
                                 front_pid,
                                 Some("com.apple.ScreenContinuity"),
                                 || false,
-                                || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
+                                || Ok(pid > 0 && bridge::trigger_menu_cmd(pid, 'V')),
                             )?;
                             std::thread::sleep(Duration::from_millis(160));
                             let changed = !before_paste_sig.is_empty()
@@ -2037,35 +2289,7 @@ pub(crate) async fn dispatch_live_action_raw(
                                 mirror_paste_no_change.set(true);
                             }
                         } else if is_spreadsheet_tsv {
-                            let tsv = normalize_tsv_for_paste(&content);
-                            if bridge::stage_clipboard_for_paste(&tsv) {
-                                let pid = front_pid.unwrap_or(0);
-                                let via = ctl.paste_staged_clipboard(
-                                    false,
-                                    false, // NEVER submit before the final pre-submit gate runs!
-                                    80,
-                                    front_pid,
-                                    cur_bundle.as_deref(),
-                                    || false,
-                                    || pid > 0 && bridge::trigger_menu_cmd(pid, 'V'),
-                                )?;
-                                let rows = tsv.lines().count().max(1);
-                                let cols = tsv.lines().next().map_or(1, |l| l.split('\t').count());
-                                bridge::append_log(&format!(
-                                    "[ACT] 电子表格 TSV 原子粘贴 · {rows}行×{cols}列 · {via}"
-                                ));
-                            } else {
-                                let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
-                                let prefer_keys = !cfg!(test)
-                                    && front_pid.is_some_and(bridge::app_prefers_keystrokes);
-                                ctl.fill_text_live_with_keystroke_pref(
-                                    &content,
-                                    false,
-                                    false,
-                                    front_pid,
-                                    prefer_keys,
-                                )?;
-                            }
+                            table_receipt=Some(paste_sheet(&ctl,front_pid,cur_bundle.as_deref(),&content)?);
                         } else {
                             // Always type body with submit=false first so mid-typing veto/chat-switch
                             // is re-checked immediately before pressing Return! Bypass Chinese/IME
@@ -2097,7 +2321,9 @@ pub(crate) async fn dispatch_live_action_raw(
                         }
                     },
                 )?;
-                if mirror_paste_no_change.get() {
+                if let Some(receipt)=table_receipt {
+                    Ok(receipt)
+                } else if mirror_paste_no_change.get() {
                     Ok(format!(
                         "WARNING: Attempted iPhone Mirroring paste ({} chars), but screen showed NO visual change (did NOT press Return). Text remains staged on Mac clipboard for 6s. Try tapping/long-pressing the input field for iOS's native '粘贴' bubble; if iOS blocks Universal Clipboard, suggest switching to the Mac desktop app or enabling iPhone Settings → App → 从其他 App 粘贴 → 允许 & 接力.",
                         content.chars().count()
@@ -2374,13 +2600,38 @@ pub(crate) async fn dispatch_live_action_raw(
 /// Overlay-only tools (Guide mode & Live callout annotations) never touch the OS input stream.
 fn draw_overlay_action(
     action: &AgentAction,
+    frames: &doudive_vision::FrameHub,
     geom: doudive_vision::DisplayGeometry,
     ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
 ) -> Option<(String, Option<u64>)> {
     let mut ticket = None;
     let out = match action {
         AgentAction::ScreenDraw { payload_json } => {
-            bridge::skydive_canvas_apply_json(payload_json);
+            let front_wid = if cfg!(test) {
+                None
+            } else {
+                bridge::frontmost_window_id()
+            };
+            let front_bundle = if cfg!(test) {
+                None
+            } else {
+                bridge::frontmost_bundle_id()
+            };
+            if let Ok(rendered) = crate::skydive_canvas::apply_screen_draw_with_ax(
+                frames,
+                payload_json,
+                front_wid,
+                front_bundle.as_deref(),
+                ax_snap,
+            ) {
+                return Some((
+                    format!(
+                        "Screen visual rendered ({} elements)",
+                        rendered.rendered_count
+                    ),
+                    None,
+                ));
+            }
             "Screen visual rendered"
         }
         AgentAction::AnnotateCallout {
@@ -2412,8 +2663,8 @@ fn draw_overlay_action(
             radius,
             label,
         } => {
-            let (lx, ly) = geom.norm_to_logical(*x, *y);
-            ticket = Some(bridge::overlay_add_circle(lx, ly, *radius, label));
+            let (lx, ly, r) = resolve_legacy_circle(geom, *x, *y, *radius, ax_snap);
+            ticket = Some(bridge::overlay_add_circle(lx, ly, r, label));
             "Circle annotation displayed"
         }
         AgentAction::AnnotateBox {
@@ -2423,8 +2674,7 @@ fn draw_overlay_action(
             y2,
             label,
         } => {
-            let (a, b) = geom.norm_to_logical(*x1, *y1);
-            let (c, d) = geom.norm_to_logical(*x2, *y2);
+            let (a, b, c, d) = resolve_legacy_box(geom, *x1, *y1, *x2, *y2, ax_snap);
             ticket = Some(bridge::overlay_add_box(a, b, c, d, label, false));
             "Box annotation displayed"
         }
@@ -2435,8 +2685,8 @@ fn draw_overlay_action(
             to_y,
             label,
         } => {
-            let (a, b) = geom.norm_to_logical(*from_x, *from_y);
-            let (c, d) = geom.norm_to_logical(*to_x, *to_y);
+            let (a, b, c, d) =
+                resolve_legacy_arrow(geom, *from_x, *from_y, *to_x, *to_y, label, ax_snap);
             ticket = Some(bridge::overlay_add_arrow(a, b, c, d, label));
             "Arrow annotation displayed"
         }
@@ -2447,8 +2697,7 @@ fn draw_overlay_action(
             y2,
             label,
         } => {
-            let (a, b) = geom.norm_to_logical(*x1, *y1);
-            let (c, d) = geom.norm_to_logical(*x2, *y2);
+            let (a, b, c, d) = resolve_legacy_box(geom, *x1, *y1, *x2, *y2, ax_snap);
             ticket = Some(bridge::overlay_add_spotlight(a, b, c, d, label));
             "Spotlight annotation displayed"
         }
@@ -2527,6 +2776,61 @@ pub(crate) fn should_paste_spreadsheet_tsv(bundle: Option<&str>, content: &str) 
 
 fn normalize_tsv_for_paste(content: &str) -> String {
     content.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn sheet_shape(tsv: &str) -> Result<(usize, usize)> {
+    let mut lines = tsv.lines();
+    let cols = lines.next().context("表格为空")?.split('\t').count();
+    let mut rows = 1;
+    for line in lines {
+        rows += 1;
+        let found = line.split('\t').count();
+        anyhow::ensure!(found==cols,"表格第 {rows} 行有 {found} 列，首行有 {cols} 列。尚未粘贴，请先对齐各列，空单元格保留制表符。");
+    }
+    Ok((rows, cols))
+}
+
+/// Stage once, never delete an existing selection or fall back to per-key
+/// navigation if a rectangular paste cannot be delivered.
+fn paste_sheet(
+    ctl: &InputController,
+    front_pid: Option<i32>,
+    bundle: Option<&str>,
+    content: &str,
+) -> Result<String> {
+    let tsv = normalize_tsv_for_paste(content);
+    let (rows, cols) = sheet_shape(&tsv)?;
+    let pid = front_pid.filter(|&p| p > 0).context("无法确认表格进程")?;
+    let wid = bridge::frontmost_window_id().context("无法定位表格窗口")?;
+    anyhow::ensure!(
+        bridge::stage_clipboard_for_paste(&tsv),
+        "剪贴板暂不可用，未逐格输入。请先核实表格焦点。"
+    );
+    let staged = bridge::clipboard_state();
+    let via = ctl.paste_staged_clipboard(
+        false,
+        false,
+        80,
+        front_pid,
+        bundle,
+        || false,
+        || {
+            anyhow::ensure!(
+                bridge::frontmost_app_info().is_some_and(|(p, _)| p == pid)
+                    && bridge::frontmost_window_id() == Some(wid)
+                    && staged.1 == bridge::ClipboardKind::Text
+                    && bridge::clipboard_state() == staged,
+                "表格窗口或剪贴板已变化，未粘贴。"
+            );
+            Ok(bridge::trigger_menu_cmd(pid, 'V'))
+        },
+    )?;
+    bridge::append_log(&format!(
+        "[ACT] 电子表格整块粘贴 · {rows} 行 × {cols} 列 · {via}"
+    ));
+    Ok(format!(
+        "已发出 {rows} 行 × {cols} 列的整块粘贴。请核实首尾行和对应列，未核实前不要重复粘贴。"
+    ))
 }
 
 #[cfg(test)]
@@ -3189,5 +3493,15 @@ mod tests {
             super::normalize_tsv_for_paste("a\tb\r\n1\t2\r3\t4"),
             "a\tb\n1\t2\n3\t4"
         );
+        assert_eq!(
+            super::sheet_shape("品名\t价格\t店铺\n甲\t3.50\t\n乙\t\t商户\n").unwrap(),
+            (3, 3)
+        );
+        assert!(super::sheet_shape("品名\t价格\t店铺\n甲\t3.50")
+            .unwrap_err()
+            .to_string()
+            .contains("第 2 行"));
+        assert!(super::sheet_shape("品名\t价格\n甲\t3\t店铺").is_err());
+        assert!(super::sheet_shape("").is_err());
     }
 }

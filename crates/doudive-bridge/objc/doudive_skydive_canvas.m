@@ -764,6 +764,36 @@ static void DDSkydiveAppendArrowhead(CGMutablePathRef path, CGPoint tip, double 
     CGPathAddLineToPoint(path, NULL, tip.x + cos(backAngle - 0.50) * headLen, tip.y + sin(backAngle - 0.50) * headLen);
 }
 
+// Returns the real rendered display-local (top-left origin) rect of a platter or label element.
+static CGRect DDSkydiveElementLocalRect(DDSkydiveElementRecord *rec) {
+    if (!rec) return CGRectZero;
+    if (rec.platterPanel) {
+        NSRect f = rec.platterPanel.frame;
+        NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+        CGFloat primaryTop = primary ? NSMaxY(primary.frame) : 900.0;
+        CGFloat lx = NSMinX(f) - gSkyScreenOrigin.x;
+        CGFloat ly = (primaryTop - NSMaxY(f)) - gSkyScreenOrigin.y;
+        return CGRectMake(lx, ly, NSWidth(f), NSHeight(f));
+    }
+    if (rec.labelView) {
+        return rec.labelView.frame;
+    }
+    return CGRectZero;
+}
+
+// Exact point on rectangle `r`'s outer boundary facing `target` (top-left local coordinates).
+static CGPoint DDSkydiveRectEdgeToward(CGRect r, CGPoint target) {
+    CGFloat cx = CGRectGetMidX(r);
+    CGFloat cy = CGRectGetMidY(r);
+    CGFloat w = MAX(1.0, CGRectGetWidth(r));
+    CGFloat h = MAX(1.0, CGRectGetHeight(r));
+    CGFloat dx = target.x - cx;
+    CGFloat dy = target.y - cy;
+    CGFloat scale = MAX(fabs(dx) / w, fabs(dy) / h);
+    if (scale <= 0.5) return CGPointMake(cx, cy);
+    return CGPointMake(cx + dx / (2.0 * scale), cy + dy / (2.0 * scale));
+}
+
 static void DDSkydiveAddStrokePair(DDSkydiveElementRecord *rec,
                                    CGPathRef path,
                                    NSColor *strokeColor,
@@ -1220,6 +1250,15 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                                                      options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
                 CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 36.0);
                 CGFloat vh = MAX(ceil(font.pointSize * 1.45) + 20.0, ceil(NSHeight(measured)) + 26.0);
+                if (!streaming && el[@"x"] && el[@"y"]) {
+                    CGFloat newX = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
+                    CGFloat newY = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
+                    if (fabs(newX - existing.labelView.anchorX) > 4.0 ||
+                        fabs(newY - existing.labelView.anchorY) > 4.0) {
+                        existing.labelView.anchorX = newX;
+                        existing.labelView.anchorY = newY;
+                    }
+                }
                 CGFloat sx = existing.labelView.anchorX;
                 CGFloat sy = existing.labelView.anchorY;
                 if (align == NSTextAlignmentCenter) sx -= vw * 0.5;
@@ -1235,6 +1274,15 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 continue;
             }
             if (existing && [kind isEqualToString:@"platter"] && existing.platterPanel) {
+                if (!streaming && el[@"x1"] && el[@"y1"] && el[@"x2"] && el[@"y2"]) {
+                    CGFloat newTopX = (CGFloat)fmin([el[@"x1"] doubleValue], [el[@"x2"] doubleValue]);
+                    CGFloat newTopY = (CGFloat)fmin([el[@"y1"] doubleValue], [el[@"y2"] doubleValue]);
+                    if (fabs(newTopX - existing.platterPanel.logicalTopX) > 4.0 ||
+                        fabs(newTopY - existing.platterPanel.logicalTopY) > 4.0) {
+                        existing.platterPanel.logicalTopX = newTopX;
+                        existing.platterPanel.logicalTopY = newTopY;
+                    }
+                }
                 DDSkydiveLayoutPlatter(existing.platterPanel, el, streaming);
                 idx++;
                 continue;
@@ -1294,6 +1342,40 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGFloat y1 = (CGFloat)([el[@"from_y"] doubleValue] - gSkyScreenOrigin.y);
                 CGFloat x2 = (CGFloat)([el[@"to_x"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat y2 = (CGFloat)([el[@"to_y"] doubleValue] - gSkyScreenOrigin.y);
+
+                // Re-anchor arrow tail directly onto the ACTUAL CoreText-measured & screen-clamped
+                // platter/label rect when `from_element_id` is present (zero estimated-height drift!).
+                CGRect srcRect = CGRectZero;
+                NSString *fromId = [el[@"from_element_id"] isKindOfClass:NSString.class] ? el[@"from_element_id"] : nil;
+                if (fromId.length) {
+                    DDSkydiveElementRecord *srcRec = gSkyElements[fromId];
+                    srcRect = DDSkydiveElementLocalRect(srcRec);
+                    if (!CGRectIsEmpty(srcRect)) {
+                        CGPoint startPt = DDSkydiveRectEdgeToward(CGRectInset(srcRect, -6.0, -6.0), CGPointMake(x2, y2));
+                        x1 = startPt.x;
+                        y1 = startPt.y;
+                    }
+                }
+                // Re-anchor arrow tip onto the outer edge of the AX-snapped target control box
+                // facing the real arrow tail, stopping 5pt clear so button text is never covered.
+                NSArray *tRectArr = [el[@"target_rect"] isKindOfClass:NSArray.class] ? el[@"target_rect"] : nil;
+                if (tRectArr.count == 4) {
+                    CGFloat tl = (CGFloat)([tRectArr[0] doubleValue] - gSkyScreenOrigin.x);
+                    CGFloat tt = (CGFloat)([tRectArr[1] doubleValue] - gSkyScreenOrigin.y);
+                    CGFloat tr = (CGFloat)([tRectArr[2] doubleValue] - gSkyScreenOrigin.x);
+                    CGFloat tb = (CGFloat)([tRectArr[3] doubleValue] - gSkyScreenOrigin.y);
+                    CGRect tBox = CGRectMake(MIN(tl, tr), MIN(tt, tb), MAX(4.0, fabs(tr - tl)), MAX(4.0, fabs(tb - tt)));
+                    CGPoint tipPt = DDSkydiveRectEdgeToward(CGRectInset(tBox, -5.0, -5.0), CGPointMake(x1, y1));
+                    x2 = tipPt.x;
+                    y2 = tipPt.y;
+                    if (!CGRectIsEmpty(srcRect)) {
+                        CGPoint refinedStart = DDSkydiveRectEdgeToward(CGRectInset(srcRect, -6.0, -6.0), CGPointMake(x2, y2));
+                        x1 = refinedStart.x;
+                        y1 = refinedStart.y;
+                    }
+                }
+                if (hypot(x2 - x1, y2 - y1) < 6.0) continue;
+
                 CGFloat width = [el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 3.2;
                 NSColor *col = DDSkydiveColor(el[@"color"], DDAccent());
                 BOOL drawHead = [kind isEqualToString:@"arrow"] || ([kind isEqualToString:@"arc"] && (el[@"arrow"] == nil || [el[@"arrow"] boolValue]));
@@ -1302,9 +1384,25 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGPathMoveToPoint(path, NULL, x1, y1);
                 double backAngle = atan2(y1 - y2, x1 - x2);
                 if ([kind isEqualToString:@"arc"]) {
-                    double bend = el[@"bend"] ? [el[@"bend"] doubleValue] : 0.22;
-                    double mx = (x1 + x2) * 0.5, my = (y1 + y2) * 0.5;
                     double dx = x2 - x1, dy = y2 - y1;
+                    double mx = (x1 + x2) * 0.5, my = (y1 + y2) * 0.5;
+                    double bend;
+                    if (el[@"bend"]) {
+                        // Clamp explicit bend strictly to prevent runaway off-screen Bezier loops.
+                        bend = fmax(-0.36, fmin(0.36, [el[@"bend"] doubleValue]));
+                    } else {
+                        bend = 0.16;
+                        if (!CGRectIsEmpty(srcRect)) {
+                            // Pick the bend sign whose control point bows AWAY from the platter center
+                            // so curved arrows never sweep backward through the floating card.
+                            CGPoint sc = CGPointMake(CGRectGetMidX(srcRect), CGRectGetMidY(srcRect));
+                            double cxPos = mx - dy * bend, cyPos = my + dx * bend;
+                            double cxNeg = mx + dy * bend, cyNeg = my - dx * bend;
+                            double dPos = hypot(cxPos - sc.x, cyPos - sc.y);
+                            double dNeg = hypot(cxNeg - sc.x, cyNeg - sc.y);
+                            if (dNeg > dPos) bend = -bend;
+                        }
+                    }
                     double cx = mx - dy * bend;
                     double cy = my + dx * bend;
                     CGPathAddQuadCurveToPoint(path, NULL, cx, cy, x2, y2);
@@ -1336,12 +1434,15 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
             } else if ([kind isEqualToString:@"circle"]) {
                 CGFloat cx = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat cy = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
-                CGFloat r = MAX(14.0, MIN(220.0, (CGFloat)[el[@"radius"] doubleValue]));
+                CGFloat rawR = [el[@"radius"] doubleValue] > 0.0 ? (CGFloat)[el[@"radius"] doubleValue] : 36.0;
+                CGFloat fallbackR = MAX(14.0, MIN(220.0, rawR));
+                CGFloat rx = el[@"rx"] ? MAX(14.0, MIN(240.0, (CGFloat)[el[@"rx"] doubleValue])) : fallbackR;
+                CGFloat ry = el[@"ry"] ? MAX(14.0, MIN(240.0, (CGFloat)[el[@"ry"] doubleValue])) : fallbackR;
                 CGFloat width = [el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 3.2;
                 NSColor *col = DDSkydiveColor(el[@"color"], DDAccent());
                 NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:0.10])
                                             : [col colorWithAlphaComponent:0.08];
-                CGPathRef path = CGPathCreateWithEllipseInRect(CGRectMake(cx - r, cy - r, r * 2, r * 2), NULL);
+                CGPathRef path = CGPathCreateWithEllipseInRect(CGRectMake(cx - rx, cy - ry, rx * 2.0, ry * 2.0), NULL);
                 DDSkydiveAddStrokePair(rec, path, col, fill, width, YES, delay);
                 CGPathRelease(path);
             } else if ([kind isEqualToString:@"rect"]) {
@@ -1349,8 +1450,15 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGFloat y1 = (CGFloat)([el[@"y1"] doubleValue] - gSkyScreenOrigin.y);
                 CGFloat x2 = (CGFloat)([el[@"x2"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat y2 = (CGFloat)([el[@"y2"] doubleValue] - gSkyScreenOrigin.y);
-                CGRect box = CGRectMake(MIN(x1, x2), MIN(y1, y2), MAX(20.0, fabs(x2 - x1)), MAX(20.0, fabs(y2 - y1)));
-                CGFloat rad = el[@"radius"] ? MAX(0.0, MIN(24.0, [el[@"radius"] doubleValue])) : 12.0;
+                CGFloat rw = MAX(20.0, fabs(x2 - x1));
+                CGFloat rh = MAX(20.0, fabs(y2 - y1));
+                CGRect box = CGRectMake((x1 + x2 - rw) * 0.5, (y1 + y2 - rh) * 0.5, rw, rh);
+                if ([el[@"ax_snapped"] boolValue]) {
+                    box = CGRectInset(box, -4.0, -4.0);
+                }
+                CGFloat maxRad = floor(MIN(CGRectGetWidth(box), CGRectGetHeight(box)) * 0.5);
+                CGFloat reqRad = el[@"radius"] ? MAX(0.0, MIN(24.0, [el[@"radius"] doubleValue])) : 10.0;
+                CGFloat rad = MIN(reqRad, maxRad);
                 CGFloat width = [el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 3.0;
                 NSColor *col = DDSkydiveColor(el[@"color"], DDAccent());
                 NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:0.09])
@@ -1363,12 +1471,15 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGFloat y1 = (CGFloat)([el[@"y1"] doubleValue] - gSkyScreenOrigin.y);
                 CGFloat x2 = (CGFloat)([el[@"x2"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat y2 = (CGFloat)([el[@"y2"] doubleValue] - gSkyScreenOrigin.y);
-                CGRect cutout = CGRectInset(CGRectMake(MIN(x1, x2), MIN(y1, y2), MAX(32.0, fabs(x2 - x1)), MAX(32.0, fabs(y2 - y1))), -8, -8);
+                CGFloat rw = MAX(32.0, fabs(x2 - x1));
+                CGFloat rh = MAX(32.0, fabs(y2 - y1));
+                CGRect cutout = CGRectInset(CGRectMake((x1 + x2 - rw) * 0.5, (y1 + y2 - rh) * 0.5, rw, rh), -8.0, -8.0);
+                CGFloat sRad = MIN(14.0, floor(MIN(CGRectGetWidth(cutout), CGRectGetHeight(cutout)) * 0.5));
                 CAShapeLayer *dim = [CAShapeLayer layer];
                 dim.frame = gSkyView.bounds;
                 CGMutablePathRef sp = CGPathCreateMutable();
                 CGPathAddRect(sp, NULL, gSkyView.bounds);
-                CGPathAddRoundedRect(sp, NULL, cutout, 14, 14);
+                CGPathAddRoundedRect(sp, NULL, cutout, sRad, sRad);
                 dim.path = sp;
                 CGPathRelease(sp);
                 dim.fillRule = kCAFillRuleEvenOdd;
@@ -1376,7 +1487,7 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 [gSkyView.strokeRoot addSublayer:dim];
                 [rec.layers addObject:dim];
                 NSColor *col = DDSkydiveColor(el[@"color"], DDAccent());
-                CGPathRef ring = CGPathCreateWithRoundedRect(cutout, 14, 14, NULL);
+                CGPathRef ring = CGPathCreateWithRoundedRect(cutout, sRad, sRad, NULL);
                 DDSkydiveAddStrokePair(rec, ring, col, nil, 2.8, YES, delay);
                 CGPathRelease(ring);
             } else {

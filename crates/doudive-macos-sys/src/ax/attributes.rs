@@ -105,6 +105,33 @@ pub(super) unsafe fn copy_string_attr(el: AXUIElementRef, name: &str) -> Option<
     cfstring_to_rust(read(el, name).ok()?.0)
 }
 
+// A failed IPC is different from an empty subtree. A scan must not publish
+// a prefix of a list after a renderer timeout.
+pub(super) unsafe fn list_children(el: AXUIElementRef) -> Result<Option<OwnedValue>, AXError> {
+    match read(el, "AXChildren") {
+        Ok(a) if CFGetTypeID(a.0) == CFArrayGetTypeID() => Ok(Some(a)),
+        Err(UNSUPPORTED | NO_VALUE) => Ok(None),
+        _ => Err(INVALID_ELEMENT),
+    }
+}
+
+// Only used after static_layout verified a non-editable, readable label.
+// No selected text, field value, URL or editable element is queried here.
+pub(super) unsafe fn list_label(el: AXUIElementRef) -> Option<String> {
+    thread_local! {
+        static KEYS: OwnedValue = unsafe { names(["AXTitle","AXDescription","AXHelp"]) };
+    }
+    KEYS.with(|keys| {
+        metadata::<3, _>(el, keys, |attrs| {
+            attrs
+                .into_iter()
+                .filter_map(|a| cfstring_to_rust(a))
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or_default()
+        })
+    })
+}
+
 unsafe fn boolean(value: &OwnedValue) -> Option<bool> {
     (CFGetTypeID(value.0) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(value.0))
 }
@@ -245,6 +272,38 @@ pub(super) struct Layout {
     pub role: String,
     pub subrole: Option<String>,
     pub frame: Option<(f64, f64, f64, f64)>,
+}
+
+/// Layout for a bounded static-content walk. No value, child, or input
+/// field is requested in this batch. Only the caller may read static text
+/// after checking its role, subrole and all three privacy flags.
+pub(super) unsafe fn static_layout(el: AXUIElementRef) -> Option<(Layout, bool)> {
+    thread_local! {
+        static KEYS: OwnedValue = unsafe { names(["AXRole","AXPosition","AXSize","AXSubrole",
+            "AXProtectedContent","AXHidden","AXEditable"]) };
+    }
+    KEYS.with(|keys| {
+        metadata::<7, _>(
+            el,
+            keys,
+            |[role, position, size, sub, protected, hidden, editable]| {
+                let layout = Layout {
+                    role: cfstring_to_rust(role)?,
+                    frame: rect(position, size),
+                    subrole: cfstring_to_rust(sub).or_else(|| absent(sub).then(String::new)),
+                };
+                let readable = flag(protected, false) == Some(false)
+                    && flag(hidden, false) == Some(false)
+                    && flag(editable, false) == Some(false)
+                    && layout
+                        .subrole
+                        .as_deref()
+                        .is_some_and(|s| s != "AXSecureTextField");
+                Some((layout, readable))
+            },
+        )
+        .flatten()
+    })
 }
 
 // CopyMultipleAttributeValues reports individual failures as AXValue

@@ -7,7 +7,9 @@ use libc::{c_char, c_void};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-pub use text::{may_review_qualifier, menu_text, same_mandarin_reading, screen_text, ScreenLine};
+pub use text::{
+    may_review_qualifier, menu_text, product_text, same_mandarin_reading, screen_text, ScreenLine,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]

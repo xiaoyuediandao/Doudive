@@ -5595,6 +5595,28 @@ fn expected_site(goal: &str) -> Option<String> {
         else {
             continue;
         };
+        // A browser search/export resolves to a site. Do not demand
+        // that a native app named "京东搜索..." be frontmost afterwards.
+        let jd = target
+            .strip_prefix("浏览器访问")
+            .or_else(|| target.strip_prefix("浏览器进入"))
+            .unwrap_or(target)
+            .strip_prefix("京东")
+            .map(str::trim_start);
+        if jd.is_some_and(|rest| {
+            rest.is_empty()
+                || ["搜", "商城", "网页", "网站", "官网", "然后", "并"]
+                    .iter()
+                    .any(|prefix| rest.starts_with(prefix))
+        }) && !target.contains("客户端")
+            && !target.contains("app")
+            && (goal.contains("搜索")
+                || goal.contains("搜一下")
+                || goal.contains("商品")
+                || target.starts_with("浏览器"))
+        {
+            return Some("jd.com".into());
+        }
         if let Some(url) = target
             .split_whitespace()
             .next()
@@ -5646,6 +5668,7 @@ fn site_matches_origin(site: &str, origin: &str, title: &str) -> bool {
         "openai" => "openai.com",
         "apple" | "苹果" => "apple.com",
         "百度" => "baidu.com",
+        "京东" => "jd.com",
         "微软" | "microsoft" => "microsoft.com",
         "google" | "谷歌" => "google.com",
         "github" => "github.com",
@@ -6046,6 +6069,7 @@ fn is_unverified_save_keypress_receipt(receipt: &str) -> bool {
 
 fn target_family_for_action(action: &AgentAction, pid: i32) -> String {
     match action {
+        AgentAction::JdExcel { .. } => "jd_excel".into(),
         AgentAction::WordDocEdit { target, .. } => format!("word_edit:{target}"),
         AgentAction::TypeText { .. }
         | AgentAction::Fill { .. }
@@ -6333,6 +6357,7 @@ fn canonical_effect_descriptor(
             true,
             true,
         ),
+        AgentAction::JdExcel { .. } => (format!("jd_excel:v{intent_rev}"), false, false),
         AgentAction::WordDocEdit { target, edits_json } => (
             format!("word_edit:{target}:v{intent_rev}:{doc_ver_tag}:{edits_json}"),
             true,
@@ -6352,6 +6377,27 @@ fn canonical_effect_descriptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jd_browser_search_verifies_the_site_instead_of_a_native_app_name() {
+        for goal in [
+            "打开京东搜索咖啡，导出本页商品到 Excel",
+            "打开浏览器访问京东，然后搜索咖啡",
+            "打开京东网站",
+        ] {
+            let reqs = derive_requirements(goal);
+            let site = reqs.expected_site.as_deref().expect("expected a website");
+            assert!(reqs.expected_open_app.is_none());
+            assert!(site_matches_origin(site, "https://search.jd.com", "咖啡"));
+            assert!(!site_matches_origin(
+                site,
+                "https://jd.com.example.org",
+                "京东"
+            ));
+        }
+        assert!(expected_site("打开京东客户端搜索商品").is_none());
+        assert!(expected_site("打开京东金融搜索商品").is_none());
+    }
 
     #[test]
     fn send_hold_blocks_short_reply_return_and_chat_switch_while_allowing_search_box() {

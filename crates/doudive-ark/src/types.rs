@@ -415,6 +415,14 @@ pub enum AgentAction {
     MenuClick {
         path: String,
     },
+    /// Scoped local collection. Model arguments can never supply rows, URLs or file paths.
+    JdExcel {
+        pages: u8,
+        /// Only the dedicated native-speech tool may propose a product
+        /// keyword on the verified JD home page. Never a URL or rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spoken_keyword: Option<String>,
+    },
     /// Zero-token local screen watcher: sleeps locally at $0 cost until screen content genuinely
     /// changes (filtering top menu bar clocks & blinking text carets), coalescing bursts for
     /// `settle_ms` before waking the model to act (e.g. unattended chat auto-reply, build finish).
@@ -615,6 +623,7 @@ impl AgentAction {
                 | Self::OpenApp { .. }
                 | Self::OpenUrl { .. }
                 | Self::MenuClick { .. }
+                | Self::JdExcel { .. }
                 | Self::AxPress { .. }
                 | Self::AxSetValue { .. }
                 | Self::WordDocEdit { .. }
@@ -707,6 +716,7 @@ impl AgentAction {
             Self::OpenUrl { url, .. } => format!("浏览网页 {url}"),
             Self::OpenApp { app_name } => format!("打开应用 {}", app_name),
             Self::MenuClick { path } => format!("触发菜单 {path}"),
+            Self::JdExcel { pages, .. } => format!("整理京东商品并导出 Excel（{pages} 页）"),
             Self::WatchScreen {
                 timeout_sec,
                 reason,
@@ -1348,6 +1358,37 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             anyhow::ensure!(!path.is_empty(), "gui_menu_click 需要非空菜单路径 path");
             AgentAction::MenuClick { path }
         }
+        "gui_jd_excel" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct JdExcelArgs {
+                pages: u8,
+            }
+            let args: JdExcelArgs = serde_json::from_str(args_json)?;
+            anyhow::ensure!(matches!(args.pages, 1 | 2), "只支持当前页或当前页和下一页");
+            AgentAction::JdExcel {
+                pages: args.pages,
+                spoken_keyword: None,
+            }
+        }
+        "gui_jd_search_excel" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SearchArgs {
+                pages: u8,
+                keyword: String,
+            }
+            let args: SearchArgs = serde_json::from_str(args_json)?;
+            let term = args.keyword.trim();
+            anyhow::ensure!(
+                matches!(args.pages, 1 | 2) && valid_jd_product_term(term),
+                "请提供明确的商品关键词和一至两页的范围"
+            );
+            AgentAction::JdExcel {
+                pages: args.pages,
+                spoken_keyword: Some(term.to_owned()),
+            }
+        }
         "gui_watch_screen" => {
             let trimmed = args_json.trim();
             let val: serde_json::Value = if trimmed.is_empty() {
@@ -1662,6 +1703,30 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
         _ => anyhow::bail!(CallIssue::UnknownTool),
     };
     Ok(action)
+}
+
+/// The sole free-form argument on the native JD speech shortcut. The
+/// browser destination and file name are always constructed locally.
+pub fn valid_jd_product_term(term: &str) -> bool {
+    let normalized = term.to_ascii_lowercase();
+    (1..=36).contains(&term.chars().count())
+        && term.chars().any(char::is_alphabetic)
+        && term
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -+".contains(c))
+        && term.chars().filter(|c| c.is_numeric()).count() <= 9
+        && ![
+            "https",
+            "www",
+            "验证码",
+            "密码",
+            "手机号",
+            "口令",
+            "身份证",
+            "地址",
+        ]
+        .iter()
+        .any(|s| normalized.contains(s))
 }
 
 #[cfg(test)]

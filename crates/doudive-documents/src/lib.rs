@@ -16,6 +16,7 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 static BOUND_PUBLISH_LOCK: StdMutex<()> = StdMutex::new(());
 
+pub mod products;
 mod xml;
 pub use xml::{EffectiveStyle, Paragraph};
 const MAIN: &str = "word/document.xml";
@@ -548,7 +549,7 @@ impl Revision {
         }
     }
     /// Write once, verify, then publish without clobbering a user file.
-    /// Use a hidden sibling and link(2), which atomically fails if occupied.
+    /// Publish the hidden sibling atomically and only to an unused name.
     pub fn publish(&self, open: &[Document], cancelled: impl Fn() -> bool) -> Result<PathBuf> {
         ensure!(!cancelled(), "任务已停止");
         let doc = open
@@ -589,7 +590,7 @@ pub fn publish_markdown(
     publish_markdown_recording(markdown, date, cancelled, |_| Ok(()))
 }
 
-/// Record the actual candidate before link(2). A losing name race must
+/// Record the actual candidate before publication. A losing name race must
 /// record the next candidate too. No caller can supply a destination.
 pub fn publish_markdown_recording(
     markdown: &str,
@@ -646,6 +647,31 @@ fn publish_recorded(
     record: impl Fn(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     ensure!(
+        markdown.starts_with("# ") && markdown.len() <= 64 * 1024 && !markdown.contains('\0'),
+        "报告内容无效"
+    );
+    publish_download(
+        home,
+        markdown.as_bytes(),
+        "资料整理",
+        "md",
+        date,
+        cancelled,
+        record,
+    )
+}
+
+/// Only local format adapters choose the basename and extension.
+fn publish_download(
+    home: &Path,
+    data: &[u8],
+    title: &'static str,
+    extension: &'static str,
+    date: &str,
+    cancelled: impl Fn() -> bool,
+    record: impl Fn(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    ensure!(
         date.len() == 10
             && date.bytes().enumerate().all(|(i, b)| {
                 if i == 4 || i == 7 {
@@ -655,10 +681,6 @@ fn publish_recorded(
                 }
             }),
         "无法确定报告日期"
-    );
-    ensure!(
-        markdown.starts_with("# ") && markdown.len() <= 64 * 1024 && !markdown.contains('\0'),
-        "报告内容无效"
     );
     let parent = home.join("Downloads");
     let folder = fs::symlink_metadata(&parent).context("无法读取下载目录")?;
@@ -673,7 +695,7 @@ fn publish_recorded(
     };
     publish_new(
         &parent,
-        markdown.as_bytes(),
+        data,
         cancelled,
         |n| {
             let suffix = if n == 1 {
@@ -681,11 +703,59 @@ fn publish_recorded(
             } else {
                 format!("（{n}）")
             };
-            format!("资料整理-{date}{suffix}.md")
+            format!("{title}-{date}{suffix}.{extension}")
         },
         verify,
         record,
     )
+}
+
+/// A GUI app may be able to create and rename its own file in Downloads
+/// even when macOS rejects hard links there. Never use a replacing rename.
+struct StagedFile<'a> {
+    path: &'a Path,
+    identity: fs::Metadata,
+    moved: bool,
+}
+
+impl StagedFile<'_> {
+    fn is_ours(&self) -> bool {
+        fs::symlink_metadata(self.path).is_ok_and(|m| {
+            m.is_file() && m.dev() == self.identity.dev() && m.ino() == self.identity.ino()
+        })
+    }
+
+    fn commit(&mut self, destination: &Path) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+            let from = CString::new(self.path.as_os_str().as_bytes())?;
+            let to = CString::new(destination.as_os_str().as_bytes())?;
+            // SAFETY: Both C strings live through this synchronous call.
+            // RENAME_EXCL also rejects a symlink or file created after record().
+            if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+                self.moved = true;
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if !matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS)
+            ) {
+                return Err(error);
+            }
+        }
+        // Volumes without exclusive rename still need atomic no-clobber.
+        fs::hard_link(self.path, destination)
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if !self.moved && self.is_ours() {
+            let _ = fs::remove_file(self.path);
+        }
+    }
 }
 
 fn publish_new(
@@ -706,13 +776,11 @@ fn publish_new(
         .mode(0o600)
         .open(&scratch)
         .context("无法在目标目录创建新文件，请检查文件夹权限")?;
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-    let _guard = Scratch(scratch.clone());
+    let mut staged = StagedFile {
+        path: &scratch,
+        identity: pending.metadata()?,
+        moved: false,
+    };
     pending.write_all(data)?;
     pending.sync_all()?;
     use std::io::Seek;
@@ -723,24 +791,25 @@ fn publish_new(
         .read_to_end(&mut persisted)?;
     ensure!(persisted == data, "新文件回读失败，未发布");
     verify()?;
-    let fd = pending.metadata()?;
-    let actual = fs::symlink_metadata(&scratch)?;
-    ensure!(
-        actual.is_file() && fd.ino() == actual.ino() && fd.dev() == actual.dev(),
-        "临时文件已变化"
-    );
+    ensure!(staged.is_ours(), "临时文件已变化");
     for n in 1..=250 {
         ensure!(!cancelled(), "任务已停止");
         let path = parent.join(filename(n));
-        if path.try_exists()? {
-            continue;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("无法检查目标文件名"),
         }
         record(&path)?;
         ensure!(!cancelled(), "任务已停止");
         verify()?;
-        match fs::hard_link(&scratch, &path) {
+        ensure!(staged.is_ours(), "临时文件已变化");
+        match staged.commit(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(e).context("没有权限在目标文件夹保存新文件，请检查文件夹访问权限")
+            }
             Err(e) => return Err(e).context("当前磁盘无法安全创建新文件"),
         }
     }

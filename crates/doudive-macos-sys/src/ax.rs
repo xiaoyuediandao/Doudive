@@ -25,6 +25,8 @@ mod literal;
 pub use literal::{visible_literal, LiteralIdentity};
 mod page;
 pub(crate) mod picker;
+pub use page::jd::{JdAdvance, JdElement, JdElementKind, JdGrid, JdPager};
+pub use page::list::{ListNode, ListPage, ListPager, ListRole};
 pub use page::{public_route, Document};
 
 /// A readable control from a macOS Accessibility snapshot.
