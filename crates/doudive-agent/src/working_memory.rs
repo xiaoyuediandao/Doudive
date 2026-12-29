@@ -14,7 +14,8 @@ const MAX_OBJECTIVE_CHARS: usize = 420;
 const MAX_AMENDMENTS: usize = 8;
 const MAX_CONSTRAINTS: usize = 8;
 const MAX_LOCATIONS: usize = 12;
-const MAX_FINDINGS: usize = 10;
+const MAX_FINDINGS: usize = 16;
+const MAX_FINDING_CHARS: usize = 260;
 const MAX_FAILURES: usize = 8;
 const MAX_RECENT_STEPS: usize = 12;
 
@@ -153,7 +154,7 @@ impl TaskWorkingMemory {
     }
 
     pub(crate) fn record_finding(&mut self, finding: &str) {
-        let clean = clip_chars(finding, 160);
+        let clean = clip_chars(finding, MAX_FINDING_CHARS);
         if clean.is_empty() || self.verified_findings.iter().any(|f| f == &clean) {
             return;
         }
@@ -184,6 +185,45 @@ impl TaskWorkingMemory {
             self.failed_actions.remove(0);
         }
         self.failed_actions.push((key, 1));
+    }
+
+    /// Renders a focused cross-app handoff block when the foreground application changes on an
+    /// unbroken chain (e.g. after exploring Books pages and switching to Antigravity IDE), so the
+    /// model arrives with its complete multi-phase objective and accumulated learning notes instead
+    /// of arriving empty-handed and asking the user what to do.
+    pub(crate) fn render_cross_app_handoff(&self) -> String {
+        if self.primary_objective.is_empty() && self.verified_findings.is_empty() {
+            return String::new();
+        }
+        let mut lines = Vec::new();
+        if !self.primary_objective.is_empty() {
+            lines.push(format!("- 多阶段总目标：{}", self.primary_objective));
+        }
+        if !self.amendments.is_empty() {
+            lines.push(format!("- 中途补充/更正：{}", self.amendments.join(" → ")));
+        }
+        if !self.constraints.is_empty() {
+            lines.push(format!(
+                "- 必须遵守的约束/禁忌：{}",
+                self.constraints.join("；")
+            ));
+        }
+        if !self.visited_locations.is_empty() {
+            lines.push(format!(
+                "- 已探索的应用/页面：{}",
+                self.visited_locations.join(" → ")
+            ));
+        }
+        if !self.verified_findings.is_empty() {
+            lines.push("- 已记录的跨页学习/观察笔记：".to_owned());
+            for (idx, finding) in self.verified_findings.iter().enumerate() {
+                lines.push(format!("  {}. {finding}", idx + 1));
+            }
+        }
+        format!(
+            "[跨应用任务交接备忘（已切换前台应用：请基于上述目标与累计观察笔记直接推进交付，严禁空手反问用户或提前 done）]\n{}\n",
+            lines.join("\n")
+        )
     }
 
     /// Renders working memory for prompt injection:
@@ -321,5 +361,28 @@ mod tests {
         assert!(!rendered.contains("原声语音指令"));
         assert!(rendered.contains("Chrome · 商品详情"));
         assert!(rendered.contains("支付成功"));
+    }
+
+    #[test]
+    fn renders_cross_app_handoff_with_multi_page_learning_notes() {
+        let mut mem = TaskWorkingMemory::new("原声语音指令（6420ms）");
+        assert!(mem.render_cross_app_handoff().is_empty());
+
+        mem.record_spoken_goal(
+            "打开本地图书App，点击并学习各个页面交互与结构，然后把学到的需求整理输入给Antigravity做开发",
+        );
+        mem.record_location("图书");
+        mem.record_finding(
+            "书库页：左侧固定导航栏含正在阅读/书库/合集/书店，右侧网格展示书籍封面与阅读进度条",
+        );
+        mem.record_finding("阅读页：顶部浮动工具栏含目录、Aa字体主题(浅色/深色/护眼)、搜索与书签，支持选中文本高亮批注");
+        mem.record_location("Antigravity");
+
+        let handoff = mem.render_cross_app_handoff();
+        assert!(handoff.contains("跨应用任务交接备忘"));
+        assert!(handoff.contains("Antigravity做开发"));
+        assert!(handoff.contains("1. 书库页"));
+        assert!(handoff.contains("2. 阅读页"));
+        assert!(handoff.contains("图书 → Antigravity"));
     }
 }

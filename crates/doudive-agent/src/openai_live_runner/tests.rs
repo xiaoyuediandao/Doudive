@@ -292,8 +292,14 @@ fn prompts_enforce_tool_execution_and_continuous_completion() {
     assert!(flag_prompt.contains("Doudive"));
     assert!(flag_prompt.contains("严禁透露任何底层模型名称"));
     assert!(flag_prompt.contains("annotate_callout"));
+    assert!(flag_prompt.contains("多阶段学习与跨应用交付"));
     assert!(rt_prompt.contains("Doudive"));
     assert!(rt_prompt.contains("用户鼠标位置"));
+
+    let astra_prompt = build_astra_custom_instructions("", false);
+    assert!(astra_prompt.contains("多阶段深度学习与跨应用交付"));
+    assert!(astra_prompt.contains("record_intent(notes="));
+    assert!(astra_prompt.contains("严禁空手反问"));
 }
 
 #[test]
@@ -2322,7 +2328,7 @@ async fn live_astra_eco_handoff_e2e() {
         .tool_calls
         .iter()
         .find_map(|tc| match &tc.action {
-            AgentAction::RecordIntent { intent } if !intent.trim().is_empty() => {
+            AgentAction::RecordIntent { intent, .. } if !intent.trim().is_empty() => {
                 Some(intent.trim().to_owned())
             }
             _ => None,

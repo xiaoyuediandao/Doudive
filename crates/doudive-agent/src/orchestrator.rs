@@ -10080,12 +10080,16 @@ impl Execution {
 
         // Dispatch the approved operation.
         match action {
-            AgentAction::RecordIntent { intent } => Ok((
-                format!("Intent recorded: {intent}"),
-                false,
-                false,
-                sys_one_ms,
-            )),
+            AgentAction::RecordIntent { intent, notes } => {
+                let msg = match (intent.trim(), notes.as_deref().map(str::trim)) {
+                    ("", Some(n)) if !n.is_empty() => format!("Note recorded: {n}"),
+                    (i, Some(n)) if !i.is_empty() && !n.is_empty() => {
+                        format!("Intent recorded: {i}; note recorded: {n}")
+                    }
+                    (i, _) => format!("Intent recorded: {i}"),
+                };
+                Ok((msg, false, false, sys_one_ms))
+            }
             AgentAction::ScreenDraw { payload_json } => {
                 bridge::set_status(PillStatusCode::Guiding, "Guiding · 屏幕领航");
                 let front_wid = if cfg!(test) {

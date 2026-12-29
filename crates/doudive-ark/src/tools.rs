@@ -949,22 +949,29 @@ pub(crate) fn scoped_system_prompt(mode: OperatingMode, custom: &str, program: b
 屏幕标注与分步领航：当用户让你指出位置（「XX 在哪」「指给我看」「标出关键按钮」「讲讲这几个位置」）时，首选 `annotate_callout`（自动避让 Tips 气泡 + 动态指示箭头，可设 `step_number=1,2,3` 一次标出多个关键点，绝不画巨框套住整块面板）；需要实时手写圈画/公式推导/红笔批改或高光时用 `screen_ink`（支持 `canvas_id` 路由到独立浮动白板 `screen_canvas` 或拍卷辅导舞台 `camera_stage`）；局部精准指点用 `screen_point`；当用户让你「教我一步步做 / 带我操作一遍」时，用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出第 1 步并等待用户操作，每步完成后自动推进到下一步直至结束；清屏时调用 `clear_annotations`。用户偏好：{custom}")
 }
 
-/// Ultra-lightweight Eco-mode handoff tool injected only on audio-bearing turns so `gpt-6.3-astra`
-/// reliably records the spoken goal alongside its first action even under `tool_choice="required"`.
+/// Universal multi-phase goal & cross-app learning scratchpad tool.
+/// Injected on native-audio and multi-step desktop turns so the model reliably persists:
+/// 1) the full decomposed multi-phase goal, deliverables & negative constraints (`intent`), and
+/// 2) structured cross-page / cross-app observations (`notes`) that survive audio rollbacks,
+///    Eco handoffs, chain compactions, and app switches (e.g. exploring Books -> briefing an IDE).
 pub fn record_intent_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "record_intent",
-        "description": "极简省费接力专用：当本轮语音指令需要多步完成时，与第一步动作并行调用一次，用不超过30字完整还原用户目标与否定约束（如不要发送/别碰某按钮），供第2步起自动切至低价视觉模型接力。",
+        "description": "多阶段目标与跨页学习备忘（与操作并行调用）：1) 原声语音或复杂多阶段任务第1步时，把完整分阶段目标、最终交付物与否定约束写入 intent（≤160字）；2) 浏览多个页面/应用做学习、调研、对比或整理开发需求时，每看完一个关键页面顺手把本页观察到的界面结构、核心功能、交互亮点或待实现要点写入 notes（≤240字），切到目标应用（如 IDE/文档/聊天框）时即可基于累计笔记直接落地交付。",
         "parameters": {
             "type": "object",
             "properties": {
                 "intent": {
                     "type": "string",
-                    "description": "用户原声指令的准确简明目标与约束（不超过30字）"
+                    "description": "完整的多阶段目标、最终交付物与否定约束（首步规划时必填；后续仅追加笔记时可省略）"
+                },
+                "notes": {
+                    "type": "string",
+                    "description": "本页/本阶段新观察到的具体信息、UI布局、功能逻辑或待交付要点（支持跨页多次追加）"
                 }
             },
-            "required": ["intent"]
+            "required": []
         }
     })
 }

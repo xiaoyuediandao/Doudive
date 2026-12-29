@@ -489,10 +489,12 @@ pub enum AgentAction {
     },
 
     // --- On-Screen Annotation / Teaching actions ---
-    /// Lightweight Eco-mode handoff tool: records the spoken goal alongside Step 1's action
-    /// so Steps 2..N can hand off seamlessly to low-cost vision models (`gpt-6.1-terra` Standard).
+    /// Universal multi-phase goal & cross-app learning scratchpad tool:
+    /// records the decomposed multi-phase goal (`intent`) alongside Step 1's action AND
+    /// accumulates structured cross-page observations (`notes`) across app switches.
     RecordIntent {
         intent: String,
+        notes: Option<String>,
     },
     /// Skydive-style native desktop visual canvas batch: giant open-space display typography
     /// (`label`), Liquid Glass floating platters (`platter`), curved connectors (`arc`/`arrow`),
@@ -799,7 +801,15 @@ impl AgentAction {
                     "记录长期偏好与 SOP".into()
                 }
             }
-            Self::RecordIntent { intent } => format!("记录目标 {intent}"),
+            Self::RecordIntent { intent, notes } => {
+                match (intent.trim(), notes.as_deref().map(str::trim)) {
+                    ("", Some(n)) if !n.is_empty() => format!("记录学习笔记 {n}"),
+                    (i, Some(n)) if !i.is_empty() && !n.is_empty() => {
+                        format!("记录目标 {i} · 笔记 {n}")
+                    }
+                    (i, _) => format!("记录目标 {i}"),
+                }
+            }
             Self::ScreenInk { .. } => "墨水动态批注".into(),
             Self::ScreenCanvas { .. } => "草稿白板窗口".into(),
             Self::CameraStage { .. } => "拍卷辅导舞台".into(),
@@ -1508,8 +1518,17 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
                 .map(str::trim)
                 .unwrap_or_default()
                 .to_owned();
-            anyhow::ensure!(!intent.is_empty(), "record_intent 需要非空 intent");
-            AgentAction::RecordIntent { intent }
+            let notes = val
+                .get("notes")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            anyhow::ensure!(
+                !intent.is_empty() || notes.is_some(),
+                "record_intent 需要非空 intent 或 notes"
+            );
+            AgentAction::RecordIntent { intent, notes }
         }
         "screen_draw" => {
             let val: serde_json::Value = serde_json::from_str(args_json)?;
@@ -2167,5 +2186,39 @@ mod tests {
                 description: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn record_intent_supports_goal_notes_and_both() {
+        assert_eq!(
+            parse_tool_call(
+                "record_intent",
+                r#"{"intent":"打开图书学习各页并交给Antigravity开发"}"#
+            )
+            .unwrap(),
+            AgentAction::RecordIntent {
+                intent: "打开图书学习各页并交给Antigravity开发".into(),
+                notes: None,
+            }
+        );
+        assert_eq!(
+            parse_tool_call("record_intent", r#"{"notes":"书库页含左侧导航与封面网格"}"#).unwrap(),
+            AgentAction::RecordIntent {
+                intent: String::new(),
+                notes: Some("书库页含左侧导航与封面网格".into()),
+            }
+        );
+        assert_eq!(
+            parse_tool_call(
+                "record_intent",
+                r#"{"intent":"探索图书","notes":"阅读页支持深色主题与批注"}"#,
+            )
+            .unwrap(),
+            AgentAction::RecordIntent {
+                intent: "探索图书".into(),
+                notes: Some("阅读页支持深色主题与批注".into()),
+            }
+        );
+        assert!(parse_tool_call("record_intent", r#"{"intent":"   ","notes":""}"#).is_err());
     }
 }

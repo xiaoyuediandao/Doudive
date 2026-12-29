@@ -506,6 +506,7 @@ fn build_flagship_custom_instructions(user_custom: &str) -> String {
        - 【只看/问答/列建议】若用户说「只看这页」「别打开」「别改」「先列修改意见」「讲讲区别」，严禁点击、输入或改文件！直接用 `present_brief` 在屏幕留白处展示分节结论、未核实项、操作边界、来源依据或带编号 ①②③ 的修改建议清单（需要指出具体位置时配合 `annotate_callout`），然后用 `done(summary=\"\")` 结束本轮。\n\
        - 【遇歧义/缺信息/受阻】仅遇到同名文件无法区分、关键选择缺失、真实权限不足或需本人完成认证时，调用 `ask_user(kind, question, options)` 暂停等待用户回复，绝不要把问题塞进 `done(summary)`。\n\
        - 【授权执行】凡用户明确要求操作电脑或按已选清单修改文档，每一轮直接调用 `gui_*` / `gui_word_doc` 实际执行并回读核验；不在当前画面的已安装桌面 App 立即 `gui_open_app` 切到前台。只有所有必需项均有真实证据支撑时才提议 `done`。\n\
+       - 【多阶段学习与跨应用交付】遇到「打开 A 学习/浏览各页面，再把学到的交给 B 做开发/整理/写作」这类多阶段任务时，绝不刚打开 A 看一眼就切去 B 空手反问用户！须先在 A 内主动点击浏览多个核心页面并记录真实观察（可用 `record_intent(notes=...)` 累积笔记），切到 B 后直接把结构化学习结果与需求完整写入 B 的输入区再按边界决定是否提交。\n\
     2. 持续自主推进与边界守卫：按最新指令和画面操作。点击后先检查结果，画面、焦点或目标位置不确定时只执行一步再观察。不要提前提交、按回车或重复切换同一开关。相同方法两次无进展先重新定位，仍无法确认调用 `ask_user` 说明阻碍。界面可操作就直接执行，明确仍在加载才单独用 `gui_wait(ms, until_stable=true)`。已获授权的常规点击、滚动与查找自己完成，优先用现有工具，不让用户代劳。\n\
     3. 边说边做与过滤无关语音：执行中用户新说的话会以 `[用户刚刚说]` 注入。若明显是旁人闲聊或环境音直接忽略；若是补充、纠正、取消某项或「别发」，立即服从并放弃冲突的旧动作。\n\
     4. 精准定位与指哪问哪（全桌面 App 与手机镜像通用）：上下文附带的 `[用户鼠标位置]` 记录用户当前鼠标坐标及悬停控件；点击/输入优先带 `[AX_TREE]` `e编号` 和名称（如 `e14 搜索`）；无 AX 控件的画面依据最新画面坐标与 `[聚焦小窗口原图特写]` 刻度操作；旧坐标在目标变化后绝不盲点。\n\
@@ -530,6 +531,10 @@ fn build_astra_custom_instructions(user_custom: &str, eco_mode: bool) -> String 
     【Doudive · 屏幕真人助手准则】\n\
     1. 像靠谱的真人同事一样听懂并落地：你直接听取用户原声语音并实时看到桌面画面与 `[AX_TREE]`，支持连续多轮自然对话。\n\
        - 【行动优先，一做到底 & 连贯组合动作】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台（用户要打开手机/iPhone 镜像时直调 `gui_open_app(\"iPhone Mirroring\")`）；打开明确网址直接用 `gui_open_url`（勿拆成点地址栏→输入→回车三步）；对确定且安全的小连招（例如“点击搜索框 / `gui_hotkey(\"cmd l\")` 聚焦地址栏 + `gui_type(content, submit=true)` 直接输入并回车”）尽量在**同一轮连续返回多个工具调用**，**严禁把“输入文字”和“单独按 Return”拆成两轮**，彻底避免机械的“截一张图只点一下”；**`gui_open_url` / `gui_click` 后系统已自动等待页面稳定，除非画面正中央出现明确加载转圈/进度条，否则禁止额外单独调用 `gui_wait` 空转浪费回合**；点击同一链接或按钮 1 次无跳转时，**绝不原地连点 3 次或拖拽普通标题**，立即换路径（`gui_open_url`、顶部菜单快捷键或滚动）。\n\
+       - 【多阶段深度学习与跨应用交付（拒绝只做动作不理解）】当用户布置多阶段或跨应用任务（例如「打开 A 应用点击各页面学习，再把学到的交给 B 应用做开发/写文档/发总结」）：\n\
+         ① **先锁完整目标**：第 1 步（尤其原声语音任务）务必与首个动作并行调用 `record_intent(intent=\"完整拆解用户多阶段目标、最终交付物与否定约束\")`，确保全程不跑偏、不遗忘后半程。\n\
+         ② **真正多页探索并做笔记**：被要求「学习 / 点击各个页面看看 / 调研」时，**严禁刚打开应用看一眼就离开！** 必须主动点击并浏览该应用至少 2~4 个不同核心页面/标签页/详情页（如导航栏目、具体内容页、功能/设置面板等），每看完一页顺手并行调用 `record_intent(notes=\"本页界面布局、核心功能、交互亮点或待实现要点\")` 累积真实观察。\n\
+         ③ **带着成果落地交付，严禁空手反问**：切到目标应用（如 Antigravity、IDE、文档、聊天框）后，必须基于累计笔记定位其输入框，**直接将结构化、可执行的学习总结与开发需求完整输入进去**（尊重发送边界：仅当用户明确要求发送/提交/开始执行时才提交回车，否则填好完整内容后提示用户确认）；**严禁只切到目标应用后反问用户「你要我做什么？」就提前 `done`！**\n\
        - 【通用 OS 菜单探索原则（拒绝盲猜撞墙）】上下文中的 `[应用菜单与快捷键]` 实时列出了当前前台 Mac 应用的全部原生菜单命令与精确快捷键（如 `主屏幕(cmd+1)`、`放大(cmd+plus)`）。凡遇到画面里找不到返回/主页/切换/缩放/功能入口、或同一操作 1~2 次无进展时，**严禁盲猜快捷键或死磕原地点击**，立刻先对照 `[应用菜单与快捷键]`：带括号快捷键的直接用 `gui_hotkey(...)`，无快捷键或深层菜单命令直接用 `gui_menu_click(\"菜单 > 子项\")` 触发，必要时 `gui_zoom` 看细节。\n\
        - 【零费用盯屏值守（严禁假答应后结束）】凡用户要求「盯着画面 / 等对方回复后继续聊 / 等编译、下载或页面刷新完成后处理 / 持续值守」，**必须调用 `gui_watch_screen(timeout_sec, settle_ms, reason)` 进入零费用事件监听**（可先在同一轮调用 `screen_draw` 简短告知用户正在守候，紧接着调用 `gui_watch_screen`）；**严禁口头画一句「收到，我盯着」然后调用 `done` 退出！** 画面出现有效新消息时系统会自动唤醒你并附最新画面，超时未变可再次调用 `gui_watch_screen` 续守，直到达成目标或用户叫停。\n\
        - 【整理表格】沿用用户指定的范围和列名。优先用本轮提供且匹配的批量导出工具。直接在表格内输入时选中起始单元格，用制表符分列、换行分行，一次提交多行，避免逐格输入和文本编辑器中转。核对首尾行、列与保存回执。错位时只修正自己刚写入的区域，禁止全选清空。\n\
@@ -1606,7 +1611,7 @@ impl WarmResponsesWs {
         );
         let should_prewarm = settings.use_openai_native_audio()
             && base_url.trim_end_matches('/') == doudive_config::DEFAULT_OPENAI_BASE_URL;
-        let prewarm_extra_tools = if settings.is_astra_eco_mode()
+        let prewarm_extra_tools = if settings.use_openai_native_audio()
             && doudive_config::is_openai_native_audio_model(&model)
         {
             vec![doudive_ark::tools::record_intent_tool_schema()]
@@ -5174,6 +5179,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     };
     let mut export_session = crate::web_export::Session::default();
     let mut working_memory = crate::working_memory::TaskWorkingMemory::new(base_goal);
+    let had_native_audio_goal = initial_audio_wav.is_some();
     let mut resume_banner = trusted_resume.then(|| goal.to_owned());
     let mut eco_handoff_goal: Option<String> =
         (eco_mode && initial_audio_wav.is_none()).then(|| base_goal.to_owned());
@@ -5786,6 +5792,9 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             .and_then(|a| a.web.as_ref())
             .map(|w| format!("{}|{}", w.origin, w.title));
         let cur_view_identity = (front_pid_now, front_wid_now, cur_web_title);
+        let app_switched_from_prev_step = prev_view_identity
+            .as_ref()
+            .is_some_and(|(prev_pid, _, _)| prev_pid.is_some() && *prev_pid != front_pid_now);
         let view_identity_changed = prev_view_identity
             .as_ref()
             .is_none_or(|prev| prev != &cur_view_identity);
@@ -6006,7 +6015,18 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
             ));
         }
         if step > 1 {
-            let wm_block = working_memory.render_for_prompt(prev_response_id.is_none());
+            let wm_block = if prev_response_id.is_none() {
+                working_memory.render_for_prompt(true)
+            } else if app_switched_from_prev_step {
+                let mut block = working_memory.render_cross_app_handoff();
+                let fail_block = working_memory.render_for_prompt(false);
+                if !fail_block.is_empty() {
+                    block.push_str(&fail_block);
+                }
+                block
+            } else {
+                working_memory.render_for_prompt(false)
+            };
             if !wm_block.is_empty() {
                 prompt.push_str(&wm_block);
             }
@@ -6027,7 +6047,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     );
                 } else {
                     prompt.push_str(
-                        "[原声语音指令] 请直接听取本轮附带的用户语音，结合当前桌面截图与控件立即执行对应操作（严格遵守否定词如「先别点/不要发」）；若语音是提问、讲解或屏幕指路，优先用 `screen_draw`（统一使用 `platter` 液态玻璃浮板 + 简短自然口语 `spoken`，勿加 `●`）回复；若仅为无关环境噪音或咳嗽请静默调用 done(summary=\"\")。\n",
+                        "[原声语音指令] 请直接听取本轮附带的用户语音，结合当前桌面截图与控件立即执行对应操作（严格遵守否定词如「先别点/不要发」）；若为多步或跨应用复杂任务，首步与首个动作并行调用 `record_intent(intent=\"完整多阶段目标、交付物与约束\")` 锁定主线；若语音是提问、讲解或屏幕指路，优先用 `screen_draw`（统一使用 `platter` 液态玻璃浮板 + 简短自然口语 `spoken`，勿加 `●`）回复；若仅为无关环境噪音或咳嗽请静默调用 done(summary=\"\")。\n",
                     );
                 }
                 let checkpoint = exec.task_ledger.build_stateless_checkpoint();
@@ -6056,7 +6076,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 prompt.push_str(&format!("{resumed_txt}\n"));
             } else if step_has_native_audio {
                 prompt.push_str(
-                    "[新一轮用户原声指令] 请直接听取本轮附带的用户语音，结合前面多轮对话上下文与当前最新画面行动或用 `screen_draw`（大字/液态玻璃浮板 + 简短 `spoken` 语音）回应；若仅为无关杂音请静默调用 done(summary=\"\")。\n",
+                    "[新一轮用户原声指令] 请直接听取本轮附带的用户语音，结合前面多轮对话上下文与当前最新画面行动或用 `screen_draw`（大字/液态玻璃浮板 + 简短 `spoken` 语音）回应；若是多步或跨应用复杂任务，与首个动作并行调用 `record_intent(intent=...)` 锁定完整目标；若仅为无关杂音请静默调用 done(summary=\"\")。\n",
                 );
             } else {
                 prompt.push_str(&format!("[新一轮用户指令] {current_goal}\n"));
@@ -6163,6 +6183,14 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         {
             prompt.push_str(
                 "[极简接力提示] 本步请与操作并行调用一次 `record_intent(intent=\"完整还原用户原声目标与全部否定约束\")`，以便后续步骤切入低费模型继续执行。\n",
+            );
+        } else if had_native_audio_goal
+            && step > 1
+            && working_memory.primary_objective.is_empty()
+            && settings.use_unified_native_audio()
+        {
+            prompt.push_str(
+                "[目标锁定提示] 本任务由原声语音发起且尚未记录目标，请与本步操作并行调用一次 `record_intent(intent=\"完整还原用户原声的多阶段目标、交付物与否定约束\")`，防止多步切换应用后遗忘主线。\n",
             );
         }
         if oscillating {
@@ -6559,10 +6587,11 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
         if settings.enable_auto_memory && memory_relevant {
             context_tools.push(doudive_ark::tools::memory_tool_schema());
         }
-        if eco_mode
-            && eco_handoff_goal.is_none()
-            && doudive_config::is_openai_native_audio_model(&step_model)
-        {
+        let include_record_intent = settings.use_unified_native_audio()
+            || (eco_mode
+                && eco_handoff_goal.is_none()
+                && doudive_config::is_openai_native_audio_model(&step_model));
+        if include_record_intent && !opts.single_marker && !opts.read_article {
             context_tools.push(doudive_ark::tools::record_intent_tool_schema());
         }
 
@@ -7559,20 +7588,43 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     continue;
                 }
             }
-            if let AgentAction::RecordIntent { intent } = &inv.action {
-                let cleaned = intent.trim();
-                if !cleaned.is_empty() {
-                    eco_handoff_goal = Some(cleaned.to_owned());
-                    current_goal = cleaned.to_owned();
-                    working_memory.record_spoken_goal(cleaned);
+            if let AgentAction::RecordIntent { intent, notes } = &inv.action {
+                let cleaned_intent = intent.trim();
+                let cleaned_notes = notes.as_deref().map(str::trim).unwrap_or("");
+                let mut feedback = Vec::new();
+                if !cleaned_intent.is_empty() {
+                    if eco_mode {
+                        eco_handoff_goal = Some(cleaned_intent.to_owned());
+                    }
+                    current_goal = cleaned_intent.to_owned();
+                    working_memory.record_spoken_goal(cleaned_intent);
                     export_scope =
                         export_scope.and_then(|scope| scope.narrowed(Some(&working_memory)));
                     exec.task_ledger
-                        .sync_extracted_intent(cleaned, settings.enable_system_one_probe);
-                    remember(exec, format!("用户意图：{cleaned}"));
-                    bridge::append_log(&format!("[ECO] 首跳并行提取意图：{cleaned}"));
+                        .sync_extracted_intent(cleaned_intent, settings.enable_system_one_probe);
+                    remember(exec, format!("用户意图：{cleaned_intent}"));
+                    bridge::append_log(&format!("[INTENT] 锁定多阶段目标：{cleaned_intent}"));
+                    feedback.push("Goal recorded".to_owned());
                 }
-                step_outputs.push((inv.call_id, "Intent recorded for low-cost handoff.".into()));
+                if !cleaned_notes.is_empty() {
+                    working_memory.record_finding(cleaned_notes);
+                    remember(exec, format!("页面观察笔记：{}", clip(cleaned_notes, 160)));
+                    bridge::append_log(&format!(
+                        "[MEMORY] 跨页学习笔记（第 {} 条）：{}",
+                        working_memory.verified_findings.len(),
+                        clip(cleaned_notes, 100)
+                    ));
+                    feedback.push(format!(
+                        "Note saved ({} total)",
+                        working_memory.verified_findings.len()
+                    ));
+                }
+                let out_msg = if feedback.is_empty() {
+                    "Recorded.".to_owned()
+                } else {
+                    format!("{}.", feedback.join("; "))
+                };
+                step_outputs.push((inv.call_id, out_msg));
                 continue;
             }
 
