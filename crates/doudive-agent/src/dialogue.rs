@@ -478,6 +478,19 @@ impl Execution {
         {
             return Ok(Some(goal));
         }
+        // Exact, page-scoped aggregate questions can be answered locally.
+        // Let the live runner bind the foreground document first. Do not
+        // send an unrelated screenshot to the dialogue model while waiting.
+        if !spoken
+            && settings.enable_ax_tree
+            && settings.operating_mode == doudive_config::OperatingMode::Live
+            && crate::web_export::query::parse(&goal).is_some()
+            && bridge::frontmost_bundle_id()
+                .as_deref()
+                .is_some_and(crate::page_read::browser)
+        {
+            return Ok(Some(goal));
+        }
         let engaged = self.dialogue.lock().engaged();
         if !should_understand(&goal, engaged) {
             return Ok(Some(self.enrich_with_history(&goal)));

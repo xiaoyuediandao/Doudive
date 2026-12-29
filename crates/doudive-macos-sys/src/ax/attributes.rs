@@ -123,11 +123,22 @@ pub(super) unsafe fn list_label(el: AXUIElementRef) -> Option<String> {
     }
     KEYS.with(|keys| {
         metadata::<3, _>(el, keys, |attrs| {
-            attrs
+            let mut strings = attrs
                 .into_iter()
                 .filter_map(|a| cfstring_to_rust(a))
-                .find(|s| !s.trim().is_empty())
-                .unwrap_or_default()
+                .filter(|t| !t.trim().is_empty());
+            let label = strings.next().unwrap_or_default();
+            if label.ends_with(['…', '⋯']) || label.ends_with("...") {
+                let prefix = label.trim_end_matches(['…', '⋯', '.', ' ']);
+                if prefix.chars().count() >= 3 {
+                    if let Some(full) =
+                        strings.find(|v| v.starts_with(prefix) && v.len() > label.len())
+                    {
+                        return full;
+                    }
+                }
+            }
+            label
         })
     })
 }

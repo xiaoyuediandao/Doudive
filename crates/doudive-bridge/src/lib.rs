@@ -15,6 +15,7 @@ pub use text::{
 #[derive(Clone, Copy)]
 struct RawCallbacks {
     on_frame_bgra: extern "C" fn(*const u8, u32, u32, u32, u32, f64, f64, f64, f64, f64),
+    on_frame_unchanged: extern "C" fn(),
     on_audio_pcm: extern "C" fn(*const f32, u32),
     on_clip_ready: extern "C" fn(*const u8, u32),
     on_brief_action: extern "C" fn(*const c_char),
@@ -237,6 +238,8 @@ pub enum BridgeEvent {
         bytes_per_row: u32,
         geometry: DisplayGeometry,
     },
+    /// Zero-copy notification from ScreenCaptureKit that the screen pixels did not change.
+    FrameUnchanged,
     AudioPcm(Vec<f32>),
     ClipReady(Option<Vec<u8>>),
     BriefAction(String),
@@ -317,6 +320,13 @@ extern "C" fn cb_frame(
             scale_factor: scale,
         },
     });
+}
+
+extern "C" fn cb_frame_unchanged() {
+    if !CAPTURING.load(Ordering::Acquire) {
+        return;
+    }
+    emit(BridgeEvent::FrameUnchanged);
 }
 
 // The UI can cancel while the driver is opening. Only the first nonempty
@@ -432,6 +442,7 @@ where
 
     let raw = RawCallbacks {
         on_frame_bgra: cb_frame,
+        on_frame_unchanged: cb_frame_unchanged,
         on_audio_pcm: cb_audio,
         on_clip_ready: cb_clip,
         on_brief_action: cb_brief,

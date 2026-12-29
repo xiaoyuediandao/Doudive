@@ -1,5 +1,6 @@
 //! Interpret one *visible* search grid. Use each card's price/sales baseline
 //! spacing as the local scale, never a fixed screen position or column count.
+use super::evidence::{category, offer_note};
 use doudive_bridge::ScreenLine;
 use doudive_documents::products::Product;
 use doudive_macos_sys::AxSnapshot;
@@ -146,31 +147,6 @@ pub(super) fn price(text: &str) -> Option<(u64, String)> {
     .find(|m| suffix.contains(m))
     .unwrap_or("");
     Some((cents, label.to_owned()))
-}
-
-pub(super) fn category(text: &str) -> &'static str {
-    // A query alone doesn't establish the category of each result.
-    [
-        "白酒",
-        "红葡萄酒",
-        "葡萄酒",
-        "啤酒",
-        "黄酒",
-        "威士忌",
-        "牛奶",
-        "奶粉",
-        "咖啡",
-        "洗发水",
-        "纸巾",
-        "耳机",
-        "笔记本电脑",
-        "平板电脑",
-        "手机壳",
-        "手机",
-    ]
-    .into_iter()
-    .find(|s| text.contains(s))
-    .unwrap_or("未标明")
 }
 
 fn clean(text: &str) -> String {
@@ -434,10 +410,13 @@ fn parse(mut lines: Vec<Line>, bounds: [i32; 4], aspect: f64, visual: bool) -> G
         let rank = band(&column, p.y - gap / 2, gap / 6);
         let mut category = category(&format!("{name} {rank}"));
         let shop_only = category == "未标明";
-        if shop_only {
+        if shop_only && !super::evidence::compatibility_reference(&name) {
             category = self::category(&shop);
         }
         let mut notes = vec![];
+        if let Some(note) = offer_note(&name) {
+            notes.push(note)
+        }
         if visual {
             notes.push("画面识别待核");
         }

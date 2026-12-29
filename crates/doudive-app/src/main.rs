@@ -293,18 +293,19 @@ fn check_devices() -> Result<()> {
     let buffers = mic.clone();
     let video = frames.clone();
     bridge::init_bridge(move |event| match event {
-        BridgeEvent::AudioPcm(pcm) => buffers.lock().unwrap().push((started.elapsed(), pcm.len())),
-        BridgeEvent::FrameBgra { width, height, .. } => {
-            video
-                .lock()
-                .unwrap()
-                .push((started.elapsed(), width, height))
-        }
+        BridgeEvent::AudioPcm(pcm) => buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((started.elapsed(), pcm.len())),
+        BridgeEvent::FrameBgra { width, height, .. } => video
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((started.elapsed(), width, height)),
         _ => {}
     });
     let prepared = bridge::prepare_idle_mic();
     let prepare = started.elapsed();
-    let before_open = mic.lock().unwrap().len();
+    let before_open = mic.lock().unwrap_or_else(|e| e.into_inner()).len();
     anyhow::ensure!(before_open == 0, "准备期间意外收到音频");
     println!(
         "Microphone graph prepared={prepared} elapsed_ms={} idle_buffers={before_open}",
@@ -337,10 +338,10 @@ fn check_devices() -> Result<()> {
         "Input watch samples={} external_start={} query_median_us={}",
         10 - missing,
         appeared,
-        cost[cost.len() / 2]
+        cost.get(cost.len() / 2).copied().unwrap_or(0)
     );
-    let mic = mic.lock().unwrap();
-    let frames = frames.lock().unwrap();
+    let mic = mic.lock().unwrap_or_else(|e| e.into_inner());
+    let frames = frames.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((t, w, h)) = frames.first() {
         println!(
             "ScreenCaptureKit first={}ms {}x{} changed_frames={}",

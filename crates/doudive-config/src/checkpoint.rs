@@ -65,7 +65,11 @@ impl Checkpoint {
         hash.update(account.expose().as_bytes());
         hash.update(&[0]);
         hash.update(policy);
-        hash.finish().as_ref().try_into().unwrap()
+        let fin = hash.finish();
+        let mut out = [0u8; 32];
+        let n = fin.as_ref().len().min(32);
+        out[..n].copy_from_slice(&fin.as_ref()[..n]);
+        out
     }
 
     pub fn save(&self, bytes: &[u8], scope: &[u8; 32]) -> Result<()> {
@@ -129,7 +133,10 @@ impl Checkpoint {
             "任务记录不完整"
         );
         let (iv, sealed) = data.split_at_mut(NONCE_LEN);
-        let nonce = aead::Nonce::assume_unique_for_key(iv[..].try_into().unwrap());
+        let nonce_bytes: [u8; NONCE_LEN] = iv[..]
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("任务记录长度异常"))?;
+        let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
         let opened = self
             .key
             .open_in_place(nonce, aead::Aad::from(scope), sealed)

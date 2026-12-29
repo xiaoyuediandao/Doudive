@@ -1176,6 +1176,7 @@ impl DoudiveRuntime {
             if matches!(
                 event,
                 BridgeEvent::FrameBgra { .. }
+                    | BridgeEvent::FrameUnchanged
                     | BridgeEvent::AudioPcm(_)
                     | BridgeEvent::ClipReady(_)
                     | BridgeEvent::ConfirmDecision(_)
@@ -1223,6 +1224,13 @@ impl DoudiveRuntime {
                 }
                 self.frames
                     .push_bgra(width, height, bytes_per_row, geometry, bgra);
+            }
+            BridgeEvent::FrameUnchanged => {
+                let capturing = self.capturing.lock();
+                if !*capturing && !self.has_fixture() {
+                    return;
+                }
+                self.frames.confirm_unchanged();
             }
             BridgeEvent::AudioPcm(mut samples) => {
                 self.diagnostic().audio(&samples, false);
@@ -5635,47 +5643,48 @@ impl Execution {
                 eprintln!("SOURCE reveal");
                 continue;
             }
-            if step == 1 && research.as_ref().is_some_and(|v| v.direct.is_some()) {
-                let info = research.as_mut().unwrap();
-                let pid = self
-                    .observation
-                    .lock()
-                    .as_ref()
-                    .map(|s| s.app_pid)
-                    .filter(|v| *v > 0)
-                    .context("未能确认官网窗口")?;
-                if self
-                    .reveal_listing(
-                        &mut forms::Observation {
-                            desktop: Some(&mut desktop),
-                            geom,
-                            jpeg: &jpeg_bytes,
-                            audio: None,
-                            copies: &[],
-                            context: &context,
-                            settings: &settings,
-                            research: Some(info),
-                        },
-                        pid,
-                    )
-                    .await?
-                {
-                    self.nack_context.lock().take();
-                    self.remember("已重新打开官网并核对当前发布记录".into());
-                    if settings.completion_tip {
-                        self.tip("已打开发布记录");
+            if step == 1 {
+                if let Some(info) = research.as_mut().filter(|v| v.direct.is_some()) {
+                    let pid = self
+                        .observation
+                        .lock()
+                        .as_ref()
+                        .map(|s| s.app_pid)
+                        .filter(|v| *v > 0)
+                        .context("未能确认官网窗口")?;
+                    if self
+                        .reveal_listing(
+                            &mut forms::Observation {
+                                desktop: Some(&mut desktop),
+                                geom,
+                                jpeg: &jpeg_bytes,
+                                audio: None,
+                                copies: &[],
+                                context: &context,
+                                settings: &settings,
+                                research: Some(info),
+                            },
+                            pid,
+                        )
+                        .await?
+                    {
+                        self.nack_context.lock().take();
+                        self.remember("已重新打开官网并核对当前发布记录".into());
+                        if settings.completion_tip {
+                            self.tip("已打开发布记录");
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                // A stale bookmark cannot answer the user. Discard it and
-                // return to exactly the first step of the verified site flow.
-                if let Some(old) = info.direct.take() {
-                    self.return_home(&mut desktop, old, &context, &info.site, &settings)
-                        .await?;
-                    invalidated += 1;
-                    list_scan.applied(None);
-                    desktop.applied();
-                    continue;
+                    // A stale bookmark cannot answer the user. Discard it and
+                    // return to exactly the first step of the verified site flow.
+                    if let Some(old) = info.direct.take() {
+                        self.return_home(&mut desktop, old, &context, &info.site, &settings)
+                            .await?;
+                        invalidated += 1;
+                        list_scan.applied(None);
+                        desktop.applied();
+                        continue;
+                    }
                 }
             }
             if step == 1 && research.is_some() && settings.enable_ax_tree {
@@ -6390,9 +6399,14 @@ impl Execution {
                     .is_some_and(|t| t.is_started());
                 let event = tokio::select! {
                     biased;
-                    verdict = async { compare_job.0.as_mut().unwrap().await }, if compare_job.0.is_some() => {
+                    verdict = async {
+                        match compare_job.0.as_mut() {
+                            Some(job) => Some(job.await),
+                            None => None,
+                        }
+                    }, if compare_job.0.is_some() => {
                         compare_job.0 = None;
-                        if let Ok(Ok(v)) = verdict {
+                        if let Some(Ok(Ok(v))) = verdict {
                             monitor.apply_compare_verdict(v);
                         }
                         continue;
@@ -8972,17 +8986,14 @@ impl Execution {
                 (*start_x, *start_y) = source.point();
             }
             &snapped
-        } else if let Some((x, y)) = indicator {
+        } else if let (Some((x, y)), Some((_, el))) = (indicator, choice.as_ref()) {
             snapped = AgentAction::Click {
                 x,
                 y,
-                target: {
-                    let el = &choice.as_ref().unwrap().1;
-                    if el.title.is_empty() {
-                        el.value.clone()
-                    } else {
-                        el.title.clone()
-                    }
+                target: if el.title.is_empty() {
+                    el.value.clone()
+                } else {
+                    el.title.clone()
                 },
             };
             &snapped
@@ -10640,8 +10651,11 @@ impl Execution {
                     settings.action_speed,
                     settings.cursor_mode,
                     move |ctl, spd| {
-                        bridge::overlay_click_ripple(lx, ly);
-                        ctl.double_click(lx, ly, spd)
+                        let res = ctl.double_click(lx, ly, spd);
+                        if res.is_ok() {
+                            bridge::overlay_click_ripple(lx, ly);
+                        }
+                        res
                     },
                 )
                 .await?;
@@ -10659,8 +10673,11 @@ impl Execution {
                     settings.action_speed,
                     settings.cursor_mode,
                     move |ctl, spd| {
-                        bridge::overlay_click_ripple(lx, ly);
-                        ctl.right_click(lx, ly, spd)
+                        let res = ctl.right_click(lx, ly, spd);
+                        if res.is_ok() {
+                            bridge::overlay_click_ripple(lx, ly);
+                        }
+                        res
                     },
                 )
                 .await?;
@@ -10689,8 +10706,11 @@ impl Execution {
                     settings.action_speed,
                     settings.cursor_mode,
                     move |ctl, spd| {
-                        bridge::overlay_click_ripple(lx, ly);
-                        ctl.long_press(lx, ly, hold_ms, right, spd)
+                        let res = ctl.long_press(lx, ly, hold_ms, right, spd);
+                        if res.is_ok() {
+                            bridge::overlay_click_ripple(lx, ly);
+                        }
+                        res
                     },
                 )
                 .await?;
@@ -10722,8 +10742,11 @@ impl Execution {
                     settings.action_speed,
                     settings.cursor_mode,
                     move |ctl, spd| {
-                        bridge::overlay_click_ripple(lx, ly);
-                        ctl.modifier_click(lx, ly, &mods, spd, bundle.as_deref())
+                        let res = ctl.modifier_click(lx, ly, &mods, spd, bundle.as_deref());
+                        if res.is_ok() {
+                            bridge::overlay_click_ripple(lx, ly);
+                        }
+                        res
                     },
                 )
                 .await?;
@@ -10958,8 +10981,11 @@ impl Execution {
                         settings.action_speed,
                         settings.cursor_mode,
                         move |ctl, spd| {
-                            bridge::overlay_click_ripple(lx, ly);
-                            ctl.select_option_at(lx, ly, &opt, pid, spd)
+                            let res = ctl.select_option_at(lx, ly, &opt, pid, spd);
+                            if res.is_ok() {
+                                bridge::overlay_click_ripple(lx, ly);
+                            }
+                            res
                         },
                     )
                     .await?;
@@ -11100,7 +11126,9 @@ impl Execution {
                 .await?;
                 Ok((format!("Opened app {app_name}"), false, true, sys_one_ms))
             }
-            AgentAction::JdExcel { .. } => anyhow::bail!("只允许从已绑定的京东搜索结果导出"),
+            AgentAction::JdExcel { .. } | AgentAction::WebExcel { .. } => {
+                anyhow::bail!("只允许从已绑定的网页导出")
+            }
             AgentAction::WordDocInspect {
                 target,
                 query,
@@ -11262,9 +11290,9 @@ fn brief_tip(msg: &str) -> String {
     if let Some(end) = prefix.rfind(['。', '！', '？', '\n']) {
         let sentence = &prefix[..end];
         if sentence.chars().count() >= 9 {
-            return format!("{}{}", sentence, prefix[end..].chars().next().unwrap())
-                .trim()
-                .to_owned();
+            if let Some(punct) = prefix[end..].chars().next() {
+                return format!("{sentence}{punct}").trim().to_owned();
+            }
         }
     }
     format!("{}…", prefix.trim_end())

@@ -52,7 +52,9 @@ fn parse_line(line: &str, list: bool) -> Option<Assignment<'_>> {
         .chars()
         .last()
         .filter(|t| matches!(t, '。' | '；' | ';'));
-    let body = delimiter.map_or(raw, |t| raw.strip_suffix(t).unwrap().trim_end());
+    let body = delimiter
+        .and_then(|t| raw.strip_suffix(t))
+        .map_or(raw, str::trim_end);
     for (left, right) in [
         ('“', '”'),
         ('「', '」'),

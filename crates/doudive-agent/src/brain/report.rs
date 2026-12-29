@@ -242,7 +242,9 @@ fn cue(text: &str, first: char) -> Option<(&'static str, Cue)> {
                             做 一个 个 一份 份 一 横向 对比 比较 分析 成 把 结果 为 以 格式 里面 里 中"),
         ] {
             for word in words.split_ascii_whitespace() {
-                map.entry(word.chars().next().unwrap()).or_default().push((word, cue));
+                if let Some(ch) = word.chars().next() {
+                    map.entry(ch).or_default().push((word, cue));
+                }
             }
         }
         for bucket in map.values_mut() {

@@ -1,5 +1,6 @@
 //! Prefer the complete rendered grid. The only automatic page change is
 //! a single guarded press of its verified pager. OCR never selects a target.
+mod list;
 use super::{grid, Collected, Grid, Page};
 use crate::live_runner::{LiveConfirmGate, WriteDispatchContext};
 use crate::orchestrator::DoudiveRuntime;
@@ -32,6 +33,7 @@ pub(super) struct Scan {
     epoch: u64,
     bounds: [i32; 4],
     geom: DisplayGeometry,
+    general: bool,
 }
 
 impl Scan {
@@ -40,21 +42,19 @@ impl Scan {
         gate: &LiveConfirmGate,
         observed: &AxSnapshot,
         epoch: u64,
-        home: bool,
+        home: Option<bool>,
     ) -> Result<Self> {
         let ctx = gate.dispatch_ctx.clone().context("缺少本次执行许可")?;
         let barge = gate.barge_abort.clone().context("无法响应语音暂停")?;
         let doc = observed
             .document
             .clone()
-            .filter(|d| {
-                if home {
-                    d.is_jd_home()
-                } else {
-                    d.is_jd_search()
-                }
+            .filter(|d| match home {
+                Some(true) => d.is_jd_home(),
+                Some(false) => d.is_jd_search(),
+                None => d.can_read_list(),
             })
-            .context("请定位到京东搜索结果")?;
+            .context("请定位到已核实的网页")?;
         let bounds = observed
             .web
             .as_ref()
@@ -81,6 +81,7 @@ impl Scan {
             epoch,
             bounds,
             geom,
+            general: home.is_none(),
         })
     }
 
@@ -108,8 +109,12 @@ impl Scan {
                     .latest()
                     .is_some_and(|f| f.geometry == self.geom)
                 && self.epoch == ctx.ledger.share_epoch()
-                && self.doc.original_tab(),
-            "SCENE_CHANGED: 已离开原搜索页面"
+                && if self.general {
+                    self.doc.list_tab()
+                } else {
+                    self.doc.original_tab()
+                },
+            "SCENE_CHANGED: 已离开原网页"
         );
         let settings = self.rt.settings.read();
         ensure!(
@@ -770,6 +775,9 @@ impl Scan {
                 self.check(CheckStage::FinalCommit).is_err()
                     || pager.as_ref().is_some_and(|p| !p.still_current(&self.doc))
             })?;
+            self.ctx
+                .ledger
+                .observe_export_source(&self.ctx.ticket, &self.doc, subject);
             bridge::append_log(&format!(
                 "[PERF] 京东写入并回读 {} 条 · {}ms",
                 rows.len(),

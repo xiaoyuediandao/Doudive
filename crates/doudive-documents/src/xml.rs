@@ -560,7 +560,7 @@ impl Body {
             return Ok(format!("{}{}{}", &raw[..end], content, &raw[end..]));
         }
         let a = p.runs.first().context("缺少段落内容")?.start;
-        let b = p.runs.last().unwrap().end;
+        let b = p.runs.last().context("缺少段落内容")?.end;
         Ok(format!(
             "{}{}{}",
             &self.xml[p.range.start..a],
@@ -913,10 +913,9 @@ impl Body {
                         }
                         ensure!(raw.len() <= MAX_XML as usize, "正文长度超限");
                     }
-                    chunks.push((
-                        here.paragraphs[0].range.start..here.paragraphs.last().unwrap().range.end,
-                        raw,
-                    ));
+                    let first_para = here.paragraphs.first().context("正文为空")?;
+                    let last_para = here.paragraphs.last().context("正文为空")?;
+                    chunks.push((first_para.range.start..last_para.range.end, raw));
                     changes += 1;
                 }
             }

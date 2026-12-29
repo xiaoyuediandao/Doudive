@@ -965,7 +965,9 @@ impl Execution {
             let rows = ids.len();
             #[cfg(feature = "desktop-check")]
             eprintln!("SITE release rows={rows} chars={size} scrolled={scrolled}");
-            let [l, t, r, b] = snap.web.as_ref().unwrap().bounds;
+            let Some([l, t, r, b]) = snap.web.as_ref().map(|w| w.bounds) else {
+                continue;
+            };
             let doc = snap.document.clone().context("原网页已变化")?;
             self.adopt_observation(Some(snap));
             if rows >= 2 {

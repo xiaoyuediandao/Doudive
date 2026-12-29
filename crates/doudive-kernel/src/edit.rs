@@ -83,7 +83,13 @@ impl Edit {
                     .checked_add(edit.replacement.len())
                     .ok_or(EditError::Invalid)?;
                 // Include partially overlapping matches, even in UTF-8.
-                rest = &original[offset + edit.find.chars().next().unwrap().len_utf8()..];
+                let step = edit
+                    .find
+                    .chars()
+                    .next()
+                    .ok_or(EditError::Invalid)?
+                    .len_utf8();
+                rest = &original[offset + step..];
             }
             if matches == 0 {
                 return Err(EditError::Missing);

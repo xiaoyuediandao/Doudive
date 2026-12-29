@@ -1218,10 +1218,10 @@ pub(crate) fn match_menu_item_path(asked: &str, entries: &[MenuEntryMeta]) -> Me
         return MenuMatchResult::NotFound(Vec::new());
     };
     let matches_way = |way: &[String], entry: &MenuEntryMeta| -> bool {
-        let Some(entry_leaf) = entry.path.last() else {
+        let (Some(entry_leaf), Some(want_leaf)) = (entry.path.last(), way.last()) else {
             return false;
         };
-        if normalize_menu_token(entry_leaf) != *way.last().unwrap() {
+        if normalize_menu_token(entry_leaf) != *want_leaf {
             return false;
         }
         if way.len() == 1 {
@@ -1856,7 +1856,7 @@ impl AxEngine {
                         )
                     })
                     .or(win_clip);
-                if let Some((l, t, r, b)) = web_clip {
+                if let Some(clip @ (l, t, r, b)) = web_clip {
                     if r <= l || b <= t {
                         continue;
                     }
@@ -1878,14 +1878,7 @@ impl AxEngine {
                             && local_content(address.as_ref(), app_pid, self.native_container);
                         local_pane = web_areas.len() == 1 && native_resource;
                         document = address.and_then(|url| {
-                            Document::new(
-                                web.0,
-                                root_el,
-                                app_pid,
-                                web_clip.unwrap(),
-                                url,
-                                native_resource,
-                            )
+                            Document::new(web.0, root_el, app_pid, clip, url, native_resource)
                         });
                         web_page = Some(WebPage {
                             in_dialog: false,

@@ -46,6 +46,9 @@ const EVENT_WINDOW: usize = 48;
 const MAX_AUDIO_LAG: Duration = Duration::from_millis(1500);
 const MAX_VIDEO_AGE: Duration = Duration::from_millis(125);
 const SLOW_WRITE_THRESHOLD: Duration = Duration::from_millis(120);
+/// Minimum inter-packet spacing for PCM audio frames (official Seed-Realtime 1.0 requires
+/// steady ~20ms/640B cadence; 16ms absorbs OS timer jitter on live ticks while smoothing bursts).
+const MIN_AUDIO_PACING: Duration = Duration::from_millis(16);
 
 enum Packet {
     Audio(Box<[u8; PACKET_SAMPLES * 2]>),
@@ -371,6 +374,14 @@ async fn write_media(
             }
         };
         let is_video = receipt.is_some();
+        if is_audio {
+            if let Some(prev) = last_audio {
+                let wait = MIN_AUDIO_PACING.saturating_sub(prev.elapsed());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
         let write_start = Instant::now();
         let deadline = if is_video {
             write_start + MAX_AUDIO_LAG
@@ -667,5 +678,27 @@ mod tests {
         assert_eq!(*latest.jpeg, vec![2; 16]);
         let _ = latest.ack.send(true);
         assert!(rx2.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn backlogged_audio_packets_are_paced_without_bursting() {
+        let (live, mut peer) = pair(32768).await;
+        for i in 0..6u8 {
+            live.audio([i; PACKET_SAMPLES * 2]).unwrap();
+        }
+        let t0 = Instant::now();
+        for i in 0..6u8 {
+            let pkt = read_json(&mut peer).await;
+            assert_eq!(pkt["type"], "input_audio_buffer.append");
+            assert_eq!(
+                STANDARD.decode(pkt["audio"].as_str().unwrap()).unwrap(),
+                vec![i; PACKET_SAMPLES * 2]
+            );
+        }
+        assert!(
+            t0.elapsed() >= Duration::from_millis(70),
+            "6 backlogged audio packets must be paced (~16ms gap), elapsed={:?}",
+            t0.elapsed()
+        );
     }
 }

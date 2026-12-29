@@ -1,8 +1,13 @@
-//! Collect rendered JD search cards locally. Never accept product data, a
+//! Collect rendered web lists and tables locally. Never accept rows, a
 //! page number, a next-page URL or a destination path from the model.
 mod direct;
+pub(crate) use direct::standard_order;
+mod evidence;
+mod extract;
 mod grid;
 mod labels;
+mod plan;
+pub(crate) mod query;
 mod scan;
 mod structured;
 
@@ -13,6 +18,21 @@ use doudive_documents::products::{Product, MAX_ROWS};
 use doudive_macos_sys::{ax::Document, AxSnapshot};
 use grid::{Card, Grid};
 use std::sync::Arc;
+
+/// A search can finish at a different origin than the shop homepage.
+/// Only the bound browser document, including the search tab and query,
+/// can prove that route. A model-provided URL or page title cannot.
+pub(crate) fn verified_search_site(doc: &Document, keyword: Option<&str>) -> Option<&'static str> {
+    if doc.is_jd_search() && keyword.is_none_or(|s| doc.jd_keyword_matches(s)) {
+        Some("jd.com")
+    } else if plan::Shop::Mall.results(doc, keyword) {
+        Some("tmall.com")
+    } else if plan::Shop::Market.results(doc, keyword) {
+        Some("taobao.com")
+    } else {
+        None
+    }
+}
 
 /// Text requests can constrain the tool before inference. The original
 /// native-audio path has no local transcript, so only a real recording can
@@ -25,7 +45,7 @@ pub(crate) enum Scope {
 }
 
 impl Scope {
-    fn requested(goal: &str, audio: bool) -> Option<Self> {
+    pub(crate) fn requested(goal: &str, audio: bool) -> Option<Self> {
         if audio
             && goal
                 .trim()
@@ -123,6 +143,17 @@ impl Scope {
                 "销量",
                 "销售情况",
                 "products",
+                "产品",
+                "列表",
+                "文章",
+                "新闻",
+                "条目",
+                "名言",
+                "表格",
+                "数据表",
+                "这张表",
+                "table",
+                "list",
             ])
             || !has(&[
                 "整理", "生成", "保存", "写", "记录", "记下", "列成", "做成", "导出", "汇总",
@@ -151,6 +182,11 @@ impl Scope {
             "这一页",
             "本页",
             "当前页",
+            "当前网页",
+            "当前页面",
+            "这个网页",
+            "这个页面",
+            "该页面",
             "当前这一页",
             "thispage",
             "currentpage",
@@ -199,7 +235,10 @@ impl Scope {
 /// Only an unambiguous keyword from the original typed instruction may
 /// initiate navigation. Do not extract one from AX, model prose or a URL.
 fn search_term(goal: &str) -> Option<&str> {
-    if !goal.contains("京东")
+    search_term_for(goal, "京东")
+}
+fn search_term_for<'a>(goal: &'a str, brand: &str) -> Option<&'a str> {
+    if !goal.contains(brand)
         || !goal.contains("搜")
         || [
             "筛选",
@@ -229,7 +268,7 @@ fn search_term(goal: &str) -> Option<&str> {
     {
         return None;
     }
-    let (_, after) = goal.split_once("京东")?;
+    let (_, after) = goal.split_once(brand)?;
     let (between, tail) = after.split_once("搜")?;
     let middle = between.trim_matches(['，', ',', '。', ' ']);
     if !matches!(
@@ -292,6 +331,7 @@ pub(crate) struct Session {
     binding: Option<(u64, u64, u64)>,
     first: Option<(Arc<Document>, Collected)>,
     entry: Entry,
+    plan: Option<plan::Plan>,
     saved: Option<String>,
     started: bool,
     interrupted: bool,
@@ -323,13 +363,41 @@ impl Session {
         summary: Option<&crate::working_memory::TaskWorkingMemory>,
     ) -> Option<Scope> {
         self.entry = Entry::Results;
+        self.plan = None;
         let ax = ax?;
         let doc = ax.document.as_ref()?;
         let web = ax.web.as_ref()?;
-        if self.saved.is_some() || web.in_dialog {
+        if self.saved.is_some()
+            || web.in_dialog
+            || ax.elements.iter().any(|e| e.value == "[secure]")
+        {
             return None;
         }
         let requested = Scope::requested(goal, audio)?.narrowed(summary)?;
+        if self.first.is_none() && !doc.is_jd_home() && !doc.is_jd_search() {
+            self.plan = Some(plan::Plan::offer(doc, goal, requested)?);
+            return Some(requested);
+        }
+        if !audio && (goal.contains("淘宝") || goal.contains("天猫")) {
+            return None;
+        }
+        if !audio
+            && ![
+                "商品",
+                "产品",
+                "品类",
+                "品名",
+                "价格",
+                "店铺",
+                "销量",
+                "销售情况",
+                "products",
+            ]
+            .iter()
+            .any(|w| goal.contains(w))
+        {
+            return None;
+        }
         let keyword = search_term(goal);
         if self.first.is_none()
             && doc.is_jd_home()
@@ -356,7 +424,17 @@ impl Session {
         Some(requested)
     }
 
+    pub(crate) fn speech_search_tool(&self) -> Option<serde_json::Value> {
+        self.plan
+            .as_ref()
+            .filter(|p| p.home.is_some() && p.spoken)
+            .map(|_| doudive_ark::tools::web_search_tool_schema())
+    }
+
     pub(crate) fn tool_schema(&self) -> serde_json::Value {
+        if self.plan.is_some() {
+            return doudive_ark::tools::web_excel_tool_schema();
+        }
         if self.entry == Entry::SpokenHome {
             doudive_ark::tools::jd_speech_search_tool_schema()
         } else {
@@ -365,10 +443,13 @@ impl Session {
     }
 
     pub(crate) fn accepts(&self, name: &str, spoken: Option<&str>) -> bool {
+        if let Some(plan) = &self.plan {
+            return plan.accepts(name, spoken);
+        }
         match self.entry {
             Entry::SpokenHome => {
                 name == "gui_jd_search_excel"
-                    && spoken.is_some_and(doudive_ark::types::valid_jd_product_term)
+                    && spoken.is_some_and(doudive_ark::types::valid_product_term)
             }
             Entry::Results | Entry::TypedHome => name == "gui_jd_excel" && spoken.is_none(),
         }
@@ -427,6 +508,10 @@ impl Session {
         } else if let Some((_, page)) = &self.first {
             prompt.push_str(&format!("\n已在本机暂存第 {} 页的 {} 条商品，尚未生成文件。核对页码，必要时点分页栏的下一页，到第 {} 页页首后单独调用 gui_jd_excel(pages=2)。禁止重复采集、逐格抄写或提前声称完成。\n",page.number,page.items.len(),page.number+1));
         } else if let Some(scope) = scope {
+            if let Some(plan) = &self.plan {
+                plan.hint(prompt);
+                return;
+            }
             let count = match scope {
                 Scope::Spoken => "仅本页传 1，本页加下一页传 2",
                 Scope::Pages(2) => "传 2",
@@ -455,20 +540,28 @@ impl Session {
         action: &doudive_ark::AgentAction,
         interrupted: impl Fn() -> bool,
     ) -> Result<String> {
-        let doudive_ark::AgentAction::JdExcel {
-            pages,
-            spoken_keyword,
-        } = action
-        else {
-            anyhow::bail!("不支持的导出请求")
+        use doudive_ark::AgentAction;
+        let (pages, spoken_keyword) = match action {
+            AgentAction::JdExcel {
+                pages,
+                spoken_keyword,
+            } if self.plan.is_none()
+                && spoken_keyword.is_some() == (self.entry == Entry::SpokenHome) =>
+            {
+                (*pages, spoken_keyword)
+            }
+            AgentAction::WebExcel {
+                pages,
+                spoken_keyword,
+                ..
+            } if self.plan.is_some() => (*pages, spoken_keyword),
+            _ => anyhow::bail!("不支持的导出请求"),
         };
-        let pages = *pages;
         let (task, rev, epoch) = self.binding.context("缺少当前指令")?;
         let ticket = &gate.dispatch_ctx.as_ref().context("缺少操作许可")?.ticket;
         ensure!(
             !gate.ask_each
                 && scope.permits(pages)
-                && (spoken_keyword.is_some() == (self.entry == Entry::SpokenHome))
                 && self.saved.is_none()
                 && (ticket.task_id, ticket.intent_rev) == (task, rev),
             "当前指令不允许自动导出"
@@ -480,8 +573,23 @@ impl Session {
             gate,
             ax.context("缺少当前页面")?,
             epoch,
-            self.entry != Entry::Results,
+            self.plan.is_none().then_some(self.entry != Entry::Results),
         )?;
+        if let AgentAction::WebExcel { layout, .. } = action {
+            let plan = self.plan.as_ref().context("缺少当前网页授权")?;
+            let msg = scan
+                .export_list(
+                    plan,
+                    scope,
+                    *layout,
+                    pages,
+                    spoken_keyword.as_deref(),
+                    &interrupted,
+                )
+                .await?;
+            self.saved = Some(msg.clone());
+            return Ok(msg);
+        }
         let initial = if self.entry != Entry::Results {
             let goal = gate
                 .dispatch_ctx
@@ -493,7 +601,7 @@ impl Session {
                 ensure!(
                     scope == Scope::Spoken
                         && Scope::requested(&goal, true) == Some(Scope::Spoken)
-                        && doudive_ark::types::valid_jd_product_term(word),
+                        && doudive_ark::types::valid_product_term(word),
                     "本次语音搜索已取消"
                 );
                 word

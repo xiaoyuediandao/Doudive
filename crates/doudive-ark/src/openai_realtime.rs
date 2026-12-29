@@ -658,7 +658,8 @@ pub(crate) async fn connect_ws_fast(
     addrs.dedup();
     let mut addresses = addrs.into_iter();
     let mut pending = futures_util::stream::FuturesUnordered::new();
-    pending.push(TcpStream::connect(addresses.next().unwrap()));
+    let first_addr = addresses.next().context("未解析到 WebSocket 目标地址")?;
+    pending.push(TcpStream::connect(first_addr));
     let mut delay = tokio::time::Instant::now() + Duration::from_millis(160);
     let tcp = loop {
         tokio::select! {
@@ -669,7 +670,9 @@ pub(crate) async fn connect_ws_fast(
                 Err(_)=>{delay=tokio::time::Instant::now();}
             },
             _=tokio::time::sleep_until(delay), if addresses.len()>0 && pending.len()<3=>{
-                pending.push(TcpStream::connect(addresses.next().unwrap()));
+                if let Some(addr) = addresses.next() {
+                    pending.push(TcpStream::connect(addr));
+                }
                 delay=tokio::time::Instant::now()+Duration::from_millis(160);
             }
         }

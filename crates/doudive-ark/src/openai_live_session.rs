@@ -12,11 +12,12 @@
 //!   monotonic host time via `offset_ms`. Live outputs never directly authorize OS mutations.
 
 use crate::openai_realtime::BoundedF32AudioQueue;
+use crate::openai_webrtc::{detect_local_ipv4, shared_dtls_cert, signaling_http};
 use anyhow::{Context, Result};
 use doudive_config::SecretKey;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
@@ -24,7 +25,6 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use str0m::change::SdpAnswer;
 use str0m::channel::ChannelId;
-use str0m::config::DtlsCert;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
@@ -40,52 +40,6 @@ const RTP_IDLE_GAP: Duration = Duration::from_millis(250);
 const LIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const ICE_DISCONNECT_GRACE: Duration = Duration::from_millis(2500);
 const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 32;
-
-static LIVE_DTLS_CERT: OnceLock<DtlsCert> = OnceLock::new();
-static LIVE_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-
-fn live_dtls_cert() -> Result<DtlsCert> {
-    if let Some(c) = LIVE_DTLS_CERT.get() {
-        return Ok(c.clone());
-    }
-    let provider = str0m::crypto::from_feature_flags();
-    let cert = provider
-        .dtls_provider
-        .generate_certificate()
-        .ok_or_else(|| anyhow::anyhow!("生成 Live WebRTC DTLS 证书失败"))?;
-    let _ = LIVE_DTLS_CERT.set(cert.clone());
-    Ok(cert)
-}
-
-fn live_http() -> Result<&'static reqwest::Client> {
-    if let Some(c) = LIVE_HTTP.get() {
-        return Ok(c);
-    }
-    let has_env_proxy = std::env::var_os("HTTPS_PROXY").is_some()
-        || std::env::var_os("https_proxy").is_some()
-        || std::env::var_os("ALL_PROXY").is_some()
-        || std::env::var_os("all_proxy").is_some();
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .pool_idle_timeout(Duration::from_secs(60));
-    if !has_env_proxy {
-        builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    }
-    let client = builder
-        .build()
-        .context("build Live signaling HTTP client")?;
-    let _ = LIVE_HTTP.set(client);
-    Ok(LIVE_HTTP.get().expect("initialized Live HTTP client"))
-}
-
-fn detect_local_ipv4() -> Result<IpAddr> {
-    let probe = std::net::UdpSocket::bind("0.0.0.0:0").context("bind route probe socket")?;
-    probe
-        .connect("1.1.1.1:3478")
-        .context("probe default IPv4 route")?;
-    Ok(probe.local_addr()?.ip())
-}
 
 /// Builds the `/v1/live/sessions` endpoint URL from an OpenAI base URL.
 pub fn live_sessions_url(base_url: &str) -> String {
@@ -940,7 +894,7 @@ pub async fn connect_openai_live_webrtc(
     let bound_port = socket.local_addr()?.port();
     let local_cand_addr = SocketAddr::new(local_ip, bound_port);
 
-    let dtls_cert = tokio::task::spawn_blocking(live_dtls_cert)
+    let dtls_cert = tokio::task::spawn_blocking(shared_dtls_cert)
         .await
         .context("join Live DTLS cert task")??;
     let mut builder = Rtc::builder()
@@ -968,7 +922,7 @@ pub async fn connect_openai_live_webrtc(
     let sdp_offer = offer.to_sdp_string();
     let req_body = build_live_session_request_json(cfg, &sdp_offer);
     let url = live_sessions_url(base_url);
-    let http = live_http()?;
+    let http = signaling_http()?;
     let resp = http
         .post(&url)
         .bearer_auth(api_key.expose())

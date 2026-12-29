@@ -124,6 +124,7 @@ fn main() {
         .compile("doudive_macos_bridge");
 
     for fw in [
+        "Accelerate",
         "AppKit",
         "Foundation",
         "QuartzCore",

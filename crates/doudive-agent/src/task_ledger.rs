@@ -3047,7 +3047,7 @@ impl TaskLedger {
         {
             g.display_rev = g.display_rev.saturating_add(1);
             let next_drev = g.display_rev;
-            let brief = g.brief.as_mut().unwrap();
+            let brief = g.brief.as_mut()?;
             brief.display_rev = next_drev;
             brief.collapsed = true;
             brief.reopen = false;
@@ -3059,7 +3059,7 @@ impl TaskLedger {
         {
             g.display_rev = g.display_rev.saturating_add(1);
             let next_drev = g.display_rev;
-            let brief = g.brief.as_mut().unwrap();
+            let brief = g.brief.as_mut()?;
             brief.display_rev = next_drev;
             brief.collapsed = false;
             brief.reopen = true;
@@ -3070,7 +3070,7 @@ impl TaskLedger {
         if let Some((font_delta, theme, anchor)) = parse_local_style_tweak(trimmed) {
             g.display_rev = g.display_rev.saturating_add(1);
             let next_drev = g.display_rev;
-            let brief = g.brief.as_mut().unwrap();
+            let brief = g.brief.as_mut()?;
             if let Some(d) = font_delta {
                 brief.style.font_scale = (brief.style.font_scale + d).clamp(0.8, 1.6);
             }
@@ -3088,7 +3088,7 @@ impl TaskLedger {
 
         // Cross-turn source/item reference query: "第 2 条依据在哪？" / "第 2 条指的是哪句？"
         if let Some(ord) = parse_reference_lookup_ordinal(trimmed) {
-            let brief = g.brief.as_ref().unwrap();
+            let brief = g.brief.as_ref()?;
             if trimmed.contains("依据") || trimmed.contains("来源") {
                 if let Some(src) = brief.sources.iter().find(|s| s.number == ord).cloned() {
                     return Some(LocalBriefCommand::HighlightSource {
@@ -3160,7 +3160,7 @@ impl TaskLedger {
         g.display_rev = g.display_rev.saturating_add(1);
         let next_drev = g.display_rev;
         let (list_rev, snapshot) = {
-            let brief = g.brief.as_mut().unwrap();
+            let brief = g.brief.as_mut()?;
             for item in &mut brief.checklist {
                 if selected_nums.contains(&item.number) {
                     if !item.status.is_verified_terminal() {
@@ -3355,7 +3355,7 @@ impl TaskLedger {
         if changed {
             g.display_rev = g.display_rev.saturating_add(1);
             let next_drev = g.display_rev;
-            let brief = g.brief.as_mut().unwrap();
+            let brief = g.brief.as_mut()?;
             brief.display_rev = next_drev;
             brief.reopen = false;
             Some(brief.clone())
@@ -3822,6 +3822,31 @@ impl TaskLedger {
         }
     }
 
+    /// The export already checked the exact last page at the atomic
+    /// commit. Preserve that evidence only for the matching action.
+    /// Do not treat all searches on a shared host as the same shop.
+    pub(crate) fn observe_export_source(
+        &self,
+        ticket: &WriteTicket,
+        doc: &doudive_macos_sys::ax::Document,
+        keyword: Option<&str>,
+    ) {
+        let mut g = self.inner.lock();
+        if ticket.target_family != "web_excel"
+            || (ticket.task_id, ticket.intent_rev) != (g.task_id, g.intent_rev)
+            || ticket.expected_pid.is_none()
+            || ticket.expected_pid != g.front_pid
+            || ticket.expected_window_id.is_none()
+            || ticket.expected_window_id != g.front_window_id
+        {
+            return;
+        }
+        if let Some(site) = g.requirements.expected_site.as_deref() {
+            g.requirements.site_verified =
+                crate::web_export::verified_search_site(doc, keyword) == Some(site);
+        }
+    }
+
     /// Records the outcome of a dispatched write action and updates dirty/selection/save state.
     ///
     /// R8 invariants:
@@ -4131,7 +4156,7 @@ impl TaskLedger {
         if changed {
             g.display_rev = g.display_rev.saturating_add(1);
             let next_drev = g.display_rev;
-            let brief = g.brief.as_mut().unwrap();
+            let brief = g.brief.as_mut()?;
             brief.display_rev = next_drev;
             brief.reopen = false;
             return Some(brief.clone());
@@ -4193,7 +4218,7 @@ impl TaskLedger {
         if changed {
             g.display_rev = g.display_rev.saturating_add(1);
             let next_drev = g.display_rev;
-            let brief = g.brief.as_mut().unwrap();
+            let brief = g.brief.as_mut()?;
             brief.display_rev = next_drev;
             brief.reopen = false;
             return Some(brief.clone());
@@ -5597,25 +5622,33 @@ fn expected_site(goal: &str) -> Option<String> {
         };
         // A browser search/export resolves to a site. Do not demand
         // that a native app named "京东搜索..." be frontmost afterwards.
-        let jd = target
+        let target_site = target
             .strip_prefix("浏览器访问")
             .or_else(|| target.strip_prefix("浏览器进入"))
-            .unwrap_or(target)
-            .strip_prefix("京东")
-            .map(str::trim_start);
-        if jd.is_some_and(|rest| {
-            rest.is_empty()
-                || ["搜", "商城", "网页", "网站", "官网", "然后", "并"]
-                    .iter()
-                    .any(|prefix| rest.starts_with(prefix))
-        }) && !target.contains("客户端")
-            && !target.contains("app")
-            && (goal.contains("搜索")
-                || goal.contains("搜一下")
-                || goal.contains("商品")
-                || target.starts_with("浏览器"))
-        {
-            return Some("jd.com".into());
+            .unwrap_or(target);
+        for (brand, domain) in [
+            ("京东", "jd.com"),
+            ("淘宝", "taobao.com"),
+            ("天猫", "tmall.com"),
+        ] {
+            if target_site
+                .strip_prefix(brand)
+                .map(str::trim_start)
+                .is_some_and(|rest| {
+                    rest.is_empty()
+                        || ["搜", "商城", "网页", "网站", "官网", "然后", "并"]
+                            .iter()
+                            .any(|prefix| rest.starts_with(prefix))
+                })
+                && !target.contains("客户端")
+                && !target.contains("app")
+                && (goal.contains("搜索")
+                    || goal.contains("搜一下")
+                    || goal.contains("商品")
+                    || target.starts_with("浏览器"))
+            {
+                return Some(domain.into());
+            }
         }
         if let Some(url) = target
             .split_whitespace()
@@ -5669,6 +5702,8 @@ fn site_matches_origin(site: &str, origin: &str, title: &str) -> bool {
         "apple" | "苹果" => "apple.com",
         "百度" => "baidu.com",
         "京东" => "jd.com",
+        "淘宝" => "taobao.com",
+        "天猫" => "tmall.com",
         "微软" | "microsoft" => "microsoft.com",
         "google" | "谷歌" => "google.com",
         "github" => "github.com",
@@ -6069,7 +6104,7 @@ fn is_unverified_save_keypress_receipt(receipt: &str) -> bool {
 
 fn target_family_for_action(action: &AgentAction, pid: i32) -> String {
     match action {
-        AgentAction::JdExcel { .. } => "jd_excel".into(),
+        AgentAction::JdExcel { .. } | AgentAction::WebExcel { .. } => "web_excel".into(),
         AgentAction::WordDocEdit { target, .. } => format!("word_edit:{target}"),
         AgentAction::TypeText { .. }
         | AgentAction::Fill { .. }
@@ -6357,7 +6392,9 @@ fn canonical_effect_descriptor(
             true,
             true,
         ),
-        AgentAction::JdExcel { .. } => (format!("jd_excel:v{intent_rev}"), false, false),
+        AgentAction::JdExcel { .. } | AgentAction::WebExcel { .. } => {
+            (format!("web_excel:v{intent_rev}"), false, false)
+        }
         AgentAction::WordDocEdit { target, edits_json } => (
             format!("word_edit:{target}:v{intent_rev}:{doc_ver_tag}:{edits_json}"),
             true,
@@ -6397,6 +6434,28 @@ mod tests {
         }
         assert!(expected_site("打开京东客户端搜索商品").is_none());
         assert!(expected_site("打开京东金融搜索商品").is_none());
+    }
+
+    #[test]
+    fn shared_search_host_and_title_cannot_verify_mall_without_local_tab_evidence() {
+        let reqs = derive_requirements("打开天猫搜索雨伞，把前两页商品导出为 Excel");
+        assert!(reqs.expected_open_app.is_none());
+        assert_eq!(reqs.expected_site.as_deref(), Some("tmall.com"));
+        assert!(!site_matches_origin(
+            "tmall.com",
+            "https://s.taobao.com",
+            "天猫"
+        ));
+        assert!(!site_matches_origin(
+            "tmall.com",
+            "https://tmall.com.invalid",
+            "天猫"
+        ));
+        assert!(site_matches_origin(
+            "tmall.com",
+            "https://www.tmall.com",
+            "天猫"
+        ));
     }
 
     #[test]

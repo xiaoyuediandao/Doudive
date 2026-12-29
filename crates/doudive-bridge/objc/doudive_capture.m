@@ -1,4 +1,5 @@
 #import "doudive_bridge.h"
+#import <Accelerate/Accelerate.h>
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -21,7 +22,8 @@ static SCStreamConfiguration *displayConfiguration(size_t width, size_t height, 
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.minimumFrameInterval = CMTimeMake(1, rate);
     cfg.queueDepth = 3;
-    cfg.showsCursor = YES;
+    // Exclude OS cursor so stale/moving pointers never pollute AI visual grounding.
+    cfg.showsCursor = NO;
     return cfg;
 }
 
@@ -36,6 +38,9 @@ static SCStreamConfiguration *displayConfiguration(size_t width, size_t height, 
 @property (nonatomic, assign) size_t currentWidth;
 @property (nonatomic, assign) size_t currentHeight;
 @property (nonatomic, assign) BOOL changingRate;
+@property (nonatomic, assign) BOOL hasDeliveredFrame;
+@property (nonatomic, assign) uint32_t lastFrameW;
+@property (nonatomic, assign) uint32_t lastFrameH;
 - (void)applyDesiredRate;
 @property (atomic, assign) uint64_t captureID;
 @property (nonatomic, strong) dispatch_queue_t videoQueue;
@@ -80,7 +85,7 @@ static DoudiveCaptureManager *gCapture = nil;
     if ((self = [super init])) {
         _videoQueue = dispatch_queue_create("com.doudive.capture.video", DISPATCH_QUEUE_SERIAL);
         _writerQueue = dispatch_queue_create("com.doudive.capture.writer", DISPATCH_QUEUE_SERIAL);
-        _currentShowsCursor = YES;
+        _currentShowsCursor = NO;
     }
     return self;
 }
@@ -109,7 +114,7 @@ static DoudiveCaptureManager *gCapture = nil;
     if (!atomic_load_explicit(&gCapturing, memory_order_acquire)) return;
     SCStream *stream=self.running;
     int desired=captureRate();
-    BOOL desiredCursor=YES;
+    BOOL desiredCursor=NO;
     size_t desiredW=self.clipVideoW > 0 ? (size_t)self.clipVideoW : 1280;
     size_t desiredH=self.clipVideoH > 0 ? (size_t)self.clipVideoH : 800;
     if (!stream || self.stream!=stream || self.changingRate) return;
@@ -145,7 +150,7 @@ static DoudiveCaptureManager *gCapture = nil;
     __weak typeof(self) weakSelf = self;
     @try {
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                   onScreenWindowsOnly:YES
+                                                   onScreenWindowsOnly:NO
                                                      completionHandler:^(SCShareableContent *content, NSError *error) {
             if (error || !content || content.displays.count == 0) {
                 [weakSelf captureFailed:captureID];
@@ -201,7 +206,9 @@ static DoudiveCaptureManager *gCapture = nil;
                                                              excludingApplications:excludedApps
                                                                   exceptingWindows:@[]];
 
-                double capScale = (bounds.size.width > 0) ? MIN(scale, 1920.0 / bounds.size.width) : 1.0;
+                // Capture up to 2560px wide directly on GPU: preserves Retina CJK & tiny UI
+                // icons while matching Ark Seed 2.2 high-detail budget with 0ms CPU downscale.
+                double capScale = (bounds.size.width > 0) ? MIN(scale, 2560.0 / bounds.size.width) : 1.0;
 
                 size_t outW = ((size_t)(bounds.size.width * capScale)) & ~1;
                 size_t outH = ((size_t)(bounds.size.height * capScale)) & ~1;
@@ -228,6 +235,9 @@ static DoudiveCaptureManager *gCapture = nil;
                             strong.currentWidth=cfg.width;
                             strong.currentHeight=cfg.height;
                             strong.changingRate=NO;
+                            strong.hasDeliveredFrame=NO;
+                            strong.lastFrameW=0;
+                            strong.lastFrameH=0;
                             [strong applyDesiredRate];
                         });
                     }];
@@ -252,6 +262,11 @@ static DoudiveCaptureManager *gCapture = nil;
         self.stream=nil;
     }
     if (current) [current stopCaptureWithCompletionHandler:^(NSError *err) { (void)err; }];
+    dispatch_async(self.videoQueue, ^{
+        self.hasDeliveredFrame = NO;
+        self.lastFrameW = 0;
+        self.lastFrameH = 0;
+    });
 }
 
 - (BOOL)startClipRecording {
@@ -429,21 +444,46 @@ static DoudiveCaptureManager *gCapture = nil;
     // Fast lock-free gate: skip pixel lock & ~6MB Rust copy when capture is stopped/paused.
     if (!atomic_load_explicit(&gCapturing, memory_order_acquire)) return;
     if (type != SCStreamOutputTypeScreen || stream != self.stream || !CMSampleBufferIsValid(sampleBuffer)) return;
+    NSArray *dirtyRects = nil;
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
     if (attachments && CFArrayGetCount(attachments)) {
         NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
         NSNumber *status = info[SCStreamFrameInfoStatus];
-        // Ignore SCFrameStatusIdle and transient updateConfiguration: frames without clearing frame cache.
-        if (status && [status integerValue] != SCFrameStatusComplete) return;
+        if (status) {
+            SCFrameStatus st = (SCFrameStatus)[status integerValue];
+            // Idle frame: refresh FrameHub timestamp with zero pixel lock & zero BGRA copy.
+            if (st == SCFrameStatusIdle) {
+                DoudiveCallbacks cbs = doudive_get_callbacks();
+                if (self.hasDeliveredFrame && cbs.on_frame_unchanged) {
+                    cbs.on_frame_unchanged();
+                }
+                return;
+            }
+            if (st != SCFrameStatusComplete) return;
+        }
+        id rectsObj = info[SCStreamFrameInfoDirtyRects];
+        if ([rectsObj isKindOfClass:[NSArray class]]) {
+            dirtyRects = (NSArray *)rectsObj;
+        }
     }
     CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pixelBuffer) return;
 
+    uint32_t w = (uint32_t)CVPixelBufferGetWidth(pixelBuffer);
+    uint32_t h = (uint32_t)CVPixelBufferGetHeight(pixelBuffer);
+    // Zero-copy unchanged-frame fast path when ScreenCaptureKit explicitly reports 0 dirty rects.
+    if (dirtyRects && dirtyRects.count == 0 && !self.recordingClip
+        && self.hasDeliveredFrame && w == self.lastFrameW && h == self.lastFrameH) {
+        DoudiveCallbacks cbs = doudive_get_callbacks();
+        if (cbs.on_frame_unchanged) {
+            cbs.on_frame_unchanged();
+            return;
+        }
+    }
+
     // Pass the BGRA frame to Rust. The bridge copies it before unlocking.
     CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
     const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pixelBuffer);
-    uint32_t w = (uint32_t)CVPixelBufferGetWidth(pixelBuffer);
-    uint32_t h = (uint32_t)CVPixelBufferGetHeight(pixelBuffer);
     uint32_t bpr = (uint32_t)CVPixelBufferGetBytesPerRow(pixelBuffer);
 
     DoudiveCallbacks cbs = doudive_get_callbacks();
@@ -453,6 +493,9 @@ static DoudiveCaptureManager *gCapture = nil;
             self.displayId, self.originX, self.originY,
             self.logicalW, self.logicalH, self.scaleFactor
         );
+        self.hasDeliveredFrame = YES;
+        self.lastFrameW = w;
+        self.lastFrameH = h;
     }
     CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
 
@@ -594,7 +637,7 @@ uint32_t doudive_h264_enc_encode_bgra(void *encoder,
     if (!encoder || !bgra || !output || capacity < 64 || src_width == 0 || src_height == 0) {
         return 0;
     }
-    if (src_bytes_per_row < src_width * 4) {
+    if ((uint64_t)src_bytes_per_row < (uint64_t)src_width * 4) {
         return 0;
     }
     DDH264Encoder *enc = (DDH264Encoder *)encoder;
@@ -614,7 +657,7 @@ uint32_t doudive_h264_enc_encode_bgra(void *encoder,
     CVPixelBufferLockBaseAddress(pix, 0);
     uint8_t *dstBase = (uint8_t *)CVPixelBufferGetBaseAddress(pix);
     size_t dstBpr = CVPixelBufferGetBytesPerRow(pix);
-    if (!dstBase) {
+    if (!dstBase || dstBpr < (size_t)enc->width * 4) {
         CVPixelBufferUnlockBaseAddress(pix, 0);
         CVPixelBufferRelease(pix);
         return 0;
@@ -626,14 +669,28 @@ uint32_t doudive_h264_enc_encode_bgra(void *encoder,
             memcpy(dstBase + (size_t)y * dstBpr, bgra + (size_t)y * src_bytes_per_row, rowBytes);
         }
     } else {
-        // Fast nearest/box downscale into target BGRA buffer without CoreGraphics color-space overhead.
-        for (uint32_t y = 0; y < enc->height; y++) {
-            uint32_t sy = (uint32_t)(((uint64_t)y * src_height) / enc->height);
-            const uint8_t *srcRow = bgra + (size_t)sy * src_bytes_per_row;
-            uint8_t *dstRow = dstBase + (size_t)y * dstBpr;
-            for (uint32_t x = 0; x < enc->width; x++) {
-                uint32_t sx = (uint32_t)(((uint64_t)x * src_width) / enc->width);
-                memcpy(dstRow + (size_t)x * 4, srcRow + (size_t)sx * 4, 4);
+        // Hardware-vectorized Lanczos5 anti-aliased scaling (replaces blurry scalar nearest-neighbor).
+        vImage_Buffer srcBuf = {
+            .data = (void *)bgra,
+            .height = (vImagePixelCount)src_height,
+            .width = (vImagePixelCount)src_width,
+            .rowBytes = (size_t)src_bytes_per_row,
+        };
+        vImage_Buffer dstBuf = {
+            .data = (void *)dstBase,
+            .height = (vImagePixelCount)enc->height,
+            .width = (vImagePixelCount)enc->width,
+            .rowBytes = dstBpr,
+        };
+        if (vImageScale_ARGB8888(&srcBuf, &dstBuf, NULL, kvImageHighQualityResampling) != kvImageNoError) {
+            for (uint32_t y = 0; y < enc->height; y++) {
+                uint32_t sy = (uint32_t)(((uint64_t)y * src_height) / enc->height);
+                const uint8_t *srcRow = bgra + (size_t)sy * src_bytes_per_row;
+                uint8_t *dstRow = dstBase + (size_t)y * dstBpr;
+                for (uint32_t x = 0; x < enc->width; x++) {
+                    uint32_t sx = (uint32_t)(((uint64_t)x * src_width) / enc->width);
+                    memcpy(dstRow + (size_t)x * 4, srcRow + (size_t)sx * 4, 4);
+                }
             }
         }
     }

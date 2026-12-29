@@ -53,7 +53,7 @@ impl Edits {
         self.fields = next;
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn conflict(&self, s: &AxSnapshot, action: &AgentAction) -> bool {
         if self.protected.is_empty() {
             return false;
@@ -220,30 +220,6 @@ impl State {
         }
     }
 
-    #[allow(dead_code)]
-    fn check(&self, monitor: &HumanInterruptMonitor) -> Result<(), focus::FocusLoss> {
-        if let Some(s) = &self.window {
-            s.check_focus()?;
-        }
-        if self.handoff
-            || self
-                .navigation
-                .is_some_and(|issued| !monitor.changed_since(issued))
-        {
-            return Ok(());
-        }
-        let strict = self.away || self.observed.is_some_and(|t| monitor.changed_since(t));
-        let same_document = self.document.as_ref().is_none_or(|doc| {
-            if strict {
-                doc.original_tab()
-            } else {
-                doc.is_current()
-            }
-        });
-        same_document
-            .then_some(())
-            .ok_or(focus::FocusLoss::OtherDocument)
-    }
     fn await_arrival(&mut self) {
         self.arriving = true;
         self.window = None;
@@ -455,17 +431,6 @@ impl Watch {
             state.last_away = Some(Instant::now());
         }
         std::mem::replace(&mut state.away, away) != away
-    }
-
-    #[allow(dead_code)]
-    pub fn page_unresolved(&self, monitor: &HumanInterruptMonitor) -> bool {
-        let state = self.0.lock();
-        state
-            .missing_page
-            .is_some_and(|since| since.elapsed() >= Duration::from_secs(12))
-            && state
-                .observed
-                .is_some_and(|at| !monitor.human_changed_since(at))
     }
 
     pub fn fresh(&self, received: Instant) -> bool {

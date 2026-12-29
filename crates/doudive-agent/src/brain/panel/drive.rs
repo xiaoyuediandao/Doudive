@@ -1106,7 +1106,8 @@ impl screen::Monitor {
                                 "范围不确定"
                             }
                             Ok(ref v) if v.get("limited_to").is_some_and(Value::is_array) => {
-                                let ids = v["limited_to"].as_array().unwrap();
+                                let ids =
+                                    v["limited_to"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                                 if ids.iter().any(|item| item.as_u64() == Some(*index as u64)) {
                                     "归属不同，涉及当前阶段"
                                 } else if ids.is_empty() {

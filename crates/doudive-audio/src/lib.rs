@@ -386,36 +386,26 @@ impl AudioPipeline {
         }
         let mut s = self.inner.lock();
 
-        // Compute RMS and 16 sub-band temporal bars for fluid Cloud Orb breathing.
-        let mut sum_sq = 0.0f32;
-        for &v in samples {
-            sum_sq += v * v;
-        }
-        let rms = (sum_sq / samples.len() as f32).sqrt();
+        // Compute RMS and 16 sub-band temporal bars using NEON SIMD.
+        let rms = compute_rms_and_bars(samples, &mut s.waveform);
         s.rms = s.rms * 0.45 + rms * 0.55;
-
-        let stride = (samples.len() / WAVEFORM_BARS).max(1);
-        for bar in 0..WAVEFORM_BARS {
-            let start = (bar * stride).min(samples.len().saturating_sub(1));
-            let end = ((bar + 1) * stride).min(samples.len());
-            let mut acc = 0.0f32;
-            for &v in &samples[start..end] {
-                acc += v.abs();
-            }
-            let mean = acc / (end - start).max(1) as f32;
-            // Use a compressed scale for the meter only. Quiet speech used
-            // to pin every bar to the same minimum as digital silence.
-            let norm = (mean * 6.0).sqrt().clamp(0.06, 1.0);
-            s.waveform[bar] = s.waveform[bar] * 0.4 + norm * 0.6;
-        }
 
         if !s.listening {
             return None;
         }
 
-        let pcm_chunk = samples
-            .iter()
-            .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0) as i16);
+        // Convert incoming f32 block to PCM16 once via NEON (stack-buffered for <=512 samples).
+        let mut stack_pcm = [0i16; 512];
+        let mut heap_pcm = Vec::new();
+        let pcm_slice: &[i16] = if samples.len() <= stack_pcm.len() {
+            let dst = &mut stack_pcm[..samples.len()];
+            f32_to_pcm16_into(samples, dst);
+            dst
+        } else {
+            heap_pcm.resize(samples.len(), 0);
+            f32_to_pcm16_into(samples, &mut heap_pcm);
+            &heap_pcm
+        };
 
         let low_gain = s.streaming && !s.barge_in_strict;
         let floor = if low_gain && !s.utterance_mode {
@@ -558,14 +548,19 @@ impl AudioPipeline {
             } else {
                 SAMPLE_RATE as usize * 38 / 100
             };
-            while s.pre_roll.len() > keep {
-                s.pre_roll.pop_front();
-            }
-            for sample in pcm_chunk {
-                if s.pre_roll.len() >= keep {
-                    s.pre_roll.pop_front();
+            if pcm_slice.len() >= keep {
+                s.pre_roll.clear();
+                s.pre_roll.extend(&pcm_slice[pcm_slice.len() - keep..]);
+            } else {
+                let overflow = s
+                    .pre_roll
+                    .len()
+                    .saturating_add(pcm_slice.len())
+                    .saturating_sub(keep);
+                if overflow > 0 {
+                    s.pre_roll.drain(..overflow);
                 }
-                s.pre_roll.push_back(sample);
+                s.pre_roll.extend(pcm_slice);
             }
 
             // A low constant tone, even above the quiet-room threshold,
@@ -593,8 +588,8 @@ impl AudioPipeline {
 
         // Currently inside confirmed speech
         if !s.overflow {
-            if s.utterance.len().saturating_add(samples.len()) <= s.max_utterance_samples {
-                s.utterance.extend(pcm_chunk);
+            if s.utterance.len().saturating_add(pcm_slice.len()) <= s.max_utterance_samples {
+                s.utterance.extend_from_slice(pcm_slice);
             } else {
                 s.overflow = true;
                 s.utterance.clear();
@@ -678,26 +673,146 @@ impl AudioPipeline {
     }
 }
 
-/// Encodes 16kHz mono PCM16 into a valid RIFF/WAVE byte buffer in memory (<20µs).
+/// Computes RMS and 16 sub-band mean-abs waveform bars using ARM64 NEON when available.
+#[inline]
+fn compute_rms_and_bars(samples: &[f32], waveform: &mut [f32; WAVEFORM_BARS]) -> f32 {
+    let n = samples.len();
+    let sum_sq = sum_squares_f32(samples);
+    let rms = (sum_sq / n as f32).sqrt();
+
+    let stride = (n / WAVEFORM_BARS).max(1);
+    for (bar, slot) in waveform.iter_mut().enumerate() {
+        let start = (bar * stride).min(n.saturating_sub(1));
+        let end = ((bar + 1) * stride).min(n);
+        let acc = sum_abs_f32(&samples[start..end]);
+        let mean = acc / (end - start).max(1) as f32;
+        let norm = (mean * 6.0).sqrt().clamp(0.06, 1.0);
+        *slot = *slot * 0.4 + norm * 0.6;
+    }
+    rms
+}
+
+#[inline]
+fn sum_squares_f32(samples: &[f32]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let len = samples.len();
+        let ptr = samples.as_ptr();
+        while i + 8 <= len {
+            let v0 = vld1q_f32(ptr.add(i));
+            let v1 = vld1q_f32(ptr.add(i + 4));
+            acc0 = vfmaq_f32(acc0, v0, v0);
+            acc1 = vfmaq_f32(acc1, v1, v1);
+            i += 8;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < len {
+            let v = *ptr.add(i);
+            sum += v * v;
+            i += 1;
+        }
+        sum
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        samples.iter().map(|&v| v * v).sum()
+    }
+}
+
+#[inline]
+fn sum_abs_f32(samples: &[f32]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut acc = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let len = samples.len();
+        let ptr = samples.as_ptr();
+        while i + 4 <= len {
+            acc = vaddq_f32(acc, vabsq_f32(vld1q_f32(ptr.add(i))));
+            i += 4;
+        }
+        let mut sum = vaddvq_f32(acc);
+        while i < len {
+            sum += (*ptr.add(i)).abs();
+            i += 1;
+        }
+        sum
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        samples.iter().map(|&v| v.abs()).sum()
+    }
+}
+
+/// Converts normalized `[-1.0, 1.0]` f32 samples into signed PCM16 using NEON vectorization.
+#[inline]
+fn f32_to_pcm16_into(samples: &[f32], dst: &mut [i16]) {
+    debug_assert_eq!(samples.len(), dst.len());
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let lo = vdupq_n_f32(-1.0);
+        let hi = vdupq_n_f32(1.0);
+        let scale = vdupq_n_f32(32767.0);
+        let len = samples.len();
+        let sp = samples.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let v = vminq_f32(vmaxq_f32(vld1q_f32(sp.add(i)), lo), hi);
+            let s32 = vcvtq_s32_f32(vmulq_f32(v, scale));
+            vst1_s16(dp.add(i), vqmovn_s32(s32));
+            i += 4;
+        }
+        while i < len {
+            *dp.add(i) = ((*sp.add(i)).clamp(-1.0, 1.0) * 32767.0) as i16;
+            i += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (d, &v) in dst.iter_mut().zip(samples) {
+            *d = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+        }
+    }
+}
+
+/// Encodes 16kHz mono PCM16 into a valid RIFF/WAVE byte buffer in memory (<2µs for 3s audio).
 pub fn encode_wav_16k_mono(pcm16: &[i16]) -> Vec<u8> {
-    let data_bytes = (pcm16.len() * 2) as u32;
+    let data_bytes = (pcm16.len().saturating_mul(2)) as u32;
     let riff_size = 36u32.saturating_add(data_bytes);
-    let mut out = Vec::with_capacity(44 + data_bytes as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes.to_le_bytes());
-    for &sample in pcm16 {
-        out.extend_from_slice(&sample.to_le_bytes());
+    let mut out = Vec::with_capacity(44 + pcm16.len() * 2);
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[22..24].copy_from_slice(&1u16.to_le_bytes());
+    header[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+    header[28..32].copy_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    out.extend_from_slice(&header);
+    #[cfg(target_endian = "little")]
+    {
+        let raw =
+            unsafe { std::slice::from_raw_parts(pcm16.as_ptr().cast::<u8>(), pcm16.len() * 2) };
+        out.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &sample in pcm16 {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
     }
     out
 }

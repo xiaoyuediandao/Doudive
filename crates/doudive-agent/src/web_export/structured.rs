@@ -1,7 +1,7 @@
 //! Parse a complete local WebKit grid by card boundaries. Document order
 //! resolves overlapping promotion layers. Geometry protects against records
 //! borrowing a digit, shop, or sales count from a neighbouring card.
-use super::{compact, grid, Collected, Product, MAX_ROWS};
+use super::{compact, evidence, grid, Collected, Product, MAX_ROWS};
 use anyhow::{ensure, Context, Result};
 use doudive_macos_sys::ax::{JdElement as Node, JdElementKind as Kind};
 
@@ -76,21 +76,21 @@ fn main_price(parts: &[Node]) -> Result<(u64, String)> {
 }
 
 fn category(fields: &[Node], title: &str, shop: &str) -> (&'static str, bool) {
-    if ["空瓶", "酒具", "酒杯", "包装袋", "冰淇淋", "手提袋"]
-        .iter()
-        .any(|s| title.contains(s))
-    {
+    if title.contains("空瓶") || title.contains("空盒") {
         return ("未标明", false);
     }
-    let direct = grid::category(title);
+    let direct = evidence::category(title);
     if direct != "未标明" {
         return (direct, false);
+    }
+    if evidence::compatibility_reference(title) {
+        return ("未标明", false);
     }
     for t in fields
         .iter()
         .filter(|t| t.kind == Kind::Photo || t.text.contains("榜") || t.text.contains("品类"))
     {
-        let label = grid::category(&t.text);
+        let label = evidence::category(&t.text);
         if label != "未标明" {
             return (label, false);
         }
@@ -102,23 +102,26 @@ fn category(fields: &[Node], title: &str, shop: &str) -> (&'static str, bool) {
             .iter()
             .any(|k| s.text.contains(k))
     });
-    // Some old-vintage gift sets omit the brand and category entirely.
-    // Require both strength and volume in addition to explicit liquor
-    // evidence. "飞天" on an accessory or a gift box is insufficient.
+    let volume = title.to_ascii_lowercase().contains("ml") || title.contains("毫升");
     let vintage = shop.contains("老酒")
-        && title.contains("飞天")
         && title.contains('度')
-        && (title.to_ascii_lowercase().contains("ml") || title.contains("毫升"))
+        && volume
         && fields.iter().any(|s| s.text.contains("老酒"));
-    if wine
-        || (vintage && !title.contains("酒盒"))
-        || (shop.contains('酒')
-            && (title.contains("茅台")
-                || title.contains("飞天")
-                    && (shop.contains("茅台酒") || title.contains("京东老酒")))
-            && !title.contains("酒盒"))
-    {
+    if title.contains("酒盒") || title.contains("仿真") || title.contains("包装盒") {
+        return ("未标明", false);
+    }
+    let packaged = title.contains(['瓶', '箱']) || volume;
+    // Only infer a specific category if the shop names that category
+    // AND the title contains supporting product units. Otherwise keep the
+    // broader class or leave it unresolved. A brand is never sufficient.
+    if wine || vintage || shop.contains("白酒") && packaged {
         return ("白酒", true);
+    }
+    if shop.contains('酒')
+        && packaged
+        && (title.contains("酒厂") || title.contains("老酒") || title.contains("名酒"))
+    {
+        return ("酒类", true);
     }
     ("未标明", false)
 }
@@ -240,6 +243,9 @@ fn parse_card(page: u16, card: &[Node]) -> Result<Product> {
         }
         "未显示".to_owned()
     };
+    if let Some(note) = evidence::offer_note(title) {
+        notes.push(note)
+    }
     let (category, inferred) = category(&card[..idx], title, &shop.text);
     if inferred {
         notes.push("品类推断")

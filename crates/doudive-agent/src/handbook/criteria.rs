@@ -64,8 +64,9 @@ fn span(text: &str, v: &str) -> Option<(usize, usize)> {
     }
     // Ignore spaces inside a single value, not its boundaries. In
     // particular "80 min" cannot match a suffix of "180 min".
-    let first = value.chars().next().unwrap();
-    let last = value.chars().next_back().unwrap();
+    let (Some(first), Some(last)) = (value.chars().next(), value.chars().next_back()) else {
+        return None;
+    };
     let linked = |a: char, b: char| a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric();
     for (start, c) in text.match_indices(first) {
         if text[..start]

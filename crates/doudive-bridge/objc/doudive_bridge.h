@@ -20,6 +20,7 @@ typedef struct {
         double logical_h,
         double scale_factor
     );
+    void (*on_frame_unchanged)(void);
     void (*on_audio_pcm)(const float *samples, uint32_t count);
     void (*on_clip_ready)(const uint8_t *mp4_bytes, uint32_t len);
     void (*on_brief_action)(const char *action_json);

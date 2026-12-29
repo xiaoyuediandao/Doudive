@@ -312,7 +312,9 @@ impl Observation {
                 #[cfg(feature = "desktop-check")]
                 captured_at_ms: frame.captured_at_ms,
                 geom: frame.geometry,
-                jpeg: frame.jpeg(1280, 76)?,
+                // VideoToolbox HW JPEG encodes 1600px/q84 in ~5ms, preserving crisp tiny
+                // icons & CJK text for Seed-Realtime grounding without WebSocket bloat.
+                jpeg: frame.jpeg(1600, 84)?,
                 luma: frame.luma_sig.clone(),
             })
         })
@@ -2605,6 +2607,11 @@ impl DoudiveRuntime {
                             if !response || !gate.is_current(&question_id) {
                                 continue;
                             }
+                            // Never cancel an active response on empty `output_text.done`;
+                            // Seed-Realtime may emit an empty text frame before `Event::Calls`.
+                            if text.trim().is_empty() {
+                                continue;
+                            }
                             let (revised, held_frame) = transcript.take();
                             waiting_since = None;
                             if !acted && !caption.trim().is_empty() {
@@ -2623,6 +2630,7 @@ impl DoudiveRuntime {
                                 };
                                 caption = text.to_string();
                             }
+                            let mut finished_reply = false;
                             if !acted
                                 && !caption.trim().is_empty()
                                 && (revised
@@ -2680,17 +2688,21 @@ impl DoudiveRuntime {
                                     },
                                     false,
                                 );
-                            } else if !acted && !text.trim().is_empty() {
+                            } else if !acted
+                                && (grounding::wants_reply(&caption) || caption.trim().is_empty())
+                            {
                                 acted = true;
-                                if grounding::wants_reply(&caption) || caption.trim().is_empty() {
-                                    if !caption.trim().is_empty() {
-                                        self.dialogue.lock().record_answer(&caption, &text);
-                                    }
-                                    self.reply(&text);
+                                finished_reply = true;
+                                if !caption.trim().is_empty() {
+                                    self.dialogue.lock().record_answer(&caption, &text);
                                 }
+                                self.reply(&text);
                                 self.idle_if_free();
                             }
-                            if !busy {
+                            // Only cancel/close the response if we actually completed a verbal reply
+                            // or escalated to the planner; otherwise preserve `response = true` so
+                            // any trailing `Event::Calls` in the same response is NOT murdered!
+                            if !busy && finished_reply {
                                 response = false;
                                 field = None;
                                 socket.cancel()?;

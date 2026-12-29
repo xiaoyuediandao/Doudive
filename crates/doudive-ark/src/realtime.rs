@@ -97,7 +97,7 @@ fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
         .with_context(|| format!("实时指令缺少有效参数 {name}"))
 }
 
-fn parse_target(raw: &str) -> Result<AgentAction> {
+fn parse_target(raw: &str) -> Result<(f64, f64, String)> {
     let (target, coords) = raw.rsplit_once('@').context("没有有效的点击位置")?;
     let (x, y) = coords
         .trim()
@@ -109,11 +109,7 @@ fn parse_target(raw: &str) -> Result<AgentAction> {
         (0.0..=1000.).contains(&x) && (0.0..=1000.).contains(&y) && !target.trim().is_empty(),
         "无效的点击目标"
     );
-    Ok(AgentAction::Click {
-        x,
-        y,
-        target: target.trim().to_owned(),
-    })
+    Ok((x, y, target.trim().to_owned()))
 }
 
 impl RealtimeCall {
@@ -123,10 +119,7 @@ impl RealtimeCall {
         let action = match self.name.as_str() {
             "gui_task" => return Ok(Instruction::Task(field(&v, "instruction")?.to_string())),
             "gui_click" | "gui_double_click" | "gui_right_click" | "gui_hover" => {
-                let AgentAction::Click { x, y, target } = parse_target(field(&v, "target")?)?
-                else {
-                    unreachable!()
-                };
+                let (x, y, target) = parse_target(field(&v, "target")?)?;
                 match self.name.as_str() {
                     "gui_double_click" => AgentAction::DoubleClick { x, y, target },
                     "gui_right_click" => AgentAction::RightClick { x, y, target },
@@ -146,9 +139,7 @@ impl RealtimeCall {
                     ),
                     None => (raw, 600),
                 };
-                let AgentAction::Click { x, y, target } = parse_target(head)? else {
-                    unreachable!()
-                };
+                let (x, y, target) = parse_target(head)?;
                 AgentAction::LongPress {
                     x,
                     y,
@@ -160,14 +151,7 @@ impl RealtimeCall {
             "gui_drag" => {
                 let raw = field(&v, "path")?;
                 let (head, end_str) = raw.split_once("->").context("拖拽缺少终点坐标")?;
-                let AgentAction::Click {
-                    x: start_x,
-                    y: start_y,
-                    target,
-                } = parse_target(head)?
-                else {
-                    unreachable!()
-                };
+                let (start_x, start_y, target) = parse_target(head)?;
                 let (ex_s, ey_s) = end_str
                     .trim()
                     .trim_matches(['(', ')', '（', '）', '[', ']'])
@@ -193,9 +177,7 @@ impl RealtimeCall {
                     None => (value, field(&v, "content")?),
                 };
                 ensure!(!content.is_empty(), "输入内容为空");
-                let AgentAction::Click { x, y, target } = parse_target(target)? else {
-                    unreachable!()
-                };
+                let (x, y, target) = parse_target(target)?;
                 if self.name == "gui_select" {
                     AgentAction::Select {
                         x,

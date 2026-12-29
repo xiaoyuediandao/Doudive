@@ -364,7 +364,7 @@
     DDDivider(safety,58);
     self.sysOneCheck=[self toggle:@"额外的安全检查" detail:@"开启后发送消息与可疑操作前强制二次确认；关闭时按语音指令直接执行（密码框与破坏性命令仍受保护）" in:safety y:58 rowHeight:58];
     DDDivider(safety,116);
-    self.docCheck=[self toggle:@"编辑 Word 副本和新建 Excel 表格" detail:@"按指令将段落交给模型编辑，或将京东商品整理成新表格存入下载目录" in:safety y:116 rowHeight:58];
+    self.docCheck=[self toggle:@"编辑 Word 副本和新建 Excel 表格" detail:@"按指令将段落交给模型编辑，或将网页商品、列表和表格批量导出到下载目录" in:safety y:116 rowHeight:58];
     DDWrap(page,@"执行时发送画面和相关文字，开启语音还会发送原声。快速模式可在说话时将筛选要求和列名发给方舟。请避开敏感内容。",NSMakeRect(32,512,572,34),11.5);
 }
 

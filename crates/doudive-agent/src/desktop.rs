@@ -340,11 +340,6 @@ impl Desktop {
         Ok(Some(view))
     }
 
-    #[allow(dead_code)]
-    pub(super) fn freshness(&self) -> &doudive_macos_sys::ax::AxFreshness {
-        &self.freshness
-    }
-
     pub(super) fn refresh_handle(&self) -> Arc<Notify> {
         self.request.clone()
     }
@@ -477,14 +472,12 @@ impl Source {
                 next = next.max(resume);
                 continue;
             }
-            if !manual
-                && published
-                    .as_ref()
-                    .is_some_and(|old| same_display(old, &frame))
-            {
-                let old = published.as_ref().unwrap().clone();
-                let unchanged =
-                    if old.pixel_seq == frame.pixel_seq || Arc::ptr_eq(&old.bgra, &frame.bgra) {
+            if !manual {
+                if let Some(old) = published.as_ref().filter(|old| same_display(old, &frame)) {
+                    let old = old.clone();
+                    let unchanged = if old.pixel_seq == frame.pixel_seq
+                        || Arc::ptr_eq(&old.bgra, &frame.bgra)
+                    {
                         true
                     } else if old.luma_sig == frame.luma_sig {
                         let cur = frame.clone();
@@ -494,9 +487,10 @@ impl Source {
                     } else {
                         false
                     };
-                if unchanged && !self.freshness.changed_since(last_published_ax_version) {
-                    next = Instant::now() + PERIOD;
-                    continue;
+                    if unchanged && !self.freshness.changed_since(last_published_ax_version) {
+                        next = Instant::now() + PERIOD;
+                        continue;
+                    }
                 }
             }
             let began = Instant::now();

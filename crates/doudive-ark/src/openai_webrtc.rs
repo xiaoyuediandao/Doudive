@@ -87,7 +87,7 @@ fn clear_udp_blocked() {
     }
 }
 
-fn shared_dtls_cert() -> Result<DtlsCert> {
+pub(crate) fn shared_dtls_cert() -> Result<DtlsCert> {
     if let Some(c) = SHARED_DTLS_CERT.get() {
         return Ok(c.clone());
     }
@@ -100,7 +100,7 @@ fn shared_dtls_cert() -> Result<DtlsCert> {
     Ok(cert)
 }
 
-fn signaling_http() -> Result<&'static reqwest::Client> {
+pub(crate) fn signaling_http() -> Result<&'static reqwest::Client> {
     if let Some(c) = SIGNALING_HTTP.get() {
         return Ok(c);
     }
@@ -186,7 +186,7 @@ fn build_multipart_sdp_body(boundary: &str, sdp_offer: &str, session_json: &str)
 }
 
 /// Determines the host's primary outbound IPv4 address via kernel routing lookup (zero packets).
-fn detect_local_ipv4() -> Result<IpAddr> {
+pub(crate) fn detect_local_ipv4() -> Result<IpAddr> {
     let probe = std::net::UdpSocket::bind("0.0.0.0:0").context("bind route probe socket")?;
     probe
         .connect("1.1.1.1:3478")

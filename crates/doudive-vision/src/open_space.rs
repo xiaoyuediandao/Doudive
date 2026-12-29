@@ -154,22 +154,23 @@ pub fn find_open_space_with_motion(
         };
     }
 
-    // Build 2D summed-area tables (prefix sums) for local gradient energy, luma, and optional
-    // temporal video motion energy in O(SIG_W*SIG_H).
-    let stride = SIG_W + 1;
-    let mut edge_sat = vec![0u32; (SIG_H + 1) * stride];
-    let mut luma_sat = vec![0u32; (SIG_H + 1) * stride];
-    let mut motion_sat = motion_map
-        .filter(|m| m.len() == SIG_W * SIG_H)
-        .map(|_| vec![0u32; (SIG_H + 1) * stride]);
+    // Build 2D summed-area tables (prefix sums) on the stack (zero heap allocations) for local
+    // gradient energy, luma, and optional temporal video motion energy in O(SIG_W*SIG_H).
+    const STRIDE: usize = SIG_W + 1;
+    const SAT_LEN: usize = (SIG_H + 1) * STRIDE;
+    let mut edge_sat = [0u32; SAT_LEN];
+    let mut luma_sat = [0u32; SAT_LEN];
+    let has_motion = motion_map.is_some_and(|m| m.len() == SIG_W * SIG_H);
+    let mut motion_sat = [0u32; SAT_LEN];
 
     for y in 0..SIG_H {
         let row = y * SIG_W;
-        let sat_row = (y + 1) * stride;
-        let sat_prev = y * stride;
+        let sat_row = (y + 1) * STRIDE;
+        let sat_prev = y * STRIDE;
         let mut row_edge = 0u32;
         let mut row_luma = 0u32;
         let mut row_motion = 0u32;
+        let prev_row = if y > 0 { (y - 1) * SIG_W } else { 0 };
         for x in 0..SIG_W {
             let p = luma_sig[row + x];
             let dx = if x > 0 {
@@ -178,7 +179,7 @@ pub fn find_open_space_with_motion(
                 0
             };
             let dy = if y > 0 {
-                p.abs_diff(luma_sig[(y - 1) * SIG_W + x]) as u32
+                p.abs_diff(luma_sig[prev_row + x]) as u32
             } else {
                 0
             };
@@ -190,24 +191,26 @@ pub fn find_open_space_with_motion(
             row_luma += p as u32;
             edge_sat[sat_row + x + 1] = edge_sat[sat_prev + x + 1] + row_edge;
             luma_sat[sat_row + x + 1] = luma_sat[sat_prev + x + 1] + row_luma;
-            if let (Some(ref mut m_sat), Some(m_buf)) = (&mut motion_sat, motion_map) {
-                row_motion += m_buf[row + x] as u32;
-                m_sat[sat_row + x + 1] = m_sat[sat_prev + x + 1] + row_motion;
+            if has_motion {
+                if let Some(m_buf) = motion_map {
+                    row_motion += m_buf[row + x] as u32;
+                    motion_sat[sat_row + x + 1] = motion_sat[sat_prev + x + 1] + row_motion;
+                }
             }
         }
     }
 
-    let rect_sum = |sat: &[u32], x1: usize, y1: usize, x2: usize, y2: usize| -> u32 {
-        sat[y2 * stride + x2] + sat[y1 * stride + x1]
-            - sat[y1 * stride + x2]
-            - sat[y2 * stride + x1]
+    let rect_sum = |sat: &[u32; SAT_LEN], x1: usize, y1: usize, x2: usize, y2: usize| -> u32 {
+        sat[y2 * STRIDE + x2] + sat[y1 * STRIDE + x1]
+            - sat[y1 * STRIDE + x2]
+            - sat[y2 * STRIDE + x1]
     };
 
-    let area_cells = (cw * ch).max(1) as f64;
+    let inv_area = 1.0f32 / (cw * ch).max(1) as f32;
     let max_x = SAFE_X2.saturating_sub(cw);
     let max_y = SAFE_Y2.saturating_sub(ch);
 
-    let mut best_cost = f64::INFINITY;
+    let mut best_cost = f32::INFINITY;
     let mut best = OpenSpaceRect {
         x1: 978.0 - w_norm,
         y1: 100.0,
@@ -218,91 +221,133 @@ pub fn find_open_space_with_motion(
     };
 
     // Default floating pill exclusion near top center so labels/platters never collide with it.
-    let pill_rect = [310.0, 0.0, 690.0, 102.0];
+    const PILL_RECT: [f32; 4] = [310.0, 0.0, 690.0, 102.0];
     // Primary visual focal viewport (videos, articles, active workspaces) to keep unobstructed.
-    const OUTER_FOCAL: [f64; 4] = [170.0, 155.0, 830.0, 825.0];
-    const INNER_FOCAL: [f64; 4] = [250.0, 220.0, 750.0, 760.0];
+    const OUTER_FOCAL: [f32; 4] = [170.0, 155.0, 830.0, 825.0];
+    const INNER_FOCAL: [f32; 4] = [250.0, 220.0, 750.0, 760.0];
+
+    let avoid_f32: Vec<[f32; 4]> = avoid_rects
+        .iter()
+        .map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32])
+        .collect();
+    let cand_w = (cw as f32 / SIG_W as f32) * 1000.0;
+    let cand_h = (ch as f32 / SIG_H as f32) * 1000.0;
+    let inv_cand_area = 1.0f32 / (cand_w * cand_h).max(1.0);
+    let focal_weights = if prefer_near.is_some() {
+        (42.0f32, 68.0f32)
+    } else {
+        (85.0f32, 140.0f32)
+    };
+    let prefer_f32 = prefer_near.map(|(fx, fy)| (fx as f32, fy as f32));
+
+    // Precompute X coordinates for the 2-step grid.
+    let mut x_coords = [(0usize, 0.0f32, 0.0f32, 0.0f32); SIG_W / 2 + 1];
+    let mut nx = 0usize;
+    let mut gx = SAFE_X1;
+    while gx <= max_x {
+        let x1 = (gx as f32 / SIG_W as f32) * 1000.0;
+        let x2 = ((gx + cw) as f32 / SIG_W as f32) * 1000.0;
+        x_coords[nx] = (gx, x1, x2, (x1 + x2) * 0.5);
+        nx += 1;
+        gx += 2;
+    }
+
+    #[inline]
+    fn overlap_area(x1: f32, y1: f32, x2: f32, y2: f32, r: &[f32; 4]) -> f32 {
+        let ox = x2.min(r[2]) - x1.max(r[0]);
+        if ox <= 0.0 {
+            return 0.0;
+        }
+        let oy = y2.min(r[3]) - y1.max(r[1]);
+        if oy <= 0.0 {
+            0.0
+        } else {
+            ox * oy
+        }
+    }
 
     let mut gy = SAFE_Y1;
     while gy <= max_y {
-        let mut gx = SAFE_X1;
-        while gx <= max_x {
-            let x1 = (gx as f64 / SIG_W as f64) * 1000.0;
-            let y1 = (gy as f64 / SIG_H as f64) * 1000.0;
-            let x2 = ((gx + cw) as f64 / SIG_W as f64) * 1000.0;
-            let y2 = ((gy + ch) as f64 / SIG_H as f64) * 1000.0;
+        let y1 = (gy as f32 / SIG_H as f32) * 1000.0;
+        let y2 = ((gy + ch) as f32 / SIG_H as f32) * 1000.0;
+        let cy = (y1 + y2) * 0.5;
+        let dy_tr = cy - 135.0;
+        let dy_br = cy - 880.0;
+        let dy_tr2 = dy_tr * dy_tr;
+        let dy_br2 = dy_br * dy_br;
 
-            let mean_edge = rect_sum(&edge_sat, gx, gy, gx + cw, gy + ch) as f64 / area_cells;
-            let mean_luma = rect_sum(&luma_sat, gx, gy, gx + cw, gy + ch) as f64 / area_cells;
-            let clutter = (mean_edge / 42.0).clamp(0.0, 1.0);
-
-            // Clutter dominates over dense text, while motion + center-focal protection keep
-            // platters tucked cleanly into quiet peripheral margins & corners.
+        for &(gx, x1, x2, cx) in &x_coords[..nx] {
+            let mean_edge = rect_sum(&edge_sat, gx, gy, gx + cw, gy + ch) as f32 * inv_area;
             let mut cost = mean_edge * 2.0;
+            if cost >= best_cost {
+                continue;
+            }
 
-            if let Some(ref m_sat) = motion_sat {
-                let mean_motion = rect_sum(m_sat, gx, gy, gx + cw, gy + ch) as f64 / area_cells;
+            if has_motion {
+                let mean_motion = rect_sum(&motion_sat, gx, gy, gx + cw, gy + ch) as f32 * inv_area;
                 cost += mean_motion * 5.5;
-            }
-
-            // Strong penalty for overlapping the top floating pill or any caller avoid rect.
-            let overlap_area = |r: &[f64; 4]| -> f64 {
-                let ox = (x2.min(r[2]) - x1.max(r[0])).max(0.0);
-                let oy = (y2.min(r[3]) - y1.max(r[1])).max(0.0);
-                ox * oy
-            };
-            let cand_area = ((x2 - x1) * (y2 - y1)).max(1.0);
-            let pill_ov = overlap_area(&pill_rect);
-            if pill_ov > 0.0 {
-                cost += 600.0 + (pill_ov / cand_area) * 2000.0;
-            }
-            for r in avoid_rects {
-                let ov = overlap_area(r);
-                if ov > 0.0 {
-                    cost += 500.0 + (ov / cand_area) * 2400.0;
+                if cost >= best_cost {
+                    continue;
                 }
             }
 
-            // Central visual focal viewport avoidance (prevents landing dead-center over videos
-            // or white inboxes inside videos).
-            let outer_ov = overlap_area(&OUTER_FOCAL) / cand_area;
-            let inner_ov = overlap_area(&INNER_FOCAL) / cand_area;
-            if prefer_near.is_some() {
-                cost += outer_ov * 42.0 + inner_ov * 68.0;
-            } else {
-                cost += outer_ov * 85.0 + inner_ov * 140.0;
+            let pill_ov = overlap_area(x1, y1, x2, y2, &PILL_RECT);
+            if pill_ov > 0.0 {
+                cost += 600.0 + (pill_ov * inv_cand_area) * 2000.0;
+                if cost >= best_cost {
+                    continue;
+                }
+            }
+            for r in &avoid_f32 {
+                let ov = overlap_area(x1, y1, x2, y2, r);
+                if ov > 0.0 {
+                    cost += 500.0 + (ov * inv_cand_area) * 2400.0;
+                    if cost >= best_cost {
+                        break;
+                    }
+                }
+            }
+            if cost >= best_cost {
+                continue;
             }
 
-            let cx = (x1 + x2) * 0.5;
-            let cy = (y1 + y2) * 0.5;
-            if let Some((fx, fy)) = prefer_near {
-                // Pull toward the nearest edge/corner beside the focal target so arrows stay clean
-                // and natural while keeping the card off the target itself.
-                let dist = ((cx - fx).hypot(cy - fy)) / 1000.0;
+            let outer_ov = overlap_area(x1, y1, x2, y2, &OUTER_FOCAL) * inv_cand_area;
+            let inner_ov = overlap_area(x1, y1, x2, y2, &INNER_FOCAL) * inv_cand_area;
+            cost += outer_ov * focal_weights.0 + inner_ov * focal_weights.1;
+            if cost >= best_cost {
+                continue;
+            }
+
+            if let Some((fx, fy)) = prefer_f32 {
+                let dx = cx - fx;
+                let dy = cy - fy;
+                let dist = (dx * dx + dy * dy).sqrt() * 0.001;
                 cost += dist * 24.0;
             } else {
-                // Peripheral corner preference: favor top-right / bottom-right unobtrusive corners
-                // first, followed by top-left / bottom-left when right edges are busy.
-                let d_tr = (cx - 930.0).hypot(cy - 135.0) / 1000.0;
-                let d_br = (cx - 930.0).hypot(cy - 880.0) / 1000.0 + 0.04;
-                let d_tl = (cx - 70.0).hypot(cy - 135.0) / 1000.0 + 0.09;
-                let d_bl = (cx - 70.0).hypot(cy - 880.0) / 1000.0 + 0.11;
-                let corner_dist = d_tr.min(d_br).min(d_tl).min(d_bl);
-                cost += corner_dist * 18.0;
+                let dx_r = cx - 930.0;
+                let dx_l = cx - 70.0;
+                let dx_r2 = dx_r * dx_r;
+                let dx_l2 = dx_l * dx_l;
+                let d_tr = (dx_r2 + dy_tr2).sqrt() * 0.001;
+                let d_br = (dx_r2 + dy_br2).sqrt() * 0.001 + 0.04;
+                let d_tl = (dx_l2 + dy_tr2).sqrt() * 0.001 + 0.09;
+                let d_bl = (dx_l2 + dy_br2).sqrt() * 0.001 + 0.11;
+                cost += d_tr.min(d_br).min(d_tl).min(d_bl) * 18.0;
             }
 
             if cost < best_cost {
                 best_cost = cost;
+                let mean_luma = rect_sum(&luma_sat, gx, gy, gx + cw, gy + ch) as f32 * inv_area;
+                let clutter = (mean_edge / 42.0).clamp(0.0, 1.0);
                 best = OpenSpaceRect {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    mean_luma: mean_luma as f32,
-                    clutter: clutter as f32,
+                    x1: x1 as f64,
+                    y1: y1 as f64,
+                    x2: x2 as f64,
+                    y2: y2 as f64,
+                    mean_luma,
+                    clutter,
                 };
             }
-            gx += 2;
         }
         gy += 2;
     }

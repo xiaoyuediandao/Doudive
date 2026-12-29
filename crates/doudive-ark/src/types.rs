@@ -284,6 +284,15 @@ pub struct EditSelection {
     pub rank: usize,
 }
 
+/// Shape chosen by the user. No selectors, page text or destinations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebListKind {
+    Products,
+    Table,
+    List,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentAction {
@@ -416,6 +425,12 @@ pub enum AgentAction {
         path: String,
     },
     /// Scoped local collection. Model arguments can never supply rows, URLs or file paths.
+    WebExcel {
+        pages: u8,
+        layout: WebListKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spoken_keyword: Option<String>,
+    },
     JdExcel {
         pages: u8,
         /// Only the dedicated native-speech tool may propose a product
@@ -624,6 +639,7 @@ impl AgentAction {
                 | Self::OpenUrl { .. }
                 | Self::MenuClick { .. }
                 | Self::JdExcel { .. }
+                | Self::WebExcel { .. }
                 | Self::AxPress { .. }
                 | Self::AxSetValue { .. }
                 | Self::WordDocEdit { .. }
@@ -716,6 +732,7 @@ impl AgentAction {
             Self::OpenUrl { url, .. } => format!("浏览网页 {url}"),
             Self::OpenApp { app_name } => format!("打开应用 {}", app_name),
             Self::MenuClick { path } => format!("触发菜单 {path}"),
+            Self::WebExcel { pages, .. } => format!("批量读取网页并导出 Excel（{pages} 页）"),
             Self::JdExcel { pages, .. } => format!("整理京东商品并导出 Excel（{pages} 页）"),
             Self::WatchScreen {
                 timeout_sec,
@@ -1358,6 +1375,21 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             anyhow::ensure!(!path.is_empty(), "gui_menu_click 需要非空菜单路径 path");
             AgentAction::MenuClick { path }
         }
+        "gui_web_excel" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                pages: u8,
+                layout: WebListKind,
+            }
+            let args: Args = serde_json::from_str(args_json)?;
+            anyhow::ensure!(matches!(args.pages, 1 | 2), "只支持当前页或本页和下一页");
+            AgentAction::WebExcel {
+                pages: args.pages,
+                layout: args.layout,
+                spoken_keyword: None,
+            }
+        }
         "gui_jd_excel" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1371,7 +1403,7 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
                 spoken_keyword: None,
             }
         }
-        "gui_jd_search_excel" => {
+        "gui_jd_search_excel" | "gui_web_search_excel" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct SearchArgs {
@@ -1381,12 +1413,20 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             let args: SearchArgs = serde_json::from_str(args_json)?;
             let term = args.keyword.trim();
             anyhow::ensure!(
-                matches!(args.pages, 1 | 2) && valid_jd_product_term(term),
+                matches!(args.pages, 1 | 2) && valid_product_term(term),
                 "请提供明确的商品关键词和一至两页的范围"
             );
-            AgentAction::JdExcel {
-                pages: args.pages,
-                spoken_keyword: Some(term.to_owned()),
+            if name == "gui_web_search_excel" {
+                AgentAction::WebExcel {
+                    pages: args.pages,
+                    layout: WebListKind::Products,
+                    spoken_keyword: Some(term.to_owned()),
+                }
+            } else {
+                AgentAction::JdExcel {
+                    pages: args.pages,
+                    spoken_keyword: Some(term.to_owned()),
+                }
             }
         }
         "gui_watch_screen" => {
@@ -1705,9 +1745,9 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
     Ok(action)
 }
 
-/// The sole free-form argument on the native JD speech shortcut. The
+/// The sole free-form argument on the native product search shortcut. The
 /// browser destination and file name are always constructed locally.
-pub fn valid_jd_product_term(term: &str) -> bool {
+pub fn valid_product_term(term: &str) -> bool {
     let normalized = term.to_ascii_lowercase();
     (1..=36).contains(&term.chars().count())
         && term.chars().any(char::is_alphabetic)

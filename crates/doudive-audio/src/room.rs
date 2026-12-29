@@ -34,6 +34,35 @@ impl Room {
     }
 }
 
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let len = a.len().min(b.len());
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let mut i = 0usize;
+        while i + 8 <= len {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
+            i += 8;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < len {
+            sum += *pa.add(i) * *pb.add(i);
+            i += 1;
+        }
+        sum
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        a[..len].iter().zip(&b[..len]).map(|(x, y)| x * y).sum()
+    }
+}
+
 fn repeats(samples: &[f32], rms: f32) -> bool {
     // Pairwise averaging at 8 kHz. The common scale cancels below.
     let mut wave = [0f32; HALF];
@@ -42,8 +71,8 @@ fn repeats(samples: &[f32], rms: f32) -> bool {
     }
     // Suppress predictable low frequencies before measuring recurrence.
     // A quiet motor hum can otherwise look periodic even between words.
-    let adjacent = wave.windows(2).map(|p| p[0] * p[1]).sum::<f32>();
-    let power = wave.iter().map(|x| x * x).sum::<f32>();
+    let adjacent = dot_f32(&wave[..HALF - 1], &wave[1..]);
+    let power = dot_f32(&wave, &wave);
     let slope = (adjacent / power.max(1e-12)).clamp(0., 0.96);
     for i in (1..HALF).rev() {
         wave[i] -= wave[i - 1] * slope;
@@ -56,7 +85,7 @@ fn repeats(samples: &[f32], rms: f32) -> bool {
         wave[0] = wave[2];
         wave[1] = wave[2];
     }
-    let power = wave.iter().map(|x| x * x).sum::<f32>();
+    let power = dot_f32(&wave, &wave);
     if power <= 1e-10 {
         return false;
     }
@@ -66,6 +95,7 @@ fn repeats(samples: &[f32], rms: f32) -> bool {
     } else {
         (0.70 - 15. * rms).clamp(0.30, 0.48)
     };
+    let thresh_sq = threshold * threshold;
     // Normalized autocorrelation over about 76–444 Hz. Maintain both
     // overlapping energies incrementally and penalize short overlaps.
     let (mut left, mut right) = (power, power);
@@ -76,13 +106,9 @@ fn repeats(samples: &[f32], rms: f32) -> bool {
         if lag < 18 || left <= 0. || right <= 0. {
             continue;
         }
-        let dot = wave
-            .iter()
-            .zip(&wave[lag..])
-            .map(|(x, y)| x * y)
-            .sum::<f32>();
+        let dot = dot_f32(&wave[..overlap], &wave[lag..]);
         let penalty = ((HALF / 2) as f32 / overlap as f32).max(1.);
-        if dot > 0. && dot * dot > threshold * threshold * left * right * penalty {
+        if dot > 0. && dot * dot > thresh_sq * left * right * penalty {
             return true;
         }
     }

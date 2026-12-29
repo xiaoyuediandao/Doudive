@@ -60,14 +60,6 @@ impl Work {
             .clone()
             .filter(|s| self.journey.is_none() && s.has_window())
     }
-    #[allow(dead_code)]
-    fn may_return(&self, stamp: Stamp) -> bool {
-        stamp.paused
-            && !stamp.occupied
-            && self.stamp() == stamp
-            && !self.private.load(Ordering::Acquire)
-            && self.resume_surface().is_some_and(|s| s.requested)
-    }
     pub(super) fn next_allowance(
         &self,
         goal: Option<&str>,
@@ -1163,7 +1155,7 @@ impl Obstruction {
 // system view. None authorizes a click. Return to the actor with a typed
 // rejection when the point stays occupied. A cleared point still requires
 // a fresh observation and a new admission.
-#[allow(dead_code)]
+#[cfg(test)]
 async fn await_clear_point<F, Fut>(budget: Duration, mut recheck: F) -> Result<()>
 where
     F: FnMut() -> Fut,
@@ -1296,7 +1288,6 @@ impl Execution {
         current.surface = target;
         Ok(())
     }
-    #[allow(dead_code)]
     fn yield_to_user(&self, cause: FocusLoss) -> Result<()> {
         self.pause_for_page(cause.message())
     }

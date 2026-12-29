@@ -41,7 +41,9 @@ impl Engine {
         }
     }
     fn url(self, q: &Query) -> String {
-        let mut url = Url::parse(self.address()).unwrap();
+        let Ok(mut url) = Url::parse(self.address()) else {
+            return self.address().to_owned();
+        };
         url.query_pairs_mut().append_pair("q", &q.terms);
         match self {
             Self::X => {

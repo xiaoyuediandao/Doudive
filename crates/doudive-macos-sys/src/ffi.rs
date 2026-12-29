@@ -315,7 +315,7 @@ extern "C" {
 /// # Safety
 /// The caller owns the returned CFString and must release it exactly once.
 pub unsafe fn cfstring_new(s: &str) -> CFStringRef {
-    let cstr = std::ffi::CString::new(s).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+    let cstr = std::ffi::CString::new(s).unwrap_or_default();
     CFStringCreateWithCString(std::ptr::null(), cstr.as_ptr(), kCFStringEncodingUTF8)
 }
 

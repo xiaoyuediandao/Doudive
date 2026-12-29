@@ -33,7 +33,9 @@ pub(in crate::orchestrator) fn clauses<'a>(s: Option<&AxSnapshot>, goal: &'a str
         {
             continue;
         }
-        let (before, after) = goal.split_once(name).unwrap();
+        let Some((before, after)) = goal.split_once(name) else {
+            continue;
+        };
         let (left, right) = if let Some(v) = [
             "保留",
             "不动",

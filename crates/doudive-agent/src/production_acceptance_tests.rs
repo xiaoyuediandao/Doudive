@@ -5037,3 +5037,38 @@ mod interaction_regressions;
 
 #[path = "live_provider_acceptance.rs"]
 mod live_provider_acceptance;
+
+/// Missing page evidence must not lend an unrelated foreground application
+/// a click, a file action, or even a screenshot-bearing inference request.
+#[tokio::test]
+async fn web_batch_without_a_bound_document_pauses_before_model_or_input() {
+    use crate::orchestrator::TestSceneOverride;
+    let dir = temp_test_dir("web_batch_no_target");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    for (bundle,goal) in [
+        ("example.workbench", "把当前页面和下一页的商品名称、店铺名称、销量、价格导出为 Excel，并排版整齐。"),
+        ("com.apple.Safari", "把当前页面的表格导出为新 Excel，排版整齐。"),
+        ("com.google.Chrome", "把当前页面的文章列表整理成新 Excel。"),
+        ("com.apple.Safari", "这页有多少商品，最低价和最高价是多少？"),
+        ("example.workbench","在天猫搜索无线耳机，把前两页所有商品的品类、品名、价格、销量和店铺名称整理到一份新 Excel 里，排版整齐。"),
+    ] {
+        let rt=DoudiveRuntime::for_isolated_test(tokio::runtime::Handle::current(),&base_url,dir.join("memories.json"));
+        *rt.test_scene_override.lock()=Some(TestSceneOverride {
+            front_pid:Some(401),window_id:Some(27),front_bundle:Some(bundle.into()),
+            window_sig:4410,..Default::default()
+        });
+        *rt.test_action_intercept.lock()=Some(Arc::new(|a| panic!("unexpected dispatch: {a:?}")));
+        let exec=Execution::for_isolated_test(Arc::clone(&rt));
+        let settings=rt.settings.read().clone();
+        tokio::time::timeout(Duration::from_secs(4),run_openai_flagship_loop(&exec,goal,&settings)).await
+            .expect("must not wait for a model").unwrap();
+        assert!(rt.task_ledger.is_paused(),"{goal}");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), listener.accept())
+            .await
+            .is_err()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

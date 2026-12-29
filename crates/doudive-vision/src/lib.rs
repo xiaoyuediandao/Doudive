@@ -1,9 +1,9 @@
+mod accel;
 mod header;
 mod open_space;
+mod simd;
 use anyhow::Result;
 pub use header::{header_boxes, panel_above, HeaderBox};
-use image::codecs::jpeg::JpegEncoder;
-use image::ColorType;
 pub use open_space::{
     find_open_space, find_open_space_with_motion, sample_region_luma, OpenSpaceRect,
 };
@@ -46,8 +46,16 @@ impl DisplayGeometry {
     /// Maps model normalized [0, 1000] coordinates -> macOS global logical points for CGEvent.
     #[inline]
     pub fn norm_to_logical(&self, nx: f64, ny: f64) -> (f64, f64) {
-        let cx = nx.clamp(0.0, 1000.0);
-        let cy = ny.clamp(0.0, 1000.0);
+        let cx = if nx.is_finite() {
+            nx.clamp(0.0, 1000.0)
+        } else {
+            0.0
+        };
+        let cy = if ny.is_finite() {
+            ny.clamp(0.0, 1000.0)
+        } else {
+            0.0
+        };
         (
             self.origin_x + (cx / 1000.0) * self.logical_width,
             self.origin_y + (cy / 1000.0) * self.logical_height,
@@ -57,8 +65,16 @@ impl DisplayGeometry {
     /// Maps macOS global logical points -> normalized [0, 1000] coordinates.
     #[inline]
     pub fn logical_to_norm(&self, lx: f64, ly: f64) -> (f64, f64) {
-        let nx = ((lx - self.origin_x) / self.logical_width.max(1.0)) * 1000.0;
-        let ny = ((ly - self.origin_y) / self.logical_height.max(1.0)) * 1000.0;
+        let nx = if lx.is_finite() {
+            ((lx - self.origin_x) / self.logical_width.max(1.0)) * 1000.0
+        } else {
+            0.0
+        };
+        let ny = if ly.is_finite() {
+            ((ly - self.origin_y) / self.logical_height.max(1.0)) * 1000.0
+        } else {
+            0.0
+        };
         (nx.clamp(0.0, 1000.0), ny.clamp(0.0, 1000.0))
     }
 }
@@ -157,35 +173,45 @@ impl RawFrame {
         *slot = Some(bytes.clone());
         Ok(bytes)
     }
+
+    /// Encodes this frame as lossless PNG (cached under `quality = 0` sentinel so PNG & JPEG
+    /// share the same per-frame cache without extra lock overhead).
+    pub fn png(&self, width: u32) -> Result<Arc<Vec<u8>>> {
+        let variant = {
+            let mut cache = self.encoded.lock();
+            if let Some(item) = cache.iter().find(|e| e.width == width && e.quality == 0) {
+                item.bytes.clone()
+            } else {
+                if cache.len() == 4 {
+                    cache.remove(0);
+                }
+                let bytes = Arc::new(parking_lot::Mutex::new(None));
+                cache.push(Encoded {
+                    width,
+                    quality: 0,
+                    bytes: bytes.clone(),
+                });
+                bytes
+            }
+        };
+        let mut slot = variant.lock();
+        if let Some(bytes) = slot.as_ref() {
+            return Ok(bytes.clone());
+        }
+        let bytes = Arc::new(encode_frame_png(self, width)?);
+        *slot = Some(bytes.clone());
+        Ok(bytes)
+    }
 }
 
-/// Computes a 160x100 grayscale thumbnail directly from BGRA8888 stride memory in <0.15ms.
+/// Computes a 160x100 grayscale thumbnail directly from BGRA8888 stride memory using NEON SIMD.
 pub fn compute_luma_signature_bgra(
     bgra: &[u8],
     width: usize,
     height: usize,
     bytes_per_row: usize,
 ) -> Vec<u8> {
-    let mut sig = vec![0u8; SIG_W * SIG_H];
-    if width == 0 || height == 0 || bytes_per_row < width * 4 || bgra.len() < bytes_per_row * height
-    {
-        return sig;
-    }
-    for sy in 0..SIG_H {
-        let y = (sy * height) / SIG_H;
-        let row_off = y * bytes_per_row;
-        let dst_row = sy * SIG_W;
-        for sx in 0..SIG_W {
-            let x = (sx * width) / SIG_W;
-            let px = row_off + x * 4;
-            let b = bgra[px] as u32;
-            let g = bgra[px + 1] as u32;
-            let r = bgra[px + 2] as u32;
-            // Fast Rec.601 integer luma: (77*R + 150*G + 29*B) >> 8
-            sig[dst_row + sx] = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
-        }
-    }
-    sig
+    simd::compute_luma_signature_bgra_fast(bgra, width, height, bytes_per_row)
 }
 
 const PIXEL_DIFF_THRESHOLD: u8 = 10;
@@ -204,24 +230,11 @@ pub fn luma_diff_ratio(a: &[u8], b: &[u8]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 1.0;
     }
-    let mut changed: u32 = 0;
-    const BAND: usize = 1024;
-    for (left, right) in a.chunks(BAND).zip(b.chunks(BAND)) {
-        if left == right {
-            continue;
-        }
-        for (&pa, &pb) in left.iter().zip(right) {
-            if pa.abs_diff(pb) > PIXEL_DIFF_THRESHOLD {
-                changed += 1;
-            }
-        }
-    }
-    changed as f32 / a.len() as f32
+    simd::count_diff_gt(a, b, PIXEL_DIFF_THRESHOLD) as f32 / a.len() as f32
 }
 
 /// Computes `(global_diff_ratio, peak_tile_diff_ratio)` over the `160x100` luma signature
-/// in a single zero-allocation pass so localized UI updates (typing, focus rings, checkboxes,
-/// hover states covering <0.2% of the full display) register immediately without stalling.
+/// in a single zero-allocation NEON pass so localized UI updates register immediately.
 #[inline]
 pub fn luma_change_metrics(a: &[u8], b: &[u8]) -> (f32, f32) {
     if a.len() != b.len() || a.is_empty() {
@@ -249,19 +262,8 @@ pub fn luma_change_metrics(a: &[u8], b: &[u8]) -> (f32, f32) {
             if a_row == b_row {
                 continue;
             }
-            for (tx, tile) in tile_changed.iter_mut().enumerate() {
-                let col_off = tx * TILE_W;
-                let mut count = 0u8;
-                for dx in 0..TILE_W {
-                    if a_row[col_off + dx].abs_diff(b_row[col_off + dx]) > PIXEL_DIFF_THRESHOLD {
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    changed += count as u32;
-                    *tile = tile.saturating_add(count);
-                }
-            }
+            changed +=
+                simd::accumulate_row_tiles(a_row, b_row, PIXEL_DIFF_THRESHOLD, &mut tile_changed);
         }
         for &tc in &tile_changed {
             if tc > peak_tile {
@@ -317,16 +319,7 @@ pub fn watch_content_change(baseline: &[u8], curr: &[u8]) -> Option<&'static str
             if a_row == b_row {
                 continue;
             }
-            for (tx, count_slot) in tile_counts.iter_mut().enumerate() {
-                let col_off = tx * TILE_W;
-                let mut c = 0u8;
-                for dx in 0..TILE_W {
-                    if a_row[col_off + dx].abs_diff(b_row[col_off + dx]) > WATCH_PIXEL_DELTA {
-                        c += 1;
-                    }
-                }
-                *count_slot = count_slot.saturating_add(c);
-            }
+            simd::accumulate_row_tiles(a_row, b_row, WATCH_PIXEL_DELTA, &mut tile_counts);
         }
         for (tx, &cnt) in tile_counts.iter().enumerate() {
             if cnt >= 6 {
@@ -364,8 +357,10 @@ pub fn watch_content_change(baseline: &[u8], curr: &[u8]) -> Option<&'static str
     Some(region)
 }
 
-/// Fast BGRA -> downscaled RGB -> JPEG encoder for lowest API upload latency.
-pub fn encode_frame_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -> Result<Vec<u8>> {
+fn validated_frame_dims(
+    frame: &RawFrame,
+    max_width: u32,
+) -> Result<(usize, usize, usize, usize, usize)> {
     let src_w = frame.width as usize;
     let src_h = frame.height as usize;
     let stride = frame.bytes_per_row as usize;
@@ -376,7 +371,6 @@ pub fn encode_frame_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -> Resul
     {
         anyhow::bail!("invalid frame dimensions {}x{}", src_w, src_h);
     }
-
     let (dst_w, dst_h) = if frame.width > max_width && max_width > 0 {
         let scale = max_width as f64 / frame.width as f64;
         (
@@ -386,71 +380,33 @@ pub fn encode_frame_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -> Resul
     } else {
         (src_w, src_h)
     };
+    Ok((src_w, src_h, stride, dst_w, dst_h))
+}
 
-    let mut rgb = vec![0u8; dst_w * dst_h * 3];
-    if dst_w == src_w && dst_h == src_h {
-        for y in 0..src_h {
-            let src_row = &frame.bgra[y * stride..y * stride + src_w * 4];
-            let dst_row = &mut rgb[y * dst_w * 3..(y + 1) * dst_w * 3];
-            for (dst_px, src_px) in dst_row
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(src_row.as_chunks::<4>().0)
-            {
-                dst_px[0] = src_px[2];
-                dst_px[1] = src_px[1];
-                dst_px[2] = src_px[0];
-            }
-        }
-    } else {
-        // Precompute centered 2x2 bilinear LUTs (8-bit fixed-point weights in 0..=256)
-        // to eliminate nearest-neighbor coordinate shift and preserve crisp thin UI edges.
-        let scale_x = src_w as f64 / dst_w as f64;
-        let scale_y = src_h as f64 / dst_h as f64;
-        let max_sx = src_w - 1;
-        let max_sy = src_h - 1;
-        let x_lut: Vec<(usize, usize, u32)> = (0..dst_w)
-            .map(|dx| {
-                let fx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx as f64);
-                let x0 = fx.floor() as usize;
-                let x1 = (x0 + 1).min(max_sx);
-                let wx = ((fx - x0 as f64) * 256.0).round() as u32;
-                (x0 * 4, x1 * 4, wx)
-            })
-            .collect();
-        for dy in 0..dst_h {
-            let fy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy as f64);
-            let y0 = fy.floor() as usize;
-            let y1 = (y0 + 1).min(max_sy);
-            let wy = ((fy - y0 as f64) * 256.0).round() as u32;
-            let inv_wy = 256 - wy;
-            let row0 = &frame.bgra[y0 * stride..y0 * stride + src_w * 4];
-            let row1 = &frame.bgra[y1 * stride..y1 * stride + src_w * 4];
-            let dst_row = &mut rgb[dy * dst_w * 3..(dy + 1) * dst_w * 3];
-            for (dst_px, &(x0, x1, wx)) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(&x_lut) {
-                let inv_wx = 256 - wx;
-                let r0 = row0[x0 + 2] as u32 * inv_wx + row0[x1 + 2] as u32 * wx;
-                let r1 = row1[x0 + 2] as u32 * inv_wx + row1[x1 + 2] as u32 * wx;
-                let g0 = row0[x0 + 1] as u32 * inv_wx + row0[x1 + 1] as u32 * wx;
-                let g1 = row1[x0 + 1] as u32 * inv_wx + row1[x1 + 1] as u32 * wx;
-                let b0 = row0[x0] as u32 * inv_wx + row0[x1] as u32 * wx;
-                let b1 = row1[x0] as u32 * inv_wx + row1[x1] as u32 * wx;
-                dst_px[0] = ((r0 * inv_wy + r1 * wy + 32768) >> 16) as u8;
-                dst_px[1] = ((g0 * inv_wy + g1 * wy + 32768) >> 16) as u8;
-                dst_px[2] = ((b0 * inv_wy + b1 * wy + 32768) >> 16) as u8;
-            }
-        }
-    }
+/// Hardware-accelerated BGRA -> anti-aliased Lanczos5/Area -> JPEG encoder (`Accelerate` + `ImageIO`
+/// on Apple Silicon, portable fallback elsewhere).
+pub fn encode_frame_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -> Result<Vec<u8>> {
+    let (src_w, src_h, stride, dst_w, dst_h) = validated_frame_dims(frame, max_width)?;
+    accel::encode_scaled_bgra(
+        &frame.bgra,
+        src_w,
+        src_h,
+        stride,
+        dst_w,
+        dst_h,
+        Some(quality),
+    )
+}
 
-    let mut out = Vec::with_capacity(64 * 1024);
-    let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
-    enc.encode(&rgb, dst_w as u32, dst_h as u32, ColorType::Rgb8.into())?;
-    Ok(out)
+/// Hardware-accelerated BGRA -> anti-aliased Lanczos5/Area -> lossless PNG encoder for
+/// sub-pixel UI grounding without JPEG 4:2:0 chroma artifacts.
+pub fn encode_frame_png(frame: &RawFrame, max_width: u32) -> Result<Vec<u8>> {
+    let (src_w, src_h, stride, dst_w, dst_h) = validated_frame_dims(frame, max_width)?;
+    accel::encode_scaled_bgra(&frame.bgra, src_w, src_h, stride, dst_w, dst_h, None)
 }
 
 /// Crops a normalized `[0..1000]` ROI rectangle directly from the native Retina BGRA frame
-/// and encodes it at full crisp detail for on-demand visual zoom (`gui_zoom`).
+/// with zero intermediate pixel copy on macOS (`CGImage` sub-slice + AppleJPEG).
 pub fn encode_frame_crop_jpeg(
     frame: &RawFrame,
     nx1: f64,
@@ -482,22 +438,9 @@ pub fn encode_frame_crop_jpeg(
         .clamp((ry1 + 16).min(src_h), src_h);
     let cw = rx2 - rx1;
     let ch = ry2 - ry1;
-    let mut rgb = vec![0u8; cw * ch * 3];
-    for dy in 0..ch {
-        let src_row = &frame.bgra[(ry1 + dy) * stride + rx1 * 4..];
-        let dst_row = &mut rgb[dy * cw * 3..(dy + 1) * cw * 3];
-        for dx in 0..cw {
-            let s = dx * 4;
-            let d = dx * 3;
-            dst_row[d] = src_row[s + 2];
-            dst_row[d + 1] = src_row[s + 1];
-            dst_row[d + 2] = src_row[s];
-        }
-    }
-    let mut out = Vec::with_capacity(48 * 1024);
-    let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
-    enc.encode(&rgb, cw as u32, ch as u32, ColorType::Rgb8.into())?;
-    Ok(out)
+    let start_off = ry1 * stride + rx1 * 4;
+    let sub_slice = &frame.bgra[start_off..];
+    accel::encode_bgra_jpeg(sub_slice, cw, ch, stride, quality)
 }
 
 /// Crisp 5x7 pixel font for digits `0..=9` used to draw external global `[0..1000]` ruler ticks
@@ -628,40 +571,39 @@ pub fn encode_ruled_roi_crop_jpeg(
         *px = BG;
     }
 
-    // Centered bilinear crop -> [PAD_L..PAD_L+dst_w, PAD_T..PAD_T+dst_h]
-    let sx_ratio = cw as f64 / dst_w as f64;
-    let sy_ratio = ch as f64 / dst_h as f64;
-    let max_cx = cw - 1;
-    let max_cy = ch - 1;
-    let x_lut: Vec<(usize, usize, u32)> = (0..dst_w)
-        .map(|dx| {
-            let fx = ((dx as f64 + 0.5) * sx_ratio - 0.5).clamp(0.0, max_cx as f64);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(max_cx);
-            let wx = ((fx - x0 as f64) * 256.0).round() as u32;
-            ((rx1 + x0) * 4, (rx1 + x1) * 4, wx)
-        })
-        .collect();
-    for dy in 0..dst_h {
-        let fy = ((dy as f64 + 0.5) * sy_ratio - 0.5).clamp(0.0, max_cy as f64);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(max_cy);
-        let wy = ((fy - y0 as f64) * 256.0).round() as u32;
-        let inv_wy = 256 - wy;
-        let row0 = &frame.bgra[(ry1 + y0) * stride..];
-        let row1 = &frame.bgra[(ry1 + y1) * stride..];
-        let dst_row = &mut rgb[((PAD_T + dy) * out_w + PAD_L) * 3..][..dst_w * 3];
-        for (dst_px, &(x0, x1, wx)) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(&x_lut) {
-            let inv_wx = 256 - wx;
-            let r0 = row0[x0 + 2] as u32 * inv_wx + row0[x1 + 2] as u32 * wx;
-            let r1 = row1[x0 + 2] as u32 * inv_wx + row1[x1 + 2] as u32 * wx;
-            let g0 = row0[x0 + 1] as u32 * inv_wx + row0[x1 + 1] as u32 * wx;
-            let g1 = row1[x0 + 1] as u32 * inv_wx + row1[x1 + 1] as u32 * wx;
-            let b0 = row0[x0] as u32 * inv_wx + row0[x1] as u32 * wx;
-            let b1 = row1[x0] as u32 * inv_wx + row1[x1] as u32 * wx;
-            dst_px[0] = ((r0 * inv_wy + r1 * wy + 32768) >> 16) as u8;
-            dst_px[1] = ((g0 * inv_wy + g1 * wy + 32768) >> 16) as u8;
-            dst_px[2] = ((b0 * inv_wy + b1 * wy + 32768) >> 16) as u8;
+    // Hardware-accelerated Lanczos5/Area ROI crop -> [PAD_L..PAD_L+dst_w, PAD_T..PAD_T+dst_h]
+    let sub_bgra = &frame.bgra[ry1 * stride + rx1 * 4..];
+    if dst_w == cw && dst_h == ch {
+        for dy in 0..dst_h {
+            let src_row = &sub_bgra[dy * stride..dy * stride + cw * 4];
+            let dst_row = &mut rgb[((PAD_T + dy) * out_w + PAD_L) * 3..][..dst_w * 3];
+            for (dst_px, src_px) in dst_row
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+            }
+        }
+    } else {
+        let mut scaled = Vec::new();
+        accel::scale_bgra_into(sub_bgra, cw, ch, stride, dst_w, dst_h, &mut scaled);
+        for dy in 0..dst_h {
+            let src_row = &scaled[dy * dst_w * 4..(dy + 1) * dst_w * 4];
+            let dst_row = &mut rgb[((PAD_T + dy) * out_w + PAD_L) * 3..][..dst_w * 3];
+            for (dst_px, src_px) in dst_row
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+            }
         }
     }
 
@@ -714,10 +656,7 @@ pub fn encode_ruled_roi_crop_jpeg(
         vy += step_y;
     }
 
-    let mut out = Vec::with_capacity(64 * 1024);
-    let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
-    enc.encode(&rgb, out_w as u32, out_h as u32, ColorType::Rgb8.into())?;
-    Ok(out)
+    accel::encode_rgb_jpeg(&rgb, out_w, out_h, quality)
 }
 
 #[derive(Debug, Clone)]
@@ -849,14 +788,7 @@ impl FrameHub {
         }
         let mut motion = vec![0u8; SIG_W * SIG_H];
         for pair in recent.windows(2) {
-            let a = &pair[0].luma_sig;
-            let b = &pair[1].luma_sig;
-            for i in 0..motion.len() {
-                let d = a[i].abs_diff(b[i]);
-                if d > 12 {
-                    motion[i] = motion[i].saturating_add(d.saturating_sub(10).saturating_mul(2));
-                }
-            }
+            simd::accumulate_motion(&pair[0].luma_sig, &pair[1].luma_sig, &mut motion);
         }
         let active_cells = motion.iter().filter(|&&m| m > 0).count();
         if active_cells < 64 {
@@ -882,7 +814,7 @@ impl FrameHub {
             return candidates;
         }
         if max_frames == 1 {
-            return vec![candidates.last().unwrap().clone()];
+            return candidates.into_iter().last().into_iter().collect();
         }
         let last_idx = candidates.len() - 1;
         let mut out = Vec::with_capacity(max_frames);
@@ -1365,5 +1297,91 @@ mod tests {
             watch_content_change(&base, &popup),
             Some("画面中部内容变化")
         );
+    }
+
+    #[test]
+    fn hardware_jpeg_and_png_preserve_exact_rgb_channel_order_and_thin_lines() {
+        let (w, h) = (96usize, 64usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 4;
+                // Distinct asymmetric RGB: R=230, G=110, B=25 (BGRA bytes: [25, 110, 230, 255])
+                bgra[p] = 25;
+                bgra[p + 1] = 110;
+                bgra[p + 2] = 230;
+                bgra[p + 3] = 255;
+            }
+        }
+        let frame = RawFrame::from_bgra(
+            7,
+            w as u32,
+            h as u32,
+            (w * 4) as u32,
+            DisplayGeometry::default(),
+            bgra,
+        );
+        // 1. Lossless PNG must round-trip exact RGB bytes
+        let png = frame.png(w as u32).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let img_png = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(img_png.dimensions(), (w as u32, h as u32));
+        let px_png = img_png.get_pixel(32, 32);
+        assert_eq!([px_png[0], px_png[1], px_png[2]], [230, 110, 25]);
+
+        // 2. Hardware JPEG must preserve RGB channel order (no R/B swap)
+        let jpeg = frame.jpeg(w as u32, 95).unwrap();
+        let img_jpg = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        let px_jpg = img_jpg.get_pixel(32, 32);
+        assert!(
+            px_jpg[0] > 215 && (px_jpg[1] as i32 - 110).abs() <= 10 && px_jpg[2] < 40,
+            "JPEG channel order mismatch: {px_jpg:?}"
+        );
+
+        // 3. Downscaled JPEG & crop JPEG also preserve exact RGB channel order
+        let scaled = encode_frame_jpeg(&frame, 48, 92).unwrap();
+        let img_sc = image::load_from_memory(&scaled).unwrap().to_rgb8();
+        assert_eq!(img_sc.dimensions(), (48, 32));
+        let px_sc = img_sc.get_pixel(24, 16);
+        assert!(
+            px_sc[0] > 210 && (px_sc[1] as i32 - 110).abs() <= 12 && px_sc[2] < 45,
+            "Scaled JPEG channel mismatch: {px_sc:?}"
+        );
+
+        let crop = encode_frame_crop_jpeg(&frame, 200.0, 200.0, 800.0, 800.0, 92).unwrap();
+        let img_cp = image::load_from_memory(&crop).unwrap().to_rgb8();
+        let px_cp = img_cp.get_pixel(10, 10);
+        assert!(
+            px_cp[0] > 210 && (px_cp[1] as i32 - 110).abs() <= 12 && px_cp[2] < 45,
+            "Crop JPEG channel mismatch: {px_cp:?}"
+        );
+    }
+
+    #[test]
+    fn neon_simd_matches_scalar_reference_bit_for_bit() {
+        let mut a = vec![0u8; SIG_W * SIG_H];
+        let mut b = vec![0u8; SIG_W * SIG_H];
+        for i in 0..a.len() {
+            a[i] = ((i * 37 + 13) & 0xFF) as u8;
+            b[i] = if i % 7 == 0 {
+                a[i].wrapping_add(25)
+            } else if i % 11 == 0 {
+                a[i].wrapping_sub(9)
+            } else {
+                a[i]
+            };
+        }
+        let expected_changed = a
+            .iter()
+            .zip(&b)
+            .filter(|(&x, &y)| x.abs_diff(y) > PIXEL_DIFF_THRESHOLD)
+            .count() as u32;
+        assert_eq!(
+            simd::count_diff_gt(&a, &b, PIXEL_DIFF_THRESHOLD),
+            expected_changed
+        );
+        let (global, peak) = luma_change_metrics(&a, &b);
+        assert!((global - expected_changed as f32 / (SIG_W * SIG_H) as f32).abs() < 1e-6);
+        assert!(peak > 0.0 && peak <= 1.0);
     }
 }

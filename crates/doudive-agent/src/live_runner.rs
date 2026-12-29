@@ -287,8 +287,9 @@ impl GeminiCallScheduler {
     /// cancelled and should emit a `toolResponse`.
     fn on_finished(&mut self, id: &str) -> bool {
         if self.running.as_ref().is_some_and(|r| r.id == id) {
-            let finished = self.running.take().unwrap();
-            !finished.cancelled
+            self.running
+                .take()
+                .is_some_and(|finished| !finished.cancelled)
         } else {
             false
         }
@@ -826,598 +827,8 @@ pub(crate) async fn sleep_abortable_ms(ms: u64, abort: &AtomicBool) -> Result<()
     }
 }
 
-fn element_by_id<'a>(
-    snap: Option<&'a doudive_macos_sys::AxSnapshot>,
-    id: &str,
-) -> Option<&'a doudive_macos_sys::ReadableElement> {
-    snap?
-        .elements
-        .iter()
-        .find(|e| e.id == id && e.enabled && !e.occluded)
-}
-
-fn labels_agree(label: &str, title: &str) -> bool {
-    let (l, t) = (label.trim().to_lowercase(), title.trim().to_lowercase());
-    l.is_empty() || t.is_empty() || l.contains(&t) || t.contains(&l)
-}
-
-fn strip_target_noise(raw: &str) -> String {
-    let mut s = raw
-        .trim()
-        .trim_matches(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '「' | '」' | '『' | '』' | '“' | '”' | '"' | '\'' | '【' | '】' | '《' | '》'
-                )
-        })
-        .to_owned();
-    for suffix in [
-        "按钮",
-        "链接",
-        "选项",
-        "复选框",
-        "单选框",
-        "开关",
-        "图标",
-        "标签",
-        "菜单项",
-        "输入框",
-        " button",
-        " link",
-        " icon",
-        " checkbox",
-        " switch",
-        " option",
-        " tab",
-    ] {
-        if s.to_lowercase().ends_with(suffix) && s.len() > suffix.len() {
-            let cut = s.len() - suffix.len();
-            if s.is_char_boundary(cut) {
-                let candidate = s[..cut].trim().trim_matches(|c: char| {
-                    matches!(c, '「' | '」' | '『' | '』' | '“' | '”' | '"' | '\'')
-                });
-                if !candidate.is_empty() {
-                    s = candidate.to_owned();
-                }
-            }
-        }
-    }
-    s
-}
-
-fn extract_quoted_segments(raw: &str) -> Vec<&str> {
-    const PAIRS: &[(char, char)] = &[
-        ('「', '」'),
-        ('『', '』'),
-        ('“', '”'),
-        ('【', '】'),
-        ('"', '"'),
-        ('\'', '\''),
-    ];
-    let mut out = Vec::new();
-    for &(open, close) in PAIRS {
-        let mut rest = raw;
-        while let Some(start) = rest.find(open) {
-            let after = &rest[start + open.len_utf8()..];
-            let Some(end) = after.find(close) else {
-                break;
-            };
-            let inner = after[..end].trim();
-            if !inner.is_empty() {
-                out.push(inner);
-            }
-            rest = &after[end + close.len_utf8()..];
-        }
-    }
-    out
-}
-
-fn is_blank_area_target(label: &str) -> bool {
-    let low = label.to_lowercase();
-    low.contains("空白")
-        || low.contains("背景")
-        || low.contains("外部")
-        || low.contains("blank")
-        || low.contains("empty")
-        || low.contains("background")
-        || low.contains("outside")
-}
-
-fn is_clickable_control_role(role: &str) -> bool {
-    matches!(
-        role,
-        "AXButton"
-            | "AXLink"
-            | "AXCheckBox"
-            | "AXSwitch"
-            | "AXRadioButton"
-            | "AXMenuItem"
-            | "AXTab"
-            | "AXPopUpButton"
-            | "AXMenuButton"
-            | "AXDisclosureTriangle"
-            | "AXIncrementor"
-    )
-}
-
-fn is_large_container_or_editor(el: &doudive_macos_sys::ReadableElement) -> bool {
-    el.is_text_editor()
-        || matches!(
-            el.role.as_str(),
-            "AXTextArea"
-                | "AXWebArea"
-                | "AXScrollArea"
-                | "AXDocument"
-                | "AXLayoutArea"
-                | "AXGroup"
-                | "AXList"
-                | "AXTable"
-                | "AXOutline"
-        )
-}
-
-fn dist_to_rect(x: f64, y: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
-    let dx = if x < x1 {
-        x1 - x
-    } else if x > x2 {
-        x - x2
-    } else {
-        0.0
-    };
-    let dy = if y < y1 {
-        y1 - y
-    } else if y > y2 {
-        y - y2
-    } else {
-        0.0
-    };
-    dx.hypot(dy)
-}
-
-/// Resolves a model-proposed normalized `[0..1000]` point + target label to the exact verified
-/// AX element `[x1, y1, x2, y2]` bounds across 4 precision tiers:
-/// 1. Explicit monotonic `eNNN` ID (`StableIdBook`) when title agrees or point is nearby (`<= 80`).
-/// 2. Noise-stripped exact title match (`"登录按钮"` -> `"登录"`) within `<= 60` norm units.
-/// 3. Quoted / contained interactive title match (`"行右侧「开通服务」链接"` -> `"开通服务"`)
-///    within `<= 55` norm units.
-/// 4. Isolated compact clickable button near-miss rescue (`<= 22` norm units, unique within `40`,
-///    never firing for blank-area targets or points already inside an interactive control).
-pub(crate) fn resolve_ax_bounds(
-    x: f64,
-    y: f64,
-    target: &str,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> Option<(f64, f64, f64, f64)> {
-    let snap = ax_snap?;
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
-    let mut label = trimmed;
-    if first_tok.starts_with('e')
-        && first_tok.len() >= 2
-        && first_tok[1..].chars().all(|c| c.is_ascii_digit())
-    {
-        label = trimmed[first_tok.len()..].trim();
-        let clean = strip_target_noise(label);
-        if let Some(el) = element_by_id(Some(snap), first_tok) {
-            let near_box =
-                dist_to_rect(x, y, el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64) <= 80.0;
-            if labels_agree(label, &el.title) || labels_agree(&clean, &el.title) || near_box {
-                return Some((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64));
-            }
-        }
-        if label.is_empty() {
-            return None;
-        }
-    }
-
-    if is_blank_area_target(label) {
-        return None;
-    }
-
-    let clean_label = strip_target_noise(label);
-    let quoted = extract_quoted_segments(label);
-    let label_low = label.to_lowercase();
-
-    type FuzzyMatchCandidate = ((f64, f64, f64, f64), u8, f64);
-    // Tier 2: Exact title match (raw or suffix-stripped) within 60 norm units.
-    let mut best_exact: Option<((f64, f64, f64, f64), f64)> = None;
-    // Tier 3: Quoted or contained title match on interactive controls within 55 norm units.
-    let mut best_fuzzy: Option<FuzzyMatchCandidate> = None;
-
-    for el in snap
-        .elements
-        .iter()
-        .filter(|e| e.enabled && !e.occluded && e.role != "AXStaticText")
-    {
-        let title = el.title.trim();
-        if title.is_empty() {
-            continue;
-        }
-        let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
-        let bounds = (el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64);
-
-        if (title.eq_ignore_ascii_case(label) || title.eq_ignore_ascii_case(&clean_label))
-            && d <= 60.0
-            && best_exact.is_none_or(|b| d < b.1)
-        {
-            best_exact = Some((bounds, d));
-            continue;
-        }
-
-        if d > 55.0 || is_large_container_or_editor(el) {
-            continue;
-        }
-        let title_low = title.to_lowercase();
-        let rank = if quoted.iter().any(|q| q.eq_ignore_ascii_case(title)) {
-            Some(0u8)
-        } else if title.chars().count() >= 2 && label_low.contains(&title_low) {
-            Some(1u8)
-        } else {
-            None
-        };
-        if let Some(r) = rank {
-            if best_fuzzy.is_none_or(|(_, br, bd)| r < br || (r == br && d < bd)) {
-                best_fuzzy = Some((bounds, r, d));
-            }
-        }
-    }
-
-    if let Some((bounds, _)) = best_exact {
-        return Some(bounds);
-    }
-    if let Some((bounds, _, _)) = best_fuzzy {
-        return Some(bounds);
-    }
-
-    // Tier 4: Unique isolated compact clickable control near-miss rescue (e.g. icon-only modal
-    // close `X` missed by 8-20 norm units). Never triggers if point is already inside a clickable
-    // control or if a second compact clickable control sits within 40 norm units.
-    let inside_any_clickable = snap.elements.iter().any(|el| {
-        el.enabled
-            && !el.occluded
-            && is_clickable_control_role(&el.role)
-            && x >= el.x1 as f64
-            && x <= el.x2 as f64
-            && y >= el.y1 as f64
-            && y <= el.y2 as f64
-    });
-    if !inside_any_clickable {
-        let mut nearby_compact: Vec<((f64, f64, f64, f64), f64)> = Vec::new();
-        for el in snap.elements.iter().filter(|e| {
-            e.enabled
-                && !e.occluded
-                && is_clickable_control_role(&e.role)
-                && (e.x2 - e.x1).abs() <= 80
-                && (e.y2 - e.y1).abs() <= 60
-        }) {
-            let d = (el.cx as f64 - x).hypot(el.cy as f64 - y);
-            if d <= 40.0 {
-                nearby_compact.push(((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64), d));
-            }
-        }
-        if nearby_compact.len() == 1 && nearby_compact[0].1 <= 22.0 {
-            return Some(nearby_compact[0].0);
-        }
-    }
-
-    None
-}
-
-/// Resolves a pointer/annotation target (`arc`, `arrow`, `circle`, `rect`, `spotlight`) to its
-/// verified normalized `[x1, y1, x2, y2]` AX bounding box:
-/// - When `target` is provided, delegates to the full 4-tier [`resolve_ax_bounds`] matcher.
-/// - When `target` is omitted or unmatched, rescues points inside a compact clickable AX control
-///   (`<= 180x80`) or cleanly beside a single isolated compact control (`<= 120x65`, distance
-///   `<= 28` norm units, unique within `46`), while never hijacking points aimed at videos or blank
-///   canvas regions.
-pub(crate) fn resolve_ax_bounds_for_pointer(
-    x: f64,
-    y: f64,
-    target: Option<&str>,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> Option<(f64, f64, f64, f64)> {
-    let snap = ax_snap?;
-    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(bounds) = resolve_ax_bounds(x, y, t, Some(snap)) {
-            return Some(bounds);
-        }
-    }
-    let mut best_inside: Option<((f64, f64, f64, f64), f64)> = None;
-    for el in snap.elements.iter().filter(|e| {
-        e.enabled
-            && !e.occluded
-            && is_clickable_control_role(&e.role)
-            && (e.x2 - e.x1).abs() <= 180
-            && (e.y2 - e.y1).abs() <= 80
-            && x >= e.x1 as f64
-            && x <= e.x2 as f64
-            && y >= e.y1 as f64
-            && y <= e.y2 as f64
-    }) {
-        let area = ((el.x2 - el.x1).abs() as f64) * ((el.y2 - el.y1).abs() as f64);
-        if best_inside.is_none_or(|(_, a)| area < a) {
-            best_inside = Some((
-                (el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64),
-                area,
-            ));
-        }
-    }
-    if let Some((bounds, _)) = best_inside {
-        return Some(bounds);
-    }
-    let mut nearby: Vec<((f64, f64, f64, f64), f64)> = Vec::new();
-    for el in snap.elements.iter().filter(|e| {
-        e.enabled
-            && !e.occluded
-            && is_clickable_control_role(&e.role)
-            && (e.x2 - e.x1).abs() <= 120
-            && (e.y2 - e.y1).abs() <= 65
-    }) {
-        let d = dist_to_rect(x, y, el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64);
-        if d <= 46.0 {
-            nearby.push(((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64), d));
-        }
-    }
-    if nearby.len() == 1 && nearby[0].1 <= 28.0 {
-        return Some(nearby[0].0);
-    }
-    None
-}
-
-/// Resolves a target string by explicit `eNNN` ID (or unique exact visible title) without requiring
-/// raw coordinates, used as a safe fallback when a model omits `x/y` or `x1..y2` on `screen_draw`.
-pub(crate) fn resolve_ax_bounds_by_id_only(
-    target: Option<&str>,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> Option<(f64, f64, f64, f64)> {
-    let snap = ax_snap?;
-    let trimmed = target?.trim();
-    if trimmed.is_empty() || is_blank_area_target(trimmed) {
-        return None;
-    }
-    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
-    if first_tok.starts_with('e')
-        && first_tok.len() >= 2
-        && first_tok[1..].chars().all(|c| c.is_ascii_digit())
-    {
-        let label = trimmed[first_tok.len()..].trim();
-        let clean = strip_target_noise(label);
-        if let Some(el) = element_by_id(Some(snap), first_tok) {
-            if label.is_empty() || labels_agree(label, &el.title) || labels_agree(&clean, &el.title)
-            {
-                return Some((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64));
-            }
-        }
-        if label.is_empty() {
-            return None;
-        }
-    }
-    let clean = strip_target_noise(trimmed);
-    let mut matches: Vec<(f64, f64, f64, f64)> = Vec::new();
-    for el in snap
-        .elements
-        .iter()
-        .filter(|e| e.enabled && !e.occluded && e.role != "AXStaticText")
-    {
-        let title = el.title.trim();
-        if !title.is_empty()
-            && (title.eq_ignore_ascii_case(trimmed) || title.eq_ignore_ascii_case(&clean))
-        {
-            matches.push((el.x1 as f64, el.y1 as f64, el.x2 as f64, el.y2 as f64));
-            if matches.len() > 1 {
-                return None;
-            }
-        }
-    }
-    matches.into_iter().next()
-}
-
-/// Resolves a rectangular annotation (`rect`, `spotlight`, `annotate_box`, `annotate_spotlight`)
-/// to its verified AX bounding box when targeting a single control, while strictly preserving
-/// intentionally drawn panels, charts, video regions, or multi-button toolbar boxes:
-/// - Explicit `target`: resolves via [`resolve_ax_bounds`] / [`resolve_ax_bounds_by_id_only`].
-/// - Omitted `target`: snaps ONLY when the drawn box is single-control sized (`<= 200x100`),
-///   does not enclose multiple sibling clickable controls, and matches a single scale-compatible
-///   compact clickable control (or one clearly dominant control with IoU >= 0.45).
-pub(crate) fn resolve_ax_bounds_for_box(
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-    target: Option<&str>,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> Option<(f64, f64, f64, f64)> {
-    let snap = ax_snap?;
-    let (bx1, by1, bx2, by2) = (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
-    let bw = (bx2 - bx1).max(1.0);
-    let bh = (by2 - by1).max(1.0);
-    let cx = (bx1 + bx2) * 0.5;
-    let cy = (by1 + by2) * 0.5;
-
-    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(bounds) = resolve_ax_bounds(cx, cy, t, Some(snap))
-            .or_else(|| resolve_ax_bounds_by_id_only(Some(t), Some(snap)))
-        {
-            return Some(bounds);
-        }
-    }
-
-    // Never collapse an intentionally large section/panel/video box onto a single inner button.
-    if bw > 200.0 || bh > 100.0 {
-        return None;
-    }
-
-    type BoxCandidate = ((f64, f64, f64, f64), f64, f64);
-    let mut centers_inside = 0usize;
-    let mut candidates: Vec<BoxCandidate> = Vec::new();
-    for el in snap.elements.iter().filter(|e| {
-        e.enabled
-            && !e.occluded
-            && is_clickable_control_role(&e.role)
-            && (e.x2 - e.x1).abs() <= 220
-            && (e.y2 - e.y1).abs() <= 90
-    }) {
-        let (ex1, ey1, ex2, ey2) = (
-            (el.x1.min(el.x2)) as f64,
-            (el.y1.min(el.y2)) as f64,
-            (el.x1.max(el.x2)) as f64,
-            (el.y1.max(el.y2)) as f64,
-        );
-        let cw = (ex2 - ex1).max(1.0);
-        let ch = (ey2 - ey1).max(1.0);
-        let ecx = (ex1 + ex2) * 0.5;
-        let ecy = (ey1 + ey2) * 0.5;
-
-        if ecx >= bx1 - 4.0 && ecx <= bx2 + 4.0 && ecy >= by1 - 4.0 && ecy <= by2 + 4.0 {
-            centers_inside += 1;
-            if centers_inside >= 2 {
-                return None;
-            }
-        }
-
-        let iw = (bx2.min(ex2) - bx1.max(ex1)).max(0.0);
-        let ih = (by2.min(ey2) - by1.max(ey1)).max(0.0);
-        let inter = iw * ih;
-        let union = (bw * bh + cw * ch - inter).max(1.0);
-        let iou = inter / union;
-        let d_center = dist_to_rect(cx, cy, ex1, ey1, ex2, ey2);
-
-        let w_compat = (bw <= 90.0 && cw <= 110.0) || (cw >= bw * 0.35 && cw <= bw * 2.5);
-        let h_compat = (bh <= 55.0 && ch <= 65.0) || (ch >= bh * 0.35 && ch <= bh * 2.5);
-        if w_compat && h_compat && (iou >= 0.15 || d_center <= 22.0) {
-            candidates.push(((ex1, ey1, ex2, ey2), iou, d_center));
-        }
-    }
-
-    if candidates.len() == 1 {
-        return Some(candidates[0].0);
-    }
-    if candidates.len() > 1 {
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
-        if candidates[0].1 >= 0.45 && candidates[0].1 >= candidates[1].1 * 1.8 {
-            return Some(candidates[0].0);
-        }
-    }
-    None
-}
-
-/// Shared AX-snapped logical `(cx, cy, radius)` resolver for `AnnotateCircle` across both
-/// `live_runner` and `orchestrator`. Uses coordinate-only safe snapping (ignoring long caption
-/// text) and ensures snapped circles enclose the matched control cleanly.
-pub(crate) fn resolve_legacy_circle(
-    geom: doudive_vision::DisplayGeometry,
-    x: f64,
-    y: f64,
-    radius: f64,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> (f64, f64, f64) {
-    if let Some((nx1, ny1, nx2, ny2)) = resolve_ax_bounds_for_pointer(x, y, None, ax_snap) {
-        let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
-        let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
-        let min_enclosing = ((lx2 - lx1).hypot(ly2 - ly1) * 0.5 + 6.0).clamp(18.0, 120.0);
-        return (
-            (lx1 + lx2) * 0.5,
-            (ly1 + ly2) * 0.5,
-            radius.max(min_enclosing).clamp(18.0, 140.0),
-        );
-    }
-    let (lx, ly) = geom.norm_to_logical(x, y);
-    (lx, ly, radius)
-}
-
-/// Shared AX-snapped logical `(x1, y1, x2, y2)` resolver for `AnnotateBox` and
-/// `AnnotateSpotlight` across both `live_runner` and `orchestrator`.
-pub(crate) fn resolve_legacy_box(
-    geom: doudive_vision::DisplayGeometry,
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> (f64, f64, f64, f64) {
-    if let Some((nx1, ny1, nx2, ny2)) = resolve_ax_bounds_for_box(x1, y1, x2, y2, None, ax_snap) {
-        let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
-        let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
-        let (l, r, t, b) = (lx1.min(lx2), lx1.max(lx2), ly1.min(ly2), ly1.max(ly2));
-        return (l - 4.0, t - 4.0, r + 4.0, b + 4.0);
-    }
-    let (a, b) = geom.norm_to_logical(x1, y1);
-    let (c, d) = geom.norm_to_logical(x2, y2);
-    (a, b, c, d)
-}
-
-/// Shared AX-snapped logical `(from_x, from_y, to_x, to_y)` resolver for `AnnotateArrow` across
-/// both `live_runner` and `orchestrator`, stopping 5pt outside any matched control boundary.
-pub(crate) fn resolve_legacy_arrow(
-    geom: doudive_vision::DisplayGeometry,
-    from_x: f64,
-    from_y: f64,
-    to_x: f64,
-    to_y: f64,
-    label: &str,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> (f64, f64, f64, f64) {
-    let (a, b) = geom.norm_to_logical(from_x, from_y);
-    let short_target = {
-        let t = label.trim();
-        (!t.is_empty() && t.chars().count() <= 24).then_some(t)
-    };
-    let (c, d) = if let Some((nx1, ny1, nx2, ny2)) =
-        resolve_ax_bounds_for_pointer(to_x, to_y, short_target, ax_snap)
-    {
-        let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
-        let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
-        let box_pad = [
-            lx1.min(lx2) - 5.0,
-            ly1.min(ly2) - 5.0,
-            lx1.max(lx2) + 5.0,
-            ly1.max(ly2) + 5.0,
-        ];
-        crate::skydive_canvas::box_edge_toward(box_pad, a, b)
-    } else {
-        geom.norm_to_logical(to_x, to_y)
-    };
-    (a, b, c, d)
-}
-
-/// Snaps a drag start point ONLY onto compact draggable controls (`<= 140x90` norm units and not
-/// a document/text/web container) so dragging across a Word paragraph or large text area keeps its
-/// exact start coordinates instead of jumping to the center of the whole page.
-pub(crate) fn snap_drag_start(
-    x: f64,
-    y: f64,
-    target: &str,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> (f64, f64) {
-    let Some(snap) = ax_snap else {
-        return (x, y);
-    };
-    let Some((x1, y1, x2, y2)) = resolve_ax_bounds(x, y, target, Some(snap)) else {
-        return (x, y);
-    };
-    let w = (x2 - x1).abs();
-    let h = (y2 - y1).abs();
-    if w > 140.0 || h > 90.0 {
-        return (x, y);
-    }
-    let is_large_text_container = snap.elements.iter().any(|el| {
-        (el.x1 as f64 - x1).abs() < 1.0
-            && (el.y1 as f64 - y1).abs() < 1.0
-            && (el.is_text_editor()
-                || matches!(
-                    el.role.as_str(),
-                    "AXTextArea" | "AXWebArea" | "AXScrollArea" | "AXDocument" | "AXLayoutArea"
-                ))
-    });
-    if is_large_text_container {
-        return (x, y);
-    }
-    ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
-}
+mod ax_snap;
+pub(crate) use ax_snap::*;
 
 /// Executes the pure-local `gui_memory` (`save` / `forget`) SOP & preference tool (R12).
 ///
@@ -1480,114 +891,13 @@ pub(crate) fn execute_memory_tool(
     }
 }
 
-/// Snaps a model-proposed normalized `[0..1000]` point onto the exact verified AX element center
-/// when resolved via `resolve_ax_bounds`. Preserves exact interior coordinates ONLY for text
-/// editors and true large containers (so wide buttons, switches, checkboxes, and menu rows ALWAYS
-/// snap accurately to their verified center, while precise caret placement inside text editors is
-/// never yanked to the center).
-pub(crate) fn snap_to_ax_center(
-    x: f64,
-    y: f64,
-    target: &str,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> (f64, f64) {
-    let Some((x1, y1, x2, y2)) = resolve_ax_bounds(x, y, target, ax_snap) else {
-        return (x, y);
-    };
-    let w = (x2 - x1).abs();
-    let h = (y2 - y1).abs();
-    let matched_el = ax_snap.and_then(|snap| {
-        snap.elements.iter().find(|el| {
-            (el.x1 as f64 - x1).abs() < 1.0
-                && (el.y1 as f64 - y1).abs() < 1.0
-                && (el.x2 as f64 - x2).abs() < 1.0
-                && (el.y2 as f64 - y2).abs() < 1.0
-        })
-    });
-    let preserve_interior = match matched_el {
-        Some(el) if is_clickable_control_role(&el.role) => w > 320.0 || h > 140.0,
-        Some(el) => is_large_container_or_editor(el) || w > 180.0 || h > 100.0,
-        None => w > 180.0 || h > 100.0,
-    };
-    if preserve_interior && x >= x1 + 4.0 && x <= x2 - 4.0 && y >= y1 + 4.0 && y <= y2 - 4.0 {
-        return (x, y);
-    }
-    ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
-}
-
-/// Maps `annotate_callout` style names onto the bridge `DDGuideStyle` enum values.
-pub(crate) fn callout_style_code(style: &str) -> i32 {
-    match style.trim().to_ascii_lowercase().as_str() {
-        "frame" => 0,
-        "arrow" => 1,
-        "circle" => 2,
-        "check" => 4,
-        _ => 3, // DDGuideBoth: target outline + animated leader arrow + Tips pill
-    }
-}
-
-/// Computes the logical `[left, top, right, bottom]` rect and snapped normalized center `(nx, ny)`
-/// for a callout target, preferring verified AX element bounds over a compact default rect.
-pub(crate) fn callout_logical_rect(
-    geom: doudive_vision::DisplayGeometry,
-    x: f64,
-    y: f64,
-    target: &str,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> ([f64; 4], (f64, f64)) {
-    let target_opt = (!target.trim().is_empty()).then_some(target);
-    if let Some((nx1, ny1, nx2, ny2)) = resolve_ax_bounds_for_pointer(x, y, target_opt, ax_snap) {
-        let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
-        let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
-        let l = lx1.min(lx2);
-        let r = lx1.max(lx2);
-        let t = ly1.min(ly2);
-        let b = ly1.max(ly2);
-        if r - l >= 6.0 && b - t >= 6.0 {
-            return ([l, t, r, b], ((nx1 + nx2) * 0.5, (ny1 + ny2) * 0.5));
-        }
-    }
-    let (lx, ly) = geom.norm_to_logical(x, y);
-    ([lx - 19.0, ly - 15.0, lx + 19.0, ly + 15.0], (x, y))
-}
-
-/// Collects nearby visible AX element rects in logical coordinates (excluding the target itself)
-/// so `doudive_overlay_point` places the walkthrough Tips bubble in clear open space.
-pub(crate) fn collect_callout_obstacles(
-    geom: doudive_vision::DisplayGeometry,
-    target_rect: [f64; 4],
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> Vec<[f64; 4]> {
-    let Some(snap) = ax_snap else {
-        return Vec::new();
-    };
-    let [tl, tt, tr, tb] = target_rect;
-    let mut out = Vec::with_capacity(48);
-    for el in snap.elements.iter().filter(|e| !e.occluded) {
-        let (lx1, ly1) = geom.norm_to_logical(el.x1 as f64, el.y1 as f64);
-        let (lx2, ly2) = geom.norm_to_logical(el.x2 as f64, el.y2 as f64);
-        let (l, r, t, b) = (lx1.min(lx2), lx1.max(lx2), ly1.min(ly2), ly1.max(ly2));
-        if r - l < 4.0 || b - t < 4.0 {
-            continue;
-        }
-        // Skip the target element itself or huge container panels (>45% of display area).
-        let area = (r - l) * (b - t);
-        if area > geom.logical_width * geom.logical_height * 0.45 {
-            continue;
-        }
-        let same_as_target = (l - tl).abs() < 8.0
-            && (t - tt).abs() < 8.0
-            && (r - tr).abs() < 8.0
-            && (b - tb).abs() < 8.0;
-        if same_as_target {
-            continue;
-        }
-        out.push([l, t, r, b]);
-        if out.len() >= 48 {
-            break;
-        }
-    }
-    out
+struct PreparedPointer {
+    sx: f64,
+    sy: f64,
+    lx: f64,
+    ly: f64,
+    is_canvas: bool,
+    _pass: bridge::PillPassThrough,
 }
 
 fn prepare_pointer_pass_through(lx: f64, ly: f64) -> bridge::PillPassThrough {
@@ -1595,6 +905,37 @@ fn prepare_pointer_pass_through(lx: f64, ly: f64) -> bridge::PillPassThrough {
         std::thread::sleep(Duration::from_millis(28));
     }
     bridge::PillPassThrough::acquire()
+}
+
+fn prepare_snapped_pointer(
+    x: f64,
+    y: f64,
+    target: &str,
+    geom: doudive_vision::DisplayGeometry,
+    snap_ref: Option<&doudive_macos_sys::AxSnapshot>,
+    bundle: Option<&str>,
+) -> PreparedPointer {
+    let (sx, sy) = snap_to_ax_center(x, y, target, snap_ref);
+    let (lx, ly) = geom.norm_to_logical(sx, sy);
+    let pass = prepare_pointer_pass_through(lx, ly);
+    let hit = bridge::activate_window_at(lx, ly);
+    let hit_mirror = hit
+        .as_ref()
+        .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
+    if hit.as_ref().is_some_and(|(switched, _)| *switched) {
+        std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
+    }
+    let is_canvas = hit_mirror
+        || bundle == Some("com.apple.ScreenContinuity")
+        || snap_ref.is_none_or(|s| s.elements.len() <= 2);
+    PreparedPointer {
+        sx,
+        sy,
+        lx,
+        ly,
+        is_canvas,
+        _pass: pass,
+    }
 }
 
 /// Enforces local hard-block safety rules (extreme destructive shell commands
@@ -1791,8 +1132,11 @@ pub(crate) async fn dispatch_live_action_raw(
     ax_snap: Option<std::sync::Arc<doudive_macos_sys::AxSnapshot>>,
     confirm: LiveConfirmGate,
 ) -> Result<String> {
-    if matches!(action, AgentAction::JdExcel { .. }) {
-        anyhow::bail!("需要在已核验的京东商品采集会话中执行");
+    if matches!(
+        action,
+        AgentAction::JdExcel { .. } | AgentAction::WebExcel { .. }
+    ) {
+        anyhow::bail!("需要在已核验的网页批量读取会话中执行");
     }
     enforce_live_action_guard_with(
         action,
@@ -1913,64 +1257,30 @@ pub(crate) async fn dispatch_live_action_raw(
         let snap_ref = ax_snap.as_deref();
         let exec_res: Result<String> = (|| match action {
             AgentAction::Click { x, y, target } => {
-                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
-                let (lx, ly) = geom.norm_to_logical(sx, sy);
-                let _pass = prepare_pointer_pass_through(lx, ly);
-                let hit = bridge::activate_window_at(lx, ly);
-                let hit_mirror = hit
-                    .as_ref()
-                    .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
-                if hit.as_ref().is_some_and(|(switched, _)| *switched) {
-                    std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
-                }
-                let is_canvas = hit_mirror
-                    || bundle.as_deref() == Some("com.apple.ScreenContinuity")
-                    || snap_ref.is_none_or(|s| s.elements.len() <= 2);
-                bridge::overlay_click_ripple(lx, ly);
-                if is_canvas {
-                    ctl.click_canvas(lx, ly, speed)?;
+                let p = prepare_snapped_pointer(x, y, &target, geom, snap_ref, bundle.as_deref());
+                if p.is_canvas {
+                    ctl.click_canvas(p.lx, p.ly, speed)?;
                 } else {
-                    ctl.click(lx, ly, speed)?;
+                    ctl.click(p.lx, p.ly, speed)?;
                 }
-                Ok(format!("Clicked {target} at ({sx:.0},{sy:.0})"))
+                bridge::overlay_click_ripple(p.lx, p.ly);
+                Ok(format!("Clicked {target} at ({:.0},{:.0})", p.sx, p.sy))
             }
             AgentAction::DoubleClick { x, y, target } => {
-                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
-                let (lx, ly) = geom.norm_to_logical(sx, sy);
-                let _pass = prepare_pointer_pass_through(lx, ly);
-                if let Some((true, b)) = bridge::activate_window_at(lx, ly) {
-                    std::thread::sleep(Duration::from_millis(
-                        if b == "com.apple.ScreenContinuity" {
-                            90
-                        } else {
-                            55
-                        },
-                    ));
-                }
-                bridge::overlay_click_ripple(lx, ly);
-                ctl.double_click(lx, ly, speed)?;
+                let p = prepare_snapped_pointer(x, y, &target, geom, snap_ref, bundle.as_deref());
+                ctl.double_click(p.lx, p.ly, speed)?;
+                bridge::overlay_click_ripple(p.lx, p.ly);
                 Ok(format!("Double-clicked {target}"))
             }
             AgentAction::RightClick { x, y, target } => {
-                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
-                let (lx, ly) = geom.norm_to_logical(sx, sy);
-                let _pass = prepare_pointer_pass_through(lx, ly);
-                let hit = bridge::activate_window_at(lx, ly);
-                let hit_mirror = hit
-                    .as_ref()
-                    .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
-                if hit.as_ref().is_some_and(|(switched, _)| *switched) {
-                    std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
-                }
-                let is_canvas = hit_mirror
-                    || bundle.as_deref() == Some("com.apple.ScreenContinuity")
-                    || snap_ref.is_none_or(|s| s.elements.len() <= 2);
-                bridge::overlay_click_ripple(lx, ly);
-                if is_canvas {
-                    ctl.right_click(lx, ly, doudive_config::ActionSpeed::Deliberate)?;
+                let p = prepare_snapped_pointer(x, y, &target, geom, snap_ref, bundle.as_deref());
+                let eff_speed = if p.is_canvas {
+                    doudive_config::ActionSpeed::Deliberate
                 } else {
-                    ctl.right_click(lx, ly, speed)?;
-                }
+                    speed
+                };
+                ctl.right_click(p.lx, p.ly, eff_speed)?;
+                bridge::overlay_click_ripple(p.lx, p.ly);
                 Ok(format!("Right-clicked {target}"))
             }
             AgentAction::LongPress {
@@ -1980,24 +1290,15 @@ pub(crate) async fn dispatch_live_action_raw(
                 right_button,
                 target,
             } => {
-                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
-                let (lx, ly) = geom.norm_to_logical(sx, sy);
-                let _pass = prepare_pointer_pass_through(lx, ly);
-                if let Some((true, b)) = bridge::activate_window_at(lx, ly) {
-                    std::thread::sleep(Duration::from_millis(
-                        if b == "com.apple.ScreenContinuity" {
-                            90
-                        } else {
-                            55
-                        },
-                    ));
-                }
-                bridge::overlay_click_ripple(lx, ly);
-                ctl.long_press(lx, ly, duration_ms, right_button, speed)?;
+                let p = prepare_snapped_pointer(x, y, &target, geom, snap_ref, bundle.as_deref());
+                ctl.long_press(p.lx, p.ly, duration_ms, right_button, speed)?;
+                bridge::overlay_click_ripple(p.lx, p.ly);
                 Ok(format!(
-                    "Long-pressed {target} ({} {}ms) at ({sx:.0},{sy:.0})",
+                    "Long-pressed {target} ({} {}ms) at ({:.0},{:.0})",
                     if right_button { "right" } else { "left" },
-                    duration_ms
+                    duration_ms,
+                    p.sx,
+                    p.sy
                 ))
             }
             AgentAction::ModifierClick {
@@ -2006,38 +1307,20 @@ pub(crate) async fn dispatch_live_action_raw(
                 modifiers,
                 target,
             } => {
-                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
-                let (lx, ly) = geom.norm_to_logical(sx, sy);
-                let _pass = prepare_pointer_pass_through(lx, ly);
-                let hit = bridge::activate_window_at(lx, ly);
-                let hit_mirror = hit
-                    .as_ref()
-                    .is_some_and(|(_, b)| b == "com.apple.ScreenContinuity");
-                if hit.as_ref().is_some_and(|(switched, _)| *switched) {
-                    std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
-                }
+                let p = prepare_snapped_pointer(x, y, &target, geom, snap_ref, bundle.as_deref());
                 let cur_bundle = bridge::frontmost_bundle_id().or(bundle);
-                bridge::overlay_click_ripple(lx, ly);
-                ctl.modifier_click(lx, ly, &modifiers, speed, cur_bundle.as_deref())?;
+                ctl.modifier_click(p.lx, p.ly, &modifiers, speed, cur_bundle.as_deref())?;
+                bridge::overlay_click_ripple(p.lx, p.ly);
                 Ok(format!(
-                    "{}+clicked {target} at ({sx:.0},{sy:.0})",
-                    modifiers.join("+")
+                    "{}+clicked {target} at ({:.0},{:.0})",
+                    modifiers.join("+"),
+                    p.sx,
+                    p.sy
                 ))
             }
             AgentAction::Hover { x, y, target } => {
-                let (sx, sy) = snap_to_ax_center(x, y, &target, snap_ref);
-                let (lx, ly) = geom.norm_to_logical(sx, sy);
-                let _pass = prepare_pointer_pass_through(lx, ly);
-                if let Some((true, b)) = bridge::activate_window_at(lx, ly) {
-                    std::thread::sleep(Duration::from_millis(
-                        if b == "com.apple.ScreenContinuity" {
-                            90
-                        } else {
-                            55
-                        },
-                    ));
-                }
-                ctl.move_smooth(lx, ly, speed)?;
+                let p = prepare_snapped_pointer(x, y, &target, geom, snap_ref, bundle.as_deref());
+                ctl.move_smooth(p.lx, p.ly, speed)?;
                 Ok(format!("Hovered {target}"))
             }
             AgentAction::Drag {
@@ -2109,12 +1392,13 @@ pub(crate) async fn dispatch_live_action_raw(
                     std::thread::sleep(Duration::from_millis(if hit_mirror { 90 } else { 55 }));
                 }
                 let is_canvas = is_mirror || snap_ref.is_none_or(|s| s.elements.len() <= 2);
-                bridge::overlay_click_ripple(lx, ly);
                 if is_canvas {
                     ctl.click_canvas(lx, ly, speed)?;
+                    bridge::overlay_click_ripple(lx, ly);
                     std::thread::sleep(Duration::from_millis(if is_mirror { 220 } else { 65 }));
                 } else {
                     ctl.click(lx, ly, speed)?;
+                    bridge::overlay_click_ripple(lx, ly);
                     std::thread::sleep(Duration::from_millis(35));
                 }
                 let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
@@ -2223,8 +1507,8 @@ pub(crate) async fn dispatch_live_action_raw(
                         },
                     ));
                 }
-                bridge::overlay_click_ripple(lx, ly);
                 ctl.click(lx, ly, speed)?;
+                bridge::overlay_click_ripple(lx, ly);
                 Ok(format!(
                     "Opened selector {target} for option {option} at ({sx:.0},{sy:.0}); inspect updated frame and click the visible option"
                 ))
@@ -2475,8 +1759,8 @@ pub(crate) async fn dispatch_live_action_raw(
                 };
                 let (lx, ly) = geom.norm_to_logical(nx, ny);
                 let _pass = prepare_pointer_pass_through(lx, ly);
-                bridge::overlay_click_ripple(lx, ly);
                 ctl.click(lx, ly, speed)?;
+                bridge::overlay_click_ripple(lx, ly);
                 Ok(format!("Pressed {target}"))
             }
             AgentAction::AxSetValue {
@@ -3503,5 +2787,108 @@ mod tests {
             .contains("第 2 行"));
         assert!(super::sheet_shape("品名\t价格\n甲\t3\t店铺").is_err());
         assert!(super::sheet_shape("").is_err());
+    }
+
+    #[test]
+    fn ax_id_extraction_and_slider_or_thin_editor_snapping_are_accurate() {
+        assert_eq!(
+            super::extract_ax_id_and_label("[AX_TREE] e1259 播放滑块"),
+            (Some("e1259"), "播放滑块".into())
+        );
+        assert_eq!(
+            super::extract_ax_id_and_label("#e42: 确认"),
+            (Some("e42"), "确认".into())
+        );
+        assert_eq!(
+            super::extract_ax_id_and_label("id=e7 提交"),
+            (Some("e7"), "提交".into())
+        );
+        assert_eq!(
+            super::extract_ax_id_and_label("播放滑块 (e1259)"),
+            (Some("e1259"), "播放滑块".into())
+        );
+        assert_eq!(
+            super::extract_ax_id_and_label("edge1 按钮"),
+            (None, "edge1 按钮".into())
+        );
+
+        let snap = doudive_macos_sys::AxSnapshot {
+            incomplete: false,
+            app_pid: 1,
+            app_name: "Player".into(),
+            web: None,
+            document: None,
+            elapsed_ms: 1.0,
+            elements: vec![
+                doudive_macos_sys::ReadableElement {
+                    id: "e1259".into(),
+                    role: "AXSlider".into(),
+                    title: "播放滑块".into(),
+                    value: "0.5".into(),
+                    checked: None,
+                    cx: 500,
+                    cy: 803,
+                    x1: 100,
+                    y1: 800,
+                    x2: 900,
+                    y2: 806,
+                    enabled: true,
+                    focused: false,
+                    occluded: false,
+                },
+                doudive_macos_sys::ReadableElement {
+                    id: "e1260".into(),
+                    role: "AXTextField".into(),
+                    title: "搜索".into(),
+                    value: String::new(),
+                    checked: None,
+                    cx: 350,
+                    cy: 103,
+                    x1: 200,
+                    y1: 100,
+                    x2: 500,
+                    y2: 106,
+                    enabled: true,
+                    focused: false,
+                    occluded: false,
+                },
+                doudive_macos_sys::ReadableElement {
+                    id: "e1261".into(),
+                    role: "AXButton".into(),
+                    title: "发送".into(),
+                    value: String::new(),
+                    checked: None,
+                    cx: 530,
+                    cy: 103,
+                    x1: 510,
+                    y1: 93,
+                    x2: 550,
+                    y2: 113,
+                    enabled: true,
+                    focused: false,
+                    occluded: false,
+                },
+            ],
+        };
+
+        // Prefixed `[AX_TREE] e1259` resolves slider and preserves horizontal track X (320) while snapping Y to center (803).
+        let (sx, sy) =
+            super::snap_to_ax_center(320.0, 805.0, "[AX_TREE] e1259 播放滑块", Some(&snap));
+        assert!(
+            (sx - 320.0).abs() < 1e-6,
+            "slider X must stay at 320, got {sx}"
+        );
+        assert!(
+            (sy - 803.0).abs() < 1e-6,
+            "slider Y must snap to center 803, got {sy}"
+        );
+
+        // Thin 6-unit text editor preserves interior caret X instead of empty [y1+4..y2-4] yanking to center.
+        let (ex, ey) = super::snap_to_ax_center(260.0, 103.0, "e1260 搜索", Some(&snap));
+        assert!((ex - 260.0).abs() < 1e-6 && (ey - 103.0).abs() < 1e-6);
+
+        // Normal button still snaps dead-center even with `#e1261:` prefix.
+        let (bx, by) = super::snap_to_ax_center(515.0, 96.0, "#e1261: 发送", Some(&snap));
+        assert!((bx - 530.0).abs() < 1e-6 && (by - 103.0).abs() < 1e-6);
     }
 }

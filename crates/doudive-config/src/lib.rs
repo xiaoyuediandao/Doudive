@@ -141,7 +141,7 @@ impl OperatingMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSpeed {
-    /// Lowest latency: 1280px JPEG with low-detail vision (verified accurate on Seed 2.2 Turbo).
+    /// Lowest latency with high-precision visual grounding (`minimal` thinking + crisp `1600px / q86 / high`).
     #[default]
     Fastest,
     /// minimal/low reasoning + high detail vision
@@ -161,26 +161,25 @@ impl ModelSpeed {
 
     pub fn image_detail(self) -> &'static str {
         match self {
-            // Verified on doubao-seed-2-2-turbo-261215: detail="low" at 1280px keeps
-            // sub-millimeter click precision while cutting vision prefill latency.
-            Self::Fastest => "low",
-            Self::Default | Self::Deep => "high",
+            // High detail across all speed tiers prevents Ark/VLM server-side upscaling blur
+            // and preserves sub-icon click precision even on lightweight fast models (`seed-lite`).
+            Self::Fastest | Self::Default | Self::Deep => "high",
         }
     }
 
     pub fn jpeg_quality(self) -> u8 {
         match self {
-            Self::Fastest => 74,
-            Self::Default => 82,
+            Self::Fastest => 86,
+            Self::Default => 86,
             Self::Deep => 88,
         }
     }
 
     pub fn max_image_width(self) -> u32 {
         match self {
-            Self::Fastest => 960,
-            Self::Default => 1440,
-            Self::Deep => 1920,
+            Self::Fastest => 1600,
+            Self::Default => 1920,
+            Self::Deep => 2560,
         }
     }
 
@@ -1114,11 +1113,13 @@ accent_hex = "#3B82F6FF""##,
     }
 
     #[test]
-    fn fastest_speed_uses_960_low_detail_capture_and_disables_system_one_probe() {
-        assert_eq!(ModelSpeed::Fastest.max_image_width(), 960);
-        assert_eq!(ModelSpeed::Fastest.jpeg_quality(), 74);
-        assert_eq!(ModelSpeed::Fastest.image_detail(), "low");
+    fn fastest_speed_uses_high_precision_capture_and_disables_system_one_probe() {
+        assert_eq!(ModelSpeed::Fastest.max_image_width(), 1600);
+        assert_eq!(ModelSpeed::Fastest.jpeg_quality(), 86);
+        assert_eq!(ModelSpeed::Fastest.image_detail(), "high");
+        assert_eq!(ModelSpeed::Default.max_image_width(), 1920);
         assert_eq!(ModelSpeed::Default.image_detail(), "high");
+        assert_eq!(ModelSpeed::Deep.max_image_width(), 2560);
         assert_eq!(ModelSpeed::Deep.image_detail(), "high");
         assert!(!Settings::default().enable_system_one_probe);
     }

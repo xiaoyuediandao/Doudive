@@ -1,0 +1,557 @@
+//! Scene identity hashing, egress surface construction, focused-input classification,
+//! and structured `present_brief` / `ask_user` UI snapshot builders.
+
+use super::*;
+
+/// Base window identity hash from `(front_pid, front_bundle, frontmost_window_id)` without AX.
+pub(crate) fn compute_base_window_signature(
+    front_pid: Option<i32>,
+    front_bundle: Option<&str>,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+    };
+    if let Some(pid) = front_pid {
+        mix(&pid.to_le_bytes());
+    }
+    if let Some(b) = front_bundle {
+        mix(b.as_bytes());
+    }
+    if !cfg!(test) {
+        if let Some(wid) = bridge::frontmost_window_id() {
+            if wid != 0 {
+                mix(&wid.to_le_bytes());
+            }
+        }
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Optional sub-window AX structural identity hash (`Some` ONLY when AX exposes real web origin/title,
+/// checked conversation rows, top-band static headers, or a focused control).
+/// Empty `AxSnapshot` returns `None` so it never creates a spurious mismatch against `None`!
+pub(crate) fn compute_ax_struct_signature(
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> Option<u64> {
+    let ax = ax_snap?;
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut has_tokens = false;
+    let mut mix = |bytes: &[u8]| {
+        has_tokens = true;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+    };
+    if let Some(web) = &ax.web {
+        if !web.origin.is_empty() || !web.title.is_empty() {
+            mix(web.origin.as_bytes());
+            mix(web.title.as_bytes());
+        }
+    }
+    // Include selected chat/list rows and top-band static headers (y1 < 180) so switching
+    // conversations inside the same messaging process changes the structural signature!
+    let mut header_count = 0usize;
+    for el in &ax.elements {
+        if el.checked == Some(true)
+            || (el.role == "AXStaticText" && el.y1 < 180 && !el.title.is_empty())
+        {
+            mix(el.role.as_bytes());
+            mix(el.title.as_bytes());
+            header_count += 1;
+            if header_count >= 6 {
+                break;
+            }
+        }
+    }
+    if let Some(focused) = ax.elements.iter().find(|e| e.focused) {
+        mix(b"focus:");
+        mix(focused.role.as_bytes());
+        mix(focused.title.as_bytes());
+    }
+    has_tokens.then_some(if h == 0 { 1 } else { h })
+}
+
+pub(crate) fn detect_web_messaging(ax_snap: Option<&doudive_macos_sys::AxSnapshot>) -> bool {
+    let Some(web) = ax_snap.and_then(|a| a.web.as_ref()) else {
+        return false;
+    };
+    let origin = web.origin.to_ascii_lowercase();
+    const WEB_CHAT_ORIGINS: &[&str] = &[
+        "wx.qq.com",
+        "wx2.qq.com",
+        "mail.google.com",
+        "mail.qq.com",
+        "outlook.live.com",
+        "outlook.office.com",
+        "web.whatsapp.com",
+        "app.slack.com",
+        "feishu.cn",
+        "larksuite.com",
+        "discord.com",
+        "web.telegram.org",
+        "teams.microsoft.com",
+    ];
+    WEB_CHAT_ORIGINS.iter().any(|h| origin.contains(h))
+}
+
+pub(crate) fn extract_recipient_sig(
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> Option<String> {
+    let ax = ax_snap?;
+    if let Some(el) = ax
+        .elements
+        .iter()
+        .find(|e| e.checked == Some(true) && !e.title.trim().is_empty())
+    {
+        return Some(el.title.trim().to_owned());
+    }
+    if let Some(el) = ax
+        .elements
+        .iter()
+        .find(|e| e.role == "AXStaticText" && e.y1 < 180 && !e.title.trim().is_empty())
+    {
+        return Some(el.title.trim().to_owned());
+    }
+    if let Some(web) = &ax.web {
+        if !web.title.trim().is_empty() && detect_web_messaging(Some(ax)) {
+            return Some(format!("{}|{}", web.origin, web.title.trim()));
+        }
+    }
+    None
+}
+
+pub(super) fn extract_focused_editable_value(
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> Option<String> {
+    let ax = ax_snap?;
+    let el = ax.elements.iter().find(|e| e.focused)?;
+    if matches!(
+        el.role.as_str(),
+        "AXTextArea" | "AXTextField" | "AXSearchField" | "AXComboBox"
+    ) {
+        Some(el.value.clone())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn build_egress_surface(
+    rt: &DoudiveRuntime,
+    front_pid: Option<i32>,
+    front_bundle: Option<String>,
+    window_id: Option<u32>,
+    display_id: Option<u32>,
+) -> crate::task_ledger::EgressSurface {
+    if let Some(ov) = rt.test_scene_override.lock().as_ref() {
+        let unknown_surface =
+            ov.focus_ambiguous || (ov.front_pid.is_none() && ov.front_bundle.is_none());
+        return crate::task_ledger::EgressSurface {
+            front_pid: ov.front_pid,
+            front_bundle: ov.front_bundle.clone(),
+            window_id: ov.window_id,
+            display_id,
+            screen_has_sensitive_window: ov.screen_has_sensitive_window,
+            unknown_surface,
+        };
+    }
+    if cfg!(test) {
+        return crate::task_ledger::EgressSurface {
+            front_pid,
+            front_bundle,
+            window_id,
+            display_id,
+            screen_has_sensitive_window: false,
+            unknown_surface: false,
+        };
+    }
+    let unknown_surface = front_pid.is_none() && front_bundle.is_none();
+    crate::task_ledger::EgressSurface {
+        front_pid,
+        front_bundle,
+        window_id,
+        display_id,
+        screen_has_sensitive_window: bridge::screen_has_sensitive_window(),
+        unknown_surface,
+    }
+}
+
+/// Re-samples the live frontmost scene immediately before commit using the EXACT SAME two-tier
+/// `(base_window_sig, ax_struct_sig, window_id, recipient_sig)` comparison rule as step start.
+pub(super) fn refresh_scene_before_commit(
+    rt: &DoudiveRuntime,
+    live_ax: &Arc<AxEngine>,
+    frames: &FrameHub,
+    fallback_pid: Option<i32>,
+) -> (Option<i32>, Option<u32>) {
+    if let Some(ov) = rt.test_scene_override.lock().as_ref() {
+        let ax_override = rt.test_ax_override.lock().clone();
+        let ax_sig = compute_ax_struct_signature(ax_override.as_deref());
+        let recip = ov
+            .recipient_sig
+            .clone()
+            .or_else(|| extract_recipient_sig(ax_override.as_deref()));
+        let web_msg = ov.web_messaging || detect_web_messaging(ax_override.as_deref());
+        rt.task_ledger
+            .observe_scene_identity(&crate::task_ledger::SceneIdentity {
+                front_pid: ov.front_pid,
+                front_bundle: ov.front_bundle.clone(),
+                window_id: ov.window_id,
+                window_sig: ov.window_sig,
+                ax_struct_sig: ax_sig,
+                recipient_sig: recip,
+                web_messaging: web_msg,
+                focus_ambiguous: ov.focus_ambiguous,
+                focused_editable_value: ov
+                    .focused_editable_value
+                    .clone()
+                    .or_else(|| extract_focused_editable_value(ax_override.as_deref())),
+            });
+        return (ov.front_pid, ov.window_id);
+    }
+    if cfg!(test) {
+        if let Some(ax_override) = rt.test_ax_override.lock().clone() {
+            let pid_now = Some(ax_override.app_pid)
+                .filter(|p| *p > 0)
+                .or(fallback_pid);
+            let base_sig = compute_base_window_signature(pid_now, None);
+            let ax_sig = compute_ax_struct_signature(Some(&ax_override));
+            rt.task_ledger
+                .observe_scene_identity(&crate::task_ledger::SceneIdentity {
+                    front_pid: pid_now,
+                    front_bundle: None,
+                    window_id: None,
+                    window_sig: base_sig,
+                    ax_struct_sig: ax_sig,
+                    recipient_sig: extract_recipient_sig(Some(&ax_override)),
+                    web_messaging: detect_web_messaging(Some(&ax_override)),
+                    focus_ambiguous: false,
+                    focused_editable_value: extract_focused_editable_value(Some(&ax_override)),
+                });
+            return (pid_now, None);
+        }
+        return (fallback_pid, None);
+    }
+    let own_pid = std::process::id() as i32;
+    let front = bridge::frontmost_app_info();
+    let pid_now = front.as_ref().map(|(p, _)| *p);
+    let b_now = bridge::frontmost_bundle_id();
+    let wid_now = bridge::frontmost_window_id();
+    let base_sig = compute_base_window_signature(pid_now, b_now.as_deref());
+    let fresh_ax = front
+        .as_ref()
+        .filter(|(pid, _)| *pid != own_pid)
+        .and_then(|(pid, app)| {
+            let geom = frames.latest().map(|f| f.geometry)?;
+            Some(live_ax.capture_frontmost_bounded(
+                Some(*pid),
+                Some(app),
+                geom,
+                128,
+                LIVE_AX_BUDGET_MS,
+            ))
+        });
+    let ax_sig = compute_ax_struct_signature(fresh_ax.as_ref());
+    rt.task_ledger
+        .observe_scene_identity(&crate::task_ledger::SceneIdentity {
+            front_pid: pid_now,
+            front_bundle: b_now,
+            window_id: wid_now,
+            window_sig: base_sig,
+            ax_struct_sig: ax_sig,
+            recipient_sig: extract_recipient_sig(fresh_ax.as_ref()),
+            web_messaging: detect_web_messaging(fresh_ax.as_ref()),
+            focus_ambiguous: pid_now.is_none(),
+            focused_editable_value: extract_focused_editable_value(fresh_ax.as_ref()),
+        });
+    (pid_now, wid_now)
+}
+
+/// Classifies the currently focused AX control so messaging apps permit pressing Return ONLY inside
+/// a verified `AXSearchField` (or single-line `AXTextField` explicitly labelled search/filter),
+/// NEVER relaxing `AXTextArea` or arbitrary message composers (R2).
+pub(crate) fn classify_focused_input(
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+) -> crate::task_ledger::FocusedInputKind {
+    use crate::task_ledger::FocusedInputKind;
+    let Some(ax) = ax_snap else {
+        return FocusedInputKind::Unknown;
+    };
+    let Some(el) = ax.elements.iter().find(|e| e.focused) else {
+        return FocusedInputKind::Unknown;
+    };
+    if el.role == "AXSearchField" {
+        return FocusedInputKind::SearchBox;
+    }
+    let title_lower = el.title.to_ascii_lowercase();
+    let is_single_line_search_field = el.role == "AXTextField"
+        && (title_lower.contains("搜索")
+            || title_lower.contains("查找")
+            || title_lower.contains("search")
+            || title_lower.contains("filter"));
+    if is_single_line_search_field {
+        return FocusedInputKind::SearchBox;
+    }
+    if matches!(
+        el.role.as_str(),
+        "AXTextArea" | "AXTextField" | "AXComboBox" | "AXWebArea"
+    ) {
+        return FocusedInputKind::MessageBox;
+    }
+    FocusedInputKind::Other
+}
+
+/// Parses and applies a `present_brief` tool payload into Rust's `TaskLedger` full snapshot and
+/// pushes it to the native AppKit brief canvas. Never allows the model to forge verified ticks!
+pub(crate) fn apply_present_brief_json(
+    rt: &DoudiveRuntime,
+    payload_json: &str,
+    front_bundle: Option<String>,
+) -> Result<String> {
+    apply_observed_brief(rt, payload_json, front_bundle, None, None)
+}
+
+pub(super) fn apply_observed_brief(
+    rt: &DoudiveRuntime,
+    payload_json: &str,
+    front_bundle: Option<String>,
+    ax: Option<&AxSnapshot>,
+    surface: Option<&crate::task_ledger::EgressSurface>,
+) -> Result<String> {
+    use crate::task_ledger::{BriefProposal, BriefSection, BriefSource, ChecklistProposalItem};
+    let v: serde_json::Value = serde_json::from_str(payload_json)?;
+    let title = v
+        .get("title")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let sections = v
+        .get("sections")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let heading = s
+                        .get("heading")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let body = s.get("body").and_then(|x| x.as_str()).unwrap_or("").trim();
+                    (!heading.is_empty() || !body.is_empty()).then(|| BriefSection {
+                        heading: heading.to_owned(),
+                        body: body.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let checklist = v
+        .get("checklist")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|it| {
+                    let label = it.get("label").and_then(|x| x.as_str())?.trim();
+                    if label.is_empty() {
+                        return None;
+                    }
+                    Some(ChecklistProposalItem {
+                        id: it.get("id").and_then(|x| x.as_str()).map(str::to_owned),
+                        number: it.get("number").and_then(|x| x.as_u64()).map(|n| n as u32),
+                        label: label.to_owned(),
+                        detail: it
+                            .get("detail")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned(),
+                        doc_target: it
+                            .get("doc_target")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_owned),
+                        paragraph: it
+                            .get("paragraph")
+                            .and_then(|x| x.as_u64())
+                            .and_then(|n| (n > 0).then_some(n as usize)),
+                        kind: it.get("kind").and_then(|x| x.as_str()).map(str::to_owned),
+                        source_ref: it
+                            .get("source_ref")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sources = v
+        .get("sources")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let label = s.get("label").and_then(|x| x.as_str())?.trim();
+                    if label.is_empty() {
+                        return None;
+                    }
+                    let number = s
+                        .get("number")
+                        .and_then(|x| x.as_u64())
+                        .map(|n| n as u32)
+                        .unwrap_or((i + 1) as u32);
+                    let id = s
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("s{number}"));
+                    let rect = s.get("rect").and_then(|r| r.as_array()).and_then(|arr| {
+                        if arr.len() == 4 {
+                            Some([
+                                arr[0].as_f64()?,
+                                arr[1].as_f64()?,
+                                arr[2].as_f64()?,
+                                arr[3].as_f64()?,
+                            ])
+                        } else {
+                            None
+                        }
+                    });
+                    Some(BriefSource {
+                        anchor: None,
+                        id,
+                        number,
+                        label: label.to_owned(),
+                        kind: s
+                            .get("kind")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("page")
+                            .to_owned(),
+                        rect,
+                        paragraph: s
+                            .get("paragraph")
+                            .and_then(|x| x.as_u64())
+                            .and_then(|n| (n > 0).then_some(n as usize)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let sources = crate::brief_sources::verified(rt, sources, ax, surface);
+    let prop = BriefProposal {
+        title,
+        sections,
+        checklist,
+        sources,
+        status_note: v
+            .get("status_note")
+            .and_then(|x| x.as_str())
+            .map(str::to_owned),
+        font_scale: v
+            .get("font_scale")
+            .and_then(|x| x.as_f64())
+            .map(|f| f as f32),
+        theme: v.get("theme").and_then(|x| x.as_str()).map(str::to_owned),
+        anchor: v.get("anchor").and_then(|x| x.as_str()).map(str::to_owned),
+        style_only: v
+            .get("style_only")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        bound_bundle_id: front_bundle,
+    };
+    let snap = rt.task_ledger.apply_brief_proposal(prop);
+    rt.push_brief_snapshot(&snap);
+    Ok(format!(
+        "Presented persistent brief on screen (brief_id={}, display_rev={}, list_rev={}, items={}).",
+        snap.brief_id,
+        snap.display_rev,
+        snap.list_rev,
+        snap.checklist.len()
+    ))
+}
+
+/// Wait for the exact brief revision mounted by the main queue. Unit tests drive
+/// the same state transitions with an in-process native view substitute.
+pub(super) async fn acknowledge_panel(exec: &Execution, ids: (u64, u64, u64)) -> bool {
+    let Some(panel) = exec.task_ledger.current_brief() else {
+        return false;
+    };
+    let until = Instant::now() + Duration::from_millis(450);
+    while !cfg!(test) && !bridge::brief_mounted(panel.session_gen, panel.display_rev) {
+        if exec.token.load(Ordering::Acquire)
+            || Instant::now() >= until
+            || exec.task_ledger.current_ids() != ids
+        {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    exec.task_ledger.acknowledge_brief(ids, panel.display_rev)
+}
+
+pub(super) async fn present_answer_panel(
+    exec: &Execution,
+    ids: (u64, u64, u64),
+    text: &str,
+    bundle: Option<String>,
+) -> bool {
+    if exec.task_ledger.current_ids() != ids
+        || exec.task_ledger.is_speech_frozen()
+        || exec.token.load(Ordering::Acquire)
+        || exec.task_ledger.is_paused()
+    {
+        return false;
+    }
+    let snapshot = exec
+        .task_ledger
+        .apply_brief_proposal(crate::presentation::answer_panel(text, bundle));
+    exec.push_brief_snapshot(&snapshot) && acknowledge_panel(exec, ids).await
+}
+
+/// Applies an `ask_user` tool invocation, recording the pending question in `TaskLedger`,
+/// transitioning the task into `AwaitingAnswer` (NEVER `Done`), and refreshing the brief.
+pub(crate) fn apply_ask_user_json(
+    rt: &DoudiveRuntime,
+    kind: &str,
+    question: &str,
+    options_json: &str,
+) -> String {
+    use crate::task_ledger::QuestionOption;
+    let options: Vec<QuestionOption> = serde_json::from_str::<Vec<serde_json::Value>>(options_json)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, o)| {
+            let label = o.get("label").and_then(|x| x.as_str())?.trim().to_owned();
+            if label.is_empty() {
+                return None;
+            }
+            let id = o
+                .get("id")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("opt_{}", i + 1));
+            let value = o.get("value").and_then(|x| x.as_str()).map(str::to_owned);
+            Some(QuestionOption { id, label, value })
+        })
+        .collect();
+    let (pq, snap) = rt
+        .task_ledger
+        .record_ask_user(kind.to_owned(), question.to_owned(), options);
+    rt.push_brief_snapshot(&snap);
+    bridge::set_status(PillStatusCode::Confirming, "Paused · 需要确认");
+    format!(
+        "Paused task and awaiting user answer (question_id={}, kind={}).",
+        pq.question_id, pq.kind
+    )
+}
