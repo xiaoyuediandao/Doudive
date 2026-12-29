@@ -332,7 +332,7 @@ impl ScreenDrawStreamPreview {
                             LockedStreamAnchor {
                                 element_id: stable_id.clone(),
                                 rect_norm,
-                                dark_bg: open.is_dark_bg(),
+                                dark_bg: true,
                                 max_width: 340.0,
                             }
                         });
@@ -484,18 +484,14 @@ impl ScreenDrawStreamPreview {
                         .unwrap_or("title1");
                     let anchor = self.anchors.entry(idx).or_insert_with(|| {
                         let (est_w, est_h) = (220.0_f64, 125.0_f64);
-                        let (rect_norm, dark_bg) = match (
+                        let rect_norm = match (
                             el.get("x1").and_then(Value::as_f64),
                             el.get("y1").and_then(Value::as_f64),
                             el.get("x2").and_then(Value::as_f64),
                             el.get("y2").and_then(Value::as_f64),
                         ) {
                             (Some(x1), Some(y1), Some(x2), Some(y2)) => {
-                                let rect = [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)];
-                                let luma = sample_region_luma(
-                                    luma_sig, rect[0], rect[1], rect[2], rect[3],
-                                );
-                                (rect, luma < 132.0)
+                                [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)]
                             }
                             _ => {
                                 let near = el
@@ -511,14 +507,14 @@ impl ScreenDrawStreamPreview {
                                     near,
                                     &used_norm,
                                 );
-                                (open.as_array(), open.is_dark_bg())
+                                open.as_array()
                             }
                         };
                         used_norm.push(rect_norm);
                         LockedStreamAnchor {
                             element_id: stable_id.clone(),
                             rect_norm,
-                            dark_bg,
+                            dark_bg: true,
                             max_width: 340.0,
                         }
                     });
@@ -1212,9 +1208,8 @@ fn resolve_screen_draw_payload(
                             &items,
                             geom.logical_height,
                         );
-                        let (r, dark_bg) = if let Some(anchor) = locked.filter(|a| anchor_clear(a))
-                        {
-                            (anchor.rect_norm, anchor.dark_bg)
+                        let r = if let Some(anchor) = locked.filter(|a| anchor_clear(a)) {
+                            anchor.rect_norm
                         } else {
                             let near = el
                                 .get("near_x")
@@ -1229,7 +1224,7 @@ fn resolve_screen_draw_payload(
                                 near,
                                 &used_norm,
                             );
-                            (open.as_array(), open.is_dark_bg())
+                            open.as_array()
                         };
                         used_norm.push(r);
                         placed_cards.push((card_id.clone(), r));
@@ -1247,7 +1242,7 @@ fn resolve_screen_draw_payload(
                             "subtitle": "",
                             "body": body,
                             "items": items,
-                            "dark_bg": dark_bg,
+                            "dark_bg": true,
                             "streaming": false,
                         });
                         summary_parts.push(text.chars().take(48).collect());
@@ -1378,8 +1373,8 @@ fn resolve_screen_draw_payload(
                         &items,
                         geom.logical_height,
                     );
-                    let (r, dark_bg) = if let Some(anchor) = locked.filter(|a| anchor_clear(a)) {
-                        (anchor.rect_norm, anchor.dark_bg)
+                    let r = if let Some(anchor) = locked.filter(|a| anchor_clear(a)) {
+                        anchor.rect_norm
                     } else {
                         match (
                             el.get("x1").and_then(Value::as_f64),
@@ -1388,11 +1383,7 @@ fn resolve_screen_draw_payload(
                             el.get("y2").and_then(Value::as_f64),
                         ) {
                             (Some(x1), Some(y1), Some(x2), Some(y2)) => {
-                                let rect = [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)];
-                                let luma = sample_region_luma(
-                                    luma_sig, rect[0], rect[1], rect[2], rect[3],
-                                );
-                                (rect, luma < 132.0)
+                                [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)]
                             }
                             _ => {
                                 let near = el
@@ -1408,7 +1399,7 @@ fn resolve_screen_draw_payload(
                                     near,
                                     &used_norm,
                                 );
-                                (open.as_array(), open.is_dark_bg())
+                                open.as_array()
                             }
                         }
                     };
@@ -1428,7 +1419,7 @@ fn resolve_screen_draw_payload(
                         "subtitle": subtitle,
                         "body": body,
                         "items": items,
-                        "dark_bg": dark_bg,
+                        "dark_bg": true,
                         "streaming": false,
                     });
                     if let Some(tint) = el.get("tint").and_then(Value::as_str) {
@@ -1982,12 +1973,18 @@ fn prepare_screen_ink_payload(
             let Some(map) = op.as_object() else {
                 continue;
             };
-            let tool = map
+            let raw_tool = map
                 .get("tool")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("pen");
+            // 1:1 Skydive InkTool normalization: silently alias legacy `"marker"` -> `"bg"`.
+            let tool = if raw_tool.eq_ignore_ascii_case("marker") {
+                "bg"
+            } else {
+                raw_tool
+            };
             let mut clean = map.clone();
             clean.insert("tool".into(), json!(tool));
             if !clean
@@ -2433,8 +2430,8 @@ mod tests {
         let (_, anchors) = preview.take_anchors();
         let a = anchors.get(&0).expect("platter anchor must lock");
         assert!(
-            !a.dark_bg,
-            "platter must adapt to airy light Liquid Glass over bright white webpages"
+            a.dark_bg,
+            "platter must stay unified translucent Dark Obsidian Liquid Glass over bright white webpages"
         );
         let w = a.rect_norm[2] - a.rect_norm[0];
         assert!(
@@ -3011,6 +3008,37 @@ mod tests {
         assert!(!screen_ink_is_destructive(
             r#"{"ops":[{"tool":"pen4","points":[[100,100],[200,200]]}]}"#
         ));
+
+        // 1:1 Skydive InkTool alignment: schema advertises strictly 11 tools (no `"marker"`),
+        // while runtime silently normalizes any legacy `"marker"` call to `"bg"`.
+        let ink_schema = doudive_ark::tools::screen_ink_tool_schema();
+        let enum_vals: Vec<&str> = ink_schema
+            .pointer("/parameters/properties/ops/items/properties/tool/enum")
+            .and_then(Value::as_array)
+            .expect("screen_ink tool enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            enum_vals,
+            vec![
+                "pen",
+                "pen2",
+                "pen3",
+                "pen4",
+                "pen5",
+                "pen6",
+                "pen7",
+                "bg",
+                "eraser",
+                "selection",
+                "text1"
+            ]
+        );
+        let legacy_marker = json!({"ops": [{"tool": "marker", "points": [[10, 10], [50, 10]]}]});
+        let (norm_pay, _, _, _) =
+            prepare_screen_ink_payload(&frames, &legacy_marker, None, None, false, false, "mk");
+        assert_eq!(norm_pay["ops"][0]["tool"], "bg");
     }
 
     #[test]
@@ -3059,8 +3087,8 @@ mod tests {
         let els = payload["elements"].as_array().unwrap();
         let platter = els.iter().find(|e| e["kind"] == "platter").unwrap();
         assert_eq!(
-            platter["dark_bg"], false,
-            "platter on white webpage must adapt to airy light Liquid Glass"
+            platter["dark_bg"], true,
+            "platter must stay unified translucent Dark Obsidian Liquid Glass over bright webpages"
         );
         let items = platter["items"].as_array().unwrap();
         assert_eq!(

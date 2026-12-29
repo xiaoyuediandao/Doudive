@@ -1345,7 +1345,8 @@ pub(crate) fn prune_skydive_compact_tools(tools: &mut Vec<Value>) {
         !matches!(
             t["name"].as_str(),
             Some(
-                "annotate_circle"
+                "annotate_callout"
+                    | "annotate_circle"
                     | "annotate_box"
                     | "annotate_arrow"
                     | "annotate_spotlight"
@@ -3048,7 +3049,6 @@ mod transport_tests {
             "screen_canvas",
             "camera_stage",
             "screen_point",
-            "annotate_callout",
             "ask_user",
             "done",
             "record_intent",
@@ -3056,6 +3056,7 @@ mod transport_tests {
             assert!(compact_names.contains(&kept), "must keep {kept}");
         }
         for dropped in [
+            "annotate_callout",
             "annotate_arrow",
             "annotate_box",
             "annotate_circle",

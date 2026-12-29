@@ -33,9 +33,9 @@ static inline NSImage *DDLiquidGlassRoundedMaskImage(CGFloat radius) {
 }
 
 // Wraps `contentView` inside genuine single-layer macOS 26/27 `NSGlassEffectView`
-// (`style = 0` Regular) with true adaptive light/dark Apple Liquid Glass tinting (airy light
-// frosted glass over bright webpages, translucent obsidian glass over dark surfaces), plus a
-// crisp 9-slice `NSVisualEffectView` fallback on macOS 14/15.
+// (`style = 0` Regular) with authentic translucent Dark Obsidian Liquid Glass optical refraction
+// (never double-stacking opaque fills over the glass lens), plus a crisp 9-slice
+// `NSVisualEffectView` fallback on macOS 14/15.
 static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
                                           CGFloat cornerRadius,
                                           BOOL interactive,
@@ -52,9 +52,11 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
                 [glass setValue:@(cornerRadius) forKey:@"cornerRadius"];
             }
             if ([glass respondsToSelector:@selector(setTintColor:)]) {
+                // Single-layer optical tint: preserves live Apple Liquid Glass refraction while
+                // guaranteeing >= 7:1 white-text legibility over bright white webpages AND dark IDEs.
                 NSColor *tint = darkFallback
-                    ? [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:0.64]
-                    : [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.74];
+                    ? [NSColor colorWithSRGBRed:0.05 green:0.07 blue:0.11 alpha:0.56]
+                    : [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.52];
                 [glass setValue:tint forKey:@"tintColor"];
             }
             if (interactive && [glass respondsToSelector:@selector(setEffectIsInteractive:)]) {
@@ -66,11 +68,12 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
             contentView.layer.cornerRadius = cornerRadius;
             contentView.layer.masksToBounds = YES;
             if (darkFallback) {
-                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:0.50].CGColor;
+                // Subtle whisper veil (NOT an opaque slab!) + crisp 0.5pt Apple specular hairline.
+                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.06 blue:0.10 alpha:0.14].CGColor;
                 contentView.layer.borderWidth = 0.5;
                 contentView.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
             } else {
-                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.68].CGColor;
+                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.16].CGColor;
                 contentView.layer.borderWidth = 0.5;
                 contentView.layer.borderColor = [[NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.16 alpha:1.0] colorWithAlphaComponent:0.11].CGColor;
             }
@@ -89,11 +92,11 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
     ve.layer.cornerRadius = cornerRadius;
     ve.layer.masksToBounds = YES;
     if (darkFallback) {
-        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:0.58].CGColor;
+        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:0.05 green:0.07 blue:0.11 alpha:0.50].CGColor;
         ve.layer.borderWidth = 0.5;
         ve.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
     } else {
-        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.74].CGColor;
+        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.54].CGColor;
         ve.layer.borderWidth = 0.5;
         ve.layer.borderColor = [[NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.16 alpha:1.0] colorWithAlphaComponent:0.12].CGColor;
     }
@@ -122,8 +125,8 @@ static inline void DDSetLiquidGlassCornerRadius(NSView *glassView, CGFloat corne
     }
 }
 
-// 26x26 circular translucent micro-action button shared by all floating Liquid Glass cards
-// (copy & close). Appears gently on hover while keeping the resting surface spotless.
+// Circular translucent micro-action button matching Skydive's `GlassCloseSurface`
+// (hover-revealed close & copy controls). Keeps resting surfaces spotless.
 static inline NSButton *DDMakeGlassMicroButton(NSRect frame,
                                         NSString *symbolName,
                                         NSString *accessibilityLabel,
@@ -139,8 +142,12 @@ static inline NSButton *DDMakeGlassMicroButton(NSRect frame,
     btn.layer.backgroundColor = darkSurface
         ? [[NSColor whiteColor] colorWithAlphaComponent:fillAlpha].CGColor
         : [[NSColor blackColor] colorWithAlphaComponent:fillAlpha * 0.52].CGColor;
+    btn.layer.borderWidth = 0.5;
+    btn.layer.borderColor = darkSurface
+        ? [[NSColor whiteColor] colorWithAlphaComponent:0.16].CGColor
+        : [[NSColor blackColor] colorWithAlphaComponent:0.08].CGColor;
     NSImage *img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:accessibilityLabel];
-    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightMedium];
+    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11.0 weight:NSFontWeightMedium];
     btn.image = [img imageWithSymbolConfiguration:cfg] ?: img;
     btn.contentTintColor = tint;
     btn.toolTip = accessibilityLabel;

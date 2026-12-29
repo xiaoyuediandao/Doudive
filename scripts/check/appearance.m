@@ -876,8 +876,8 @@ int main(int argc, char **argv) {
             NSButton *second = gUI.briefButtons.lastObject;
             require([second.accessibilityLabel containsString:@"项目组"] && [second.keyEquivalent isEqual:@"2"], @"choice is accessible by name and keyboard");
             require(!NSIntersectsRect(gUI.answerScrollView.frame, gUI.briefControls.frame), @"choice footer overlaps text");
-            [gUI.answerBodyPane layoutSubtreeIfNeeded];
-            savePNG(inSRGB(capture(gUI.answerBodyPane,2)),@"question");
+            [gUI.answerPanel.contentView layoutSubtreeIfNeeded];
+            savePNG(inSRGB(capture(gUI.answerPanel.contentView,2)),@"question");
             [second performClick:nil];
             require([lastBriefEvent[@"ids"] isEqual:@[@"v2"]] && [lastBriefEvent[@"question_id"] isEqual:@7]
                 && [lastBriefEvent[@"task_id"] isEqual:@21] && [lastBriefEvent[@"display_rev"] isEqual:@6], @"choice sends only bound identifiers");
@@ -896,7 +896,8 @@ int main(int argc, char **argv) {
             require(!lastBriefEvent && gUI.briefButtons.count == 2 && !gUI.applySelection.enabled, @"stale controls cannot submit");
             [gUI.briefButtons.firstObject performClick:nil];
             require(!lastBriefEvent && gUI.applySelection.enabled, @"selection alone never dispatches");
-            savePNG(inSRGB(capture(gUI.answerBodyPane,2)),@"checklist");
+            [gUI.answerPanel.contentView layoutSubtreeIfNeeded];
+            savePNG(inSRGB(capture(gUI.answerPanel.contentView,2)),@"checklist");
             [gUI.applySelection performClick:nil];
             require([lastBriefEvent[@"ids"] isEqual:@[@"a"]] && !lastBriefEvent[@"question_id"], @"only chosen item submitted");
             gCallbacks.on_brief_action = NULL;

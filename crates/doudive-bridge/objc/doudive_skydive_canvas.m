@@ -617,8 +617,9 @@ static void DDSkydiveEnsureWindow(NSScreen *screen, CGPoint origin) {
         gSkyView.strokeRoot.frame = b;
     }
     if (!gSkyClosePill) {
+        // 1:1 Skydive `GlassCloseSurface`: sleek 28x28 circular Dark Obsidian Liquid Glass close control.
         DDSkydiveClosePillPanel *pill = [[DDSkydiveClosePillPanel alloc]
-            initWithContentRect:NSMakeRect(0, 0, 82, 30)
+            initWithContentRect:NSMakeRect(0, 0, 28, 28)
                       styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                         backing:NSBackingStoreBuffered
                           defer:NO];
@@ -630,18 +631,18 @@ static void DDSkydiveEnsureWindow(NSScreen *screen, CGPoint origin) {
                                 | NSWindowCollectionBehaviorFullScreenAuxiliary
                                 | NSWindowCollectionBehaviorIgnoresCycle;
         pill.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
-        NSView *inner = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 82, 30)];
-        NSButton *btn = [[NSButton alloc] initWithFrame:inner.bounds];
+        NSButton *btn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 28, 28)];
         btn.bordered = NO;
-        btn.title = @" 清除";
-        btn.image = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"清除标注"];
-        btn.imagePosition = NSImageLeft;
-        btn.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"清除屏幕标注"];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightSemibold];
+        btn.image = [img imageWithSymbolConfiguration:cfg] ?: img;
+        btn.imagePosition = NSImageOnly;
         btn.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.94];
+        btn.toolTip = @"清除屏幕标注";
+        [btn setAccessibilityLabel:@"清除屏幕标注"];
         btn.target = DDSkydiveCloseTarget.class;
         btn.action = @selector(clearAll:);
-        [inner addSubview:btn];
-        pill.contentView = DDSkydiveMakeLiquidGlass(NSMakeRect(0, 0, 82, 30), 15.0, YES, inner, YES);
+        pill.contentView = DDSkydiveMakeLiquidGlass(NSMakeRect(0, 0, 28, 28), 14.0, YES, btn, YES);
         pill.btn = btn;
         pill.alphaValue = 0.0;
         pill.ignoresMouseEvents = gSkyPassThrough;
@@ -777,9 +778,9 @@ static void DDSkydiveEnsureTracking(void) {
                 hoveringBare = YES;
             }
             if (hoveringBare && !CGRectIsNull(bareUnion)) {
-                CGFloat px = gSkyScreenOrigin.x + MIN(NSWidth(gSkyView.bounds) - 96.0, MAX(12.0, CGRectGetMaxX(bareUnion) - 74.0));
-                CGFloat py = gSkyScreenOrigin.y + MAX(44.0, CGRectGetMinY(bareUnion) - 34.0);
-                NSRect pillRect = DDSkydiveToAppKitRect(px, py, 82.0, 30.0);
+                CGFloat px = gSkyScreenOrigin.x + MIN(NSWidth(gSkyView.bounds) - 36.0, MAX(12.0, CGRectGetMaxX(bareUnion) + 4.0));
+                CGFloat py = gSkyScreenOrigin.y + MAX(44.0, CGRectGetMinY(bareUnion) - 10.0);
+                NSRect pillRect = DDSkydiveToAppKitRect(px, py, 28.0, 28.0);
                 [gSkyClosePill setFrameOrigin:pillRect.origin];
                 if (!gSkyClosePill.visible) {
                     gSkyClosePill.alphaValue = 0.0;
@@ -1065,11 +1066,12 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
     }
 
     BOOL hasBoth = (headerH > 0.0 && bodyH > 0.0);
-    CGFloat dividerGap = hasBoth ? 14.0 : 0.0; // 7pt above + 0.5pt line + 6.5pt below
-    CGFloat totalH = padY * 2.0 + headerH + dividerGap + bodyH;
+    // 1:1 Skydive `PlatterGlassView` minimalism: clean 8pt typographic rhythm, zero hard divider clutter.
+    CGFloat sectionGap = hasBoth ? 8.0 : 0.0;
+    CGFloat totalH = padY * 2.0 + headerH + sectionGap + bodyH;
     totalH = MAX(50.0, MIN(440.0, ceil(totalH)));
 
-    // Compact single-line platters adopt a true pill silhouette; multi-line cards use sleek 18pt squircle.
+    // Compact single-line platters adopt a true pill silhouette; multi-line cards use sleek 20pt squircle.
     CGFloat effectiveRadius = (totalH <= 58.0 && !hasBoth) ? round(totalH * 0.5) : panel.requestedRadius;
     effectiveRadius = MIN(effectiveRadius, floor(totalH * 0.5));
 
@@ -1092,19 +1094,13 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
         panel.headerField.hidden = NO;
         panel.headerField.frame = NSMakeRect(padX, cursorY, innerW - 24.0, headerH + 2.0);
         panel.headerField.attributedStringValue = headerDoc;
-        cursorY += headerH;
+        cursorY += headerH + sectionGap;
     } else {
         panel.headerField.hidden = YES;
         panel.headerField.stringValue = @"";
     }
 
-    if (hasBoth) {
-        panel.dividerLine.hidden = NO;
-        panel.dividerLine.frame = NSMakeRect(padX, cursorY + 7.0, innerW, 0.5);
-        cursorY += dividerGap;
-    } else {
-        panel.dividerLine.hidden = YES;
-    }
+    panel.dividerLine.hidden = YES;
 
     if (bodyH > 0.0) {
         panel.bodyField.hidden = NO;
@@ -1115,7 +1111,7 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
         panel.bodyField.stringValue = @"";
     }
 
-    // Flipped coordinates inside innerContent: top-right micro pill buttons at y = 10.
+    // Flipped coordinates inside innerContent: hover-revealed top-right micro glass buttons at y = 10.
     panel.closeButton.frame = NSMakeRect(w - 34.0, 10.0, 24.0, 24.0);
     panel.clipButton.frame = NSMakeRect(w - 62.0, 10.0, 24.0, 24.0);
 }
@@ -1132,9 +1128,8 @@ static NSTextField *DDSkydiveMakePlatterLabel(void) {
     return tf;
 }
 
-// Builds a genuine single-layer rounded Apple Liquid Glass floating platter that adapts
-// cleanly to underlying screen luminance (airy light frosted glass on bright webpages,
-// obsidian glass on dark surfaces).
+// Builds a genuine single-layer rounded translucent Dark Obsidian Apple Liquid Glass floating
+// platter (1:1 unified across light webpages and dark workspaces for consistent >= 7:1 contrast).
 static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
                                                     NSString *eid,
                                                     uint32_t attachWinId,
@@ -1145,8 +1140,9 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     double ly1 = [el[@"y1"] doubleValue];
     double lx2 = [el[@"x2"] doubleValue];
     double ly2 = [el[@"y2"] doubleValue];
-    BOOL darkBg = el[@"dark_bg"] ? [el[@"dark_bg"] boolValue] : gSkyDarkBackdrop;
-    CGFloat radius = el[@"radius"] ? MAX(14.0, MIN(26.0, [el[@"radius"] doubleValue])) : 18.0;
+    // Unified Dark Obsidian Liquid Glass across all floating platters (never reverts to flat white).
+    BOOL darkBg = YES;
+    CGFloat radius = el[@"radius"] ? MAX(14.0, MIN(26.0, [el[@"radius"] doubleValue])) : 20.0;
     CGFloat w = MAX(220.0, MIN(400.0, fabs(lx2 - lx1)));
     CGFloat topX = MIN(lx1, lx2);
     CGFloat topY = MIN(ly1, ly2);

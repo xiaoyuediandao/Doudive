@@ -957,7 +957,7 @@ static BOOL DDAppHasVisibleWindow(pid_t pid) {
 
     NSView *divider = [[NSView alloc] initWithFrame:NSMakeRect(24, 96, 372, 0.5)];
     divider.wantsLayer = YES;
-    divider.layer.backgroundColor = [DDColor(DDSeparator) colorWithAlphaComponent:0.7].CGColor;
+    divider.layer.backgroundColor = [[NSColor whiteColor] colorWithAlphaComponent:0.10].CGColor;
     [body addSubview:divider];
 
     DDIcon(body, @"timer", NSMakeRect(24, 111, 16, 17), 13, DDMuted());

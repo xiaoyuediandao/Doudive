@@ -1066,15 +1066,25 @@ static void DDInkEnsureOverlayWindow(double dispOx, double dispOy, double dispW,
               backing:NSBackingStoreBuffered defer:NO];
         gInkClusterClosePanel.backgroundColor = NSColor.clearColor;
         gInkClusterClosePanel.opaque = NO;
-        gInkClusterClosePanel.hasShadow = NO;
+        gInkClusterClosePanel.hasShadow = !DDHasNativeLiquidGlass();
         gInkClusterClosePanel.hidesOnDeactivate = NO;
         gInkClusterClosePanel.level = NSFloatingWindowLevel + 4;
+        gInkClusterClosePanel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
         gInkClusterClosePanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
                                                  | NSWindowCollectionBehaviorFullScreenAuxiliary
                                                  | NSWindowCollectionBehaviorIgnoresCycle;
-        NSButton *btn = DDMakeGlassMicroButton(
-            NSMakeRect(2, 2, 24, 24), @"xmark", @"清除此块墨水（按住 Option 清空全部）",
-            NSColor.whiteColor, YES, 0.24, gInkCloseTarget, @selector(onCloseCluster:));
+        // Single-layer circular Liquid Glass close control (1:1 Skydive `GlassCloseSurface`, no double circle).
+        NSButton *btn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 28, 28)];
+        btn.bordered = NO;
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"清除此块墨水（按住 Option 清空全部）"];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightSemibold];
+        btn.image = [img imageWithSymbolConfiguration:cfg] ?: img;
+        btn.imagePosition = NSImageOnly;
+        btn.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.94];
+        btn.toolTip = @"清除此块墨水（按住 Option 清空全部）";
+        [btn setAccessibilityLabel:@"清除此块墨水（按住 Option 清空全部）"];
+        btn.target = gInkCloseTarget;
+        btn.action = @selector(onCloseCluster:);
         gInkClusterClosePanel.contentView = DDMakeLiquidGlassContainer(NSMakeRect(0, 0, 28, 28), 14.0, YES, btn, YES);
     }
 

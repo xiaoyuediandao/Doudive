@@ -532,6 +532,14 @@ static NSString *DDCircledNumber(NSInteger n) {
     for (NSButton *button in self.briefButtons) if (button.state == NSControlStateValueOn) ++n;
     self.applySelection.enabled = n != 0;
     self.applySelection.title = n ? [NSString stringWithFormat:@"修改所选 %ld 项", (long)n] : @"修改所选项";
+    if (self.applySelection.layer) {
+        self.applySelection.layer.backgroundColor = n
+            ? [DDAccent() colorWithAlphaComponent:0.92].CGColor
+            : [[NSColor whiteColor] colorWithAlphaComponent:0.12].CGColor;
+        self.applySelection.contentTintColor = n
+            ? NSColor.whiteColor
+            : [[NSColor whiteColor] colorWithAlphaComponent:0.52];
+    }
 }
 
 static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width, CGFloat scale) {
@@ -621,7 +629,8 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
         [rows addSubview:button];
         if (!isQuestion && [item[@"detail"] isKindOfClass:NSString.class] && [item[@"detail"] length]) {
             [button setAccessibilityHelp:item[@"detail"]];
-            DDWrap(rows, item[@"detail"], NSMakeRect(26,y+buttonH,width-34,rowH-buttonH-6), 12*scale);
+            NSTextField *detailLbl = DDWrap(rows, item[@"detail"], NSMakeRect(26,y+buttonH,width-34,rowH-buttonH-6), 12*scale);
+            detailLbl.textColor = hintInk;
         }
         y += rowH;
         [buttons addObject:button];
@@ -632,7 +641,11 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     [container addSubview:scroll];
     if (!isQuestion) {
         DDText(container, @"另存修订稿，不发送", NSMakeRect(0, NSHeight(frame)-31, width-158, 22), 12.5, NSFontWeightRegular, hintInk);
-        DDButton *apply = [[DDButton alloc] initWithFrame:NSMakeRect(width-148,NSHeight(frame)-36,148,33)];
+        NSButton *apply = [[NSButton alloc] initWithFrame:NSMakeRect(width-148,NSHeight(frame)-36,148,33)];
+        apply.bordered = NO;
+        apply.wantsLayer = YES;
+        apply.layer.cornerRadius = 11.0;
+        apply.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
         apply.target = self;
         apply.action = @selector(sendBriefSelection:);
         apply.title = @"修改所选项";
@@ -694,20 +707,14 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
         self.briefHiddenByAppSwitch = NO;
     }
 
-    BOOL darkSurface = [theme isEqualToString:@"light"] ? NO : YES;
-    NSAppearance *forcedApp = [NSAppearance appearanceNamed:darkSurface ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight];
-    NSColor *inkColor = darkSurface
-        ? [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.97]
-        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.95];
-    NSColor *mutedColor = darkSurface
-        ? [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.80]
-        : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.82];
-    NSColor *warnBadgeColor = darkSurface
-        ? [NSColor colorWithSRGBRed:0.98 green:0.75 blue:0.14 alpha:1.0]
-        : [NSColor colorWithSRGBRed:0.85 green:0.47 blue:0.02 alpha:1.0];
-    CGColorRef dividerCg = darkSurface
-        ? [[NSColor whiteColor] colorWithAlphaComponent:0.14].CGColor
-        : [[NSColor blackColor] colorWithAlphaComponent:0.10].CGColor;
+    (void)theme;
+    // Unified translucent Dark Obsidian Liquid Glass across all floating cards (identical to platters & island).
+    BOOL darkSurface = YES;
+    NSAppearance *forcedApp = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    NSColor *inkColor = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.97];
+    NSColor *mutedColor = [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.80];
+    NSColor *warnBadgeColor = [NSColor colorWithSRGBRed:0.98 green:0.75 blue:0.14 alpha:1.0];
+    CGColorRef dividerCg = [[NSColor whiteColor] colorWithAlphaComponent:0.08].CGColor;
 
     NSDictionary *question = [dict[@"pending_question"] isKindOfClass:NSDictionary.class] ? dict[@"pending_question"] : nil;
     NSArray *rawControls = question ? question[@"options"] : dict[@"checklist"];
@@ -759,8 +766,8 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     CGFloat controlsH = items.count ? MIN(rowsH + (question ? 38.0 : 74.0), MAX(168.0, floor(maxH * 0.56))) : 0.0;
     CGFloat controlsGap = items.count ? 12.0 : 0.0;
     CGFloat headerH = 26.0;
-    CGFloat dividerY = padY + headerH + 12.0;
-    CGFloat contentTopY = dividerY + 12.0;
+    CGFloat dividerY = padY + headerH + 8.0;
+    CGFloat contentTopY = dividerY + 4.0;
     CGFloat viewport = MIN(textHeight, MIN(520.0, MAX(44.0, maxH - contentTopY - controlsGap - controlsH - padY)));
     CGFloat desiredH = ceil(contentTopY + viewport + controlsGap + controlsH + padY);
     NSRect scrollFrame = NSMakeRect(padX - 4.0, contentTopY, innerW + 8.0, viewport);
@@ -788,8 +795,7 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
             self.answerHeaderBadge.contentTintColor = warnBadgeColor;
         }
         if (self.answerHeaderDivider) {
-            self.answerHeaderDivider.frame = NSMakeRect(padX, dividerY, innerW, 0.5);
-            self.answerHeaderDivider.layer.backgroundColor = dividerCg;
+            self.answerHeaderDivider.hidden = YES;
         }
 
         [self.answerTextView.textStorage setAttributedString:styled];
@@ -860,10 +866,10 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     body.tint = nil;
     body.stroke = nil;
 
-    NSImageView *badge = DDIcon(body, @"questionmark.circle.fill", NSMakeRect(padX, padY + 3.0, 20.0, 20.0), 17.0, warnBadgeColor);
+    NSImageView *badge = DDIcon(body, @"questionmark.circle.fill", NSMakeRect(padX, padY + 2.0, 19.0, 19.0), 16.0, warnBadgeColor);
     badge.hidden = (question == nil);
 
-    NSTextField *titleLbl = DDText(body, title, NSMakeRect(titleX, padY, titleW, headerH), 20.0, NSFontWeightSemibold, inkColor);
+    NSTextField *titleLbl = DDText(body, title, NSMakeRect(titleX, padY, titleW, headerH), 16.5, NSFontWeightSemibold, inkColor);
 
     NSButton *copyBtn = DDMakeGlassMicroButton(
         NSMakeRect(width - 70.0, 14.0, 26.0, 26.0), @"doc.on.doc", @"复制内容", mutedColor, darkSurface, 0.12, self, @selector(copyAnswer:));
@@ -888,6 +894,7 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     NSView *divider = [[NSView alloc] initWithFrame:NSMakeRect(padX, dividerY, innerW, 0.5)];
     divider.wantsLayer = YES;
     divider.layer.backgroundColor = dividerCg;
+    divider.hidden = YES;
     [body addSubview:divider];
 
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:scrollFrame];
@@ -913,7 +920,7 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     scroll.documentView = value;
     [body addSubview:scroll];
 
-    NSView *glass = DDMakeLiquidGlassContainer(frame, 24.0, YES, body, darkSurface);
+    NSView *glass = DDMakeLiquidGlassContainer(frame, 20.0, YES, body, darkSurface);
     panel.contentView = glass;
     self.answerPanel = panel;
     self.answerGlassView = glass;
@@ -1107,7 +1114,7 @@ static CGFloat DDBriefRowHeight(NSDictionary *item, BOOL question, CGFloat width
     CGFloat textHeight = MAX(22.0, ceil(NSHeight(ink)) + 10.0);
     CGFloat viewport = MIN(textHeight, MIN(420.0, floor(NSHeight(screen.visibleFrame) * 0.50)));
     CGFloat totalH = MAX(52.0, ceil(padY * 2.0 + viewport));
-    CGFloat effectiveRadius = (totalH <= 60.0 && !structured) ? round(totalH * 0.5) : 18.0;
+    CGFloat effectiveRadius = (totalH <= 60.0 && !structured) ? round(totalH * 0.5) : 20.0;
     effectiveRadius = MIN(effectiveRadius, floor(totalH * 0.5));
 
     NSRect frame = NSMakeRect(0, 0, width, totalH);
