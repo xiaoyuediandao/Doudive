@@ -28,6 +28,19 @@ pub(crate) type ConfirmActionFn = Arc<
         + Sync,
 >;
 
+/// Coordinate-aware confirmation callback: when `Option<(f64, f64)>` is `Some((lx, ly))`,
+/// displays the lightweight in-place Liquid Glass `ClickPausePill` above the target click point.
+pub(crate) type ConfirmActionAtFn = Arc<
+    dyn Fn(
+            Option<(f64, f64)>,
+            String,
+            String,
+            Arc<AtomicBool>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Final local write-authorization callback invoked AFTER confirmation and IMMEDIATELY BEFORE
 /// posting OS input, enforcing task_id, intent_rev, scene_rev, speech_freeze, and send_authorized.
 pub(crate) type FinalCommitGateFn = Arc<dyn Fn() -> Result<()> + Send + Sync>;
@@ -53,6 +66,7 @@ pub(crate) struct LiveConfirmGate {
     pub(crate) repeated_click: bool,
     pub(crate) expected_luma_sig: Option<Vec<u8>>,
     pub(crate) confirm: Option<ConfirmActionFn>,
+    pub(crate) confirm_at: Option<ConfirmActionAtFn>,
     pub(crate) final_commit: Option<FinalCommitGateFn>,
     pub(crate) dispatch_ctx: Option<WriteDispatchContext>,
     pub(crate) barge_abort: Option<Arc<AtomicBool>>,
@@ -83,7 +97,9 @@ impl LiveConfirmGate {
             return Self::none();
         }
         let rt = exec.runtime_arc();
+        let rt_at = Arc::clone(&rt);
         let task_token = exec.token.clone();
+        let task_token_at = Arc::clone(&task_token);
         Self {
             ask_each: true,
             repeated_click: false,
@@ -97,6 +113,21 @@ impl LiveConfirmGate {
                         Some(&tok),
                         &question,
                         &detail,
+                        0.0,
+                        countdown_secs,
+                    )
+                    .await
+                })
+            })),
+            confirm_at: Some(Arc::new(move |at_logical, question, detail, abort| {
+                let rt = Arc::clone(&rt_at);
+                let tok = Arc::clone(&task_token_at);
+                Box::pin(async move {
+                    rt.confirm_live_action_at(
+                        &abort,
+                        Some(&tok),
+                        at_logical,
+                        (&question, &detail),
                         0.0,
                         countdown_secs,
                     )
@@ -117,6 +148,7 @@ impl LiveConfirmGate {
         if !ask_each {
             return Self::none();
         }
+        let rt_at = Arc::clone(&rt);
         Self {
             ask_each: true,
             repeated_click: false,
@@ -126,6 +158,20 @@ impl LiveConfirmGate {
                 Box::pin(async move {
                     rt.confirm_live_action(&abort, None, &question, &detail, 0.0, countdown_secs)
                         .await
+                })
+            })),
+            confirm_at: Some(Arc::new(move |at_logical, question, detail, abort| {
+                let rt = Arc::clone(&rt_at);
+                Box::pin(async move {
+                    rt.confirm_live_action_at(
+                        &abort,
+                        None,
+                        at_logical,
+                        (&question, &detail),
+                        0.0,
+                        countdown_secs,
+                    )
+                    .await
                 })
             })),
             final_commit: None,
@@ -146,6 +192,7 @@ impl LiveConfirmGate {
             repeated_click: false,
             expected_luma_sig: None,
             confirm: Some(confirm),
+            confirm_at: None,
             final_commit: None,
             dispatch_ctx: None,
             barge_abort: None,
@@ -984,6 +1031,31 @@ pub(crate) async fn enforce_live_action_guard_with<FPid, FSig>(
     mode: OperatingMode,
     token: &Arc<AtomicBool>,
     confirm: &LiveConfirmGate,
+    read_frontmost_pid: FPid,
+    read_luma_sig: FSig,
+) -> Result<()>
+where
+    FPid: FnMut() -> Option<i32>,
+    FSig: FnMut() -> Option<Vec<u8>>,
+{
+    enforce_live_action_guard_with_pos(
+        action,
+        mode,
+        token,
+        confirm,
+        None,
+        read_frontmost_pid,
+        read_luma_sig,
+    )
+    .await
+}
+
+pub(crate) async fn enforce_live_action_guard_with_pos<FPid, FSig>(
+    action: &AgentAction,
+    mode: OperatingMode,
+    token: &Arc<AtomicBool>,
+    confirm: &LiveConfirmGate,
+    at_logical: Option<(f64, f64)>,
     mut read_frontmost_pid: FPid,
     mut read_luma_sig: FSig,
 ) -> Result<()>
@@ -1001,9 +1073,9 @@ where
         if token.load(Ordering::Acquire) {
             anyhow::bail!("INTERRUPTED_BY_USER");
         }
-        let Some(confirm_fn) = &confirm.confirm else {
+        if confirm.confirm_at.is_none() && confirm.confirm.is_none() {
             anyhow::bail!("未配置确认通道，已阻止执行操作");
-        };
+        }
         let before_pid = read_frontmost_pid();
         let before_sig = confirm
             .expected_luma_sig
@@ -1015,13 +1087,25 @@ where
         } else {
             ("允许这次操作吗？", "按你的要求逐步确认")
         };
-        if let Err(err) = confirm_fn(
-            question.to_owned(),
-            format!("{desc} · {reason}"),
-            Arc::clone(token),
-        )
-        .await
-        {
+        let confirm_res = if let Some(confirm_at_fn) = &confirm.confirm_at {
+            confirm_at_fn(
+                at_logical,
+                question.to_owned(),
+                format!("{desc} · {reason}"),
+                Arc::clone(token),
+            )
+            .await
+        } else if let Some(confirm_fn) = &confirm.confirm {
+            confirm_fn(
+                question.to_owned(),
+                format!("{desc} · {reason}"),
+                Arc::clone(token),
+            )
+            .await
+        } else {
+            anyhow::bail!("未配置确认通道，已阻止执行操作");
+        };
+        if let Err(err) = confirm_res {
             if let Some(ctx) = &confirm.dispatch_ctx {
                 ctx.ledger.record_confirm_rejected();
             }
@@ -1138,11 +1222,29 @@ pub(crate) async fn dispatch_live_action_raw(
     ) {
         anyhow::bail!("需要在已核验的网页批量读取会话中执行");
     }
-    enforce_live_action_guard_with(
+    let confirm_pos = frames.latest().map(|f| f.geometry).and_then(|g| {
+        let (nx, ny) = match action {
+            AgentAction::Click { x, y, .. }
+            | AgentAction::DoubleClick { x, y, .. }
+            | AgentAction::RightClick { x, y, .. }
+            | AgentAction::LongPress { x, y, .. }
+            | AgentAction::ModifierClick { x, y, .. }
+            | AgentAction::Hover { x, y, .. }
+            | AgentAction::Fill { x, y, .. }
+            | AgentAction::Select { x, y, .. } => (*x, *y),
+            AgentAction::Drag {
+                start_x, start_y, ..
+            } => (*start_x, *start_y),
+            _ => return None,
+        };
+        Some(g.norm_to_logical(nx, ny))
+    });
+    enforce_live_action_guard_with_pos(
         action,
         mode,
         &token,
         &confirm,
+        confirm_pos,
         || bridge::frontmost_app_info().map(|(pid, _)| pid),
         || frames.latest().map(|f| f.luma_sig.clone()),
     )
@@ -1473,16 +1575,32 @@ pub(crate) async fn dispatch_live_action_raw(
                 } else if should_paste_spreadsheet_tsv(effective_bundle, &content) {
                     return paste_sheet(&ctl,front_pid,effective_bundle,&content);
                 } else {
+                    let before_type_sig = frames_for_mirror
+                        .latest()
+                        .map(|f| f.luma_sig.clone())
+                        .unwrap_or_default();
+                    let _period_guard =
+                        (!cfg!(test)).then(|| bridge::PeriodSubstitutionGuard::enter(&content));
                     let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
                     let prefer_keys =
                         !cfg!(test) && front_pid.is_some_and(bridge::app_prefers_keystrokes);
-                    ctl.fill_text_live_with_keystroke_pref(
+                    let res_msg = ctl.fill_text_live_with_keystroke_pref(
                         &content,
                         replace,
                         false,
                         front_pid,
                         prefer_keys,
                     )?;
+                    maybe_cjk_paste_fallback(
+                        &ctl,
+                        &frames_for_mirror,
+                        &before_type_sig,
+                        &res_msg,
+                        &content,
+                        replace,
+                        front_pid,
+                        effective_bundle,
+                    );
                 }
                 Ok(format!(
                     "Filled {} chars at ({sx:.0},{sy:.0})",
@@ -1514,7 +1632,21 @@ pub(crate) async fn dispatch_live_action_raw(
                 ))
             }
             AgentAction::TypeText { content, submit } => {
-                let front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+                let own_pid = std::process::id() as i32;
+                let mut front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+                // If Doudive's panel just handed off activation, explicitly return focus to the
+                // target application instead of failing immediately with "焦点仍在 Doudive".
+                if !cfg!(test) && front_pid == Some(own_pid) {
+                    bridge::return_keyboard_to_target();
+                    let wait = Instant::now();
+                    while wait.elapsed() < Duration::from_millis(120) {
+                        std::thread::sleep(Duration::from_millis(12));
+                        front_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+                        if front_pid != Some(own_pid) {
+                            break;
+                        }
+                    }
+                }
                 let cur_bundle = bridge::frontmost_bundle_id();
                 let is_mirror = cur_bundle.as_deref() == Some("com.apple.ScreenContinuity");
                 let is_mirror_ascii = is_mirror
@@ -1575,19 +1707,32 @@ pub(crate) async fn dispatch_live_action_raw(
                         } else if is_spreadsheet_tsv {
                             table_receipt=Some(paste_sheet(&ctl,front_pid,cur_bundle.as_deref(),&content)?);
                         } else {
-                            // Always type body with submit=false first so mid-typing veto/chat-switch
-                            // is re-checked immediately before pressing Return! Bypass Chinese/IME
-                            // candidate windows and route Chromium/Electron directly via keystrokes.
+                            let before_type_sig = frames_for_mirror
+                                .latest()
+                                .map(|f| f.luma_sig.clone())
+                                .unwrap_or_default();
+                            let _period_guard = (!cfg!(test))
+                                .then(|| bridge::PeriodSubstitutionGuard::enter(&content));
                             let _ime_guard = (!cfg!(test)).then(bridge::AsciiLayoutGuard::enter);
                             let prefer_keys = !cfg!(test)
                                 && front_pid.is_some_and(bridge::app_prefers_keystrokes);
-                            ctl.fill_text_live_with_keystroke_pref(
+                            let res_msg = ctl.fill_text_live_with_keystroke_pref(
                                 &content,
                                 false,
                                 false,
                                 front_pid,
                                 prefer_keys,
                             )?;
+                            maybe_cjk_paste_fallback(
+                                &ctl,
+                                &frames_for_mirror,
+                                &before_type_sig,
+                                &res_msg,
+                                &content,
+                                false,
+                                front_pid,
+                                cur_bundle.as_deref(),
+                            );
                         }
                         Ok(())
                     },
@@ -1998,8 +2143,59 @@ fn draw_overlay_action(
             bridge::overlay_set_theme(bg_hex, text_hex, accent_hex.as_deref().unwrap_or("auto"));
             "Overlay theme updated"
         }
+        AgentAction::ScreenInk { payload_json } => {
+            let front_wid = if cfg!(test) {
+                None
+            } else {
+                bridge::frontmost_window_id()
+            };
+            let front_bundle = if cfg!(test) {
+                None
+            } else {
+                bridge::frontmost_bundle_id()
+            };
+            match crate::skydive_canvas::apply_screen_ink(
+                frames,
+                payload_json,
+                front_wid,
+                front_bundle.as_deref(),
+                false,
+            ) {
+                Ok(out) => {
+                    return Some((
+                        format!(
+                            "Ink strokes applied ({} ops, receipt {})",
+                            out.applied_ops, out.receipt
+                        ),
+                        None,
+                    ));
+                }
+                Err(err) => return Some((format!("ERROR: {err}"), None)),
+            }
+        }
+        AgentAction::ScreenCanvas { payload_json } => {
+            let res = crate::skydive_canvas::apply_screen_canvas(payload_json)
+                .unwrap_or_else(|e| format!("ERROR: {e}"));
+            return Some((res, None));
+        }
+        AgentAction::CameraStage { payload_json } => {
+            let res = crate::skydive_canvas::apply_camera_stage(payload_json)
+                .unwrap_or_else(|e| format!("ERROR: {e}"));
+            return Some((res, None));
+        }
+        AgentAction::PointCursor {
+            x,
+            y,
+            angle,
+            visible,
+        } => {
+            let res = crate::skydive_canvas::apply_point_cursor(frames, *x, *y, *angle, *visible);
+            return Some((res, None));
+        }
         AgentAction::ClearAnnotations => {
             bridge::overlay_clear();
+            bridge::ink_clear();
+            bridge::agent_cursor_hide();
             "Annotations cleared"
         }
         _ => return None,
@@ -2072,6 +2268,46 @@ fn sheet_shape(tsv: &str) -> Result<(usize, usize)> {
         anyhow::ensure!(found==cols,"表格第 {rows} 行有 {found} 列，首行有 {cols} 列。尚未粘贴，请先对齐各列，空单元格保留制表符。");
     }
     Ok((rows, cols))
+}
+
+/// CJK visual fallback for custom macOS chat/canvas inputs (WeChat, DingTalk, QQ, Qt) that
+/// silently drop synthetic `keyCode=0` UnicodeString events for Chinese text.
+/// Only triggers when AX readback did not verify AND the screen shows zero visual change after 90ms.
+#[allow(clippy::too_many_arguments)]
+fn maybe_cjk_paste_fallback(
+    ctl: &InputController,
+    frames: &doudive_vision::FrameHub,
+    before_sig: &[u8],
+    res_msg: &str,
+    content: &str,
+    replace: bool,
+    front_pid: Option<i32>,
+    bundle: Option<&str>,
+) {
+    if cfg!(test) || content.is_ascii() || res_msg.contains("verified") || before_sig.is_empty() {
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(90));
+    let changed = frames.latest().is_some_and(|f| {
+        let (g, t) = doudive_vision::luma_change_metrics(before_sig, &f.luma_sig);
+        doudive_vision::is_significant_change(g, t)
+    });
+    if !changed && bridge::stage_clipboard_for_paste_ttl(content, 0.9) {
+        let pid = front_pid.unwrap_or(0);
+        let _ = ctl.paste_staged_clipboard(
+            replace,
+            false,
+            80,
+            front_pid,
+            bundle,
+            || replace && pid > 0 && bridge::trigger_menu_cmd(pid, 'A'),
+            || Ok(pid > 0 && bridge::trigger_menu_cmd(pid, 'V')),
+        );
+        bridge::append_log(&format!(
+            "[ACT] CJK 粘贴回退输入 · {} 字",
+            content.chars().count()
+        ));
+    }
 }
 
 /// Stage once, never delete an existing selection or fall back to per-key
@@ -2251,6 +2487,7 @@ mod tests {
             repeated_click: false,
             expected_luma_sig: None,
             confirm: None,
+            confirm_at: None,
             final_commit: None,
             dispatch_ctx: None,
             barge_abort: None,

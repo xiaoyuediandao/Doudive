@@ -13,11 +13,16 @@ impl<'de> Deserialize<'de> for FlexF64 {
                 .as_f64()
                 .map(FlexF64)
                 .ok_or_else(|| serde::de::Error::custom("invalid number")),
-            serde_json::Value::String(s) => s
-                .trim()
-                .parse::<f64>()
-                .map(FlexF64)
-                .map_err(|e| serde::de::Error::custom(format!("invalid numeric string: {e}"))),
+            serde_json::Value::String(s) => {
+                let token = s.split_whitespace().next().unwrap_or("");
+                let parsed = token.parse::<f64>().map_err(|e| {
+                    serde::de::Error::custom(format!("invalid numeric string: {e}"))
+                })?;
+                if !parsed.is_finite() {
+                    return Err(serde::de::Error::custom("non-finite numeric string"));
+                }
+                Ok(FlexF64(parsed))
+            }
             other => Err(serde::de::Error::custom(format!(
                 "expected number or numeric string, got {other}"
             ))),
@@ -236,6 +241,11 @@ pub enum StreamEvent {
     /// Incremental raw JSON argument chunk for `screen_draw` so Doudive can live-type
     /// bare screen typography and Liquid Glass platters onto the desktop as tokens arrive.
     ScreenDrawDelta {
+        call_id: String,
+        delta: String,
+    },
+    /// Incremental raw JSON argument chunk for `screen_ink` so physical ink strokes draw live.
+    ScreenInkDelta {
         call_id: String,
         delta: String,
     },
@@ -491,6 +501,21 @@ pub enum AgentAction {
     ScreenDraw {
         payload_json: String,
     },
+    ScreenInk {
+        payload_json: String,
+    },
+    ScreenCanvas {
+        payload_json: String,
+    },
+    CameraStage {
+        payload_json: String,
+    },
+    PointCursor {
+        x: f64,
+        y: f64,
+        angle: f64,
+        visible: bool,
+    },
     AnnotateCallout {
         x: f64,
         y: f64,
@@ -650,6 +675,10 @@ impl AgentAction {
         matches!(
             self,
             Self::ScreenDraw { .. }
+                | Self::ScreenInk { .. }
+                | Self::ScreenCanvas { .. }
+                | Self::CameraStage { .. }
+                | Self::PointCursor { .. }
                 | Self::AnnotateCallout { .. }
                 | Self::AnnotateCircle { .. }
                 | Self::AnnotateBox { .. }
@@ -771,6 +800,10 @@ impl AgentAction {
                 }
             }
             Self::RecordIntent { intent } => format!("记录目标 {intent}"),
+            Self::ScreenInk { .. } => "墨水动态批注".into(),
+            Self::ScreenCanvas { .. } => "草稿白板窗口".into(),
+            Self::CameraStage { .. } => "拍卷辅导舞台".into(),
+            Self::PointCursor { x, y, .. } => format!("光标指向 ({x:.0}, {y:.0})"),
             Self::ScreenDraw { payload_json } => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) {
                     if let Some(headline) =
@@ -1506,6 +1539,8 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
                                 | "polyline"
                                 | "circle"
                                 | "rect"
+                                | "box"
+                                | "fill"
                                 | "spotlight"
                         ),
                         "screen_draw 不支持的图形类型: {kind}"
@@ -1518,6 +1553,66 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
             );
             AgentAction::ScreenDraw {
                 payload_json: serde_json::to_string(&val)?,
+            }
+        }
+        "screen_ink" => {
+            let val: serde_json::Value = serde_json::from_str(args_json)?;
+            anyhow::ensure!(val.is_object(), "screen_ink 需要 JSON 对象参数");
+            AgentAction::ScreenInk {
+                payload_json: serde_json::to_string(&val)?,
+            }
+        }
+        "screen_canvas" => {
+            let val: serde_json::Value = serde_json::from_str(args_json)?;
+            let action = val
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            anyhow::ensure!(
+                matches!(
+                    action,
+                    "open" | "focus" | "clear" | "close" | "close_all" | "export" | "list"
+                ),
+                "screen_canvas 不支持的操作: {action}"
+            );
+            AgentAction::ScreenCanvas {
+                payload_json: serde_json::to_string(&val)?,
+            }
+        }
+        "camera_stage" => {
+            let val: serde_json::Value = serde_json::from_str(args_json)?;
+            let action = val
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            anyhow::ensure!(
+                matches!(
+                    action,
+                    "open" | "freeze" | "retake" | "switch_camera" | "clear" | "export" | "close"
+                ),
+                "camera_stage 不支持的操作: {action}"
+            );
+            AgentAction::CameraStage {
+                payload_json: serde_json::to_string(&val)?,
+            }
+        }
+        "screen_point" => {
+            let val: serde_json::Value = serde_json::from_str(args_json)?;
+            let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(500.0);
+            let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(500.0);
+            let angle = val
+                .get("angle")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .clamp(-360.0, 360.0);
+            let visible = val.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
+            AgentAction::PointCursor {
+                x: x.clamp(0.0, 1000.0),
+                y: y.clamp(0.0, 1000.0),
+                angle,
+                visible,
             }
         }
         "annotate_callout" => {

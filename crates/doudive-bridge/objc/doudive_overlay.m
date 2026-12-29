@@ -599,63 +599,13 @@ void doudive_overlay_move_cursor(double lx, double ly, bool visible) {
     // Skip redundant main-queue dispatches when hiding an already-hidden cursor.
     if (!visible && !atomic_load_explicit(&gOverlayCursorVisible, memory_order_acquire)) return;
     atomic_store_explicit(&gOverlayCursorVisible, visible, memory_order_release);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gOverlayView) return;
-        CGPoint orig = visible ? DDOverlayOriginForPoint(lx, ly) : CGPointZero;
-        double sx = lx - orig.x, sy = ly - orig.y;
-        [CATransaction begin];
-        BOOL appear=visible && gOverlayView.cursorLayer.hidden;
-        BOOL reduced=DDReducedMotion();
-        [CATransaction setDisableActions:reduced || appear];
-        [CATransaction setAnimationDuration:visible ? 0.045 : 0.14];
-        if(appear && !reduced) {
-            CAKeyframeAnimation *light=[CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
-            light.values=@[@.6,@1.16,@1.];
-            light.keyTimes=@[@0.,@.57,@1.];
-            light.duration=.31;
-            [gOverlayView.halo addAnimation:light forKey:@"arrival"];
-        }
-        gOverlayView.cursorLayer.hidden = !visible;
-        gOverlayView.cursorLayer.position = CGPointMake(sx + 15, sy + 15);
-        [CATransaction commit];
-    });
+    // Delegate directly to the 120Hz Skydive expressive shared-control cursor engine!
+    doudive_agent_cursor_move(lx, ly, visible);
 }
 
 void doudive_overlay_click_ripple(double lx, double ly) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gOverlayView) return;
-        CGPoint orig = DDOverlayOriginForPoint(lx, ly);
-        double sx = lx - orig.x, sy = ly - orig.y;
-        CAShapeLayer *ring = [CAShapeLayer layer];
-        CGFloat r = 22;
-        ring.frame = CGRectMake(sx - r, sy - r, r * 2, r * 2);
-        CGPathRef p = CGPathCreateWithEllipseInRect(CGRectMake(0, 0, r * 2, r * 2), NULL);
-        ring.path = p;
-        CGPathRelease(p);
-        ring.name = @"ripple";
-        [gOverlayView colorShape:ring];
-        ring.lineWidth = 2.2;
-        ring.shadowColor=DDColor(DDBrandLight).CGColor;
-        ring.shadowOffset=CGSizeZero;ring.shadowRadius=7;ring.shadowOpacity=.86;
-        [gOverlayView.annotationsRoot addSublayer:ring];
-
-        CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-        scale.fromValue = @(0.28);
-        scale.toValue = @(1.85);
-        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
-        fade.fromValue = @(0.92);
-        fade.toValue = @(0.0);
-        CAAnimationGroup *grp = [CAAnimationGroup animation];
-        grp.animations = DDReducedMotion()?@[fade]:@[scale, fade];
-        grp.duration = 0.42;
-        grp.fillMode = kCAFillModeForwards;
-        grp.removedOnCompletion = NO;
-        [ring addAnimation:grp forKey:@"ripple"];
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [ring removeFromSuperlayer];
-        });
-    });
+    // Delegate directly to the 120Hz Skydive expressive cursor ripple engine!
+    doudive_agent_cursor_ripple(lx, ly);
 }
 
 uint64_t doudive_overlay_add_circle(double lx, double ly, double radius, const char *label) {

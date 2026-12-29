@@ -70,20 +70,20 @@ static void DDDrawFlight(DDRoute route,CGFloat t,DDPalette palette,BOOL dark) {
     NSColor *glint=DDPaletteColor(palette,DDGlint,dark);
     [NSGraphicsContext saveGraphicsState];
     CGContextRef cg=NSGraphicsContext.currentContext.CGContext;
-    // Draw directly without an offscreen transparency layer; multiply alpha by opacity.
+    // 14-tap directional motion blur comet tail for 120Hz ProMotion smoothness.
     CGFloat distance=hypot(route.end.x-route.start.x,route.end.y-route.start.y);
-    CGFloat length=MIN(.145,104./MAX(1.,distance));
+    CGFloat length=MIN(.165,118./MAX(1.,distance));
     NSPoint tail=DDFlightPoint(route,t-length);
-    for(int i=1;i<=8;i++) {
-        CGFloat f=i/8.;
+    for(int i=1;i<=14;i++) {
+        CGFloat f=i/14.;
         NSPoint current=DDFlightPoint(route,t-length*(1-f));
         NSBezierPath *ray=[NSBezierPath bezierPath];
         [ray moveToPoint:tail];[ray lineToPoint:current];
         ray.lineCapStyle=NSLineCapStyleRound;
         NSColor *hue=DDMix(glint,light,f);
-        [[hue colorWithAlphaComponent:.58*f*f*lift*opacity]setStroke];ray.lineWidth=1.2+5.2*f;[ray stroke];
-        [[NSColor.whiteColor colorWithAlphaComponent:.80*f*f*lift*opacity]setStroke];
-        ray.lineWidth=.3+1.2*f;[ray stroke];tail=current;
+        [[hue colorWithAlphaComponent:.54*f*f*lift*opacity]setStroke];ray.lineWidth=1.0+5.6*f;[ray stroke];
+        [[NSColor.whiteColor colorWithAlphaComponent:.78*f*f*lift*opacity]setStroke];
+        ray.lineWidth=.28+1.25*f;[ray stroke];tail=current;
     }
     DDGlow(c,26,26,light,.86*lift*opacity);
     CGContextTranslateCTM(cg,c.x,c.y);
@@ -294,7 +294,7 @@ static NSPoint DDReturnEdge(NSRect frame, NSPoint target, NSString *orientation)
     self.begin=now;self.lastTileUpdate=0;
     [self.clock invalidate];
     self.clock=[screen displayLinkWithTarget:self selector:@selector(fly:)];
-    self.clock.preferredFrameRateRange=CAFrameRateRangeMake(24,30,30);
+    self.clock.preferredFrameRateRange=CAFrameRateRangeMake(60,120,120);
     if(!self.window) {
         // A small click-through window follows the comet. No screen-sized
         // backing store, event monitors or changes to the user's mouse.

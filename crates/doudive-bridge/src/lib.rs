@@ -39,6 +39,7 @@ struct RawCallbacks {
     on_capture_stopped: extern "C" fn(),
     on_voice_report: extern "C" fn(bool),
     on_ui_ready: extern "C" fn(),
+    on_canvas_feedback: extern "C" fn(*const c_char),
 }
 
 extern "C" {
@@ -92,6 +93,7 @@ extern "C" {
     fn doudive_mic_request_permission();
     fn doudive_tts_play_bytes(bytes: *const u8, len: usize) -> bool;
     fn doudive_tts_stop();
+    fn doudive_audio_play_cue(cue_kind: i32);
     fn doudive_resume_browser(bundle: *const c_char) -> bool;
     fn doudive_return_to_native(pid: i32, from: i32) -> bool;
     fn doudive_running_native_pid(name: *const c_char) -> i32;
@@ -130,10 +132,14 @@ extern "C" {
     fn doudive_screen_has_sensitive_window() -> bool;
     fn doudive_mouse_location(out_lx: *mut f64, out_ly: *mut f64) -> bool;
     fn doudive_clipboard_stage_paste(text: *const c_char) -> bool;
+    fn doudive_clipboard_stage_paste_ttl(text: *const c_char, restore_delay_secs: f64) -> bool;
     fn doudive_clipboard_state(out_kind: *mut i32) -> i64;
     fn doudive_trigger_menu_cmd(pid: i32, cmd_char: c_char) -> bool;
     fn doudive_ime_select_ascii() -> *mut c_void;
     fn doudive_ime_restore(prev_source: *mut c_void);
+    fn doudive_period_sub_guard_begin() -> bool;
+    fn doudive_period_sub_guard_end(prev_enabled: bool);
+    fn doudive_ui_return_keyboard_to_target();
     fn doudive_app_prefers_keystrokes(pid: i32) -> bool;
 
     fn doudive_ui_toggle_pill();
@@ -227,6 +233,29 @@ extern "C" {
     fn doudive_overlay_clear();
     fn doudive_skydive_canvas_apply_json(json_utf8: *const c_char) -> u64;
     fn doudive_skydive_canvas_clear();
+    fn doudive_ink_apply_json(json_utf8: *const c_char) -> u64;
+    fn doudive_ink_clear();
+    fn doudive_ink_set_interactive(enabled: bool);
+    fn doudive_canvas_window_apply_json(
+        json_utf8: *const c_char,
+        out_buf: *mut c_char,
+        out_len: usize,
+    ) -> bool;
+    fn doudive_camera_stage_apply_json(
+        json_utf8: *const c_char,
+        out_buf: *mut c_char,
+        out_len: usize,
+    ) -> bool;
+    fn doudive_agent_cursor_point(lx: f64, ly: f64, angle_deg: f64, visible: bool);
+    fn doudive_agent_cursor_hide();
+    fn doudive_click_pill_show(
+        lx: f64,
+        ly: f64,
+        title: *const c_char,
+        detail: *const c_char,
+        countdown_secs: i32,
+    );
+    fn doudive_click_pill_hide();
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +292,7 @@ pub enum BridgeEvent {
     RefreshPermissions,
     UiReady,
     CaptureStopped,
+    CanvasFeedback(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -427,6 +457,9 @@ extern "C" fn cb_capture_stopped() {
 extern "C" fn cb_ui_ready() {
     emit(BridgeEvent::UiReady);
 }
+extern "C" fn cb_canvas_feedback(s: *const c_char) {
+    emit(BridgeEvent::CanvasFeedback(cstr_to_string(s)));
+}
 extern "C" fn cb_refresh_perm() {
     emit(BridgeEvent::RefreshPermissions);
 }
@@ -466,6 +499,7 @@ where
         on_capture_stopped: cb_capture_stopped,
         on_voice_report: cb_voice_report,
         on_ui_ready: cb_ui_ready,
+        on_canvas_feedback: cb_canvas_feedback,
     };
     unsafe { doudive_bridge_init(raw) };
 }
@@ -976,12 +1010,25 @@ pub fn mouse_location() -> Option<(f64, f64)> {
 }
 
 /// Temporarily stages UTF-8 text on the general pasteboard for a `Cmd+V` paste (e.g. iPhone
-/// Mirroring Universal Clipboard) and restores the previous pasteboard contents 3.0s later.
+/// Mirroring Universal Clipboard) and restores the previous pasteboard contents 6.0s later.
 pub fn stage_clipboard_for_paste(text: &str) -> bool {
     let Ok(c_text) = CString::new(text) else {
         return false;
     };
     unsafe { doudive_clipboard_stage_paste(c_text.as_ptr()) }
+}
+
+/// Temporarily stages UTF-8 text on the general pasteboard with a custom restore delay (seconds).
+pub fn stage_clipboard_for_paste_ttl(text: &str, restore_delay_secs: f64) -> bool {
+    let Ok(c_text) = CString::new(text) else {
+        return false;
+    };
+    unsafe { doudive_clipboard_stage_paste_ttl(c_text.as_ptr(), restore_delay_secs) }
+}
+
+/// Yields keyboard focus & NSApp activation cleanly back from Doudive to the target application.
+pub fn return_keyboard_to_target() {
+    unsafe { doudive_ui_return_keyboard_to_target() }
 }
 
 /// Coarse privacy-safe pasteboard content classification (never exposes clipboard plaintext).
@@ -1054,6 +1101,32 @@ impl Drop for AsciiLayoutGuard {
             std::thread::sleep(std::time::Duration::from_millis(110));
             unsafe { doudive_ime_restore(self.prev) };
             self.prev = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Skydive-aligned RAII guard suppressing macOS global double-space-to-period substitution
+/// during synthetic typing, restoring the prior preference on drop.
+pub struct PeriodSubstitutionGuard {
+    prev_enabled: bool,
+}
+
+impl PeriodSubstitutionGuard {
+    pub fn enter(content: &str) -> Self {
+        let prev_enabled = if content.contains("  ") {
+            unsafe { doudive_period_sub_guard_begin() }
+        } else {
+            false
+        };
+        Self { prev_enabled }
+    }
+}
+
+impl Drop for PeriodSubstitutionGuard {
+    fn drop(&mut self) {
+        if self.prev_enabled {
+            unsafe { doudive_period_sub_guard_end(true) };
+            self.prev_enabled = false;
         }
     }
 }
@@ -1554,6 +1627,85 @@ pub fn fixture_edit(phase: i32) -> bool {
         fn doudive_fixture_edit(phase: i32) -> bool;
     }
     unsafe { doudive_fixture_edit(phase) }
+}
+
+pub fn audio_play_cue(cue_kind: i32) {
+    unsafe { doudive_audio_play_cue(cue_kind) };
+}
+
+pub fn ink_apply_json(json: &str) -> u64 {
+    let Ok(c) = CString::new(json) else {
+        return 0;
+    };
+    unsafe { doudive_ink_apply_json(c.as_ptr()) }
+}
+
+pub fn ink_clear() {
+    unsafe { doudive_ink_clear() };
+}
+
+pub fn ink_set_interactive(enabled: bool) {
+    unsafe { doudive_ink_set_interactive(enabled) };
+}
+
+pub fn canvas_window_apply_json(json: &str) -> Result<String, String> {
+    let c = CString::new(json).map_err(|_| "invalid json".to_owned())?;
+    let mut buf = [0u8; 512];
+    let ok =
+        unsafe { doudive_canvas_window_apply_json(c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    let msg = unsafe {
+        CStr::from_ptr(buf.as_ptr().cast())
+            .to_string_lossy()
+            .into_owned()
+    };
+    if ok {
+        Ok(msg)
+    } else {
+        Err(if msg.is_empty() {
+            "canvas command failed".into()
+        } else {
+            msg
+        })
+    }
+}
+
+pub fn camera_stage_apply_json(json: &str) -> Result<String, String> {
+    let c = CString::new(json).map_err(|_| "invalid json".to_owned())?;
+    let mut buf = [0u8; 512];
+    let ok =
+        unsafe { doudive_camera_stage_apply_json(c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    let msg = unsafe {
+        CStr::from_ptr(buf.as_ptr().cast())
+            .to_string_lossy()
+            .into_owned()
+    };
+    if ok {
+        Ok(msg)
+    } else {
+        Err(if msg.is_empty() {
+            "camera stage command failed".into()
+        } else {
+            msg
+        })
+    }
+}
+
+pub fn agent_cursor_point(lx: f64, ly: f64, angle_deg: f64, visible: bool) {
+    unsafe { doudive_agent_cursor_point(lx, ly, angle_deg, visible) };
+}
+
+pub fn agent_cursor_hide() {
+    unsafe { doudive_agent_cursor_hide() };
+}
+
+pub fn click_pill_show(lx: f64, ly: f64, title: &str, detail: &str, countdown_secs: i32) {
+    let t = CString::new(title).unwrap_or_default();
+    let d = CString::new(detail).unwrap_or_default();
+    unsafe { doudive_click_pill_show(lx, ly, t.as_ptr(), d.as_ptr(), countdown_secs) };
+}
+
+pub fn click_pill_hide() {
+    unsafe { doudive_click_pill_hide() };
 }
 
 #[cfg(feature = "desktop-check")]

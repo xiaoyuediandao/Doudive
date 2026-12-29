@@ -17,6 +17,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -24,6 +25,30 @@ use tracing::warn;
 /// Remember per-process when the active Ark account rejects explicit `caching`
 /// with HTTP 403 `AccessDenied.CacheService` so subsequent steps incur zero wasted 403 RTTs.
 static CACHE_SERVICE_DENIED: AtomicBool = AtomicBool::new(false);
+
+/// Remember per-process Ark models where `service_tier="fast"` is not activated (`ModelNotOpen`)
+/// or rejected so subsequent steps go straight to standard tier with zero wasted 404 RTTs.
+static FAST_TIER_DENIED_MODELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+pub(crate) fn ark_fast_tier_is_blocked(model: &str) -> bool {
+    let trimmed = model.trim();
+    // Empirically verified on Ark: `service_tier="fast"` on `doubao-seed-2-1-lite-ultra-vision*`
+    // incurs a ~10s server-side queue penalty (11.6s vs 1.2s on standard tier).
+    if trimmed.starts_with("doubao-seed-2-1-lite-ultra-vision") {
+        return true;
+    }
+    FAST_TIER_DENIED_MODELS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .is_some_and(|set| set.contains(trimmed))
+}
+
+fn mark_ark_fast_tier_denied(model: &str) {
+    let set = FAST_TIER_DENIED_MODELS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        guard.insert(model.trim().to_owned());
+    }
+}
 
 /// Opt-in environment flag to send explicit `caching: {"type": "enabled"}`.
 /// By default, `store: true` + `previous_response_id` already achieves implicit
@@ -933,9 +958,18 @@ impl ResponsesClient {
         let url = format!("{}/responses", self.base_url);
         let openai_mode =
             options.openai_backend || is_openai_model_or_url(&self.base_url, &req.model);
+        let req_model = req.model.clone();
         let req_speed = req.speed;
         let enable_session_cache = req.enable_session_cache;
         let mut body = build_turn_body(&self.base_url, req, options, false)?;
+        if !openai_mode
+            && body.get("service_tier") == Some(&json!("fast"))
+            && ark_fast_tier_is_blocked(&req_model)
+        {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("service_tier");
+            }
+        }
         if !openai_mode && enable_session_cache && !self.ark_prompt_cache_key.is_empty() {
             body["prompt_cache_key"] = Value::String(self.ark_prompt_cache_key.clone());
         }
@@ -983,6 +1017,37 @@ impl ResponsesClient {
                 status = resp.status();
             } else {
                 anyhow::bail!("Ark Responses HTTP 403");
+            }
+        }
+        if !openai_mode
+            && body.get("service_tier") == Some(&json!("fast"))
+            && matches!(status.as_u16(), 400 | 404)
+        {
+            let err_text = resp.text().await.unwrap_or_default();
+            let low = err_text.to_ascii_lowercase();
+            if status.as_u16() == 404
+                || low.contains("modelnotopen")
+                || low.contains("fast")
+                || low.contains("service_tier")
+            {
+                mark_ark_fast_tier_denied(&req_model);
+                warn!(
+                    model = %req_model,
+                    status = status.as_u16(),
+                    "Ark service_tier=fast unavailable for model; falling back to standard tier"
+                );
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("service_tier");
+                }
+                resp = preflight::send(post(&body), idle_timeout, fast, &mut reconnect).await?;
+                status = resp.status();
+            } else {
+                let err_val = serde_json::from_str::<Value>(&err_text).unwrap_or_default();
+                anyhow::bail!(
+                    "Ark Responses HTTP {} ({})",
+                    status.as_u16(),
+                    error_code(&err_val)
+                );
             }
         }
         if !status.is_success() {
@@ -1438,6 +1503,7 @@ pub(crate) struct ToolStream {
     pending: HashMap<String, Value>,
     type_deltas: HashMap<String, (String, crate::stream_json::JsonStringFieldExtractor)>,
     screen_draw_ids: HashMap<String, String>,
+    screen_ink_ids: HashMap<String, String>,
     sent: HashSet<String>,
     pub(crate) calls: Vec<ToolInvocation>,
 }
@@ -1486,6 +1552,20 @@ impl ToolStream {
                             }
                             self.screen_draw_ids.insert(id.into(), call_id.to_owned());
                         }
+                    } else if item["name"].as_str() == Some("screen_ink") {
+                        if let Some(call_id) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
+                            if let Some(initial) =
+                                item["arguments"].as_str().filter(|s| !s.is_empty())
+                            {
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(StreamEvent::ScreenInkDelta {
+                                        call_id: call_id.to_owned(),
+                                        delta: initial.to_owned(),
+                                    });
+                                }
+                            }
+                            self.screen_ink_ids.insert(id.into(), call_id.to_owned());
+                        }
                     }
                     self.pending.insert(id.into(), item);
                 }
@@ -1511,6 +1591,15 @@ impl ToolStream {
                                 });
                             }
                         }
+                    } else if let Some(call_id) = self.screen_ink_ids.get(id) {
+                        if !delta.is_empty() {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(StreamEvent::ScreenInkDelta {
+                                    call_id: call_id.clone(),
+                                    delta: delta.to_owned(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1518,6 +1607,7 @@ impl ToolStream {
                 if let (Some(id), Some(args)) = (ev["item_id"].as_str(), ev["arguments"].as_str()) {
                     self.type_deltas.remove(id);
                     self.screen_draw_ids.remove(id);
+                    self.screen_ink_ids.remove(id);
                     if let Some(mut item) = self.pending.remove(id) {
                         if item["call_id"].is_string() && item["name"].is_string() {
                             item["arguments"] = Value::String(args.to_owned());
@@ -2795,6 +2885,10 @@ mod transport_tests {
             "gui_open_url",
             "gui_type",
             "screen_draw",
+            "screen_ink",
+            "screen_canvas",
+            "camera_stage",
+            "screen_point",
             "annotate_callout",
             "ask_user",
             "done",
@@ -2818,6 +2912,17 @@ mod transport_tests {
             compact_body["input"][0]["content"][0]["text"],
             json!("Doudive standalone Skydive system prompt.")
         );
+    }
+
+    #[test]
+    fn ark_fast_tier_blocks_ultra_vision_stall_and_remembers_denied_models() {
+        assert!(ark_fast_tier_is_blocked(
+            "doubao-seed-2-1-lite-ultra-vision-260920"
+        ));
+        let unique = format!("doubao-seed-test-{}", std::process::id());
+        assert!(!ark_fast_tier_is_blocked(&unique));
+        mark_ark_fast_tier_denied(&unique);
+        assert!(ark_fast_tier_is_blocked(&unique));
     }
 }
 

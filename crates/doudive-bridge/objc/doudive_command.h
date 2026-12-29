@@ -4,7 +4,13 @@
 #import <AppKit/AppKit.h>
 #import "doudive_island.h"
 
+extern NSView *DDCreateBlossomMetalView(NSRect frame);
+extern void DDBlossomMetalUpdateBands(NSView *view, const float *bars16);
+extern void DDBlossomMetalSetActive(NSView *view, BOOL active, CGFloat cornerRadius);
+extern void DDBlossomMetalTriggerSubmit(NSView *view);
+
 @interface DDCommandEditor : NSTextView
+@property(nonatomic,copy) void (^prepareEdit)(void);
 @property(nonatomic,copy) void (^submit)(void);
 @property(nonatomic,copy) void (^escape)(void);
 @property(nonatomic,copy) void (^focusChanged)(BOOL);
@@ -13,6 +19,12 @@
 @implementation DDCommandEditor
 - (BOOL)needsPanelToBecomeKey { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)mouseDown:(NSEvent *)event {
+    // Ensure NSApp activates before AppKit routes the click into NSTextView so macOS
+    // IMKInputSession (Apple Pinyin / Sogou / WeChat IME / Rime) binds cleanly.
+    if (self.prepareEdit) self.prepareEdit();
+    [super mouseDown:event];
+}
 - (BOOL)becomeFirstResponder {
     BOOL ok=[super becomeFirstResponder];
     if(ok && self.focusChanged) self.focusChanged(YES);
@@ -178,6 +190,7 @@ static const CGFloat DDParagraphInset=12;
 @property(nonatomic,strong) NSTextField *placeholder;
 @property(nonatomic,strong) NSView *glass;
 @property(nonatomic,strong) DDRing *ring;
+@property(nonatomic,strong) NSView *blossomMetal;
 @property(nonatomic,strong) NSView *content;
 @property(nonatomic,strong) DDMicButton *mic;
 @property(nonatomic,strong) CADisplayLink *lights;
@@ -206,11 +219,13 @@ static const CGFloat DDParagraphInset=12;
 @property(nonatomic,strong) NSTrackingArea *tracking;
 @property(nonatomic,strong) NSTimer *transition;
 @property(nonatomic,copy) void (^moved)(NSRect);
+@property(nonatomic,copy) void (^activateForEdit)(void);
 @property(nonatomic,copy) void (^editorFocus)(BOOL);
 @property(nonatomic,copy) void (^taskActivityChanged)(void);
 @property(nonatomic,copy) void (^tapped)(NSInteger);
 @property(nonatomic,copy) void (^islandResume)(void);
 @property(nonatomic) BOOL hovering,editing,voice,held,active,wrapped,immediate;
+@property(nonatomic) CFTimeInterval lastImeActivity;
 @property(nonatomic) int32_t code;
 @property(nonatomic) NSInteger alignment;
 @property(nonatomic) CGFloat micOffset;
@@ -245,6 +260,7 @@ static const CGFloat DDParagraphInset=12;
 - (void)syncBarStyle;
 - (void)setIslandExpanded:(BOOL)expanded animated:(BOOL)animated focusEditor:(BOOL)focusEditor;
 - (void)collapseIslandImmediately;
+- (void)focusEditorImmediately;
 - (BOOL)isIslandLockedOpen;
 - (void)setStatusCode:(int32_t)code;
 - (void)setStatusCode:(int32_t)code stage:(NSString *)stage;
@@ -313,6 +329,11 @@ static const CGFloat DDParagraphInset=12;
     [_editor setAccessibilityHelp:@"回车执行，按住 Shift 回车换行。"];
     _scroll.documentView=_editor;[_content addSubview:_scroll];
     __weak typeof(self) weakSelf=self;
+    _editor.prepareEdit=^{
+        __strong typeof(self) s=weakSelf;
+        if (!s) return;
+        if (s.activateForEdit) s.activateForEdit();
+    };
     _editor.focusChanged=^(BOOL editing){
         __strong typeof(self) s=weakSelf;
         s.editing=editing;
@@ -334,6 +355,10 @@ static const CGFloat DDParagraphInset=12;
     _ring=[[DDRing alloc]initWithFrame:self.bounds];
     _ring.phase=.555;
     [self addSubview:_ring];
+    _blossomMetal = DDCreateBlossomMetalView(_ring.frame);
+    if (_blossomMetal) {
+        [self addSubview:_blossomMetal positioned:NSWindowAbove relativeTo:_ring];
+    }
     _dismiss=[[DDCommandButton alloc]initWithFrame:NSMakeRect(0,26,22,22)];
     _dismiss.title=@"";_dismiss.bordered=NO;_dismiss.dismiss=YES;_dismiss.hidden=YES;
     _dismiss.toolTip=@"停止并隐藏";[_dismiss setAccessibilityLabel:@"停止并隐藏"];
@@ -493,20 +518,38 @@ static const CGFloat DDParagraphInset=12;
     [self.hoverInTimer invalidate]; self.hoverInTimer = nil;
     if (self.islandResume) self.islandResume();
 }
+- (void)focusEditorImmediately {
+    if (!self.window) return;
+    BOOL wasEditing = self.editing;
+    if (self.activateForEdit) self.activateForEdit();
+    [self.window makeKeyAndOrderFront:nil];
+    if (self.window.firstResponder != self.editor) {
+        [self.window makeFirstResponder:self.editor];
+    }
+    if (!wasEditing && !self.editor.hasMarkedText) {
+        [self.editor setSelectedRange:NSMakeRange(self.editor.string.length, 0)];
+    }
+    [self updateFocus];
+}
 - (void)onIslandSend:(id)sender {
     (void)sender;
+    if (self.editor.hasMarkedText) {
+        // Explicit Send button click commits any pending IME marked text before submitting.
+        [self.editor unmarkText];
+    }
     if (self.editor.string.length > 0) {
         [self trigger:0];
     } else {
-        [self.window makeKeyAndOrderFront:nil];
-        [self.window makeFirstResponder:self.editor];
+        [self focusEditorImmediately];
     }
 }
 
 - (BOOL)isIslandLockedOpen {
+    BOOL recentIme = (CACurrentMediaTime() - self.lastImeActivity) < 0.35;
     return (self.editing && self.window.isKeyWindow) ||
            self.editor.string.length > 0 ||
-           self.editor.hasMarkedText;
+           self.editor.hasMarkedText ||
+           recentIme;
 }
 
 - (NSPoint)currentMouseInIslandCanvas {
@@ -571,6 +614,7 @@ static const CGFloat DDParagraphInset=12;
         if (self.dismiss.superview) [self.dismiss removeFromSuperview];
         self.glass.hidden = YES;
         self.ring.hidden = YES;
+        self.blossomMetal.hidden = YES;
         self.dismiss.hidden = YES;
         [self.indicator orderOut:nil];
         [self.typingStatusPanel orderOut:nil];
@@ -603,6 +647,7 @@ static const CGFloat DDParagraphInset=12;
         if (!self.dismiss.superview) [self addSubview:self.dismiss];
         self.glass.hidden = NO;
         self.ring.hidden = NO;
+        self.blossomMetal.hidden = NO;
         if (self.scroll.superview != self.content) {
             [self.scroll removeFromSuperview];
             [self.content addSubview:self.scroll];
@@ -636,14 +681,19 @@ static const CGFloat DDParagraphInset=12;
     CGFloat target = expanded ? 1.0 : 0.0;
     [self.islandAnimTimer invalidate]; self.islandAnimTimer = nil;
 
+    // Focus immediately before animation starts so zero opening pinyin keystrokes are dropped
+    // and macOS IME attaches synchronously.
+    if (expanded && focusEditor && self.window) {
+        [self focusEditorImmediately];
+    }
+
     void (^finish)(void) = ^{
         self.islandExpand = target;
         [self layoutIslandAnimatedStep:YES];
         if (expanded && focusEditor && self.window) {
-            [self.window makeKeyAndOrderFront:nil];
-            [self.window makeFirstResponder:self.editor];
-            [self.editor setSelectedRange:NSMakeRange(self.editor.string.length, 0)];
-            [self updateFocus];
+            [self focusEditorImmediately];
+        } else if (!expanded && self.window) {
+            self.window.level = NSStatusWindowLevel + 1;
         }
     };
 
@@ -825,9 +875,7 @@ static const CGFloat DDParagraphInset=12;
         }
         NSRect wellInCanvas = [self.islandCanvas convertRect:self.islandInputWell.bounds fromView:self.islandInputWell];
         if (NSPointInRect(p, wellInCanvas)) {
-            [self.window makeKeyAndOrderFront:nil];
-            [self.window makeFirstResponder:self.editor];
-            [self.editor setSelectedRange:NSMakeRange(self.editor.string.length, 0)];
+            [self focusEditorImmediately];
             return;
         }
         if (p.y <= 42.0) {
@@ -839,8 +887,7 @@ static const CGFloat DDParagraphInset=12;
     // Drag from the glass edge, or Option-drag anywhere on the editor.
     if(!(event.modifierFlags & NSEventModifierFlagOption)
        && NSPointInRect(event.locationInWindow,NSInsetRect(self.glass.frame,10,4))){
-        [self.window makeKeyWindow];[self.window makeFirstResponder:self.editor];
-        [self.editor setSelectedRange:NSMakeRange(self.editor.string.length,0)];
+        [self focusEditorImmediately];
         return;
     }
     [self.window performWindowDragWithEvent:event];
@@ -916,6 +963,9 @@ static const CGFloat DDParagraphInset=12;
     self.ring.hovering=self.hovering;
     self.ring.paused=self.held;
     if (!self.islandMode) [self.ring setNeedsDisplay:YES];
+    if (self.blossomMetal && !self.islandMode) {
+        DDBlossomMetalSetActive(self.blossomMetal, self.active && self.window.visible && !self.held, MIN(18.0, NSHeight(self.glass.frame) * 0.5));
+    }
     // Run the animation display link ONLY while a task or voice session is active (0Hz when idle!).
     BOOL animate=self.active && self.window.visible && !self.held && !DDReducedMotion();
     if(animate && !self.lights && !self.immediate){
@@ -1157,6 +1207,19 @@ static const CGFloat DDParagraphInset=12;
 }
 - (void)textDidChange:(NSNotification *)note {
     (void)note;
+    self.lastImeActivity = CACurrentMediaTime();
+    if (self.editor.hasMarkedText) {
+        // Never resize window/scroll/trackingAreas mid-IME composition; doing so breaks
+        // macOS IMK candidate popup anchoring and causes dropped Chinese candidates.
+        BOOL hasAny = self.editor.string.length > 0 || self.editor.hasMarkedText;
+        self.placeholder.hidden = hasAny;
+        if (self.islandMode) {
+            self.islandPlaceholder.hidden = hasAny;
+            self.islandSendBtn.activeState = hasAny;
+            [self.islandSendBtn setNeedsDisplay:YES];
+        }
+        return;
+    }
     [self render:YES];
     [self syncActivity];
 }
@@ -1405,6 +1468,7 @@ static const CGFloat DDParagraphInset=12;
     self.glass.frame=NSMakeRect(DDGlassMargin,DDGlassMargin,w,h);
     self.content.frame=NSMakeRect(0,0,w,h);
     self.ring.frame=NSInsetRect(self.glass.frame,-DDGlassMargin,-DDGlassMargin);
+    if (self.blossomMetal) self.blossomMetal.frame = self.ring.frame;
     self.dismiss.frame=NSMakeRect(DDGlassMargin-10,h+DDGlassMargin-12,22,22);
     CGFloat textWidth=MAX(1,w-DDCommandLeading-DDCommandTrailing-offset);
     self.placeholder.frame=DDCenteredLine(self.placeholder,NSMakeRect(DDCommandLeading-2,0,textWidth,h));

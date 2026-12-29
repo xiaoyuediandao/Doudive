@@ -138,12 +138,12 @@ pub fn screen_draw_tool_schema() -> Value {
     props.insert("id".into(), json!({ "type": "string" }));
     props.insert(
         "kind".into(),
-        json!({ "type": "string", "enum": ["label", "platter", "arc", "arrow", "line", "polyline", "circle", "rect", "spotlight"] }),
+        json!({ "type": "string", "enum": ["label", "platter", "arc", "arrow", "line", "polyline", "circle", "rect", "box", "fill", "spotlight"] }),
     );
     props.insert("text".into(), json!({ "type": "string" }));
     props.insert(
         "style".into(),
-        json!({ "type": "string", "enum": ["hero", "largetitle", "title1", "title2", "headline", "body", "caption"] }),
+        json!({ "type": "string", "enum": ["hero", "largetitle", "largeTitle", "title1", "title2", "title3", "headline", "body", "callout", "subheadline", "footnote", "caption", "caption1", "caption2"] }),
     );
     props.insert("size".into(), json!({ "type": "number" }));
     props.insert("emphasized".into(), json!({ "type": "boolean" }));
@@ -176,8 +176,21 @@ pub fn screen_draw_tool_schema() -> Value {
     props.insert("width".into(), json!({ "type": "number" }));
     props.insert("radius".into(), json!({ "type": "number" }));
     for coord in [
-        "x", "y", "x1", "y1", "x2", "y2", "near_x", "near_y", "from_x", "from_y", "to_x", "to_y",
+        "x",
+        "y",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "near_x",
+        "near_y",
+        "from_x",
+        "from_y",
+        "to_x",
+        "to_y",
         "bend",
+        "start_angle",
+        "end_angle",
     ] {
         props.insert(coord.into(), json!({ "type": "number" }));
     }
@@ -207,6 +220,108 @@ pub fn screen_draw_tool_schema() -> Value {
                     }
                 }
             }
+        }
+    })
+}
+
+/// Skydive-grade 120Hz physical ink engine tool (`screen_ink`: 11 tools, 4x dynamic playback,
+/// glowing nib cursor, window anchoring, and whiteboard/camera stage routing via `canvas_id`).
+pub fn screen_ink_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "name": "screen_ink",
+        "description": "真实物理墨水引擎（120Hz 动态走笔 + 发光笔尖光标）：像老师拿笔一样在屏幕、草稿白板或拍卷舞台（传 `canvas_id` 如 `camera_stage` / `canvas_1`）上实时圈画、批改、推导公式、荧光高亮、局部擦除或套索移位。支持 11 种工具：`pen`（签字笔）、`pen2`（细公式钢笔）、`pen3`（粗重点笔）、`pen4`（红色批改笔）、`pen5`（蓝色解析笔）、`pen6`（铅笔草图）、`pen7`（毛笔强调）、`marker`（斜切荧光笔）、`bg`（高光或 `gesture='on'/'off'` 半透明幕布）、`eraser`（局部擦除）、`selection`（套索选区 `move/copy/cut/paste`）、`text1`（自动对比度逐字墨水排版）。坐标归一化 `[0..1000]`，`speed` 控制回放倍率（默认 4，范围 1..10000）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "canvas_id": { "type": "string", "description": "Optional target surface id (`camera_stage` for exam camera window, `canvas_1` for floating whiteboard; omit for desktop overlay)" },
+                "clear": { "type": "boolean" },
+                "bg_on": { "type": "boolean" },
+                "bg_color": { "type": "string" },
+                "speed": { "type": "number", "description": "Stroke playback speed multiplier (1..10000, default 4)" },
+                "attach_window": { "type": "boolean" },
+                "ops": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "tool": { "type": "string", "enum": ["pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "marker", "bg", "eraser", "selection", "text1"] },
+                            "gesture": { "type": "string", "enum": ["stroke", "on", "off", "move", "copy", "cut", "paste", "clear"] },
+                            "color": { "type": "string" },
+                            "width": { "type": "number" },
+                            "alpha": { "type": "number" },
+                            "speed": { "type": "number" },
+                            "append": { "type": "boolean" },
+                            "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "dx": { "type": "number" },
+                            "dy": { "type": "number" },
+                            "text": { "type": "string" },
+                            "size": { "type": "number" }
+                        },
+                        "required": ["tool"]
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Independent floating scratchpad/whiteboard windows (`screen_canvas`).
+pub fn screen_canvas_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "name": "screen_canvas",
+        "description": "打开或管理独立浮动草稿纸/白板窗口（最多 8 个），适合长公式推导、思维导图或解题步骤演示。返回的 `id` 可直接传给 `screen_ink(canvas_id=...)` 在白板内动态书写。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["open", "focus", "clear", "close", "close_all", "export", "list"] },
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "theme": { "type": "string", "enum": ["cream_grid", "white", "blackboard"] },
+                "side": { "type": "string", "enum": ["right", "left"] },
+                "width": { "type": "number" },
+                "height": { "type": "number" }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+/// Native Camera Homework & Tutoring Stage (`camera_stage`).
+pub fn camera_stage_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "name": "camera_stage",
+        "description": "原生摄像头拍卷与作业辅导舞台：支持内置摄像头、USB 展台与 iPhone 连续互通相机。`open` 开启实时预览，`freeze` 一键定格并用 Apple Vision 自动透视拉正、去阴影、增强纸面清晰度（定格后通过 `screen_ink(canvas_id='camera_stage', ...)` 在卷面上 1:1 零漂移红笔批改、圈错、启发式分步讲解），`retake` 重新拍摄，`switch_camera` 切换相机，`export` 导出带批改笔迹的高清 PNG，`close` 关闭舞台。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["open", "freeze", "retake", "switch_camera", "clear", "export", "close"] }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+/// Expressive shared-control AI pointer with arbitrary -360..360 degree pointing angle (`screen_point`).
+pub fn screen_point_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "name": "screen_point",
+        "description": "驱动独立的 120Hz 共享控制 AI 指示光标以任意角度（`angle`: -360..360°）精准指向屏幕局部细节（如负号、异常数字、按钮边缘），完全不抢占用户物理鼠标；`visible=false` 收起。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "x": { "type": "number", "description": "Normalized X coordinate in [0, 1000]" },
+                "y": { "type": "number", "description": "Normalized Y coordinate in [0, 1000]" },
+                "angle": { "type": "number", "description": "Pointer rotation angle in degrees (-360..360, default 0)" },
+                "visible": { "type": "boolean" }
+            },
+            "required": ["x", "y"]
         }
     })
 }
@@ -472,6 +587,10 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         }),
         // --- Skydive Native Visual Canvas (Giant Open-Space Typography + Liquid Glass Platters + Vector Ink) ---
         screen_draw_tool_schema(),
+        screen_ink_tool_schema(),
+        screen_canvas_tool_schema(),
+        camera_stage_tool_schema(),
+        screen_point_tool_schema(),
         // --- Teaching / Visual Overlay Annotations ---
         json!({
             "type": "function",
@@ -723,7 +842,13 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
             !name.starts_with("annotate_")
                 && !matches!(
                     name,
-                    "screen_draw" | "set_overlay_theme" | "clear_annotations"
+                    "screen_draw"
+                        | "screen_ink"
+                        | "screen_canvas"
+                        | "camera_stage"
+                        | "screen_point"
+                        | "set_overlay_theme"
+                        | "clear_annotations"
                 )
         });
     }
@@ -738,6 +863,10 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
                 || matches!(
                     name,
                     "screen_draw"
+                        | "screen_ink"
+                        | "screen_canvas"
+                        | "camera_stage"
+                        | "screen_point"
                         | "set_overlay_theme"
                         | "clear_annotations"
                         | "present_brief"
@@ -817,7 +946,7 @@ pub(crate) fn scoped_system_prompt(mode: OperatingMode, custom: &str, program: b
 实时纠偏：若动作后画面无变化，说明该方向受阻、未获焦点或坐标偏移——立即像人一样换方向、微调位置或换交互方式，除非用户明确要求，严禁点击重开、重置、清空或刷新！
 网页与结果：WEB_PAGE bounds 为网页内区域，站内搜索在页内（未要求勿点浏览器地址栏或 cmd l）。查资料须真开页面核实原文，禁编造。遇遮挡弹窗才处理；目标预览/回执/结果页须停留核实后 done。
 回答与结束：用户提问、要求解释/总结/对比或列修改建议时，优先使用 `present_brief` 在原位留白处展示结构化简报或带编号清单，再用 `done(summary=\"\")` 收尾（绝不擅自点击或修改文件）；遇到同名文件歧义、缺信息或受阻时调用 `ask_user` 暂停等待用户回复，不要把问题塞进 `done`；纯操作任务在核实最终界面和回执后再 `done(summary=\"\")`。
-屏幕标注与分步领航：当用户让你指出位置（「XX 在哪」「指给我看」「标出关键按钮」「讲讲这几个位置」）时，首选 `annotate_callout`（自动避让 Tips 气泡 + 动态指示箭头，可设 `step_number=1,2,3` 一次标出多个关键点，绝不画巨框套住整块面板）；当用户让你「教我一步步做 / 带我操作一遍」时，用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出第 1 步并等待用户操作，每步完成后自动推进到下一步直至结束；清屏时调用 `clear_annotations`。用户偏好：{custom}")
+屏幕标注与分步领航：当用户让你指出位置（「XX 在哪」「指给我看」「标出关键按钮」「讲讲这几个位置」）时，首选 `annotate_callout`（自动避让 Tips 气泡 + 动态指示箭头，可设 `step_number=1,2,3` 一次标出多个关键点，绝不画巨框套住整块面板）；需要实时手写圈画/公式推导/红笔批改或高光时用 `screen_ink`（支持 `canvas_id` 路由到独立浮动白板 `screen_canvas` 或拍卷辅导舞台 `camera_stage`）；局部精准指点用 `screen_point`；当用户让你「教我一步步做 / 带我操作一遍」时，用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出第 1 步并等待用户操作，每步完成后自动推进到下一步直至结束；清屏时调用 `clear_annotations`。用户偏好：{custom}")
 }
 
 /// Ultra-lightweight Eco-mode handoff tool injected only on audio-bearing turns so `gpt-6.3-astra`

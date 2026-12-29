@@ -74,6 +74,13 @@ fn main() {
     println!("cargo:rerun-if-changed=objc/doudive_report.inc");
     println!("cargo:rerun-if-changed=objc/doudive_overlay.m");
     println!("cargo:rerun-if-changed=objc/doudive_skydive_canvas.m");
+    println!("cargo:rerun-if-changed=objc/doudive_ink.h");
+    println!("cargo:rerun-if-changed=objc/doudive_ink_engine.m");
+    println!("cargo:rerun-if-changed=objc/doudive_canvas_window.m");
+    println!("cargo:rerun-if-changed=objc/doudive_camera_stage.m");
+    println!("cargo:rerun-if-changed=objc/doudive_agent_cursor.m");
+    println!("cargo:rerun-if-changed=objc/doudive_click_pill.m");
+    println!("cargo:rerun-if-changed=objc/doudive_blossom_metal.m");
     println!("cargo:rerun-if-changed=objc/doudive_guide.m");
     println!("cargo:rerun-if-changed=objc/doudive_placement.h");
     println!("cargo:rerun-if-changed=objc/doudive_ui.m");
@@ -115,6 +122,12 @@ fn main() {
         .file("objc/doudive_theme.m")
         .file("objc/doudive_overlay.m")
         .file("objc/doudive_skydive_canvas.m")
+        .file("objc/doudive_ink_engine.m")
+        .file("objc/doudive_canvas_window.m")
+        .file("objc/doudive_camera_stage.m")
+        .file("objc/doudive_agent_cursor.m")
+        .file("objc/doudive_click_pill.m")
+        .file("objc/doudive_blossom_metal.m")
         .file("objc/doudive_guide.m")
         .file("objc/doudive_ui.m")
         .include("objc")
@@ -129,7 +142,10 @@ fn main() {
         "Foundation",
         "QuartzCore",
         "CoreGraphics",
+        "CoreImage",
         "CoreText",
+        "Metal",
+        "MetalKit",
         "ApplicationServices",
         "Vision",
         "CoreMedia",

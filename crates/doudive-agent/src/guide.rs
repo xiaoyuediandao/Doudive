@@ -633,6 +633,8 @@ impl DoudiveRuntime {
         self.guide_epoch.fetch_add(1, Ordering::AcqRel);
         state.take();
         bridge::overlay_clear();
+        bridge::ink_clear();
+        bridge::agent_cursor_hide();
     }
 
     /// Resolve a single control or an unambiguous visual cue locally.

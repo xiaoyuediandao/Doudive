@@ -258,6 +258,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 
 @property (nonatomic, strong) DoudiveFloatingPanel *floatingPanel;
 @property (nonatomic,strong) DDCommandBar *bar;
+@property (nonatomic,strong) NSRunningApplication *lastExternalApp;
 @property (nonatomic,strong) DDDockFlight *flight;
 @property (nonatomic,strong) DDPermissionIntro *intro;
 @property (nonatomic) BOOL initialPermissionsReceived;
@@ -428,6 +429,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 
 - (void)onToggleVoiceClicked:(id)sender;
 - (void)onStopClicked:(id)sender;
+- (void)activateEditorPanel;
 - (void)returnKeyboardToTarget;
 - (void)syncStopShortcut;
 - (void)flushPendingLogs;
@@ -478,8 +480,7 @@ static OSStatus hotKeyHandler(EventHandlerCallRef nextHandler,EventRef event,voi
         } else if(gUI.bar.active && !gUI.bar.ring.focused && gUI.floatingPanel.visible){
             // While running the target normally holds the keyboard. A single
             // shortcut should bring it back for a correction, not hide the bar.
-            [gUI.floatingPanel makeKeyAndOrderFront:nil];
-            [gUI.floatingPanel makeFirstResponder:gUI.bar.editor];
+            [gUI.bar focusEditorImmediately];
             [gUI.bar syncActivity];
             [gUI syncPillGeometryCache];
         }else doudive_ui_toggle_pill();
@@ -531,8 +532,7 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
             [self.floatingPanel orderFrontRegardless];
             [self.bar setIslandExpanded:YES animated:YES focusEditor:YES];
         } else {
-            [self.floatingPanel makeKeyAndOrderFront:nil];
-            [self.floatingPanel makeFirstResponder:self.bar.editor];
+            [self.bar focusEditorImmediately];
             [self.bar syncActivity];
         }
         [self syncPillGeometryCache];
@@ -616,7 +616,29 @@ static BOOL DDWriteReport(NSData *data, NSURL *url, NSError **error) {
 }
 
 - (void)rememberTarget:(NSRunningApplication *)app {
-    (void)app;
+    if (!app || app.processIdentifier <= 0 || app.processIdentifier == getpid() ||
+        app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular ||
+        [app.bundleIdentifier isEqual:NSBundle.mainBundle.bundleIdentifier]) {
+        return;
+    }
+    self.lastExternalApp = app;
+}
+
+// Activates Doudive cleanly only while the user is actively typing in the command box,
+// ensuring macOS IMKInputSession (Apple Pinyin / Sogou / WeChat / Rime) binds 100% reliably
+// and keeping the expanded Island drawer below IMK candidate windows. Focus returns to the
+// exact remembered external application immediately on Enter or Esc.
+- (void)activateEditorPanel {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    [self rememberTarget:front];
+    self.floatingPanel.yieldingKeyboard = NO;
+    if (self.bar.islandMode && self.bar.islandExpanded) {
+        // Keep expanded editor drawer above normal windows yet below IMK/third-party IME popups.
+        self.floatingPanel.level = NSFloatingWindowLevel + 2;
+    }
+    if (!NSApp.isActive) {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
 }
 
 // Launch Services can make Doudive active before we receive the first
@@ -644,15 +666,33 @@ static NSRunningApplication *DDVisibleOwner(void) {
     return nil;
 }
 
+static BOOL DDAppHasVisibleWindow(pid_t pid) {
+    if (pid <= 0) return NO;
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *info in windows) {
+        if ([info[(id)kCGWindowOwnerPID] intValue] == pid &&
+            [info[(id)kCGWindowLayer] intValue] == 0 &&
+            [info[(id)kCGWindowAlpha] doubleValue] > 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 // A non-activating panel can still own the field editor. Merely hiding its
 // content leaves the keyboard routed to the pill even though it looks inactive.
 - (void)returnKeyboardToTarget {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     [self rememberTarget:front];
+    self.floatingPanel.yieldingKeyboard = YES;
     [self.floatingPanel makeFirstResponder:nil];
     if (self.floatingPanel.isKeyWindow) {
         [self.floatingPanel orderOut:nil];
         [self.floatingPanel orderFrontRegardless];
+    }
+    if (self.bar.islandMode && !self.bar.islandExpanded) {
+        self.floatingPanel.level = NSStatusWindowLevel + 1;
     }
     [self syncPillGeometryCache];
     if (front.processIdentifier == getpid()) {
@@ -660,13 +700,15 @@ static NSRunningApplication *DDVisibleOwner(void) {
             [self.settingsWindow orderOut:nil];
             atomic_store_explicit(&gSettingsVisible, false, memory_order_release);
         }
-        // The app under the floating bar may have changed since the last
-        // workspace notification. Never activate a stale hidden destination.
-        // An application previously used on another Space is not a
-        // substitute for the desktop that is visible right now.
-        NSRunningApplication *target=DDVisibleOwner();
-        if (target.terminated || target.hidden) target=nil;
-        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=getpid()) return;
+        // Prefer the exact remembered external app if it is still visible on this Space;
+        // otherwise fall back to the top visible desktop window owner.
+        NSRunningApplication *target = self.lastExternalApp;
+        if (!target || target.terminated || target.hidden || !target.finishedLaunching ||
+            !DDAppHasVisibleWindow(target.processIdentifier)) {
+            target = DDVisibleOwner();
+        }
+        if (target.terminated || target.hidden) target = nil;
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != getpid()) return;
         if (!target) return;
         [NSApp yieldActivationToApplication:target];
         [target activateFromApplication:NSRunningApplication.currentApplication options:0];
@@ -783,6 +825,8 @@ static NSRunningApplication *DDVisibleOwner(void) {
     add(@"运行记录",@"chart.xyaxis.line",@selector(menuOpenLiveHud:),@"l");
     add(@"语音诊断…",@"waveform.badge.magnifyingglass",@selector(toggleVoiceReport:),@"");
     self.reportItem=menu.itemArray.lastObject;
+    add(@"拍卷辅导舞台…",@"camera.viewfinder",@selector(onOpenCameraStageClicked:),@"");
+    add(@"打开草稿白板…",@"rectangle.and.pencil.and.ellipsis",@selector(onOpenWhiteboardClicked:),@"");
     add(@"清除屏幕画布",@"eraser",@selector(onClearAnnotationsClicked:),@"");
     add(@"设置…",@"gearshape",@selector(menuOpenSettings:),@",");
     [menu addItem:NSMenuItem.separatorItem];
@@ -815,6 +859,9 @@ static NSRunningApplication *DDVisibleOwner(void) {
         [weakSelf repositionConfirmPanel:f];
         [weakSelf positionAnswer:f];
         [weakSelf syncPillGeometryCache];
+    };
+    self.bar.activateForEdit = ^{
+        [weakSelf activateEditorPanel];
     };
     self.bar.taskActivityChanged=^{[weakSelf syncStopShortcut];[weakSelf syncPillGeometryCache];};
     self.bar.editorFocus=^(BOOL editing) {
@@ -1209,6 +1256,8 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     // the settings window has just closed. Yield before reordering the
     // panel. Do not clear a new edit or override another app's activation.
     DoudiveFloatingPanel *panel=self.floatingPanel;
+    if (self.bar.blossomMetal) DDBlossomMetalTriggerSubmit(self.bar.blossomMetal);
+    doudive_audio_play_cue(2);
     panel.yieldingKeyboard=YES;
     [self returnKeyboardToTarget];
     if (self.bar.islandMode) [self.bar collapseIslandImmediately];
@@ -1233,6 +1282,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
 
 - (void)onToggleVoiceClicked:(id)sender {
     BOOL voice=!self.voiceMode;
+    doudive_audio_play_cue(voice ? 0 : 1);
     [self applyVoiceModeUI:voice];
     DoudiveCallbacks c=doudive_get_callbacks();
     if(c.on_toggle_voice)c.on_toggle_voice(voice);
@@ -1267,7 +1317,21 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     if (c.on_stop_clicked) c.on_stop_clicked();
 }
 - (void)onClearMemoryClicked:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_clear_memory) c.on_clear_memory(); }
-- (void)onClearAnnotationsClicked:(id)sender { (void)sender; DoudiveCallbacks c = doudive_get_callbacks(); if (c.on_clear_annotations) c.on_clear_annotations(); }
+- (void)onOpenCameraStageClicked:(id)sender {
+    (void)sender;
+    doudive_camera_stage_apply_json("{\"action\":\"open\"}", NULL, 0);
+}
+- (void)onOpenWhiteboardClicked:(id)sender {
+    (void)sender;
+    doudive_canvas_window_apply_json("{\"action\":\"open\",\"title\":\"草稿白板\",\"theme\":\"cream_grid\"}", NULL, 0);
+}
+- (void)onClearAnnotationsClicked:(id)sender {
+    (void)sender;
+    doudive_ink_clear();
+    doudive_agent_cursor_hide();
+    DoudiveCallbacks c = doudive_get_callbacks();
+    if (c.on_clear_annotations) c.on_clear_annotations();
+}
 - (void)sendSettingsPatch:(NSDictionary *)patch {
     NSData *json = [NSJSONSerialization dataWithJSONObject:patch options:0 error:nil];
     if (json) {
@@ -2678,13 +2742,13 @@ bool doudive_mouse_location(double *out_lx, double *out_ly) {
     return true;
 }
 
-// Temporarily places UTF-8 text on the general pasteboard for a Cmd+V paste (enabling Chinese &
-// Unicode entry inside iPhone Mirroring / Universal Clipboard and remote canvases), restoring the
-// user's previous pasteboard items automatically 3.0s later unless another copy intervened.
-bool doudive_clipboard_stage_paste(const char *text_c) {
+// Temporarily places UTF-8 text on the general pasteboard for a Cmd+V paste, restoring the
+// user's previous pasteboard items automatically after `restore_delay_secs` unless another copy intervened.
+bool doudive_clipboard_stage_paste_ttl(const char *text_c, double restore_delay_secs) {
     if (!text_c || !*text_c) return false;
     NSString *text = [NSString stringWithUTF8String:text_c];
     if (!text.length) return false;
+    double delay = restore_delay_secs > 0.1 ? restore_delay_secs : 0.8;
 
     __block BOOL ok = NO;
     void (^stage)(void) = ^{
@@ -2702,10 +2766,7 @@ bool doudive_clipboard_stage_paste(const char *text_c) {
         ok = [pb setString:text forType:NSPasteboardTypeString];
         if (!ok) return;
         NSInteger stagedChangeCount = pb.changeCount;
-        // Continuity / Universal Clipboard takes 800-1500ms to sync to iPhone; wait 6.0s before
-        // restoring the user's original pasteboard (only if nothing else copied in the meantime)
-        // so both Cmd+V and a follow-up tap on iOS's native "Paste" bubble still find the text.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             NSPasteboard *cur = [NSPasteboard generalPasteboard];
             if (cur.changeCount != stagedChangeCount) return;
@@ -2729,6 +2790,12 @@ bool doudive_clipboard_stage_paste(const char *text_c) {
         dispatch_sync(dispatch_get_main_queue(), stage);
     }
     return ok;
+}
+
+bool doudive_clipboard_stage_paste(const char *text_c) {
+    // Continuity / Universal Clipboard takes 800-1500ms to sync to iPhone; wait 6.0s before
+    // restoring the user's original pasteboard unless another copy intervened.
+    return doudive_clipboard_stage_paste_ttl(text_c, 6.0);
 }
 
 // Privacy-safe pasteboard metadata snapshot: returns changeCount + coarse type code
@@ -2805,13 +2872,64 @@ void doudive_ime_restore(void *prev_source) {
     if (!prev_source) return;
     void (^restore)(void) = ^{
         TISInputSourceRef prev = (TISInputSourceRef)prev_source;
-        TISSelectInputSource(prev);
+        // On macOS 14/15/26, restoring a CJK IMK input mode (e.g. SCIM.ITABC) from a background
+        // helper can silently miss on the first call. Re-enable if needed and verify up to 3x.
+        for (int attempt = 0; attempt < 3; attempt++) {
+            TISEnableInputSource(prev);
+            TISSelectInputSource(prev);
+            TISInputSourceRef now = TISCopyCurrentKeyboardInputSource();
+            BOOL matched = (now && CFEqual(now, prev));
+            if (now) CFRelease(now);
+            if (matched) break;
+            if (attempt < 2) {
+                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
+                                       beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
+            }
+        }
         CFRelease(prev);
     };
     if (NSThread.isMainThread) {
         restore();
     } else {
         dispatch_sync(dispatch_get_main_queue(), restore);
+    }
+}
+
+// Skydive-aligned PeriodSubstitutionGuard: temporarily suppresses macOS global
+// double-space-to-period substitution while synthetic multi-space text is posted.
+bool doudive_period_sub_guard_begin(void) {
+    CFBooleanRef cur = (CFBooleanRef)CFPreferencesCopyAppValue(
+        CFSTR("NSAutomaticPeriodSubstitutionEnabled"), kCFPreferencesAnyApplication);
+    BOOL wasEnabled = YES;
+    if (cur) {
+        if (CFGetTypeID(cur) == CFBooleanGetTypeID()) {
+            wasEnabled = CFBooleanGetValue(cur);
+        }
+        CFRelease(cur);
+    }
+    if (wasEnabled) {
+        CFPreferencesSetAppValue(CFSTR("NSAutomaticPeriodSubstitutionEnabled"),
+                                 kCFBooleanFalse, kCFPreferencesAnyApplication);
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+    }
+    return wasEnabled;
+}
+
+void doudive_period_sub_guard_end(bool prev_enabled) {
+    if (!prev_enabled) return;
+    CFPreferencesSetAppValue(CFSTR("NSAutomaticPeriodSubstitutionEnabled"),
+                             kCFBooleanTrue, kCFPreferencesAnyApplication);
+    CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+}
+
+void doudive_ui_return_keyboard_to_target(void) {
+    void (^work)(void) = ^{
+        if (gUI) [gUI returnKeyboardToTarget];
+    };
+    if (NSThread.isMainThread) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
     }
 }
 
@@ -3046,8 +3164,7 @@ void doudive_ui_toggle_pill(void) {
                 [gUI.floatingPanel orderFrontRegardless];
                 [gUI.bar setIslandExpanded:YES animated:YES focusEditor:YES];
             } else {
-                [gUI.floatingPanel makeKeyAndOrderFront:nil];
-                [gUI.floatingPanel makeFirstResponder:gUI.bar.editor];
+                [gUI.bar focusEditorImmediately];
             }
         }
         [gUI.bar syncActivity];
@@ -3262,16 +3379,25 @@ void doudive_ui_set_model_label(const char *model_id) {
 void doudive_ui_set_waveform(const float *bars16) {
     if (!bars16) return;
     float acc = 0.0f;
-    for (int i = 0; i < 16; i++) acc += bars16[i];
+    float copy16[16];
+    for (int i = 0; i < 16; i++) {
+        copy16[i] = bars16[i];
+        acc += bars16[i];
+    }
     float energy = (float)DDUnit((acc / 16.0f - 0.06f) * 1.9f);
-    // Coalesce latest energy and throttle main-queue UI updates to <= 20Hz (50ms).
+    // Coalesce latest energy and throttle main-queue UI updates to <= 30Hz (33ms) for Blossom FFT.
     static _Atomic(float) gPendingWaveformEnergy = 0.0f;
     static _Atomic(uint64_t) gLastWaveformNs = 0;
     static _Atomic(bool) gWaveformScheduled = false;
+    static float gPendingBars[16] = {0};
+    static os_unfair_lock gBarsLock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&gBarsLock);
+    memcpy(gPendingBars, copy16, sizeof(copy16));
+    os_unfair_lock_unlock(&gBarsLock);
     atomic_store_explicit(&gPendingWaveformEnergy, energy, memory_order_relaxed);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t prev = atomic_load_explicit(&gLastWaveformNs, memory_order_relaxed);
-    if (now - prev < 50000000ULL) return;
+    if (now - prev < 33000000ULL) return;
     if (!atomic_compare_exchange_strong_explicit(
             &gLastWaveformNs, &prev, now, memory_order_acq_rel, memory_order_relaxed)) return;
     if (atomic_exchange_explicit(&gWaveformScheduled, true, memory_order_acq_rel)) return;
@@ -3279,6 +3405,13 @@ void doudive_ui_set_waveform(const float *bars16) {
         atomic_store_explicit(&gWaveformScheduled, false, memory_order_release);
         if (gUI && gUI.bar.voice) {
             gUI.bar.energy = atomic_load_explicit(&gPendingWaveformEnergy, memory_order_relaxed);
+            if (gUI.bar.blossomMetal) {
+                float snap[16];
+                os_unfair_lock_lock(&gBarsLock);
+                memcpy(snap, gPendingBars, sizeof(snap));
+                os_unfair_lock_unlock(&gBarsLock);
+                DDBlossomMetalUpdateBands(gUI.bar.blossomMetal, snap);
+            }
         }
     });
 }
@@ -3757,7 +3890,25 @@ bool doudive_fixture_edit(int32_t phase){
         }else if(phase==4){
             if(!bar.held || !bar.active || bar.stop.hidden || !bar.ring.focused || ![editor.string isEqual:@"继续"])return;
             [editor doCommandBySelector:@selector(insertNewline:)];
-            ok=!panel.keyWindow && !bar.ring.focused && !editor.string.length;
+            if(panel.keyWindow || bar.ring.focused || editor.string.length)return;
+            // Verify Notch Dynamic Island mode Chinese IME composition, non-collapse, and explicit Send commit.
+            DDApplyBarStyle(DDBarStyleIsland, nil);
+            bar.immediate=YES;
+            [bar setIslandExpanded:YES animated:NO focusEditor:YES];
+            if(!bar.islandExpanded || panel.firstResponder!=editor)return;
+            __block NSInteger islandSent=0;
+            void (^origSub)(void)=editor.submit;
+            editor.submit=^{ islandSent++; };
+            [editor setMarkedText:@"zhongwen" selectedRange:NSMakeRange(8,0) replacementRange:NSMakeRange(NSNotFound,0)];
+            BOOL hadMark=editor.hasMarkedText;
+            [editor insertNewline:nil];
+            BOOL enterProtected=(islandSent==0 && bar.islandExpanded);
+            // Clicking Send button explicitly commits marked text and submits.
+            [bar onIslandSend:nil];
+            editor.submit=origSub;
+            [bar collapseIslandImmediately];
+            DDApplyBarStyle(DDBarStylePill, nil);
+            ok=hadMark && enterProtected && islandSent==1 && !editor.hasMarkedText;
         }
     });
     return ok;

@@ -7,6 +7,7 @@
 // - Window-bound tracking & displacement (`CGWindowListCopyWindowInfo`, hides cleanly on unrelated app switch)
 
 #import "doudive_bridge.h"
+#import "doudive_ink.h"
 #import "doudive_theme.h"
 #import "doudive_glass.h"
 #import <AppKit/AppKit.h>
@@ -70,17 +71,25 @@ static NSFont *DDSkydiveFont(NSString *style, double explicitSize, BOOL emphasiz
     } else if ([s isEqualToString:@"largetitle"] || [s isEqualToString:@"large"]) {
         pt = 28.0; weight = NSFontWeightSemibold;
     } else if ([s isEqualToString:@"title1"] || [s isEqualToString:@"title"]) {
-        pt = 20.0; weight = NSFontWeightSemibold;
+        pt = 22.0; weight = NSFontWeightSemibold;
     } else if ([s isEqualToString:@"title2"]) {
-        pt = 21.0; weight = NSFontWeightMedium;
-    } else if ([s isEqualToString:@"title3"] || [s isEqualToString:@"headline"]) {
-        pt = 17.0; weight = NSFontWeightSemibold;
-    } else if ([s isEqualToString:@"body"] || [s isEqualToString:@"callout"]) {
+        pt = 20.0; weight = NSFontWeightMedium;
+    } else if ([s isEqualToString:@"title3"]) {
+        pt = 18.0; weight = NSFontWeightSemibold;
+    } else if ([s isEqualToString:@"headline"]) {
+        pt = 16.5; weight = NSFontWeightSemibold;
+    } else if ([s isEqualToString:@"body"]) {
         pt = 15.0; weight = NSFontWeightRegular;
+    } else if ([s isEqualToString:@"callout"]) {
+        pt = 14.5; weight = NSFontWeightRegular;
     } else if ([s isEqualToString:@"subheadline"]) {
         pt = 13.5; weight = NSFontWeightRegular;
-    } else if ([s isEqualToString:@"caption"] || [s isEqualToString:@"caption1"] || [s isEqualToString:@"footnote"]) {
+    } else if ([s isEqualToString:@"footnote"]) {
         pt = 12.5; weight = NSFontWeightRegular;
+    } else if ([s isEqualToString:@"caption"] || [s isEqualToString:@"caption1"]) {
+        pt = 12.0; weight = NSFontWeightRegular;
+    } else if ([s isEqualToString:@"caption2"]) {
+        pt = 11.0; weight = NSFontWeightRegular;
     }
     if (explicitSize >= 11.0 && explicitSize <= 96.0) {
         pt = (CGFloat)explicitSize;
@@ -349,11 +358,77 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 @property (nonatomic, strong) NSButton *clipButton;
 @property (nonatomic, strong) NSTrackingArea *hoverArea;
 @property (nonatomic, copy) void (^onDismiss)(NSString *elementId);
+@property (nonatomic, strong) NSTimer *springTimer;
+@property (nonatomic, assign) NSPoint springTarget;
+@property (nonatomic, assign) NSPoint springVelocity;
 @end
 
 @implementation DDSkydivePlatterPanel
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (BOOL)canBecomeMainWindow { return NO; }
+
+- (void)dealloc {
+    [_springTimer invalidate];
+    _springTimer = nil;
+}
+
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeLeftMouseDown) {
+        [self.springTimer invalidate];
+        self.springTimer = nil;
+        self.trackingDrag = YES;
+        self.baseOrigin = self.frame.origin;
+    }
+    [super sendEvent:event];
+    if (event.type == NSEventTypeLeftMouseUp && self.trackingDrag) {
+        self.trackingDrag = NO;
+        NSPoint cur = self.frame.origin;
+        BOOL moved = hypot(cur.x - self.baseOrigin.x, cur.y - self.baseOrigin.y) > 2.5;
+        NSScreen *scr = self.screen ?: NSScreen.mainScreen;
+        NSRect safe = scr ? NSInsetRect(scr.visibleFrame, 14.0, 14.0) : NSMakeRect(14, 14, 1412, 860);
+        // Preserve 48pt top clearance so dragged platters never collide with the Notch Island / Pill.
+        safe.size.height = MAX(100.0, safe.size.height - 44.0);
+        NSPoint clamped = NSMakePoint(
+            MAX(NSMinX(safe), MIN(cur.x, NSMaxX(safe) - NSWidth(self.frame))),
+            MAX(NSMinY(safe), MIN(cur.y, NSMaxY(safe) - NSHeight(self.frame)))
+        );
+        if (hypot(clamped.x - cur.x, clamped.y - cur.y) > 1.5 && !DDReducedMotion()) {
+            self.springTarget = clamped;
+            self.springVelocity = NSZeroPoint;
+            __weak typeof(self) weakSelf = self;
+            self.springTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 120.0 repeats:YES block:^(NSTimer *t) {
+                __strong typeof(self) s = weakSelf;
+                if (!s) { [t invalidate]; return; }
+                // Critically damped spring (PlatterSpring: stiffness=240, damping=31)
+                CGFloat dt = 1.0 / 120.0;
+                NSPoint p = s.frame.origin;
+                CGFloat ax = (s.springTarget.x - p.x) * 240.0 - s.springVelocity.x * 31.0;
+                CGFloat ay = (s.springTarget.y - p.y) * 240.0 - s.springVelocity.y * 31.0;
+                s.springVelocity = NSMakePoint(s.springVelocity.x + ax * dt, s.springVelocity.y + ay * dt);
+                NSPoint next = NSMakePoint(p.x + s.springVelocity.x * dt, p.y + s.springVelocity.y * dt);
+                if (hypot(s.springTarget.x - next.x, s.springTarget.y - next.y) < 0.4 &&
+                    hypot(s.springVelocity.x, s.springVelocity.y) < 3.0) {
+                    [s setFrameOrigin:s.springTarget];
+                    s.baseOrigin = s.springTarget;
+                    [t invalidate];
+                    s.springTimer = nil;
+                } else {
+                    [s setFrameOrigin:next];
+                }
+            }];
+        } else {
+            [self setFrameOrigin:clamped];
+            self.baseOrigin = clamped;
+        }
+        if (moved) {
+            NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+            CGFloat primaryTop = primary ? NSMaxY(primary.frame) : 900.0;
+            self.logicalTopX = clamped.x;
+            self.logicalTopY = primaryTop - (clamped.y + NSHeight(self.frame));
+            DDInkEmitFeedback(@"Annotation changed.");
+        }
+    }
+}
 
 - (void)setHoverControlsVisible:(BOOL)visible {
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -375,6 +450,7 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 
 - (void)onCloseTapped:(id)sender {
     (void)sender;
+    DDInkEmitFeedback(@"Dismissed annotation.");
     if (self.onDismiss) self.onDismiss(self.elementId);
 }
 
@@ -1337,6 +1413,19 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 }
                 rec.labelView = lv;
                 rec.screenBoundsLocal = lv.frame;
+            } else if ([kind isEqualToString:@"arc"] && el[@"radius"] && (el[@"start_angle"] || el[@"end_angle"])) {
+                // Skydive geometric circular arc primitive: arc(cx, cy, r, start_angle, end_angle)
+                CGFloat cx = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
+                CGFloat cy = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
+                CGFloat r = MAX(8.0, MIN(400.0, (CGFloat)[el[@"radius"] doubleValue]));
+                CGFloat startRad = (CGFloat)([el[@"start_angle"] doubleValue] * M_PI / 180.0);
+                CGFloat endRad = (CGFloat)((el[@"end_angle"] ? [el[@"end_angle"] doubleValue] : 180.0) * M_PI / 180.0);
+                CGFloat width = [el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 3.2;
+                NSColor *col = DDSkydiveColor(el[@"color"], DDAccent());
+                CGMutablePathRef path = CGPathCreateMutable();
+                CGPathAddArc(path, NULL, cx, cy, r, startRad, endRad, false);
+                DDSkydiveAddStrokePair(rec, path, col, nil, width, YES, delay);
+                CGPathRelease(path);
             } else if ([kind isEqualToString:@"arrow"] || [kind isEqualToString:@"line"] || [kind isEqualToString:@"arc"]) {
                 CGFloat x1 = (CGFloat)([el[@"from_x"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat y1 = (CGFloat)([el[@"from_y"] doubleValue] - gSkyScreenOrigin.y);
@@ -1445,26 +1534,28 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGPathRef path = CGPathCreateWithEllipseInRect(CGRectMake(cx - rx, cy - ry, rx * 2.0, ry * 2.0), NULL);
                 DDSkydiveAddStrokePair(rec, path, col, fill, width, YES, delay);
                 CGPathRelease(path);
-            } else if ([kind isEqualToString:@"rect"]) {
+            } else if ([kind isEqualToString:@"rect"] || [kind isEqualToString:@"box"] || [kind isEqualToString:@"fill"]) {
                 CGFloat x1 = (CGFloat)([el[@"x1"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat y1 = (CGFloat)([el[@"y1"] doubleValue] - gSkyScreenOrigin.y);
                 CGFloat x2 = (CGFloat)([el[@"x2"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat y2 = (CGFloat)([el[@"y2"] doubleValue] - gSkyScreenOrigin.y);
-                CGFloat rw = MAX(20.0, fabs(x2 - x1));
-                CGFloat rh = MAX(20.0, fabs(y2 - y1));
+                CGFloat rw = MAX(14.0, fabs(x2 - x1));
+                CGFloat rh = MAX(14.0, fabs(y2 - y1));
                 CGRect box = CGRectMake((x1 + x2 - rw) * 0.5, (y1 + y2 - rh) * 0.5, rw, rh);
                 if ([el[@"ax_snapped"] boolValue]) {
                     box = CGRectInset(box, -4.0, -4.0);
                 }
                 CGFloat maxRad = floor(MIN(CGRectGetWidth(box), CGRectGetHeight(box)) * 0.5);
-                CGFloat reqRad = el[@"radius"] ? MAX(0.0, MIN(24.0, [el[@"radius"] doubleValue])) : 10.0;
+                CGFloat defaultRad = [kind isEqualToString:@"box"] ? 4.0 : 10.0;
+                CGFloat reqRad = el[@"radius"] ? MAX(0.0, MIN(24.0, [el[@"radius"] doubleValue])) : defaultRad;
                 CGFloat rad = MIN(reqRad, maxRad);
-                CGFloat width = [el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 3.0;
+                BOOL isFillOnly = [kind isEqualToString:@"fill"];
+                CGFloat width = isFillOnly ? 0.0 : ([el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 3.0);
                 NSColor *col = DDSkydiveColor(el[@"color"], DDAccent());
-                NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:0.09])
-                                            : [col colorWithAlphaComponent:0.07];
+                NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:isFillOnly ? 0.24 : 0.09])
+                                            : [col colorWithAlphaComponent:isFillOnly ? 0.24 : 0.07];
                 CGPathRef path = CGPathCreateWithRoundedRect(box, rad, rad, NULL);
-                DDSkydiveAddStrokePair(rec, path, col, fill, width, YES, delay);
+                DDSkydiveAddStrokePair(rec, path, isFillOnly ? NSColor.clearColor : col, fill, width, !isFillOnly, delay);
                 CGPathRelease(path);
             } else if ([kind isEqualToString:@"spotlight"]) {
                 CGFloat x1 = (CGFloat)([el[@"x1"] doubleValue] - gSkyScreenOrigin.x);

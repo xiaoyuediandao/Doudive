@@ -44,6 +44,7 @@ typedef struct {
     void (*on_capture_stopped)(void);
     void (*on_voice_report)(bool include_media);
     void (*on_ui_ready)(void);
+    void (*on_canvas_feedback)(const char *feedback_utf8);
 } DoudiveCallbacks;
 
 // Global bridge registration & Cocoa runloop
@@ -105,6 +106,7 @@ int32_t doudive_mic_permission_status(void); // 0=notDetermined, 1=denied, 2=aut
 void doudive_mic_request_permission(void);
 bool doudive_tts_play_bytes(const uint8_t *bytes, size_t len);
 void doudive_tts_stop(void);
+void doudive_audio_play_cue(int32_t cue_kind);
 
 // Internal hook for audio -> MP4 muxer (called from doudive_audio.m)
 void doudive_capture_append_audio_pcm16(const int16_t *samples, uint32_t count);
@@ -127,10 +129,14 @@ uint32_t doudive_frontmost_window_id(void);
 bool doudive_screen_has_sensitive_window(void);
 bool doudive_mouse_location(double *out_lx, double *out_ly);
 bool doudive_clipboard_stage_paste(const char *text);
+bool doudive_clipboard_stage_paste_ttl(const char *text, double restore_delay_secs);
 int64_t doudive_clipboard_state(int32_t *out_kind);
 bool doudive_trigger_menu_cmd(int32_t pid, char cmd_char);
 void *doudive_ime_select_ascii(void);
 void doudive_ime_restore(void *prev_source);
+bool doudive_period_sub_guard_begin(void);
+void doudive_period_sub_guard_end(bool prev_enabled);
+void doudive_ui_return_keyboard_to_target(void);
 bool doudive_app_prefers_keystrokes(int32_t pid);
 
 // Pill Bar UI updates (thread-safe; dispatches to main queue)
@@ -186,6 +192,20 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8);
 void doudive_skydive_canvas_clear(void);
 void doudive_skydive_canvas_clear_text_overlays(void);
 void doudive_skydive_canvas_set_passthrough(bool enabled);
+
+// Skydive Physical Ink Engine, Floating Whiteboards, Camera Tutoring Stage,
+// 120Hz Expressive Agent Cursor, and In-Place ClickPausePill
+uint64_t doudive_ink_apply_json(const char *json_utf8);
+void doudive_ink_clear(void);
+void doudive_ink_set_interactive(bool enabled);
+bool doudive_canvas_window_apply_json(const char *json_utf8, char *out_buf, size_t out_len);
+bool doudive_camera_stage_apply_json(const char *json_utf8, char *out_buf, size_t out_len);
+void doudive_agent_cursor_move(double lx, double ly, bool visible);
+void doudive_agent_cursor_point(double lx, double ly, double angle_deg, bool visible);
+void doudive_agent_cursor_ripple(double lx, double ly);
+void doudive_agent_cursor_hide(void);
+void doudive_click_pill_show(double lx, double ly, const char *title, const char *detail, int32_t countdown_secs);
+void doudive_click_pill_hide(void);
 
 // Internal shared access to callbacks
 DoudiveCallbacks doudive_get_callbacks(void);

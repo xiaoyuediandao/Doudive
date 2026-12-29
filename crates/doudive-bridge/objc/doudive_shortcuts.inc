@@ -12,8 +12,13 @@
         [picker addItemWithTitle:DDShortcutName(mods.unsignedLongLongValue,voice)];
         picker.lastItem.representedObject=mods;
     }
-    NSInteger selected=[NSUserDefaults.standardUserDefaults integerForKey:DDPreference(voice)];
-    [picker selectItemAtIndex:selected>=0 && selected<picker.numberOfItems ? selected:picker.numberOfItems-1];
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSString *prefKey=DDPreference(voice);
+    // Fresh installs must never hijack Ctrl+Space (macOS Chinese/English IME switch)
+    // or Cmd+D (Safari bookmark / editor multi-cursor). Default safely to Ctrl+Opt+Space / Ctrl+Opt+D.
+    NSInteger defaultIdx=voice ? 2 : 1;
+    NSInteger selected=[defaults objectForKey:prefKey]!=nil ? [defaults integerForKey:prefKey] : defaultIdx;
+    [picker selectItemAtIndex:selected>=0 && selected<picker.numberOfItems ? selected:defaultIdx];
     picker.target=self;
     picker.action=@selector(changeShortcut:);
     picker.toolTip=voice?@"⌘D 也用于 Safari 添加书签。可换键或关闭全局快捷键。":@"⌃空格 也用于切换输入法。可换键或关闭全局快捷键。";

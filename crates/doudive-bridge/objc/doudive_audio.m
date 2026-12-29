@@ -918,3 +918,72 @@ void doudive_tts_stop(void) {
     });
 #endif
 }
+
+// ============================================================================
+// Synthesized 48 kHz Stereo Spatial Micro-Cues (Skydive VoiceSounds parity)
+// 0 = mic_start (soft rising chime), 1 = mic_stop (warm descending tap),
+// 2 = ink_tick (subtle nib touch), 3 = done_chime (glass harmonic).
+// Generated lazily in memory as tiny PCM WAV blobs — zero binary assets on disk.
+// ============================================================================
+#ifndef DOUDIVE_DESKTOP_CHECK
+static NSData *DDSynthesizeCueWav48k(int32_t kind) {
+    const uint32_t sr = 48000;
+    double dur = (kind == 2) ? 0.045 : ((kind == 3) ? 0.14 : 0.085);
+    uint32_t frames = (uint32_t)(sr * dur);
+    uint32_t dataBytes = frames * 4; // stereo 16-bit PCM
+    NSMutableData *wav = [NSMutableData dataWithLength:44 + dataBytes];
+    uint8_t *hdr = (uint8_t *)wav.mutableBytes;
+    memcpy(hdr, "RIFF", 4);
+    uint32_t riffSize = 36 + dataBytes;
+    memcpy(hdr + 4, &riffSize, 4);
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    uint32_t fmtSize = 16; uint16_t pcm = 1, ch = 2, blockAlign = 4, bits = 16;
+    uint32_t byteRate = sr * 4;
+    memcpy(hdr + 16, &fmtSize, 4); memcpy(hdr + 20, &pcm, 2); memcpy(hdr + 22, &ch, 2);
+    memcpy(hdr + 24, &sr, 4); memcpy(hdr + 28, &byteRate, 4);
+    memcpy(hdr + 32, &blockAlign, 2); memcpy(hdr + 34, &bits, 2);
+    memcpy(hdr + 36, "data", 4); memcpy(hdr + 40, &dataBytes, 4);
+
+    int16_t *out = (int16_t *)(hdr + 44);
+    double f0 = (kind == 0) ? 587.33 : ((kind == 1) ? 493.88 : ((kind == 2) ? 1046.5 : 659.25));
+    double f1 = (kind == 0) ? 880.00 : ((kind == 1) ? 349.23 : ((kind == 2) ? 1318.5 : 987.77));
+    double amp = (kind == 2) ? 0.065 : 0.11;
+    double phaseL = 0.0, phaseR = 0.0;
+    for (uint32_t i = 0; i < frames; i++) {
+        double u = (double)i / (double)frames;
+        double env = sin(M_PI * u) * exp(-2.4 * u);
+        double freq = f0 + (f1 - f0) * (u * u);
+        phaseL += 2.0 * M_PI * freq / (double)sr;
+        phaseR += 2.0 * M_PI * (freq * 1.003) / (double)sr; // subtle spatial stereo shimmer
+        double sL = (sin(phaseL) + 0.25 * sin(phaseL * 2.0)) * env * amp;
+        double sR = (sin(phaseR) + 0.25 * sin(phaseR * 2.0)) * env * amp;
+        out[i * 2]     = (int16_t)fmax(-32767.0, fmin(32767.0, sL * 32767.0));
+        out[i * 2 + 1] = (int16_t)fmax(-32767.0, fmin(32767.0, sR * 32767.0));
+    }
+    return wav;
+}
+
+static AVAudioPlayer *gCuePlayer = nil;
+#endif
+
+void doudive_audio_play_cue(int32_t cue_kind) {
+#ifdef DOUDIVE_DESKTOP_CHECK
+    (void)cue_kind;
+#else
+    if (getenv("DOUDIVE_DESKTOP_CHECK") != NULL) return;
+    if (!NSApp || !NSApp.isRunning) return;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"DoudiveMuteCues"]) return;
+    if (cue_kind < 0 || cue_kind > 3) return;
+    static NSData *cached[4] = {nil, nil, nil, nil};
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!cached[cue_kind]) cached[cue_kind] = DDSynthesizeCueWav48k(cue_kind);
+        if (!cached[cue_kind]) return;
+        NSError *err = nil;
+        AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithData:cached[cue_kind] error:&err];
+        if (!p || err) return;
+        p.volume = 0.55f;
+        [p prepareToPlay];
+        if ([p play]) gCuePlayer = p;
+    });
+#endif
+}

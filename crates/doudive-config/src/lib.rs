@@ -394,11 +394,16 @@ pub fn builtin_model_presets() -> Vec<ModelPreset> {
     vec![
         preset(
             DEFAULT_ACTION_MODEL,
-            "Seed 2.1 Lite Ultra Vision",
+            "Seed 2.1 Lite Ultra Vision (极速主力 · 1.2s)",
             true,
             1024,
         ),
-        preset("doubao-seed-2-2-turbo-261215", "Seed 2.2 Turbo", true, 1024),
+        preset(
+            "doubao-seed-2-2-turbo-261215",
+            "Seed 2.2 Turbo (亚像素高精度 · 2.0s)",
+            true,
+            1024,
+        ),
         preset(
             "deepseek-v4-1-flash-261214",
             "DeepSeek V4.1 Flash",
@@ -409,7 +414,12 @@ pub fn builtin_model_presets() -> Vec<ModelPreset> {
         preset(RECOVERY_MODEL, "Seed Evolving", true, 1024),
         preset(SYSTEM_ONE_MODEL_ID, "Seed 2.1 Lite", true, 1024),
         preset("doubao-seed-2-1-pro-260915", "Seed 2.1 Pro", false, 1024),
-        preset("coze-2-2-turbo-261215", "Coze 2.2 Turbo", true, 1024),
+        preset(
+            "coze-2-2-turbo-261215",
+            "Coze 2.2 Turbo (亚像素高精度 · 1.9s)",
+            true,
+            1024,
+        ),
     ]
 }
 

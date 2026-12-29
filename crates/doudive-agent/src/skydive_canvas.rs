@@ -11,6 +11,7 @@
 //! - Attaches frontmost window identity (`window_id`, `bundle_id`) so drawings glide with
 //!   moved windows and auto-hide when switching to unrelated apps.
 
+use anyhow::{Context, Result};
 use doudive_bridge as bridge;
 #[cfg(test)]
 use doudive_vision::DisplayGeometry;
@@ -1040,7 +1041,7 @@ fn resolve_screen_draw_payload(
                         }
                     }
                 }
-                "rect" | "spotlight" => {
+                "rect" | "box" | "fill" | "spotlight" => {
                     if let Some(([rx1, ry1, rx2, ry2], _)) =
                         resolve_rect_target_norm(el, target_lbl, ax_snap)
                     {
@@ -1050,6 +1051,23 @@ fn resolve_screen_draw_payload(
                             (ry1 - 16.0).max(0.0),
                             (rx2 + 16.0).min(1000.0),
                             (ry2 + 16.0).min(1000.0),
+                        ]);
+                    }
+                }
+                "arc"
+                    if el.get("radius").is_some()
+                        && (el.get("start_angle").is_some() || el.get("end_angle").is_some()) =>
+                {
+                    if let (Some(cx), Some(cy)) = (
+                        el.get("x").and_then(Value::as_f64),
+                        el.get("y").and_then(Value::as_f64),
+                    ) {
+                        sibling_target.get_or_insert((cx, cy));
+                        target_avoids.push([
+                            (cx - 55.0).max(0.0),
+                            (cy - 55.0).max(0.0),
+                            (cx + 55.0).min(1000.0),
+                            (cy + 55.0).min(1000.0),
                         ]);
                     }
                 }
@@ -1396,6 +1414,50 @@ fn resolve_screen_draw_payload(
             let target_lbl = el.get("target").and_then(Value::as_str);
 
             match kind.as_str() {
+                "arc"
+                    if el.get("radius").is_some()
+                        && (el.get("start_angle").is_some() || el.get("end_angle").is_some()) =>
+                {
+                    let (Some(nx), Some(ny), Some(rad)) = (
+                        el.get("x").and_then(Value::as_f64),
+                        el.get("y").and_then(Value::as_f64),
+                        el.get("radius").and_then(Value::as_f64),
+                    ) else {
+                        continue;
+                    };
+                    if !nx.is_finite() || !ny.is_finite() || !rad.is_finite() || rad <= 0.0 {
+                        continue;
+                    }
+                    let (lx, ly) = geom.norm_to_logical(nx, ny);
+                    let start_angle = el
+                        .get("start_angle")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
+                    let end_angle = el
+                        .get("end_angle")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(180.0);
+                    let mut obj = json!({
+                        "kind": "arc",
+                        "x": lx,
+                        "y": ly,
+                        "radius": rad.clamp(8.0, 400.0),
+                        "start_angle": start_angle,
+                        "end_angle": end_angle,
+                    });
+                    if let Some(col) = el.get("color").and_then(Value::as_str) {
+                        obj["color"] = json!(col);
+                    }
+                    if let Some(w) = el.get("width").and_then(Value::as_f64) {
+                        obj["width"] = json!(w);
+                    }
+                    if let Some(eid) = id {
+                        obj["id"] = json!(eid);
+                    }
+                    resolved_elements.push(obj);
+                }
                 "arrow" | "arc" | "line" => {
                     let (raw_tx, raw_ty, snapped_box) =
                         if let Some((tx, ty)) = pointer_target_coords(el) {
@@ -1583,7 +1645,7 @@ fn resolve_screen_draw_payload(
                     }
                     resolved_elements.push(obj);
                 }
-                "rect" | "spotlight" => {
+                "rect" | "box" | "fill" | "spotlight" => {
                     let Some(([rx1, ry1, rx2, ry2], ax_snapped)) =
                         resolve_rect_target_norm(el, target_lbl, ax_snap)
                     else {
@@ -1677,6 +1739,318 @@ pub(crate) fn present_skydive_reply(
     let _ = apply_screen_draw(frames, &payload.to_string(), front_window_id, front_bundle);
 }
 
+// ============================================================================
+// Skydive-Grade 120Hz Physical Ink, Floating Whiteboards, Camera Stage & Cursor
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScreenInkOutcome {
+    pub(crate) applied_ops: usize,
+    pub(crate) receipt: u64,
+    pub(crate) canvas_id: Option<String>,
+    pub(crate) memory_summary: String,
+}
+
+fn prepare_screen_ink_payload(
+    frames: &FrameHub,
+    raw: &Value,
+    front_window_id: Option<u32>,
+    front_bundle: Option<&str>,
+    already_cleared: bool,
+    streaming: bool,
+) -> (Value, usize, Option<String>, String) {
+    let latest = frames.latest();
+    let geom = latest.as_ref().map(|f| f.geometry).unwrap_or_default();
+    let avg_luma = latest
+        .as_ref()
+        .filter(|f| !f.luma_sig.is_empty())
+        .map(|f| f.luma_sig.iter().map(|&b| f64::from(b)).sum::<f64>() / (f.luma_sig.len() as f64))
+        .unwrap_or(160.0);
+
+    let clear = !already_cleared && raw.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    let attach_window = raw
+        .get("attach_window")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let canvas_id = raw
+        .get("canvas_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut sanitized_ops = Vec::new();
+    let mut text_snippets = Vec::new();
+    let raw_ops = raw
+        .get("ops")
+        .and_then(Value::as_array)
+        .or_else(|| raw.get("strokes").and_then(Value::as_array));
+
+    if let Some(ops) = raw_ops {
+        for (idx, op) in ops.iter().enumerate() {
+            let Some(map) = op.as_object() else {
+                continue;
+            };
+            let tool = map
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("pen");
+            let mut clean = map.clone();
+            clean.insert("tool".into(), json!(tool));
+            if !clean
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                clean.insert("id".into(), json!(format!("ink_op_{idx}")));
+            }
+            if tool.eq_ignore_ascii_case("text1") {
+                let txt = clean
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if txt.is_empty() {
+                    continue;
+                }
+                text_snippets.push(txt.chars().take(36).collect::<String>());
+            } else if !matches!(
+                tool.to_ascii_lowercase().as_str(),
+                "bg" | "eraser" | "selection"
+            ) {
+                let has_valid_pts =
+                    clean
+                        .get("points")
+                        .and_then(Value::as_array)
+                        .is_some_and(|pts| {
+                            pts.iter().any(|p| {
+                                p.as_array().is_some_and(|pair| {
+                                    pair.len() >= 2
+                                        && pair[0].as_f64().is_some_and(f64::is_finite)
+                                        && pair[1].as_f64().is_some_and(f64::is_finite)
+                                })
+                            })
+                        });
+                if !has_valid_pts {
+                    continue;
+                }
+            }
+            sanitized_ops.push(Value::Object(clean));
+        }
+    }
+
+    let applied_ops = sanitized_ops.len();
+    let mut payload = json!({
+        "clear": clear,
+        "streaming": streaming,
+        "attach_window_id": if attach_window && canvas_id.is_none() { front_window_id.unwrap_or(0) } else { 0 },
+        "attach_bundle_id": if attach_window && canvas_id.is_none() { front_bundle.unwrap_or("") } else { "" },
+        "display_origin_x": geom.origin_x,
+        "display_origin_y": geom.origin_y,
+        "display_width": geom.logical_width,
+        "display_height": geom.logical_height,
+        "dark_bg": avg_luma < 132.0,
+        "ops": sanitized_ops,
+    });
+    if let Some(cid) = &canvas_id {
+        payload["canvas_id"] = json!(cid);
+    }
+    if let Some(bg_on) = raw.get("bg_on").and_then(Value::as_bool) {
+        payload["bg_on"] = json!(bg_on);
+    }
+    if let Some(bg_col) = raw.get("bg_color").and_then(Value::as_str) {
+        payload["bg_color"] = json!(bg_col);
+    }
+    if let Some(speed) = raw
+        .get("speed")
+        .and_then(Value::as_f64)
+        .filter(|s| s.is_finite() && *s > 0.0)
+    {
+        payload["speed"] = json!(speed.clamp(1.0, 10000.0));
+    }
+
+    let surface_name = canvas_id.as_deref().unwrap_or("桌面");
+    let memory_summary = if !text_snippets.is_empty() {
+        format!("{surface_name}墨水批注：{}", text_snippets.join("；"))
+    } else if clear && applied_ops == 0 {
+        format!("已清空{surface_name}墨水笔迹")
+    } else {
+        format!("在{surface_name}书写 {applied_ops} 笔墨水")
+    };
+    (payload, applied_ops, canvas_id, memory_summary)
+}
+
+/// Live streaming preview driver for an in-flight `screen_ink` tool call.
+/// Streams partial strokes & ink text directly to the 120Hz `DDInkView` as JSON deltas arrive.
+pub(crate) struct ScreenInkStreamPreview {
+    call_id: String,
+    buf: String,
+    front_window_id: Option<u32>,
+    front_bundle: Option<String>,
+    sent_clear: bool,
+    last_render_at: Option<Instant>,
+    last_signature: String,
+}
+
+impl ScreenInkStreamPreview {
+    const THROTTLE: Duration = Duration::from_millis(36);
+
+    pub(crate) fn new(
+        call_id: String,
+        front_window_id: Option<u32>,
+        front_bundle: Option<String>,
+    ) -> Self {
+        Self {
+            call_id,
+            buf: String::with_capacity(512),
+            front_window_id,
+            front_bundle,
+            sent_clear: false,
+            last_render_at: None,
+            last_signature: String::new(),
+        }
+    }
+
+    pub(crate) fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
+    pub(crate) fn take_cleared(self) -> bool {
+        self.sent_clear
+    }
+
+    pub(crate) fn push_delta(&mut self, frames: &FrameHub, delta: &str) -> bool {
+        if delta.is_empty() {
+            return false;
+        }
+        self.buf.push_str(delta);
+        if let Some(last) = self.last_render_at {
+            if last.elapsed() < Self::THROTTLE {
+                return false;
+            }
+        }
+        self.flush(frames)
+    }
+
+    pub(crate) fn flush(&mut self, frames: &FrameHub) -> bool {
+        let Some(raw) = repair_partial_json(&self.buf) else {
+            return false;
+        };
+        let (payload, applied_ops, _, _) = prepare_screen_ink_payload(
+            frames,
+            &raw,
+            self.front_window_id,
+            self.front_bundle.as_deref(),
+            self.sent_clear,
+            true,
+        );
+        if applied_ops == 0 && !payload["clear"].as_bool().unwrap_or(false) {
+            return false;
+        }
+        let serialized = payload.to_string();
+        if serialized == self.last_signature {
+            return false;
+        }
+        if payload["clear"].as_bool().unwrap_or(false) {
+            self.sent_clear = true;
+        }
+        self.last_signature = serialized.clone();
+        self.last_render_at = Some(Instant::now());
+        if !cfg!(test) {
+            let _ = bridge::ink_apply_json(&serialized);
+        }
+        true
+    }
+}
+
+pub(crate) fn apply_screen_ink(
+    frames: &FrameHub,
+    payload_json: &str,
+    front_window_id: Option<u32>,
+    front_bundle: Option<&str>,
+    already_cleared: bool,
+) -> Result<ScreenInkOutcome> {
+    let raw: Value = serde_json::from_str(payload_json).context("invalid screen_ink JSON")?;
+    let (payload, applied_ops, canvas_id, memory_summary) = prepare_screen_ink_payload(
+        frames,
+        &raw,
+        front_window_id,
+        front_bundle,
+        already_cleared,
+        false,
+    );
+    let receipt = if cfg!(test) {
+        1
+    } else {
+        let r = bridge::ink_apply_json(&payload.to_string());
+        if applied_ops > 0 {
+            bridge::audio_play_cue(2);
+        }
+        r
+    };
+    Ok(ScreenInkOutcome {
+        applied_ops,
+        receipt,
+        canvas_id,
+        memory_summary,
+    })
+}
+
+pub(crate) fn apply_screen_canvas(payload_json: &str) -> Result<String> {
+    let raw: Value = serde_json::from_str(payload_json).context("invalid screen_canvas JSON")?;
+    let action = raw
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("open")
+        .trim();
+    if cfg!(test) {
+        let id = raw.get("id").and_then(Value::as_str).unwrap_or("canvas_1");
+        return Ok(format!(r#"{{"ok":true,"action":"{action}","id":"{id}"}}"#));
+    }
+    bridge::canvas_window_apply_json(payload_json).map_err(anyhow::Error::msg)
+}
+
+pub(crate) fn apply_camera_stage(payload_json: &str) -> Result<String> {
+    let raw: Value = serde_json::from_str(payload_json).context("invalid camera_stage JSON")?;
+    let action = raw
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("open")
+        .trim();
+    if cfg!(test) {
+        return Ok(format!(
+            r#"{{"ok":true,"action":"{action}","canvas_id":"camera_stage"}}"#
+        ));
+    }
+    bridge::camera_stage_apply_json(payload_json).map_err(anyhow::Error::msg)
+}
+
+pub(crate) fn apply_point_cursor(
+    frames: &FrameHub,
+    x: f64,
+    y: f64,
+    angle: f64,
+    visible: bool,
+) -> String {
+    let geom = frames.latest().map(|f| f.geometry).unwrap_or_default();
+    let (lx, ly) = geom.norm_to_logical(x, y);
+    let clamped_angle = if angle.is_finite() {
+        angle.clamp(-360.0, 360.0)
+    } else {
+        0.0
+    };
+    if !cfg!(test) {
+        bridge::agent_cursor_point(lx, ly, clamped_angle, visible);
+    }
+    if visible {
+        format!("AI pointer positioned at ({x:.0},{y:.0}) angle {clamped_angle:.0}°")
+    } else {
+        "AI pointer hidden".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1709,6 +2083,65 @@ mod tests {
         assert_eq!(out.rendered_count, 2);
         assert_eq!(out.spoken.as_deref(), Some("这个额度30天后到期。"));
         assert!(out.memory_summary.contains("30 天后到期"));
+    }
+
+    #[test]
+    fn screen_draw_resolves_box_fill_and_geometric_circular_arc() {
+        let frames = FrameHub::new();
+        let input = json!({
+            "clear": true,
+            "elements": [
+                { "id": "b1", "kind": "box", "x1": 100, "y1": 100, "x2": 300, "y2": 220, "color": "#FF3B30" },
+                { "id": "f1", "kind": "fill", "x1": 400, "y1": 100, "x2": 520, "y2": 200, "fill": "#FFCC00" },
+                { "id": "g1", "kind": "arc", "x": 500, "y": 500, "radius": 80, "start_angle": 0, "end_angle": 120, "color": "#0A84FF" }
+            ]
+        });
+        let (payload, _, _, count) =
+            resolve_screen_draw_payload(&frames, &input.to_string(), None, None, None, false, None)
+                .unwrap();
+        assert_eq!(count, 3);
+        let elems = payload["elements"].as_array().unwrap();
+        assert_eq!(elems[0]["kind"], "box");
+        assert_eq!(elems[1]["kind"], "fill");
+        assert_eq!(elems[2]["kind"], "arc");
+        assert_eq!(elems[2]["radius"], 80.0);
+        assert_eq!(elems[2]["start_angle"], 0.0);
+        assert_eq!(elems[2]["end_angle"], 120.0);
+    }
+
+    #[test]
+    fn screen_ink_streaming_preview_dedupes_clear_and_routes_camera_stage() {
+        let frames = FrameHub::new();
+        let full = r#"{"canvas_id":"camera_stage","clear":true,"speed":4,"ops":[{"tool":"pen4","points":[[120,240],[180,260],[220,240]]},{"tool":"text1","x":240,"y":240,"text":"注意负号"}]}"#;
+        let mut preview = ScreenInkStreamPreview::new("ink_call_1".into(), None, None);
+        let mut updates = 0usize;
+        let mut chars = full.char_indices().map(|(i, _)| i).collect::<Vec<_>>();
+        chars.push(full.len());
+        let mut prev = 0;
+        for &end in chars.iter().skip(8).step_by(7) {
+            preview.buf.push_str(&full[prev..end]);
+            prev = end;
+            if preview.flush(&frames) {
+                updates += 1;
+            }
+        }
+        assert!(updates >= 2, "must stream incremental ink strokes");
+        let already_cleared = preview.take_cleared();
+        assert!(already_cleared);
+
+        let settled = apply_screen_ink(&frames, full, None, None, already_cleared).unwrap();
+        assert_eq!(settled.applied_ops, 2);
+        assert_eq!(settled.canvas_id.as_deref(), Some("camera_stage"));
+        assert!(settled.memory_summary.contains("注意负号"));
+
+        let canvas_res =
+            apply_screen_canvas(r#"{"action":"open","id":"canvas_1","theme":"cream_grid"}"#)
+                .unwrap();
+        assert!(canvas_res.contains("canvas_1"));
+        let cam_res = apply_camera_stage(r#"{"action":"freeze"}"#).unwrap();
+        assert!(cam_res.contains("camera_stage"));
+        let pt_res = apply_point_cursor(&frames, 450.0, 320.0, -45.0, true);
+        assert!(pt_res.contains("-45°"));
     }
 
     #[test]

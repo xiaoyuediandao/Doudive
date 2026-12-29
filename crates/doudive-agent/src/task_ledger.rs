@@ -235,6 +235,10 @@ pub fn classify_action_stage(
         AgentAction::WatchScreen { .. } => SanitizedStage::Watching,
         AgentAction::RecordIntent { .. } => SanitizedStage::Planning,
         AgentAction::ScreenDraw { .. }
+        | AgentAction::ScreenInk { .. }
+        | AgentAction::ScreenCanvas { .. }
+        | AgentAction::CameraStage { .. }
+        | AgentAction::PointCursor { .. }
         | AgentAction::AnnotateCallout { .. }
         | AgentAction::AnnotateCircle { .. }
         | AgentAction::AnnotateBox { .. }

@@ -875,6 +875,7 @@ impl DoudiveRuntime {
                     ledger_for_interrupt.trigger_hard_stop();
                     wake.notify_one();
                     bridge::hide_confirm_banner();
+                    bridge::click_pill_hide();
                     bridge::request_stop();
                     bridge::append_log("双击 Esc，已停止任务");
                 } else {
@@ -1181,6 +1182,7 @@ impl DoudiveRuntime {
                     | BridgeEvent::ClipReady(_)
                     | BridgeEvent::ConfirmDecision(_)
                     | BridgeEvent::EditorFocus(_)
+                    | BridgeEvent::CanvasFeedback(_)
             ) {
                 runtime.handle_bridge_event(event);
                 return;
@@ -1288,7 +1290,23 @@ impl DoudiveRuntime {
                 let probe = self.diagnostic();
                 measure!(probe, "typed", chars = text.chars().count());
                 probe.text("typed", &text);
-                if !is_streaming_stop(text.trim())
+                let trimmed = text.trim();
+                if !cfg!(test) && !self.has_fixture() && !self.is_task_running() {
+                    if matches!(trimmed, "打开拍卷模式" | "打开拍卷舞台" | "拍卷辅导")
+                    {
+                        let _ = bridge::camera_stage_apply_json(r#"{"action":"open"}"#);
+                        self.tip("已打开拍卷辅导舞台，对准试卷点击「定格并增强」即可批改");
+                        return;
+                    }
+                    if matches!(trimmed, "打开草稿白板" | "打开白板") {
+                        let _ = bridge::canvas_window_apply_json(
+                            r#"{"action":"open","theme":"cream_grid"}"#,
+                        );
+                        self.tip("已打开独立草稿白板");
+                        return;
+                    }
+                }
+                if !is_streaming_stop(trimmed)
                     && !self.task_ledger.is_awaiting_answer()
                     && !self.is_task_running()
                     && self
@@ -1329,7 +1347,13 @@ impl DoudiveRuntime {
             }
             BridgeEvent::ClearAnnotations => {
                 self.clear_marks();
-                bridge::append_log("[SYS] 已清空透明覆盖层标注");
+                bridge::append_log("[SYS] 已清空透明覆盖层与物理墨水标注");
+            }
+            BridgeEvent::CanvasFeedback(msg) => {
+                bridge::append_log(&format!("[CANVAS] {msg}"));
+                if let Some(oai) = self.openai_live.lock().as_ref() {
+                    let _ = oai.inject_text(format!("[画布交互回执] {msg}"));
+                }
             }
             BridgeEvent::TestConnection => {
                 let me = Arc::clone(self);
@@ -2986,6 +3010,26 @@ impl DoudiveRuntime {
         risk_pct: f64,
         seconds: u64,
     ) -> Result<()> {
+        self.confirm_live_action_at(
+            abort,
+            task_token,
+            None,
+            (question, detail),
+            risk_pct,
+            seconds,
+        )
+        .await
+    }
+
+    pub(crate) async fn confirm_live_action_at(
+        &self,
+        abort: &AtomicBool,
+        task_token: Option<&Arc<AtomicBool>>,
+        at_logical: Option<(f64, f64)>,
+        (question, detail): (&str, &str),
+        risk_pct: f64,
+        seconds: u64,
+    ) -> Result<()> {
         struct ConfirmGuard<'a> {
             pending: &'a Mutex<Option<oneshot::Sender<bool>>>,
             interrupt: &'a HumanInterruptMonitor,
@@ -2996,6 +3040,7 @@ impl DoudiveRuntime {
                 if self.armed {
                     self.pending.lock().take();
                     bridge::hide_confirm_banner();
+                    bridge::click_pill_hide();
                     self.interrupt.set_agent_executing(true);
                 }
             }
@@ -3023,7 +3068,12 @@ impl DoudiveRuntime {
             };
             self.interrupt.set_agent_executing(false);
             bridge::set_status(PillStatusCode::Confirming, "等待确认");
-            bridge::show_confirm_banner(question, detail, risk_pct, seconds as i32);
+            if let Some((lx, ly)) = at_logical {
+                bridge::overlay_move_cursor(lx, ly, true);
+                bridge::click_pill_show(lx, ly, question, detail, seconds as i32);
+            } else {
+                bridge::show_confirm_banner(question, detail, risk_pct, seconds as i32);
+            }
             guard
         };
 
@@ -3048,6 +3098,7 @@ impl DoudiveRuntime {
         let _owner = task_token.map(|_| self.active_task.lock());
         self.pending_confirm.lock().take();
         bridge::hide_confirm_banner();
+        bridge::click_pill_hide();
         self.interrupt.set_agent_executing(true);
         guard.armed = false;
 
@@ -3083,6 +3134,7 @@ impl DoudiveRuntime {
         }
         self.audio.set_barge_in_strict(false);
         bridge::hide_confirm_banner();
+        bridge::click_pill_hide();
         bridge::overlay_move_cursor(0., 0., false);
     }
 
@@ -3390,6 +3442,7 @@ impl DoudiveRuntime {
             me.interrupt.set_agent_executing(false);
             me.audio.set_barge_in_strict(false);
             bridge::hide_confirm_banner();
+            bridge::click_pill_hide();
             bridge::overlay_move_cursor(0., 0., false);
             me.pending_confirm.lock().take();
             if let Some(hold) = hold {
@@ -8722,6 +8775,7 @@ impl Execution {
         );
         self.pending_confirm.lock().take();
         bridge::hide_confirm_banner();
+        bridge::click_pill_hide();
         #[cfg(feature = "desktop-check")]
         eprintln!("CONFIRM approved={approved}");
         self.interrupt.set_agent_executing(true);
@@ -10058,6 +10112,60 @@ impl Execution {
                     sys_one_ms,
                 ))
             }
+            AgentAction::ScreenInk { payload_json } => {
+                bridge::set_status(PillStatusCode::Guiding, "Guiding · 物理墨水");
+                let front_wid = if cfg!(test) {
+                    None
+                } else {
+                    bridge::frontmost_window_id()
+                };
+                let front_bundle = if cfg!(test) {
+                    None
+                } else {
+                    bridge::frontmost_bundle_id()
+                };
+                let out = crate::skydive_canvas::apply_screen_ink(
+                    &self.frames,
+                    payload_json,
+                    front_wid,
+                    front_bundle.as_deref(),
+                    false,
+                )?;
+                Ok((
+                    format!(
+                        "Ink rendered ({} ops, receipt {}).",
+                        out.applied_ops, out.receipt
+                    ),
+                    false,
+                    false,
+                    sys_one_ms,
+                ))
+            }
+            AgentAction::ScreenCanvas { payload_json } => {
+                bridge::set_status(PillStatusCode::Guiding, "Guiding · 草稿白板");
+                let out = crate::skydive_canvas::apply_screen_canvas(payload_json)?;
+                Ok((out, false, false, sys_one_ms))
+            }
+            AgentAction::CameraStage { payload_json } => {
+                bridge::set_status(PillStatusCode::Guiding, "Guiding · 拍卷辅导");
+                let out = crate::skydive_canvas::apply_camera_stage(payload_json)?;
+                Ok((out, false, false, sys_one_ms))
+            }
+            AgentAction::PointCursor {
+                x,
+                y,
+                angle,
+                visible,
+            } => {
+                let out = crate::skydive_canvas::apply_point_cursor(
+                    &self.frames,
+                    *x,
+                    *y,
+                    *angle,
+                    *visible,
+                );
+                Ok((out, false, false, sys_one_ms))
+            }
             AgentAction::AnnotateCircle {
                 x,
                 y,
@@ -10206,6 +10314,8 @@ impl Execution {
             }
             AgentAction::ClearAnnotations => {
                 bridge::overlay_clear();
+                bridge::ink_clear();
+                bridge::agent_cursor_hide();
                 Ok(("Annotations cleared".into(), false, false, sys_one_ms))
             }
             AgentAction::Done { summary } => {
