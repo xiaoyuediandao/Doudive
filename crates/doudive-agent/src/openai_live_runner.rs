@@ -529,7 +529,7 @@ fn build_astra_custom_instructions(user_custom: &str, eco_mode: bool) -> String 
         "{DOUDIVE_IDENTITY_RULE}\n\
     【Doudive · 屏幕真人助手准则】\n\
     1. 像靠谱的真人同事一样听懂并落地：你直接听取用户原声语音并实时看到桌面画面与 `[AX_TREE]`，支持连续多轮自然对话。\n\
-       - 【行动优先，一做到底 & 连贯组合动作】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台（用户要打开手机/iPhone 镜像时直调 `gui_open_app(\"iPhone Mirroring\")`）；打开明确网址直接用 `gui_open_url`（勿拆成点地址栏→输入→回车三步）；对确定且安全的小连招（例如“点击搜索框 / `gui_hotkey(\"cmd l\")` 聚焦地址栏 + `gui_type(content, submit=true)` 直接输入并回车”）尽量在**同一轮连续返回多个工具调用**，**严禁把“输入文字”和“单独按 Return”拆成两轮**，彻底避免机械的“截一张图只点一下”；仅在页面会大跳转或控件位置不确定时单步核验。\n\
+       - 【行动优先，一做到底 & 连贯组合动作】凡是能通过电脑操作完成的事（打开应用/网页、点击、输入、搜索、填表、改文档、玩游戏、跨应用协作），立刻调用 `gui_*` / `gui_word_doc` 动手完成并持续推进直到真正落地，绝不口头敷衍或只做一半停下。后台或未打开的桌面 App 直接用 `gui_open_app` 切到前台（用户要打开手机/iPhone 镜像时直调 `gui_open_app(\"iPhone Mirroring\")`）；打开明确网址直接用 `gui_open_url`（勿拆成点地址栏→输入→回车三步）；对确定且安全的小连招（例如“点击搜索框 / `gui_hotkey(\"cmd l\")` 聚焦地址栏 + `gui_type(content, submit=true)` 直接输入并回车”）尽量在**同一轮连续返回多个工具调用**，**严禁把“输入文字”和“单独按 Return”拆成两轮**，彻底避免机械的“截一张图只点一下”；**`gui_open_url` / `gui_click` 后系统已自动等待页面稳定，除非画面正中央出现明确加载转圈/进度条，否则禁止额外单独调用 `gui_wait` 空转浪费回合**；点击同一链接或按钮 1 次无跳转时，**绝不原地连点 3 次或拖拽普通标题**，立即换路径（`gui_open_url`、顶部菜单快捷键或滚动）。\n\
        - 【通用 OS 菜单探索原则（拒绝盲猜撞墙）】上下文中的 `[应用菜单与快捷键]` 实时列出了当前前台 Mac 应用的全部原生菜单命令与精确快捷键（如 `主屏幕(cmd+1)`、`放大(cmd+plus)`）。凡遇到画面里找不到返回/主页/切换/缩放/功能入口、或同一操作 1~2 次无进展时，**严禁盲猜快捷键或死磕原地点击**，立刻先对照 `[应用菜单与快捷键]`：带括号快捷键的直接用 `gui_hotkey(...)`，无快捷键或深层菜单命令直接用 `gui_menu_click(\"菜单 > 子项\")` 触发，必要时 `gui_zoom` 看细节。\n\
        - 【零费用盯屏值守（严禁假答应后结束）】凡用户要求「盯着画面 / 等对方回复后继续聊 / 等编译、下载或页面刷新完成后处理 / 持续值守」，**必须调用 `gui_watch_screen(timeout_sec, settle_ms, reason)` 进入零费用事件监听**（可先在同一轮调用 `screen_draw` 简短告知用户正在守候，紧接着调用 `gui_watch_screen`）；**严禁口头画一句「收到，我盯着」然后调用 `done` 退出！** 画面出现有效新消息时系统会自动唤醒你并附最新画面，超时未变可再次调用 `gui_watch_screen` 续守，直到达成目标或用户叫停。\n\
        - 【整理表格】沿用用户指定的范围和列名。优先用本轮提供且匹配的批量导出工具。直接在表格内输入时选中起始单元格，用制表符分列、换行分行，一次提交多行，避免逐格输入和文本编辑器中转。核对首尾行、列与保存回执。错位时只修正自己刚写入的区域，禁止全选清空。\n\
@@ -4092,9 +4092,27 @@ enum AstraGateEvent {
 impl AstraUtteranceGate {
     /// Strict 20ms packet size required by `doudive_audio::room::Room` periodicity analysis.
     const CHUNK: usize = 320;
-    const ACTIVE_BARGE_IN_COOLDOWN: Duration = Duration::from_millis(350);
+    /// Cooldown between active-task voice barge-ins so continuous speaker/YouTube playback
+    /// cannot machine-gun repeated mid-flight response cancellations.
+    const ACTIVE_BARGE_IN_COOLDOWN: Duration = Duration::from_millis(1500);
+    const ACTIVE_MIN_UTTERANCE_MS: u64 = 280;
+    const ACTIVE_MIN_VOICE_RMS: f32 = 0.032;
     const IDLE_ENDPOINT_QUIET_MS: usize = 460;
     const ACTIVE_ENDPOINT_QUIET_MS: usize = 340;
+
+    fn pcm16_rms(pcm16: &[i16]) -> f32 {
+        if pcm16.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f64 = pcm16
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s) / 32768.0;
+                v * v
+            })
+            .sum();
+        (sum_sq / (pcm16.len() as f64)).sqrt() as f32
+    }
 
     fn new() -> Self {
         Self {
@@ -4143,7 +4161,21 @@ impl AstraUtteranceGate {
                             && self
                                 .last_active_utterance
                                 .is_some_and(|t| t.elapsed() < Self::ACTIVE_BARGE_IN_COOLDOWN);
-                        if !in_barge_cooldown {
+                        let weak_active_echo = task_active
+                            && (duration_ms < Self::ACTIVE_MIN_UTTERANCE_MS
+                                || Self::pcm16_rms(&pcm16) < Self::ACTIVE_MIN_VOICE_RMS);
+                        if weak_active_echo {
+                            let should_log = self
+                                .last_discard_log
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(4));
+                            if should_log {
+                                self.last_discard_log = Some(Instant::now());
+                                bridge::append_log(
+                                    "[AUDIO] 执行中已忽略微弱环境音/外放回声，保持在途响应不中断",
+                                );
+                            }
+                            events.push(AstraGateEvent::SpeechDiscarded);
+                        } else if !in_barge_cooldown {
                             if task_active {
                                 self.last_active_utterance = Some(Instant::now());
                             }
@@ -4302,7 +4334,11 @@ async fn run_astra_native_audio_session(
     bridge::append_log(&format!(
         "[AUDIO] {} 原声单跳就绪（Fast={} · 语音播报={} · earshot 2.0 神经 VAD · 460ms 自然换气保护 · 无中间 STT）",
         settings.effective_action_model(),
-        settings.effective_openai_priority_tier(),
+        if settings.live_backend == doudive_config::LiveBackendKind::Volcengine {
+            settings.effective_ark_fast_tier()
+        } else {
+            settings.effective_openai_priority_tier()
+        },
         settings.effective_voice_reply()
     ));
 
@@ -4333,18 +4369,18 @@ async fn run_astra_native_audio_session(
                                 });
                             }
                             // Pre-encode the latest captured frame into `RawFrame`'s in-memory
-                            // JPEG cache while the user speaks (all models: OpenAI 1440/q82,
-                            // Volcengine 1600/q82) so unchanged screens take ~0ms at speech-end.
+                            // JPEG cache matching the exact backend capture profile (OpenAI 1440/q82,
+                            // Volcengine 2560/q88) so unchanged screens hit cache (~0ms at speech-end).
                             if let Some(frame_pre) = rt.frames.latest() {
-                                let pre_width = if settings.live_backend
+                                let (pre_width, pre_q) = if settings.live_backend
                                     == doudive_config::LiveBackendKind::OpenAi
                                 {
-                                    1440
+                                    (1440, 82)
                                 } else {
-                                    1600
+                                    (2560, 88)
                                 };
                                 tokio::task::spawn_blocking(move || {
-                                    let _ = frame_pre.jpeg(pre_width, 82);
+                                    let _ = frame_pre.jpeg(pre_width, pre_q);
                                 });
                             }
                             point = crate::pointing::Point::capture(&rt);
@@ -5096,7 +5132,11 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     };
     bridge::append_log(&format!(
         "[NET] 启动流式执行 · mode={ab_route_tag} model={primary_model} fast={} native_audio={}",
-        settings.effective_openai_priority_tier(),
+        if is_volcengine {
+            settings.effective_ark_fast_tier()
+        } else {
+            settings.effective_openai_priority_tier()
+        },
         initial_audio_wav.is_some()
     ));
     // AX enumeration may stall for seconds in an unresponsive Word.
@@ -5145,6 +5185,7 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
     let mut last_step_same_page_continuation = false;
     let mut last_step_navigated_view = true;
     let mut prev_view_identity: Option<(Option<i32>, Option<u32>, Option<String>)> = None;
+    let mut last_static_meta_pid: Option<i32> = None;
     let mut prev_response_id: Option<String> = None;
     let mut pending_outputs: Vec<(String, String)> = Vec::new();
     let mut cumulative_chain_input_tokens: u64 = 0;
@@ -5507,26 +5548,38 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                         | crate::task_ledger::TurnCapability::InspectOnly
                         | crate::task_ledger::TurnCapability::GuideOnly
                 );
+                let is_osc_now =
+                    is_action_oscillating(&recent_osc_keys) || click_history.revisited();
                 let (profile, _) = volcengine_vision_profile_and_detail(
                     settings.model_speed,
                     step,
                     is_mirror_front,
                     pending_zoom_crop.is_some(),
-                    is_action_oscillating(&recent_osc_keys) || click_history.revisited(),
+                    is_osc_now,
                     is_ro_cap,
                     last_step_navigated_view,
                     last_step_same_page_continuation,
                 );
-                // Volcengine Ark models use single-image `[0..1000]` grounding (`include_focus_crop=false`):
-                // `1600p/q82` + `detail="high"` (~938 tok < 1280 high-tier cap) on all visual
-                // grounding turns, dropping to `1080p/q76` + `low` only on same-page continuations.
-                capture_live_desktop_snapshot_with_profile(
+                let front_pid_pre = if cfg!(test) {
+                    None
+                } else {
+                    bridge::frontmost_app_info().map(|(pid, _)| pid)
+                };
+                let include_static_meta = prev_response_id.is_none()
+                    || is_osc_now
+                    || front_pid_pre.is_none()
+                    || front_pid_pre != last_static_meta_pid;
+                if include_static_meta {
+                    last_static_meta_pid = front_pid_pre;
+                }
+                capture_live_desktop_snapshot_with_opts(
                     &exec.frames,
                     &exec.live_ax,
                     profile,
                     settings.enable_ax_tree,
                     false,
                     batch_candidate,
+                    include_static_meta,
                 )
                 .await
             } else if !is_volcengine {
@@ -6199,8 +6252,14 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                 )
                 .is_ok()
             {
-                if eco_mode && ax_text.chars().count() > ECO_MAX_AX_CONTEXT_CHARS {
-                    let trimmed: String = ax_text.chars().take(ECO_MAX_AX_CONTEXT_CHARS).collect();
+                let ax_char_limit =
+                    if eco_mode || (is_volcengine && prev_response_id.is_some() && !oscillating) {
+                        ECO_MAX_AX_CONTEXT_CHARS
+                    } else {
+                        MAX_AX_CONTEXT_CHARS
+                    };
+                if ax_text.chars().count() > ax_char_limit {
+                    let trimmed: String = ax_text.chars().take(ax_char_limit).collect();
                     prompt.push_str(&trimmed);
                 } else {
                     prompt.push_str(ax_text);

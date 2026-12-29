@@ -3892,6 +3892,18 @@ impl TaskLedger {
                     return;
                 }
                 g.failed_targets.remove(&ticket.target_family);
+                // Exploratory menu bar attempts (`menu:{pid}:*`, e.g. trying a non-existent app
+                // menu item) must NOT permanently lock `done()` once the agent accomplishes the
+                // goal via another verified action (hotkey, click, or another menu) on the same app.
+                if let Some(pid_part) = ticket
+                    .target_family
+                    .split(':')
+                    .nth(1)
+                    .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                {
+                    let menu_prefix = format!("menu:{pid_part}:");
+                    g.failed_targets.retain(|k, _| !k.starts_with(&menu_prefix));
+                }
                 g.uncertain_posted_type_state.remove(&ticket.target_family);
                 g.requirements.verified_actions_at_rev =
                     g.requirements.verified_actions_at_rev.saturating_add(1);
@@ -6999,5 +7011,33 @@ mod tests {
         strict.begin_task_with_mode("原声语音指令（1800ms）", OperatingMode::Live);
         strict.apply_native_audio_send_policy(true);
         assert!(!strict.is_send_authorized());
+    }
+
+    #[test]
+    fn failed_menu_item_clears_after_alternative_verified_action_on_same_app() {
+        let ledger = TaskLedger::new();
+        ledger.begin_task_with_mode("关闭 Safari 标签页", OperatingMode::Live);
+        let menu_act = AgentAction::MenuClick {
+            path: "文件 > 关闭所有标签页".into(),
+        };
+        let t_menu = ledger.prepare_write_ticket(&menu_act, Some(1325), Some("com.apple.Safari"));
+        ledger.record_write_outcome(
+            &t_menu,
+            "gui_menu_click",
+            Err("当前应用菜单栏未找到「文件 > 关闭所有标签页」"),
+        );
+        // Immediately after a failed menu click with no recovery action, done() stays blocked.
+        let err = ledger.check_done_evidence().unwrap_err();
+        assert!(err.contains("menu:1325:"), "got: {err}");
+
+        // Once an alternative verified action (e.g. Cmd+W) succeeds on the same app pid,
+        // the stale menu failure clears automatically so done() is never deadlocked.
+        let hk_act = AgentAction::Hotkey {
+            keys: "cmd w".into(),
+            description: "关闭标签页".into(),
+        };
+        let t_hk = ledger.prepare_write_ticket(&hk_act, Some(1325), Some("com.apple.Safari"));
+        ledger.record_write_outcome(&t_hk, "gui_hotkey(cmd w)", Ok("Pressed cmd w"));
+        assert!(ledger.check_done_evidence().is_ok());
     }
 }

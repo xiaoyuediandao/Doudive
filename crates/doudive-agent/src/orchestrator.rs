@@ -4049,7 +4049,11 @@ impl Execution {
                 "[ROUTE] backend={} route={route_tag} model={} priority_tier={} native_audio={} executor={} trusted_resume={}",
                 if is_volc { "volcengine" } else { "openai" },
                 settings.effective_action_model(),
-                settings.effective_openai_priority_tier(),
+                if is_volc {
+                    settings.effective_ark_fast_tier()
+                } else {
+                    settings.effective_openai_priority_tier()
+                },
                 initial_audio_wav.is_some(),
                 if is_rt { "realtime" } else { "flagship_responses" },
                 trusted_resume

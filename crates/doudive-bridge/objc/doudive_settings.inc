@@ -718,7 +718,7 @@
             : @"满血版 · 当前为 Standard 标准档（已关 Fast，直省 50%）");
     BOOL isDoubaoEvolving = (backend == 0 && ([idText isEqualToString:@"doubao-seed-evolving"] || [idText isEqualToString:@"doubao-seed-2-2-turbo-261215"]));
     BOOL isDoubaoFast = (backend == 0 && [idText isEqualToString:@"doubao-seed-2-1-lite-ultra-vision-260920"]);
-    self.doubaoTurboMenuItem.state = (backend == 0 && !isArkFastOn && [idText isEqualToString:@"doubao-seed-evolving"]) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.doubaoTurboMenuItem.state = (isDoubaoEvolving && !isArkFastOn) ? NSControlStateValueOn : NSControlStateValueOff;
     self.doubaoFastMenuItem.state = (isDoubaoFast && !isArkFastOn) ? NSControlStateValueOn : NSControlStateValueOff;
     self.arkFastMenuItem.state = isArkFastOn ? NSControlStateValueOn : NSControlStateValueOff;
     self.arkFastMenuItem.title = self.arkFastEndpoint.length

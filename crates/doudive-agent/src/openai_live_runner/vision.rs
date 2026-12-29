@@ -793,6 +793,30 @@ pub(super) async fn capture_live_desktop_snapshot_with_profile(
     include_focus_crop: bool,
     batch_candidate: bool,
 ) -> Option<LiveSnapshot> {
+    capture_live_desktop_snapshot_with_opts(
+        frames,
+        live_ax,
+        profile,
+        enable_ax,
+        include_focus_crop,
+        batch_candidate,
+        true,
+    )
+    .await
+}
+
+/// Captures ONE fresh desktop JPEG + AX snapshot; when `include_static_meta` is `false`
+/// (same foreground app on an active KV-cached `previous_response_id` chain), omits redundant
+/// `[运行中的应用]` and `[应用菜单与快捷键]` headers (~1,050 tokens + 45ms saved per step).
+pub(super) async fn capture_live_desktop_snapshot_with_opts(
+    frames: &FrameHub,
+    live_ax: &Arc<AxEngine>,
+    profile: AdaptiveJpegProfile,
+    enable_ax: bool,
+    include_focus_crop: bool,
+    batch_candidate: bool,
+    include_static_meta: bool,
+) -> Option<LiveSnapshot> {
     let clock = Instant::now();
     let frame = match frames.latest() {
         Some(f) => f,
@@ -847,7 +871,9 @@ pub(super) async fn capture_live_desktop_snapshot_with_profile(
             && front_bundle
                 .as_deref()
                 .is_some_and(crate::page_read::browser);
-        let apps_line = (!lean).then(bridge::running_apps_summary).flatten();
+        let apps_line = (!lean && include_static_meta)
+            .then(bridge::running_apps_summary)
+            .flatten();
         let fallback_label = front_name
             .as_ref()
             .map(|app| format!("[当前前台应用: {app}]"));
@@ -913,7 +939,7 @@ pub(super) async fn capture_live_desktop_snapshot_with_profile(
                 start.elapsed().as_millis()
             ));
         }
-        let menu_line = (!lean)
+        let menu_line = (!lean && include_static_meta)
             .then(|| ax_engine.menu_shortcuts_summary(pid))
             .flatten();
         let mouse_line = format_mouse_context(geom, mouse_pos, Some(&snap));

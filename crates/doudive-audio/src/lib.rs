@@ -465,7 +465,9 @@ impl AudioPipeline {
             let soft_min = if s.utterance_mode { 0.006 } else { minimum };
             (s.noise_floor * 0.8).max(soft_min)
         } else if strict_speech {
-            (s.noise_floor * 3.0).clamp(0.020, 0.080)
+            // Require clear near-field voice during active task execution so residual
+            // speaker/YouTube AEC leakage (0.020..0.038 RMS) never aborts in-flight turns.
+            (s.noise_floor * 4.5).clamp(0.042, 0.095)
         } else if s.utterance_mode && !s.barge_in_strict {
             (s.noise_floor * 2.8).clamp(NORMAL_ONSET, 0.085)
         } else {
@@ -475,9 +477,9 @@ impl AudioPipeline {
             minimum / 2.
         } else if s.streaming && s.barge_in_strict {
             if speech_present {
-                (s.noise_floor * 1.2).clamp(0.006, 0.020)
+                (s.noise_floor * 1.8).clamp(0.012, 0.032)
             } else {
-                (s.noise_floor * 2.8 * 0.48).clamp(0.008, 0.028)
+                (s.noise_floor * 2.8 * 0.48).clamp(0.010, 0.030)
             }
         } else {
             (s.onset_threshold() * 0.48).clamp(minimum / 2., 0.040)
@@ -498,8 +500,12 @@ impl AudioPipeline {
                 } else {
                     onset_threshold
                 };
-        let required_onset_samples = if s.barge_in_strict && !strict_speech {
-            (SAMPLE_RATE as usize * 20) / 100
+        let required_onset_samples = if s.barge_in_strict {
+            if strict_speech {
+                (SAMPLE_RATE as usize * 18) / 100
+            } else {
+                (SAMPLE_RATE as usize * 20) / 100
+            }
         } else {
             (SAMPLE_RATE as usize * 12) / 100
         };

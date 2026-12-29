@@ -1344,19 +1344,20 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
 - (void)onSelectDoubaoTurbo:(id)sender {
     (void)sender;
     self.backendSeg.selectedSegment = 0;
-    self.arkModelId = @"doubao-seed-evolving";
+    self.arkModelId = @"doubao-seed-2-2-turbo-261215";
     self.arkFastTier = NO;
     self.currentModelId = self.arkModelId;
     [self rebuildModelPopupForBackend:0];
-    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-evolving", @"ark_fast_tier": @NO }];
+    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-2-2-turbo-261215", @"ark_fast_tier": @NO }];
 }
 - (void)onSelectDoubaoFast:(id)sender {
     (void)sender;
     self.backendSeg.selectedSegment = 0;
     self.arkModelId = @"doubao-seed-2-1-lite-ultra-vision-260920";
+    self.arkFastTier = NO;
     self.currentModelId = self.arkModelId;
     [self rebuildModelPopupForBackend:0];
-    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-2-1-lite-ultra-vision-260920" }];
+    [self sendSettingsPatch:@{ @"live_backend": @"volcengine", @"active_model": @"doubao-seed-2-1-lite-ultra-vision-260920", @"ark_fast_tier": @NO }];
 }
 - (void)promptArkFastEndpointWithSheet:(BOOL)useSheet {
     NSAlert *alert = [NSAlert new];
@@ -1553,7 +1554,7 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
     }
     NSString *modelId=self.currentModelId ?: presetId;
     if (!modelId.length) return;
-    if (!self.arkModelId.length) self.arkModelId = self.defaultModelId ?: @"doubao-seed-2-1-lite-ultra-vision-260920";
+    if (!self.arkModelId.length) self.arkModelId = self.defaultModelId ?: @"doubao-seed-2-2-turbo-261215";
     if (!self.openaiModelId.length) self.openaiModelId = @"gpt-6.3-astra";
     if (!self.geminiModelId.length) self.geminiModelId = @"gemini-4-live";
     NSString *oaiUrl = [self.openaiBaseUrlField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];

@@ -17,15 +17,16 @@ pub use memory::{
 pub const DEFAULT_ARK_BASE_URL: &str = "https://ark.cn-beijing.volces.com/api/v3";
 pub const DEFAULT_SYSTEM_ONE_URL: &str = "https://ark.cn-beijing.volces.com/api/v1/systemone";
 /// Schema version for `config.toml` one-time migrations.
-pub const CURRENT_CONFIG_VERSION: u32 = 6;
+pub const CURRENT_CONFIG_VERSION: u32 = 7;
 /// Matches the maximum duration of a locally bounded realtime utterance.
 pub const MAX_REVIEW_SECONDS: usize = 90;
-/// Primary operational model for ultra-fast streaming visual + video + audio reactive execution.
-pub const DEFAULT_ACTION_MODEL: &str = "doubao-seed-2-1-lite-ultra-vision-260920";
+/// Primary operational model (`Seed 2.2 Turbo`): verified sub-pixel visual grounding (0.3–0.6 norm
+/// error), strong multi-step planning & compound actions, native single-hop audio, and zero-thinking speed.
+pub const DEFAULT_ACTION_MODEL: &str = "doubao-seed-2-2-turbo-261215";
 /// Audio-capable backup model for non-audio action models and clipped-speech fallback.
 pub const DEFAULT_MODEL_ID: &str = "doubao-seed-2-0-mini-260428";
 /// A separate blind read is requested only for an incomplete utterance.
-pub const AUDIO_REVIEW_MODEL: &str = "doubao-seed-2-1-lite-ultra-vision-260920";
+pub const AUDIO_REVIEW_MODEL: &str = "doubao-seed-2-2-turbo-261215";
 /// One independent visual replan when the default action model stalls.
 pub const RECOVERY_MODEL: &str = "doubao-seed-evolving";
 pub const SYSTEM_ONE_MODEL_ID: &str = "doubao-seed-2-1-lite-260915";
@@ -198,6 +199,7 @@ pub fn supports_thinking_disabled(model: &str) -> bool {
     model.starts_with("deepseek-v4-1-flash")
         || model.starts_with("doubao-seed-2-2-turbo")
         || model.starts_with("coze-2-2-turbo")
+        || model.starts_with("doubao-seed-2-1-lite-ultra-vision")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -394,13 +396,19 @@ pub fn builtin_model_presets() -> Vec<ModelPreset> {
     vec![
         preset(
             DEFAULT_ACTION_MODEL,
-            "Seed 2.1 Lite Ultra Vision (极速主力 · 1.2s)",
+            "Seed 2.2 Turbo (智能+极速默认 · 亚像素)",
             true,
             1024,
         ),
         preset(
-            "doubao-seed-2-2-turbo-261215",
-            "Seed 2.2 Turbo (亚像素高精度 · 2.0s)",
+            "doubao-seed-2-1-lite-ultra-vision-260920",
+            "Seed 2.1 Lite Ultra Vision (极速轻量 · 1.2s)",
+            true,
+            1024,
+        ),
+        preset(
+            "coze-2-2-turbo-261215",
+            "Coze 2.2 Turbo (亚像素高精度 · 1.9s)",
             true,
             1024,
         ),
@@ -414,12 +422,6 @@ pub fn builtin_model_presets() -> Vec<ModelPreset> {
         preset(RECOVERY_MODEL, "Seed Evolving", true, 1024),
         preset(SYSTEM_ONE_MODEL_ID, "Seed 2.1 Lite", true, 1024),
         preset("doubao-seed-2-1-pro-260915", "Seed 2.1 Pro", false, 1024),
-        preset(
-            "coze-2-2-turbo-261215",
-            "Coze 2.2 Turbo (亚像素高精度 · 1.9s)",
-            true,
-            1024,
-        ),
     ]
 }
 
@@ -653,6 +655,15 @@ impl Settings {
             self.legacy_openai_steer_pref = Some(true);
             self.enable_openai_steer = false;
         }
+        if self.config_version < 7 {
+            // Upgrade previous v6 Lite default to Seed 2.2 Turbo for higher planning IQ,
+            // sub-pixel accuracy, and zero-thinking speed while preserving custom endpoints.
+            if self.active_model == "doubao-seed-2-1-lite-ultra-vision-260920"
+                && self.base_url.trim_end_matches('/') == DEFAULT_ARK_BASE_URL
+            {
+                self.active_model = DEFAULT_ACTION_MODEL.to_string();
+            }
+        }
         self.config_version = CURRENT_CONFIG_VERSION;
         true
     }
@@ -756,7 +767,8 @@ impl Settings {
             && self.adaptive_recovery
             && self.operating_mode == OperatingMode::Live
             && self.base_url.trim_end_matches('/') == DEFAULT_ARK_BASE_URL
-            && self.active_model == DEFAULT_ACTION_MODEL
+            && (self.active_model == DEFAULT_ACTION_MODEL
+                || self.active_model == "doubao-seed-2-1-lite-ultra-vision-260920")
             && self.model_speed == ModelSpeed::Fastest
     }
 
@@ -1161,6 +1173,7 @@ accent_hex = "#3B82F6FF""##,
             "deepseek-v4-1-flash-261214",
             "doubao-seed-2-2-turbo-261215",
             "coze-2-2-turbo-261215",
+            "doubao-seed-2-1-lite-ultra-vision-260920",
         ] {
             assert!(supports_thinking_disabled(model), "{model}");
         }
@@ -1417,9 +1430,19 @@ openai_model = "gpt-6.1-terra"
         )
         .unwrap();
         let migrated_v5_true = Settings::load_from_path(&legacy_v5_true);
-        assert_eq!(migrated_v5_true.config_version, 6);
+        assert_eq!(migrated_v5_true.config_version, CURRENT_CONFIG_VERSION);
         assert!(!migrated_v5_true.enable_openai_steer);
         assert_eq!(migrated_v5_true.legacy_openai_steer_pref, Some(true));
+
+        let legacy_v6_lite = dir.join("legacy_v6_lite.toml");
+        fs::write(
+            &legacy_v6_lite,
+            "config_version = 6\nactive_model = \"doubao-seed-2-1-lite-ultra-vision-260920\"\n",
+        )
+        .unwrap();
+        let migrated_v6 = Settings::load_from_path(&legacy_v6_lite);
+        assert_eq!(migrated_v6.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(migrated_v6.active_model, DEFAULT_ACTION_MODEL);
 
         let legacy_v5_false = dir.join("legacy_v5_false.toml");
         fs::write(
