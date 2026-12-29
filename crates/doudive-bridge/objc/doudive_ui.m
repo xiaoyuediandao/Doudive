@@ -2874,10 +2874,12 @@ void doudive_ime_restore(void *prev_source) {
     if (!prev_source) return;
     void (^restore)(void) = ^{
         TISInputSourceRef prev = (TISInputSourceRef)prev_source;
-        // On macOS 14/15/26, restoring a CJK IMK input mode (e.g. SCIM.ITABC) from a background
-        // helper can silently miss on the first call. Re-enable if needed and verify up to 3x.
+        // NEVER call `TISEnableInputSource(prev)` here: `prev` was already active & enabled
+        // milliseconds ago, and on macOS 14/15/26 calling `TISEnableInputSource` on any
+        // third-party IME (Doubao / Sogou / WeChat / Rime) pops the mandatory per-call
+        // "Allow Doudive to enable <IME>?" consent sheet every single time.
+        // Only `TISSelectInputSource(prev)` is needed to switch back silently.
         for (int attempt = 0; attempt < 3; attempt++) {
-            TISEnableInputSource(prev);
             TISSelectInputSource(prev);
             TISInputSourceRef now = TISCopyCurrentKeyboardInputSource();
             BOOL matched = (now && CFEqual(now, prev));
