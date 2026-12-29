@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use doudive_bridge as bridge;
 #[cfg(test)]
 use doudive_vision::DisplayGeometry;
-use doudive_vision::{find_open_space_with_motion, sample_region_luma, FrameHub};
+use doudive_vision::{find_open_space_with_motion, FrameHub};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -282,6 +282,8 @@ impl ScreenDrawStreamPreview {
         let mut sig = String::new();
 
         let has_spatial_pointer = has_spatial_pointer_element(arr);
+        let consolidated = consolidate_platters(arr, has_spatial_pointer);
+        let arr = consolidated.as_slice();
         let sibling_target = first_pointer_target(arr);
 
         for (idx, el) in arr.iter().enumerate() {
@@ -371,18 +373,19 @@ impl ScreenDrawStreamPreview {
                     let align = el.get("align").and_then(Value::as_str).unwrap_or("left");
 
                     let anchor = self.anchors.entry(idx).or_insert_with(|| {
-                        // Reserve generous vertical room so multi-line streaming text grows smoothly
-                        // downward from a clean open-space spot without clipping the bottom edge.
-                        let (est_w, est_h) = (440.0_f64, 220.0_f64);
-                        let (rect_norm, dark_bg) = match (
+                        let (est_w, est_h) = estimate_badge_norm_size(text, geom);
+                        let rect_norm = match (
                             el.get("x").and_then(Value::as_f64),
                             el.get("y").and_then(Value::as_f64),
                         ) {
-                            (Some(x), Some(y)) => {
-                                let r = [x, y, (x + est_w).min(980.0), (y + est_h).min(960.0)];
-                                let luma = sample_region_luma(luma_sig, r[0], r[1], r[2], r[3]);
-                                (r, luma < 132.0)
-                            }
+                            (Some(x), Some(y)) => place_label_badge_avoiding_targets(
+                                x,
+                                y,
+                                est_w,
+                                est_h,
+                                &[],
+                                &used_norm,
+                            ),
                             _ => {
                                 let near = el
                                     .get("near_x")
@@ -397,22 +400,15 @@ impl ScreenDrawStreamPreview {
                                     near,
                                     &used_norm,
                                 );
-                                (open.as_array(), open.is_dark_bg())
+                                open.as_array()
                             }
                         };
                         used_norm.push(rect_norm);
-                        let max_width =
-                            el.get("max_width")
-                                .and_then(Value::as_f64)
-                                .unwrap_or_else(|| {
-                                    ((rect_norm[2] - rect_norm[0]) / 1000.0 * geom.logical_width)
-                                        .clamp(320.0, 820.0)
-                                });
                         LockedStreamAnchor {
                             element_id: stable_id.clone(),
                             rect_norm,
-                            dark_bg,
-                            max_width,
+                            dark_bg: true,
+                            max_width: 280.0,
                         }
                     });
                     let (lx, ly) = geom.norm_to_logical(anchor.rect_norm[0], anchor.rect_norm[1]);
@@ -638,6 +634,226 @@ fn rects_overlap_norm(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
 
+fn rect_overlap_area_norm(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    w * h
+}
+
+/// Compact normalized `[0..1000]` footprint of a 12.5pt Dark Obsidian spatial tag badge.
+fn estimate_badge_norm_size(text: &str, geom: doudive_vision::DisplayGeometry) -> (f64, f64) {
+    let chars = text.chars().count().clamp(2, 22) as f64;
+    let px_w = (chars * 13.5 + 34.0).clamp(64.0, 280.0);
+    let px_h = 30.0_f64;
+    let ref_w = geom.logical_width.max(800.0);
+    let ref_h = geom.logical_height.max(600.0);
+    (
+        (px_w / ref_w * 1000.0).clamp(48.0, 240.0),
+        (px_h / ref_h * 1000.0).clamp(24.0, 44.0),
+    )
+}
+
+/// Keeps spatial callout badges cleanly OUTSIDE sibling `rect`/`circle` target boxes (and other
+/// already-placed badges/cards) so callout tags NEVER print over the webpage text they point to!
+fn place_label_badge_avoiding_targets(
+    raw_x: f64,
+    raw_y: f64,
+    bw: f64,
+    bh: f64,
+    target_boxes: &[[f64; 4]],
+    occupied: &[[f64; 4]],
+) -> [f64; 4] {
+    let clamp_rect = |x: f64, y: f64| -> [f64; 4] {
+        let cx = x.clamp(12.0, (988.0 - bw).max(12.0));
+        let cy = y.clamp(38.0, (960.0 - bh).max(38.0));
+        [cx, cy, cx + bw, cy + bh]
+    };
+    let padded = |b: [f64; 4], pad: f64| -> [f64; 4] {
+        [
+            (b[0] - pad).max(0.0),
+            (b[1] - pad).max(0.0),
+            (b[2] + pad).min(1000.0),
+            (b[3] + pad).min(1000.0),
+        ]
+    };
+    let initial = clamp_rect(raw_x, raw_y);
+    let collides_target = target_boxes
+        .iter()
+        .find(|&&tb| rects_overlap_norm(initial, padded(tb, 4.0)))
+        .copied();
+    let collides_occupied = occupied
+        .iter()
+        .any(|&ob| rects_overlap_norm(initial, padded(ob, 3.0)));
+    if collides_target.is_none() && !collides_occupied {
+        return initial;
+    }
+
+    let anchor = collides_target.unwrap_or([raw_x, raw_y, raw_x + 40.0, raw_y + 24.0]);
+    let gap = 5.0;
+    let candidates = [
+        // 1. Just above left-aligned (classic Figma/Skydive callout pill)
+        clamp_rect(anchor[0], anchor[1] - bh - gap),
+        // 2. Just to the right, vertically aligned with top/mid
+        clamp_rect(anchor[2] + gap + 2.0, anchor[1]),
+        // 3. Just below left-aligned
+        clamp_rect(anchor[0], anchor[3] + gap),
+        // 4. Just to the left
+        clamp_rect(anchor[0] - bw - gap - 2.0, anchor[1]),
+        // 5. Just above right-aligned
+        clamp_rect(anchor[2] - bw, anchor[1] - bh - gap),
+        // 6. Right side vertically centered
+        clamp_rect(anchor[2] + gap + 2.0, (anchor[1] + anchor[3] - bh) * 0.5),
+        // 7. Below right-aligned
+        clamp_rect(anchor[2] - bw, anchor[3] + gap),
+        // 8. Above shifted further up to escape stacked sibling badge
+        clamp_rect(anchor[0], anchor[1] - bh * 2.0 - gap * 2.0),
+    ];
+
+    let mut best = candidates[0];
+    let mut best_score = f64::INFINITY;
+    for cand in candidates {
+        let mut penalty = 0.0;
+        for &tb in target_boxes {
+            penalty += rect_overlap_area_norm(cand, padded(tb, 3.0)) * 20.0;
+        }
+        for &ob in occupied {
+            penalty += rect_overlap_area_norm(cand, padded(ob, 2.0)) * 12.0;
+        }
+        let dist = ((cand[0] - raw_x).hypot(cand[1] - raw_y)) * 0.05;
+        let score = penalty + dist;
+        if score < best_score {
+            best_score = score;
+            best = cand;
+        }
+    }
+    best
+}
+
+/// Consolidates multiple platters (or standalone labels promoted to platters) emitted within a
+/// single `screen_draw` call into ONE unified Dark Obsidian summary platter, preventing fragmented
+/// multi-pill clutter along screen edges.
+fn consolidate_platters(elements: &[Value], has_spatial_pointer: bool) -> Vec<Value> {
+    let is_platter_like = |el: &Value| -> bool {
+        let kind = el
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "platter" {
+            return true;
+        }
+        if kind == "label" {
+            let txt =
+                strip_trailing_skydive_dot(el.get("text").and_then(Value::as_str).unwrap_or(""));
+            return !txt.is_empty() && should_promote_label_to_platter(txt, has_spatial_pointer);
+        }
+        false
+    };
+    let platter_count = elements.iter().filter(|el| is_platter_like(el)).count();
+    if platter_count < 2 {
+        return elements.to_vec();
+    }
+
+    let mut merged_items: Vec<String> = Vec::new();
+    let mut first_id: Option<String> = None;
+    let mut first_title: Option<String> = None;
+    let mut insert_pos: Option<usize> = None;
+    let mut out: Vec<Value> = Vec::with_capacity(elements.len());
+
+    for el in elements {
+        if !is_platter_like(el) {
+            out.push(el.clone());
+            continue;
+        }
+        if insert_pos.is_none() {
+            insert_pos = Some(out.len());
+        }
+        if first_id.is_none() {
+            first_id = el
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        let kind = el
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "label" {
+            let txt =
+                strip_trailing_skydive_dot(el.get("text").and_then(Value::as_str).unwrap_or(""));
+            for line in txt
+                .lines()
+                .map(strip_trailing_skydive_dot)
+                .filter(|s| !s.is_empty())
+            {
+                if merged_items.len() < 8 {
+                    merged_items.push(line.to_owned());
+                }
+            }
+            continue;
+        }
+        let title =
+            strip_trailing_skydive_dot(el.get("title").and_then(Value::as_str).unwrap_or(""));
+        let body = strip_trailing_skydive_dot(el.get("body").and_then(Value::as_str).unwrap_or(""));
+        let items: Vec<String> = el
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(strip_trailing_skydive_dot))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !items.is_empty() {
+            if first_title.is_none() && !title.is_empty() {
+                first_title = Some(title.to_owned());
+            } else if !title.is_empty() && merged_items.len() < 8 {
+                merged_items.push(format!("**{title}**"));
+            }
+            for it in items {
+                if merged_items.len() < 8 {
+                    merged_items.push(it);
+                }
+            }
+        } else if !title.is_empty() && !body.is_empty() {
+            if merged_items.len() < 8 {
+                merged_items.push(format!("**{title}**：{body}"));
+            }
+        } else if !title.is_empty() {
+            if merged_items.len() < 8 {
+                merged_items.push(title.to_owned());
+            }
+        } else if !body.is_empty() && merged_items.len() < 8 {
+            merged_items.push(body.to_owned());
+        }
+    }
+
+    if !merged_items.is_empty() {
+        let mut combined = json!({
+            "kind": "platter",
+            "title": first_title.unwrap_or_else(|| "核心要点".to_owned()),
+            "title_style": "title1",
+            "subtitle": "",
+            "body": "",
+            "items": merged_items,
+        });
+        if let Some(id) = first_id {
+            combined["id"] = json!(id);
+        }
+        let pos = insert_pos.unwrap_or(0).min(out.len());
+        out.insert(pos, combined);
+    }
+    out
+}
+
 type CircleTargetNorm = (f64, f64, Option<(f64, f64, f64, f64)>);
 
 fn resolve_circle_target_norm(
@@ -833,40 +1049,6 @@ fn text_to_platter_fields(raw: &str) -> (String, String, Vec<String>) {
     }
 }
 
-fn estimate_label_norm_size(text: &str, style: &str, explicit_size: Option<f64>) -> (f64, f64) {
-    let pt = explicit_size
-        .filter(|&s| (11.0..=96.0).contains(&s))
-        .unwrap_or_else(|| match style.to_ascii_lowercase().as_str() {
-            "hero" => 34.0,
-            "largetitle" | "large" => 28.0,
-            "title1" | "title" => 24.0,
-            "title2" => 21.0,
-            "title3" | "headline" => 18.0,
-            "body" | "callout" => 16.0,
-            _ => 21.0,
-        });
-    let lines: Vec<&str> = text.lines().collect();
-    let max_line_chars = lines
-        .iter()
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(8)
-        .max(4) as f64;
-    let est_w_px = (max_line_chars * pt * 0.96 + 44.0).clamp(220.0, 860.0);
-    let mut total_lines = 0.0_f64;
-    for l in &lines {
-        let chars = l.chars().count().max(1) as f64;
-        total_lines += ((chars * pt * 0.96) / (est_w_px - 32.0)).ceil().max(1.0);
-    }
-    let para_gaps = (lines.len().saturating_sub(1) as f64) * 14.0;
-    let est_h_px = (total_lines * (pt * 1.48 + 8.0) + para_gaps + 28.0).clamp(52.0, 480.0);
-    // Express relative to a typical 1440x900 display in normalized [0..1000] space.
-    (
-        (est_w_px / 1440.0 * 1000.0).clamp(160.0, 660.0),
-        (est_h_px / 900.0 * 1000.0).clamp(60.0, 500.0),
-    )
-}
-
 #[cfg(test)]
 fn estimate_platter_norm_size(
     title: &str,
@@ -1049,10 +1231,14 @@ fn resolve_screen_draw_payload(
     let mut resolved_elements: Vec<Value> = Vec::new();
     let mut summary_parts: Vec<String> = Vec::new();
 
-    if let Some(arr) = raw.get("elements").and_then(Value::as_array) {
+    if let Some(raw_arr) = raw.get("elements").and_then(Value::as_array) {
+        let has_spatial_pointer = has_spatial_pointer_element(raw_arr);
+        let consolidated = consolidate_platters(raw_arr, has_spatial_pointer);
+        let arr = consolidated.as_slice();
         // Pass 0: collect explicit (AX-snapped when possible) target shapes as soft avoid areas so
         // auto-placed platters/labels NEVER land on top of the buttons they are pointing to.
         let mut target_avoids: Vec<[f64; 4]> = Vec::new();
+        let mut exact_target_boxes: Vec<[f64; 4]> = Vec::new();
         let mut sibling_target: Option<(f64, f64)> = None;
         for el in arr {
             let kind = el
@@ -1069,6 +1255,12 @@ fn resolve_screen_draw_payload(
                     {
                         if let Some((x1, y1, x2, y2)) = snapped {
                             sibling_target.get_or_insert(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
+                            exact_target_boxes.push([
+                                x1.min(x2),
+                                y1.min(y2),
+                                x1.max(x2),
+                                y1.max(y2),
+                            ]);
                             target_avoids.push([
                                 (x1.min(x2) - 24.0).max(0.0),
                                 (y1.min(y2) - 24.0).max(0.0),
@@ -1077,6 +1269,12 @@ fn resolve_screen_draw_payload(
                             ]);
                         } else {
                             sibling_target.get_or_insert((cx, cy));
+                            exact_target_boxes.push([
+                                (cx - 28.0).max(0.0),
+                                (cy - 28.0).max(0.0),
+                                (cx + 28.0).min(1000.0),
+                                (cy + 28.0).min(1000.0),
+                            ]);
                             target_avoids.push([
                                 (cx - 55.0).max(0.0),
                                 (cy - 55.0).max(0.0),
@@ -1091,6 +1289,7 @@ fn resolve_screen_draw_payload(
                         resolve_rect_target_norm(el, target_lbl, ax_snap)
                     {
                         sibling_target.get_or_insert(((rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5));
+                        exact_target_boxes.push([rx1, ry1, rx2, ry2]);
                         target_avoids.push([
                             (rx1 - 16.0).max(0.0),
                             (ry1 - 16.0).max(0.0),
@@ -1134,6 +1333,12 @@ fn resolve_screen_draw_payload(
                     if let Some((tx, ty, snapped)) = target_hit {
                         if let Some((x1, y1, x2, y2)) = snapped {
                             sibling_target.get_or_insert(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
+                            exact_target_boxes.push([
+                                x1.min(x2),
+                                y1.min(y2),
+                                x1.max(x2),
+                                y1.max(y2),
+                            ]);
                             target_avoids.push([
                                 (x1.min(x2) - 24.0).max(0.0),
                                 (y1.min(y2) - 24.0).max(0.0),
@@ -1160,8 +1365,8 @@ fn resolve_screen_draw_payload(
                 .iter()
                 .any(|av| rects_overlap_norm(anchor.rect_norm, *av))
         };
+        let mut badge_occupied: Vec<[f64; 4]> = Vec::new();
 
-        let has_spatial_pointer = has_spatial_pointer_element(arr);
         if sibling_target.is_none() {
             sibling_target = first_pointer_target(arr);
         }
@@ -1256,54 +1461,63 @@ fn resolve_screen_draw_payload(
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let align = el.get("align").and_then(Value::as_str).unwrap_or("left");
-                    let (est_w, est_h) = estimate_label_norm_size(text, style, size);
+                    let (est_w, est_h) = estimate_badge_norm_size(text, geom);
 
-                    let (nx, ny, dark_bg, rect_norm) =
-                        if let Some(anchor) = locked.filter(|a| anchor_clear(a)) {
-                            (
-                                anchor.rect_norm[0],
-                                anchor.rect_norm[1],
-                                anchor.dark_bg,
-                                anchor.rect_norm,
-                            )
-                        } else {
-                            match (
-                                el.get("x").and_then(Value::as_f64),
-                                el.get("y").and_then(Value::as_f64),
-                            ) {
-                                (Some(x), Some(y)) => {
-                                    let r = [x, y, (x + est_w).min(980.0), (y + est_h).min(960.0)];
-                                    let luma = sample_region_luma(luma_sig, r[0], r[1], r[2], r[3]);
-                                    (x, y, luma < 132.0, r)
-                                }
-                                _ => {
-                                    let near = el
-                                        .get("near_x")
-                                        .and_then(Value::as_f64)
-                                        .zip(el.get("near_y").and_then(Value::as_f64))
-                                        .or(sibling_target);
-                                    let open = find_open_space_with_motion(
-                                        luma_sig,
-                                        motion_map.as_deref(),
-                                        est_w,
-                                        est_h,
-                                        near,
-                                        &used_norm,
-                                    );
-                                    (open.x1, open.y1, open.is_dark_bg(), open.as_array())
-                                }
+                    let rect_norm = if let Some(anchor) = locked.filter(|a| {
+                        anchor_clear(a)
+                            && !badge_occupied
+                                .iter()
+                                .any(|ob| rects_overlap_norm(a.rect_norm, *ob))
+                    }) {
+                        anchor.rect_norm
+                    } else {
+                        match (
+                            el.get("x").and_then(Value::as_f64),
+                            el.get("y").and_then(Value::as_f64),
+                        ) {
+                            (Some(x), Some(y)) => place_label_badge_avoiding_targets(
+                                x,
+                                y,
+                                est_w,
+                                est_h,
+                                &exact_target_boxes,
+                                &badge_occupied,
+                            ),
+                            _ => {
+                                let near = el
+                                    .get("near_x")
+                                    .and_then(Value::as_f64)
+                                    .zip(el.get("near_y").and_then(Value::as_f64))
+                                    .or(sibling_target);
+                                let open = find_open_space_with_motion(
+                                    luma_sig,
+                                    motion_map.as_deref(),
+                                    est_w,
+                                    est_h,
+                                    near,
+                                    &used_norm,
+                                );
+                                place_label_badge_avoiding_targets(
+                                    open.x1,
+                                    open.y1,
+                                    est_w,
+                                    est_h,
+                                    &exact_target_boxes,
+                                    &badge_occupied,
+                                )
                             }
-                        };
+                        }
+                    };
+                    let (nx, ny) = (rect_norm[0], rect_norm[1]);
                     used_norm.push(rect_norm);
+                    badge_occupied.push(rect_norm);
                     placed_cards.push((card_id.clone(), rect_norm));
                     let (lx, ly) = geom.norm_to_logical(nx, ny);
-                    let max_width = locked
-                        .map(|a| a.max_width)
-                        .or_else(|| el.get("max_width").and_then(Value::as_f64))
-                        .unwrap_or_else(|| {
-                            ((rect_norm[2] - rect_norm[0]) / 1000.0 * geom.logical_width)
-                                .clamp(260.0, 880.0)
-                        });
+                    let max_width = el
+                        .get("max_width")
+                        .and_then(Value::as_f64)
+                        .map(|w| w.clamp(120.0, 320.0))
+                        .unwrap_or(280.0);
                     let mut obj = json!({
                         "id": card_id,
                         "kind": "label",
@@ -1314,7 +1528,7 @@ fn resolve_screen_draw_payload(
                         "style": style,
                         "emphasized": emphasized,
                         "align": align,
-                        "dark_bg": dark_bg,
+                        "dark_bg": true,
                         "streaming": false,
                     });
                     if let Some(sz) = size {
@@ -1404,6 +1618,7 @@ fn resolve_screen_draw_payload(
                         }
                     };
                     used_norm.push(r);
+                    badge_occupied.push(r);
                     placed_cards.push((card_id.clone(), r));
                     let (lx1, ly1) = geom.norm_to_logical(r[0], r[1]);
                     let (lx2, ly2) = geom.norm_to_logical(r[2], r[3]);
@@ -3148,5 +3363,66 @@ mod tests {
         .unwrap();
         assert_eq!(dark_pay["dark_bg"], true);
         assert_eq!(dark_pay["elements"][0]["dark_bg"], true);
+    }
+
+    #[test]
+    fn multiple_platters_consolidate_into_one_and_label_badges_avoid_sibling_rects() {
+        let frames = FrameHub::new();
+        let geom = DisplayGeometry {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1440.0,
+            logical_height: 900.0,
+            scale_factor: 2.0,
+        };
+        frames.push_bgra(32, 32, 32 * 4, geom, vec![250u8; 32 * 32 * 4]);
+
+        // Reproduce Screenshot 2: 3 separate short platters + a label sitting directly on top
+        // of its sibling `rect` (`audio 必选对象` on `[295, 635, 385, 670]`).
+        let input = json!({
+            "clear": true,
+            "elements": [
+                { "kind": "rect", "x1": 295, "y1": 635, "x2": 385, "y2": 670 },
+                { "kind": "label", "x": 300, "y": 640, "text": "audio 必选对象" },
+                { "kind": "platter", "body": "model 固定值 1.3.0.0" },
+                { "kind": "platter", "body": "调用入口：WebSocket 路径" },
+                { "kind": "platter", "body": "输出示例 session.created" }
+            ]
+        });
+
+        let (payload, _, _, _) =
+            resolve_screen_draw_payload(&frames, &input.to_string(), None, None, None, false, None)
+                .unwrap();
+        let els = payload["elements"].as_array().unwrap();
+
+        // All 3 short platters must merge into ONE single Dark Obsidian summary platter with 3 items!
+        let platters: Vec<&Value> = els.iter().filter(|e| e["kind"] == "platter").collect();
+        assert_eq!(
+            platters.len(),
+            1,
+            "multiple platters in one draw batch must consolidate into one summary card"
+        );
+        assert_eq!(platters[0]["dark_bg"], true);
+        let items = platters[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0], "model 固定值 1.3.0.0");
+
+        // Label badge must NOT overlap its sibling `rect` (snapped cleanly outside!) and stays dark.
+        let rect = els.iter().find(|e| e["kind"] == "rect").unwrap();
+        let lbl = els.iter().find(|e| e["kind"] == "label").unwrap();
+        assert_eq!(lbl["dark_bg"], true);
+        let lx = lbl["x"].as_f64().unwrap();
+        let ly = lbl["y"].as_f64().unwrap();
+        let rx1 = rect["x1"].as_f64().unwrap();
+        let ry1 = rect["y1"].as_f64().unwrap();
+        let rx2 = rect["x2"].as_f64().unwrap();
+        let ry2 = rect["y2"].as_f64().unwrap();
+        let badge_box = [lx, ly, lx + 120.0, ly + 28.0];
+        let target_box = [rx1, ry1, rx2, ry2];
+        assert!(
+            !rects_overlap_norm(badge_box, target_box),
+            "label badge {badge_box:?} must never overlap sibling rect {target_box:?}"
+        );
     }
 }

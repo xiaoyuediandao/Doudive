@@ -52,10 +52,11 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
                 [glass setValue:@(cornerRadius) forKey:@"cornerRadius"];
             }
             if ([glass respondsToSelector:@selector(setTintColor:)]) {
-                // Single-layer optical tint: preserves live Apple Liquid Glass refraction while
-                // guaranteeing >= 7:1 white-text legibility over bright white webpages AND dark IDEs.
+                // Deep smoked obsidian optical tint: stays rich obsidian (~#222630, >=14:1 contrast
+                // for white text) even directly over pure #FFFFFF webpages while preserving live
+                // macOS 26/27 Liquid Glass edge refraction — never washes out to battleship gray.
                 NSColor *tint = darkFallback
-                    ? [NSColor colorWithSRGBRed:0.05 green:0.07 blue:0.11 alpha:0.56]
+                    ? [NSColor colorWithSRGBRed:0.04 green:0.05 blue:0.08 alpha:0.86]
                     : [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.52];
                 [glass setValue:tint forKey:@"tintColor"];
             }
@@ -68,8 +69,9 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
             contentView.layer.cornerRadius = cornerRadius;
             contentView.layer.masksToBounds = YES;
             if (darkFallback) {
-                // Subtle whisper veil (NOT an opaque slab!) + crisp 0.5pt Apple specular hairline.
-                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.06 blue:0.10 alpha:0.14].CGColor;
+                // Proven deep obsidian veil so pure #FFFFFF behind-window webpages never bleach
+                // NSGlassEffectView into low-contrast gray, paired with a crisp 0.5pt specular edge.
+                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:0.05 green:0.06 blue:0.09 alpha:0.68].CGColor;
                 contentView.layer.borderWidth = 0.5;
                 contentView.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
             } else {
@@ -92,7 +94,7 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
     ve.layer.cornerRadius = cornerRadius;
     ve.layer.masksToBounds = YES;
     if (darkFallback) {
-        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:0.05 green:0.07 blue:0.11 alpha:0.50].CGColor;
+        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:0.05 green:0.06 blue:0.09 alpha:0.72].CGColor;
         ve.layer.borderWidth = 0.5;
         ve.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
     } else {

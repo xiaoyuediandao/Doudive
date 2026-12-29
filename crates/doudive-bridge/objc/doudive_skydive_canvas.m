@@ -283,7 +283,7 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
     return found;
 }
 
-// --- Bare Giant Display Label Layer (AppKit drawInContext for flawless SF Symbols + shadows) ---
+// --- Compact Dark Obsidian Callout Badge Layer (unified with Liquid Glass platters) ---
 @interface DDSkydiveLabelView : NSView
 @property (nonatomic, copy) NSAttributedString *attributed;
 @property (nonatomic, copy) NSString *elementId;
@@ -299,8 +299,26 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     if (!self.attributed.length) return;
-    NSRect inset = NSInsetRect(self.bounds, 10, 8);
-    [self.attributed drawWithRect:inset
+    // Render every spatial tag inside a sleek Dark Obsidian badge pill with 0.5pt specular edge
+    // so tags NEVER print raw unboxed black ink on top of webpage text!
+    NSRect pillRect = NSInsetRect(self.bounds, 6.0, 6.0);
+    CGFloat radius = MIN(9.5, floor(NSHeight(pillRect) * 0.5));
+    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:radius yRadius:radius];
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *sh = [[NSShadow alloc] init];
+    sh.shadowOffset = NSMakeSize(0, -1.0);
+    sh.shadowBlurRadius = 4.5;
+    sh.shadowColor = [[NSColor blackColor] colorWithAlphaComponent:0.28];
+    [sh set];
+    [[NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:0.90] setFill];
+    [pill fill];
+    [NSGraphicsContext restoreGraphicsState];
+    [[[NSColor whiteColor] colorWithAlphaComponent:0.22] setStroke];
+    pill.lineWidth = 0.75;
+    [pill stroke];
+
+    NSRect textRect = NSInsetRect(pillRect, 10.0, 4.0);
+    [self.attributed drawWithRect:textRect
                           options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
 }
 @end
@@ -506,6 +524,7 @@ static CGPoint gSkyScreenOrigin = {0, 0};
 static NSMutableDictionary<NSString *, DDSkydiveElementRecord *> *gSkyElements = nil;
 static DDSkydiveClosePillPanel *gSkyClosePill = nil;
 static id gSkyHoverMonitor = nil;
+static id gSkyScrollMonitor = nil;
 static id gSkyAppObserver = nil;
 static NSTimer *gSkyTrackTimer = nil;
 static BOOL gSkyHiddenByAppSwitch = NO;
@@ -522,6 +541,10 @@ static void DDSkydiveStopTracking(void) {
     if (gSkyHoverMonitor) {
         [NSEvent removeMonitor:gSkyHoverMonitor];
         gSkyHoverMonitor = nil;
+    }
+    if (gSkyScrollMonitor) {
+        [NSEvent removeMonitor:gSkyScrollMonitor];
+        gSkyScrollMonitor = nil;
     }
     if (gSkyAppObserver) {
         [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:gSkyAppObserver];
@@ -795,6 +818,23 @@ static void DDSkydiveEnsureTracking(void) {
             }
         }];
     }
+    if (!gSkyScrollMonitor) {
+        // When the user scrolls the bound webpage/document, gracefully dismiss stale
+        // coordinate-locked spatial vectors/badges so boxes never float out-of-sync over
+        // scrolled cards (while preserving draggable summary platters!).
+        gSkyScrollMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
+                                                                   handler:^(NSEvent *ev) {
+            if (!gSkyElements.count || gSkyHiddenByAppSwitch) return;
+            if (fabs(ev.scrollingDeltaY) < 2.5 && fabs(ev.scrollingDeltaX) < 2.5) return;
+            NSArray<NSString *> *keys = [gSkyElements.allKeys copy];
+            for (NSString *k in keys) {
+                DDSkydiveElementRecord *rec = gSkyElements[k];
+                if (rec && rec.platterPanel == nil && rec.attachedWindowId != 0) {
+                    DDSkydiveRemoveElement(k, YES);
+                }
+            }
+        }];
+    }
 }
 
 static void DDSkydiveApplySpringAnimation(CALayer *layer, CFTimeInterval delay) {
@@ -1047,32 +1087,52 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
     DDSkydiveComposePlatterDocs(el, panel.darkBg, streaming, &headerDoc, &bodyDoc, &copyText);
     panel.copyableText = copyText ?: @"";
 
-    CGFloat w = panel.cardWidth;
     CGFloat padX = 18.0;
     CGFloat padY = 14.0;
-    CGFloat innerW = w - padX * 2.0;
+    CGFloat maxW = MAX(220.0, panel.cardWidth);
+    CGFloat maxInnerW = maxW - padX * 2.0;
 
-    CGFloat headerH = 0.0;
+    CGFloat headerH = 0.0, headerW = 0.0;
     if (headerDoc.length) {
-        NSRect hb = [headerDoc boundingRectWithSize:NSMakeSize(innerW - 24.0, 200.0)
+        NSRect hb = [headerDoc boundingRectWithSize:NSMakeSize(maxInnerW - 24.0, 200.0)
                                             options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
         headerH = ceil(NSHeight(hb)) + 2.0;
+        headerW = ceil(NSWidth(hb)) + 24.0;
     }
-    CGFloat bodyH = 0.0;
+    CGFloat bodyH = 0.0, bodyW = 0.0;
     if (bodyDoc.length) {
-        NSRect bb = [bodyDoc boundingRectWithSize:NSMakeSize(innerW, 380.0)
+        NSRect bb = [bodyDoc boundingRectWithSize:NSMakeSize(maxInnerW, 380.0)
                                           options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
         bodyH = ceil(NSHeight(bb)) + 4.0;
+        bodyW = ceil(NSWidth(bb)) + 6.0;
+    }
+
+    // Shrink compact platters tightly around their real CoreText width (never 360px half-empty bars!).
+    CGFloat naturalW = MAX(headerW, bodyW) + padX * 2.0 + 10.0;
+    CGFloat w = MAX(148.0, MIN(maxW, ceil(naturalW)));
+    CGFloat innerW = w - padX * 2.0;
+    if (w < maxW - 2.0) {
+        if (headerDoc.length) {
+            NSRect hb = [headerDoc boundingRectWithSize:NSMakeSize(MAX(80.0, innerW - 24.0), 200.0)
+                                                options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+            headerH = ceil(NSHeight(hb)) + 2.0;
+        }
+        if (bodyDoc.length) {
+            NSRect bb = [bodyDoc boundingRectWithSize:NSMakeSize(MAX(80.0, innerW), 380.0)
+                                              options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+            bodyH = ceil(NSHeight(bb)) + 4.0;
+        }
     }
 
     BOOL hasBoth = (headerH > 0.0 && bodyH > 0.0);
     // 1:1 Skydive `PlatterGlassView` minimalism: clean 8pt typographic rhythm, zero hard divider clutter.
     CGFloat sectionGap = hasBoth ? 8.0 : 0.0;
-    CGFloat totalH = padY * 2.0 + headerH + sectionGap + bodyH;
-    totalH = MAX(50.0, MIN(440.0, ceil(totalH)));
+    CGFloat effectivePadY = (!hasBoth && (headerH + bodyH) <= 28.0) ? 12.0 : padY;
+    CGFloat totalH = effectivePadY * 2.0 + headerH + sectionGap + bodyH;
+    totalH = MAX(44.0, MIN(440.0, ceil(totalH)));
 
-    // Compact single-line platters adopt a true pill silhouette; multi-line cards use sleek 20pt squircle.
-    CGFloat effectiveRadius = (totalH <= 58.0 && !hasBoth) ? round(totalH * 0.5) : panel.requestedRadius;
+    // Compact single-line platters adopt a refined pill radius; multi-line cards use sleek 20pt squircle.
+    CGFloat effectiveRadius = (totalH <= 54.0 && !hasBoth) ? MIN(16.0, round(totalH * 0.5)) : panel.requestedRadius;
     effectiveRadius = MIN(effectiveRadius, floor(totalH * 0.5));
 
     NSScreen *screen = DDSkydiveScreenForRect(panel.logicalTopX + w * 0.5, panel.logicalTopY + totalH * 0.5, NULL);
@@ -1089,7 +1149,7 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
     DDSkydiveSetGlassCornerRadius(panel.glassContainer, effectiveRadius);
     panel.innerContent.frame = NSMakeRect(0, 0, w, totalH);
 
-    CGFloat cursorY = padY;
+    CGFloat cursorY = effectivePadY;
     if (headerH > 0.0) {
         panel.headerField.hidden = NO;
         panel.headerField.frame = NSMakeRect(padX, cursorY, innerW - 24.0, headerH + 2.0);
@@ -1245,19 +1305,13 @@ static NSAttributedString *DDSkydiveBuildLabelAttributed(NSDictionary *el,
                                                          NSFont **outFont,
                                                          NSTextAlignment *outAlign) {
     NSString *text = [el[@"text"] isKindOfClass:NSString.class] ? DDSkydiveStripTrailingDot(el[@"text"]) : @"";
-    BOOL darkBg = el[@"dark_bg"] ? [el[@"dark_bg"] boolValue] : YES;
-    NSString *style = [el[@"style"] isKindOfClass:NSString.class] ? el[@"style"] : @"title2";
-    double size = [el[@"size"] doubleValue];
-    BOOL emphasized = [el[@"emphasized"] boolValue];
     NSString *alignStr = [el[@"align"] isKindOfClass:NSString.class] ? [el[@"align"] lowercaseString] : @"left";
     NSTextAlignment align = [alignStr isEqualToString:@"center"] ? NSTextAlignmentCenter
         : ([alignStr isEqualToString:@"right"] ? NSTextAlignmentRight : NSTextAlignmentLeft);
-    NSFont *font = DDSkydiveFont(style, size, emphasized);
-    NSColor *defaultInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.98]
-        : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.96];
-    NSColor *ink = el[@"color"] ? DDSkydiveColor(el[@"color"], defaultInk) : defaultInk;
-    NSMutableAttributedString *attr = [DDSkydiveRichText(text, font, ink, align, 9.0, YES, darkBg) mutableCopy];
+    // Compact, high-contrast 12.5pt Semibold white copy inside Dark Obsidian badge pill.
+    NSFont *font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    NSColor *ink = [NSColor colorWithSRGBRed:0.99 green:0.99 blue:1.00 alpha:0.98];
+    NSMutableAttributedString *attr = [DDSkydiveRichText(text, font, ink, align, 3.0, NO, YES) mutableCopy];
     if (outFont) *outFont = font;
     if (outAlign) *outAlign = align;
     return attr;
@@ -1338,11 +1392,11 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 NSFont *font = nil;
                 NSTextAlignment align = NSTextAlignmentLeft;
                 NSAttributedString *attr = DDSkydiveBuildLabelAttributed(el, &font, &align);
-                CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? (CGFloat)[el[@"max_width"] doubleValue] : 820.0;
-                NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 24.0, 560.0)
+                CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? MIN(320.0, (CGFloat)[el[@"max_width"] doubleValue]) : 280.0;
+                NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 32.0, 200.0)
                                                      options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 36.0);
-                CGFloat vh = MAX(ceil(font.pointSize * 1.45) + 20.0, ceil(NSHeight(measured)) + 26.0);
+                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 34.0);
+                CGFloat vh = MAX(32.0, ceil(NSHeight(measured)) + 20.0);
                 if (!streaming && el[@"x"] && el[@"y"]) {
                     CGFloat newX = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
                     CGFloat newY = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
@@ -1402,11 +1456,11 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 NSTextAlignment align = NSTextAlignmentLeft;
                 NSAttributedString *attr = DDSkydiveBuildLabelAttributed(el, &font, &align);
 
-                CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? (CGFloat)[el[@"max_width"] doubleValue] : 820.0;
-                NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 24.0, 560.0)
+                CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? MIN(320.0, (CGFloat)[el[@"max_width"] doubleValue]) : 280.0;
+                NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 32.0, 200.0)
                                                      options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 36.0);
-                CGFloat vh = MAX(ceil(font.pointSize * 1.45) + 20.0, ceil(NSHeight(measured)) + 26.0);
+                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 34.0);
+                CGFloat vh = MAX(32.0, ceil(NSHeight(measured)) + 20.0);
                 CGFloat rawX = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat rawY = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
                 CGFloat sx = rawX;

@@ -203,7 +203,7 @@ pub fn screen_draw_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_draw",
-        "description": "统一通透深色液态玻璃桌面画布（可附简短 `spoken` 语音），日常问答、总结与页面标注的唯一首选。**保持输出极简高效（单次总字数尽量 ≤ 200 字）**：\n- `platter`（结论/摘要/清单首选）：统一通透黑曜石液态玻璃浮板；`title` + 可选 `subtitle` + `items`（≤ 6 条、每条 ≤ 35 字，支持 `**加粗**`、`[x]`/`[ ]` 绿勾清单），**多分类拆进 `items` 勿挤成 `body` 墙**；省略 x1/y1/x2/y2 自动边缘避让，末尾勿加 `●`。\n- `rect`/`box`/`fill`/`arc`/`line`/`polyline`/`circle`（0–1000，带 `target` 如 `e14`）：标 ≥2 个条目严禁叠画大圆，统一用紧贴目标的 `rect` 或细弯弧 `arc`；`circle` 仅用于单点小按钮。\n- `label`：≤16 字现场贴标。支持 `id`、`remove_ids`、`clear`、`attach_window`。",
+        "description": "统一深色黑曜石液态玻璃桌面画布（可附简短 `spoken` 语音），日常问答、总结与页面标注的唯一首选。**保持输出极简高效（单次总字数尽量 ≤ 200 字）**：\n- `platter`（结论/摘要/清单首选，**单次最多 1 个 `platter`**）：统一深色黑曜石液态玻璃浮板；`title` + 可选 `subtitle` + `items`（≤ 6 条、每条 ≤ 35 字，支持 `**加粗**`、`[x]`/`[ ]` 绿勾清单），**多条结论全部合并进同一个 `platter` 的 `items`，严禁拆成多个零散 `platter`**；省略 x1/y1/x2/y2 自动边缘避让，末尾勿加 `●`。\n- `rect`/`box`/`fill`/`arc`/`line`/`polyline`/`circle`（0–1000，带 `target` 如 `e14`）：标 ≥2 个条目严禁叠画大圆，统一用紧贴目标的 `rect` 或细弯弧 `arc`；`circle` 仅用于单点小按钮。\n- `label`：≤16 字深色胶囊短标签（自动避让目标框不遮挡正文）。支持 `id`、`remove_ids`、`clear`、`attach_window`。",
         "parameters": {
             "type": "object",
             "properties": {

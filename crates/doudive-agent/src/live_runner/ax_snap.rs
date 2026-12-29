@@ -535,6 +535,12 @@ pub(crate) fn resolve_ax_bounds_for_box(
         let ecx = (ex1 + ex2) * 0.5;
         let ecy = (ey1 + ey2) * 0.5;
 
+        // Guard against DOM cards partially scrolled behind a sticky top navbar whose unclipped
+        // AX bounding box protrudes upward into the browser/header chrome!
+        if (ey1 < 55.0 && by1 >= 70.0) || (ecy - cy).abs() > 42.0 {
+            continue;
+        }
+
         if ecx >= bx1 - 4.0 && ecx <= bx2 + 4.0 && ecy >= by1 - 4.0 && ecy <= by2 + 4.0 {
             centers_inside += 1;
             if centers_inside >= 2 {
