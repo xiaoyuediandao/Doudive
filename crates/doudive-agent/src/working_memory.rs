@@ -17,6 +17,7 @@ const MAX_LOCATIONS: usize = 12;
 const MAX_FINDINGS: usize = 16;
 const MAX_FINDING_CHARS: usize = 260;
 const MAX_FAILURES: usize = 8;
+const MAX_VISITED_TARGETS: usize = 12;
 const MAX_RECENT_STEPS: usize = 12;
 
 fn clip_chars(s: &str, max: usize) -> String {
@@ -76,6 +77,9 @@ pub(crate) struct TaskWorkingMemory {
     pub observation_notes: Vec<String>,
     /// `(action_summary, count)` for failed or no-effect operations.
     pub failed_actions: Vec<(String, u32)>,
+    /// `(normalized_target, visit_count)` for clicked cards/controls so chain compactions never
+    /// suffer Groundhog-Day amnesia and re-open already-inspected items.
+    pub visited_targets: Vec<(String, u32)>,
     pub recent_steps: VecDeque<String>,
 }
 
@@ -202,6 +206,37 @@ impl TaskWorkingMemory {
         self.failed_actions.push((key, 1));
     }
 
+    pub(crate) fn record_visited_target(&mut self, raw_target: &str) {
+        let trimmed = raw_target.trim();
+        let stripped = if let Some(rest) = trimmed.strip_prefix('e') {
+            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                let after = rest[digits..].trim_start();
+                if !after.is_empty() {
+                    after
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+        let clean = clip_chars(stripped, 42);
+        if clean.chars().count() < 2 {
+            return;
+        }
+        if let Some(entry) = self.visited_targets.iter_mut().find(|(k, _)| k == &clean) {
+            entry.1 = entry.1.saturating_add(1);
+            return;
+        }
+        if self.visited_targets.len() >= MAX_VISITED_TARGETS {
+            self.visited_targets.remove(0);
+        }
+        self.visited_targets.push((clean, 1));
+    }
+
     /// Renders a focused cross-app handoff block when the foreground application changes on an
     /// unbroken chain (e.g. after exploring Books pages and switching to Antigravity IDE), so the
     /// model arrives with its complete multi-phase objective and accumulated learning notes instead
@@ -257,27 +292,40 @@ impl TaskWorkingMemory {
     ///   reminder if repeated failures occurred.
     pub(crate) fn render_for_prompt(&self, chain_broken: bool) -> String {
         if !chain_broken {
-            if self.failed_actions.is_empty() {
-                return String::new();
+            let mut out = String::new();
+            if !self.failed_actions.is_empty() {
+                let recent_fails: Vec<String> = self
+                    .failed_actions
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .rev()
+                    .map(|(k, n)| {
+                        if *n > 1 {
+                            format!("{k} ×{n}")
+                        } else {
+                            k.clone()
+                        }
+                    })
+                    .collect();
+                out.push_str(&format!(
+                    "[避坑提醒：以下尝试已失败或无进展，请勿重复，直接换路径] {}\n",
+                    recent_fails.join("；")
+                ));
             }
-            let recent_fails: Vec<String> = self
-                .failed_actions
+            let repeated: Vec<String> = self
+                .visited_targets
                 .iter()
-                .rev()
-                .take(3)
-                .rev()
-                .map(|(k, n)| {
-                    if *n > 1 {
-                        format!("{k} ×{n}")
-                    } else {
-                        k.clone()
-                    }
-                })
+                .filter(|(_, n)| *n >= 2)
+                .map(|(k, n)| format!("{k} ×{n}"))
                 .collect();
-            return format!(
-                "[避坑提醒：以下尝试已失败或无进展，请勿重复，直接换路径] {}\n",
-                recent_fails.join("；")
-            );
+            if !repeated.is_empty() {
+                out.push_str(&format!(
+                    "[防循环提醒：以下目标已重复点开过，严禁再进同一循环，请换搜索/换路径或直接汇总结果] {}\n",
+                    repeated.join("；")
+                ));
+            }
+            return out;
         }
 
         let mut lines = Vec::new();
@@ -324,6 +372,23 @@ impl TaskWorkingMemory {
                 })
                 .collect();
             lines.push(format!("- 失败/无效路径（勿重复）：{}", fails.join("；")));
+        }
+        if !self.visited_targets.is_empty() {
+            let visited: Vec<String> = self
+                .visited_targets
+                .iter()
+                .map(|(k, n)| {
+                    if *n > 1 {
+                        format!("{k} ×{n}")
+                    } else {
+                        k.clone()
+                    }
+                })
+                .collect();
+            lines.push(format!(
+                "- 已点开/查看过的目标（若已看清请勿重复点击，继续找其他目标或用搜索框）：{}",
+                visited.join("；")
+            ));
         }
         if !self.recent_steps.is_empty() {
             let steps: Vec<&str> = self.recent_steps.iter().map(String::as_str).collect();
@@ -419,5 +484,24 @@ mod tests {
         let rebased = mem.render_for_prompt(true);
         assert!(rebased.contains("跨页观察笔记（模型自记，待核实/参考）"));
         assert!(!rebased.contains("已核实结论/证据"));
+    }
+
+    #[test]
+    fn tracks_visited_targets_stripping_ax_ids_and_warns_on_repeats() {
+        let mut mem = TaskWorkingMemory::new("查看火山方舟最新模型");
+        mem.record_visited_target("Doubao-Seed-Realtime-1.0");
+        mem.record_visited_target("e2509 返回模型广场");
+        mem.record_visited_target("e2785 返回模型广场");
+        mem.record_visited_target("Doubao-Seed-Realtime-1.0");
+
+        let unbroken = mem.render_for_prompt(false);
+        assert!(unbroken.contains("防循环提醒"));
+        assert!(unbroken.contains("Doubao-Seed-Realtime-1.0 ×2"));
+        assert!(unbroken.contains("返回模型广场 ×2"));
+        assert!(!unbroken.contains("e2509"));
+
+        let rebased = mem.render_for_prompt(true);
+        assert!(rebased.contains("已点开/查看过的目标"));
+        assert!(rebased.contains("Doubao-Seed-Realtime-1.0 ×2"));
     }
 }

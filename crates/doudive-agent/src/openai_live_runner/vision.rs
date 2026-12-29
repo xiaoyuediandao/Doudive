@@ -32,13 +32,50 @@ pub(super) fn effective_flagship_speed(
     }
 }
 
-/// Detects consecutive duplicate actions (`A, A`) or 2-step oscillation (`A, B, A, B`).
+/// Detects consecutive duplicates (`A, A`), 2-step / 3-step cycles (`A, B, A, B` or
+/// `A, B, C, A, B, C`), or multi-step navigation loops where the same click/fill target repeats
+/// after an intermediate click (like a Back button) also repeated within the recent window.
 pub(super) fn is_action_oscillating(recent: &VecDeque<String>) -> bool {
     let n = recent.len();
     if n >= 2 && recent[n - 1] == recent[n - 2] {
         return true;
     }
-    n >= 4 && recent[n - 1] == recent[n - 3] && recent[n - 2] == recent[n - 4]
+    if n >= 4 && recent[n - 1] == recent[n - 3] && recent[n - 2] == recent[n - 4] {
+        return true;
+    }
+    if n >= 6
+        && recent[n - 1] == recent[n - 4]
+        && recent[n - 2] == recent[n - 5]
+        && recent[n - 3] == recent[n - 6]
+    {
+        return true;
+    }
+    // Catch longer scroll-interleaved navigation loops (e.g. `Click Card A -> Back -> Click Card B
+    // -> Back -> Click Card A`): if the latest click/fill target already appeared earlier in the
+    // window AND either appeared >= 2 prior times OR another action between the two visits also
+    // repeated, trigger oscillation recovery immediately.
+    if n >= 5 {
+        let last = &recent[n - 1];
+        if last.starts_with("click:") || last.starts_with("modclick:") || last.starts_with("fill:")
+        {
+            let prior_indices: Vec<usize> = (0..n - 1).filter(|&i| &recent[i] == last).collect();
+            if prior_indices.len() >= 2 {
+                return true;
+            }
+            if let Some(&prev_idx) = prior_indices.last() {
+                for i in (prev_idx + 1)..(n - 1) {
+                    if recent
+                        .iter()
+                        .enumerate()
+                        .any(|(j, k)| j != i && k == &recent[i])
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A model can describe the same control several ways. Look for a return
@@ -606,11 +643,27 @@ pub(super) fn action_history_label(action: &AgentAction) -> String {
     }
 }
 
+/// Strips ephemeral per-snapshot AX element IDs (`e2509 返回模型广场` -> `返回模型广场`)
+/// so repeated clicks on the same logical control across page reloads share one stable key.
+pub(super) fn normalize_oscillation_target(target: &str) -> &str {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix('e') {
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            let after = rest[digits..].trim_start();
+            if !after.is_empty() {
+                return after;
+            }
+        }
+    }
+    trimmed
+}
+
 pub(super) fn action_oscillation_key(action: &AgentAction) -> String {
     match action {
         AgentAction::Click { x, y, target } => format!(
             "click:{}:{},{}",
-            clip(target.trim(), 16),
+            clip(normalize_oscillation_target(target), 16),
             (*x / 20.0).round() as i32,
             (*y / 20.0).round() as i32
         ),
@@ -623,7 +676,7 @@ pub(super) fn action_oscillation_key(action: &AgentAction) -> String {
         } => format!(
             "longpress:{}:{}:{},{}",
             if *right_button { "r" } else { "l" },
-            clip(target.trim(), 16),
+            clip(normalize_oscillation_target(target), 16),
             (*x / 20.0).round() as i32,
             (*y / 20.0).round() as i32
         ),
@@ -635,13 +688,13 @@ pub(super) fn action_oscillation_key(action: &AgentAction) -> String {
         } => format!(
             "modclick:{}:{}:{},{}",
             modifiers.join("+"),
-            clip(target.trim(), 16),
+            clip(normalize_oscillation_target(target), 16),
             (*x / 20.0).round() as i32,
             (*y / 20.0).round() as i32
         ),
         AgentAction::Fill { x, y, target, .. } => format!(
             "fill:{}:{},{}",
-            clip(target.trim(), 16),
+            clip(normalize_oscillation_target(target), 16),
             (*x / 20.0).round() as i32,
             (*y / 20.0).round() as i32
         ),

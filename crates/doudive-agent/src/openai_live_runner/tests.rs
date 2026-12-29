@@ -1861,9 +1861,9 @@ fn chain_token_tracking_and_open_app_failure_recovery_prevent_amnesia_and_deadlo
 
 #[test]
 fn ark_sliding_compaction_oscillation_cooldown_and_zombie_type_lock_recovery() {
-    // 1) Backend-specific chain budgets: Ark compacts tightly (14k cross-turn, 24k in-task),
-    //    while OpenAI persistent WS keeps 20k cross-turn / 32k in-task healthy chain continuity.
-    assert_eq!(max_chain_input_tokens_for_backend(true), 24_000);
+    // 1) Backend-specific chain budgets: Ark audio-free chains keep 36k in-task continuity
+    //    (14k cross-turn), while OpenAI persistent WS keeps 20k cross-turn / 32k in-task.
+    assert_eq!(max_chain_input_tokens_for_backend(true), 36_000);
     assert_eq!(max_chain_input_tokens_for_backend(false), 32_000);
     let warm_ok = ArkWarmChain {
         base_url: doudive_config::DEFAULT_ARK_BASE_URL.into(),
@@ -2693,7 +2693,7 @@ fn eco_two_stage_deadlock_rescue_and_chain_limits_behave_safely() {
     assert_eq!(CROSS_TURN_MAX_CHAIN_INPUT_TOKENS, 20_000);
     assert_eq!(FLAGSHIP_MAX_CHAIN_INPUT_TOKENS, 32_000);
     assert_eq!(max_chain_input_tokens_for_backend(false), 32_000);
-    assert_eq!(max_chain_input_tokens_for_backend(true), 24_000);
+    assert_eq!(max_chain_input_tokens_for_backend(true), 36_000);
 }
 
 #[test]
@@ -3133,4 +3133,72 @@ fn active_barge_in_cooldown_always_emits_paired_speech_discarded_event() {
     assert_eq!(s2, 1, "second burst onset observed");
     assert_eq!(a2, 0, "second burst suppressed by cooldown");
     assert_eq!(d2, 1, "cooldown suppression must emit SpeechDiscarded");
+}
+
+#[test]
+fn oscillation_detector_strips_ephemeral_ax_ids_and_catches_navigation_loops() {
+    let mut keys = VecDeque::new();
+    let clicks = [
+        AgentAction::Click {
+            x: 273.0,
+            y: 740.0,
+            target: "Doubao-Seed-Realtime-1.0".into(),
+        },
+        AgentAction::Click {
+            x: 24.0,
+            y: 182.0,
+            target: "e2509 返回模型广场".into(),
+        },
+        AgentAction::Click {
+            x: 572.0,
+            y: 530.0,
+            target: "Doubao-流式语音识别".into(),
+        },
+        AgentAction::Click {
+            x: 24.0,
+            y: 182.0,
+            target: "e2785 返回模型广场".into(),
+        },
+    ];
+    for action in &clicks {
+        keys.push_back(action_oscillation_key(action));
+        assert!(!is_action_oscillating(&keys));
+    }
+    // Same back button with different ephemeral AX IDs MUST produce identical oscillation keys.
+    assert_eq!(keys[1], keys[3]);
+    assert!(keys[1].contains("返回模型广场"));
+    assert!(!keys[1].contains("e2509"));
+
+    // Revisiting `Doubao-Seed-Realtime-1.0` after intermediate `返回模型广场` repeated triggers
+    // oscillation recovery immediately instead of looping 23 steps.
+    keys.push_back(action_oscillation_key(&clicks[0]));
+    assert!(
+        is_action_oscillating(&keys),
+        "scroll-interleaved card -> back -> card2 -> back -> card loop must trigger recovery"
+    );
+}
+
+#[test]
+fn voice_context_captured_clips_are_not_reattached_on_compaction_or_rebase() {
+    let mut vc = VoiceContext::default();
+    vc.push(vec![1, 2, 3, 4]);
+    let mut parts = Vec::new();
+    // Before record_intent captures the goal, cold rebase still attaches clip 1.
+    assert!(vc.attach(&mut parts, false));
+    assert_eq!(parts.len(), 1);
+
+    // Once record_intent persists the text goal into TaskWorkingMemory, cold rebase /
+    // compaction attaches ZERO raw WAV clips so Ark implicit KV caching stays hot.
+    vc.acknowledge();
+    vc.mark_captured();
+    assert!(vc.all_captured());
+    parts.clear();
+    assert!(!vc.attach(&mut parts, false));
+    assert!(parts.is_empty());
+
+    // A brand-new mid-task voice clip MUST still attach until it is captured too.
+    vc.push(vec![5, 6, 7, 8]);
+    assert!(!vc.all_captured());
+    assert!(vc.attach(&mut parts, false));
+    assert_eq!(parts.len(), 1);
 }

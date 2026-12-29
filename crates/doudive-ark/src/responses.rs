@@ -128,6 +128,21 @@ pub struct ResponsesTurnRequest {
     pub max_output_tokens: Option<u32>,
 }
 
+/// Platform-neutral streaming Responses API turn with caller-supplied system prompt and tool schemas
+/// (used by PICO Space Pro / Android spatial runtime while reusing Ark & OpenAI transport logic).
+#[derive(Debug, Clone)]
+pub struct SpatialTurnRequest {
+    pub model: String,
+    pub speed: ModelSpeed,
+    pub system_instructions: String,
+    pub tools: Vec<Value>,
+    pub previous_response_id: Option<String>,
+    pub enable_session_cache: bool,
+    pub tool_outputs: Vec<(String, String)>,
+    pub parts: Vec<MultimodalPart>,
+    pub max_output_tokens: Option<u32>,
+}
+
 #[derive(Clone)]
 pub struct ResponsesClient {
     credential_epoch: std::sync::Arc<()>,
@@ -947,6 +962,128 @@ impl ResponsesClient {
             .await
     }
 
+    /// Streams a platform-neutral Responses API turn with custom system instructions and tools
+    /// (Volcengine Ark Doubao-Seed and OpenAI GPT-6.x Responses API).
+    pub async fn stream_spatial_turn(
+        &self,
+        req: SpatialTurnRequest,
+        tx: Option<mpsc::UnboundedSender<StreamEvent>>,
+        options: InferenceOptions,
+    ) -> Result<TurnCompletion> {
+        let openai_mode =
+            options.openai_backend || is_openai_model_or_url(&self.base_url, &req.model);
+        let req_model = req.model.clone();
+        let req_speed = req.speed;
+        let enable_session_cache = req.enable_session_cache;
+        let http_allows_chain = !openai_mode && enable_session_cache;
+        let prev_id = if http_allows_chain {
+            req.previous_response_id.clone()
+        } else {
+            None
+        };
+        let tool_outputs = if http_allows_chain {
+            req.tool_outputs.clone()
+        } else {
+            Vec::new()
+        };
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut input_items: Vec<Value> = Vec::new();
+        if prev_id.is_none() && !req.system_instructions.trim().is_empty() {
+            input_items.push(json!({
+                "type": "message",
+                "role": "system",
+                "content": [{ "type": "input_text", "text": req.system_instructions }]
+            }));
+        }
+        for (call_id, output) in &tool_outputs {
+            input_items.push(json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output
+            }));
+        }
+        let mut user_content: Vec<Value> = Vec::new();
+        for part in &req.parts {
+            match part {
+                MultimodalPart::Text(t) => {
+                    user_content.push(json!({ "type": "input_text", "text": t }));
+                }
+                MultimodalPart::ImageJpeg { bytes, detail } => {
+                    let encoded = b64.encode(bytes);
+                    user_content.push(json!({
+                        "type": "input_image",
+                        "image_url": format!("data:image/jpeg;base64,{encoded}"),
+                        "detail": detail,
+                    }));
+                }
+                MultimodalPart::AudioWav { bytes } => {
+                    if !openai_mode || doudive_config::is_openai_native_audio_model(&req.model) {
+                        let encoded = b64.encode(bytes);
+                        user_content.push(json!({
+                            "type": "input_audio",
+                            "audio_url": format!("data:audio/wav;base64,{encoded}"),
+                        }));
+                    }
+                }
+                MultimodalPart::VideoMp4 { bytes, fps } => {
+                    if !openai_mode {
+                        let encoded = b64.encode(bytes);
+                        user_content.push(json!({
+                            "type": "input_video",
+                            "video_url": format!("data:video/mp4;base64,{encoded}"),
+                            "fps": fps,
+                        }));
+                    }
+                }
+            }
+        }
+        if !user_content.is_empty() {
+            input_items.push(json!({
+                "type": "message",
+                "role": "user",
+                "content": user_content,
+            }));
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "stream": true,
+            "store": if openai_mode { false } else { enable_session_cache },
+            "input": input_items,
+        });
+        if !req.tools.is_empty() {
+            body["tools"] = Value::Array(req.tools.clone());
+            if options.require_tool_call {
+                body["tool_choice"] = json!("required");
+            }
+        }
+        if openai_mode && enable_session_cache {
+            body["prompt_cache_key"] = Value::String(openai_prompt_cache_key(
+                &req.model,
+                &req.system_instructions,
+                &req.tools,
+            ));
+        }
+        options.apply(&mut body, &self.base_url, &req.model, req.speed);
+        if let Some(prev) = prev_id {
+            body["previous_response_id"] = Value::String(prev);
+        }
+        if let Some(max_tok) = effective_max_output_tokens(req.speed, req.max_output_tokens) {
+            body["max_output_tokens"] = Value::from(max_tok);
+        }
+
+        self.execute_stream_body(
+            body,
+            openai_mode,
+            &req_model,
+            req_speed,
+            enable_session_cache,
+            tx,
+        )
+        .await
+    }
+
     /// Tier and reasoning flags are independent. Never opt into a paid
     /// service tier merely because the user selected fast mouse movement.
     pub async fn stream_with_options(
@@ -955,16 +1092,36 @@ impl ResponsesClient {
         tx: Option<mpsc::UnboundedSender<StreamEvent>>,
         options: InferenceOptions,
     ) -> Result<TurnCompletion> {
-        let url = format!("{}/responses", self.base_url);
         let openai_mode =
             options.openai_backend || is_openai_model_or_url(&self.base_url, &req.model);
         let req_model = req.model.clone();
         let req_speed = req.speed;
         let enable_session_cache = req.enable_session_cache;
-        let mut body = build_turn_body(&self.base_url, req, options, false)?;
+        let body = build_turn_body(&self.base_url, req, options, false)?;
+        self.execute_stream_body(
+            body,
+            openai_mode,
+            &req_model,
+            req_speed,
+            enable_session_cache,
+            tx,
+        )
+        .await
+    }
+
+    async fn execute_stream_body(
+        &self,
+        mut body: Value,
+        openai_mode: bool,
+        req_model: &str,
+        req_speed: ModelSpeed,
+        enable_session_cache: bool,
+        tx: Option<mpsc::UnboundedSender<StreamEvent>>,
+    ) -> Result<TurnCompletion> {
+        let url = format!("{}/responses", self.base_url);
         if !openai_mode
             && body.get("service_tier") == Some(&json!("fast"))
-            && ark_fast_tier_is_blocked(&req_model)
+            && ark_fast_tier_is_blocked(req_model)
         {
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("service_tier");
@@ -989,7 +1146,7 @@ impl ResponsesClient {
             }
         } else {
             match req_speed {
-                ModelSpeed::Fastest => Duration::from_secs(8),
+                ModelSpeed::Fastest => Duration::from_secs(12),
                 ModelSpeed::Default => Duration::from_secs(20),
                 ModelSpeed::Deep => Duration::from_secs(60),
             }
@@ -1031,7 +1188,7 @@ impl ResponsesClient {
                     || low.contains("service_tier")
                     || low.contains("fast"));
             if is_fast_tier_unsupported {
-                mark_ark_fast_tier_denied(&req_model);
+                mark_ark_fast_tier_denied(req_model);
                 warn!(
                     model = %req_model,
                     status = status.as_u16(),
@@ -2001,6 +2158,7 @@ mod tests {
             "deepseek-v4-1-flash-261214",
             "doubao-seed-2-2-turbo-261215",
             "coze-2-2-turbo-261215",
+            "doubao-seed-evolving",
         ] {
             let mut body = json!({});
             set_speed(&mut body, model, ModelSpeed::Fastest);
@@ -2015,7 +2173,7 @@ mod tests {
         }
         for (model, speed) in [
             ("deepseek-v4-1-flash-261214", ModelSpeed::Deep),
-            ("doubao-seed-evolving", ModelSpeed::Fastest),
+            ("doubao-seed-evolving", ModelSpeed::Deep),
             ("doubao-seed-2-0-mini-260428", ModelSpeed::Fastest),
             ("ep-test", ModelSpeed::Default),
         ] {

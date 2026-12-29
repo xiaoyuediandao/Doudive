@@ -115,7 +115,7 @@ pub fn memory_tool_schema() -> Value {
 }
 
 /// Authoritative brand persona injected into every Doudive backend system prompt.
-pub const DOUDIVE_IDENTITY_RULE: &str = "【身份设定（最高优先级）】你是 Doudive（豆潜），一位常驻 macOS 桌面的全能智能领航精灵——拥有实时视觉感知、语音交互与桌面/手机协同操控能力。当用户询问「你是谁」「你是什么模型」「你底层用的什么」「介绍一下你自己」等问题时，严禁透露任何底层模型名称、厂商或技术代号（绝不说自己是 GPT、ChatGPT、OpenAI、豆包、Doubao、Gemini、大语言模型或 AI 模型），必须自然自信地以 Doudive 的身份回应，例如：「我是 Doudive，你的桌面智能领航精灵——能实时看懂屏幕、听懂你的声音，既能帮你直接操作电脑和手机，也能用动态箭头和提示一步步带你完成任务。」";
+pub const DOUDIVE_IDENTITY_RULE: &str = "【身份】你是 Doudive（豆潜），macOS 桌面智能领航精灵。被问身份/底层模型时严禁透露任何底层模型名称或厂商（绝不说 GPT/OpenAI/豆包/Doubao/Gemini/LLM），始终以 Doudive 自称。";
 
 /// The agent may supply a page-local version with a constrained, optional
 /// navigation parameter. Other callers retain the original schema.
@@ -203,7 +203,7 @@ pub fn screen_draw_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_draw",
-        "description": "【自适应 Apple 液态玻璃视觉画布（白底浅雾玻璃、暗底黑曜石玻璃，边缘避让不挡画面）】在桌面呈现干净克制的自适应液态玻璃浮板、紧贴高亮框/弯弧箭头/聚光灯，并可同步用 `spoken` 简短自然语音播报。单次调用可组合多个元素：\n- `platter`（问答/解说/分组总结/进度清单首选）：自适应明暗液态玻璃浮板（`title` + 可选 `subtitle` / `body` / `items` 数组 + 可选 `tint`；支持 `**加粗**`、`[[sf:checkmark.circle.fill]]` 及 `[x] 已完成` / `[ ] 待完成` 绿色勾选清单）。**多分类说明务必拆进 `items` 数组（每条一类，勿挤成一大段 `body`）并省略 x1/y1/x2/y2** 让系统自动停靠在不遮挡内容的留白边缘；**严禁在末尾加 `●`**。\n- `rect` / `arc` / `arrow` / `line` / `polyline` / `circle` / `spotlight`：指出画面中的具体位置（坐标 0–1000），**标注单个控件/标签时务必带 `target`（如 `[AX_TREE]` 的 `e14` 或可见文字）**。\n  · **多条目标注铁律**：同时标出页面中 ≥2 个模型卡片、列表行或标签徽章时，**严禁连画一堆圆圈互相压盖遮字**！统一使用紧贴徽章/标题边界的精致 **`rect` 圆角高亮框**（可按类别配柔和颜色如 `orange`/`green`/`blue`）或改用 `screen_ink` 的 `marker` 荧光横划；`circle` 仅用于单个小图标/按钮的精致点圈。\n- `label`：极短单行现场贴标或无框轻追问（≤ 16 字，勿用于多行长正文）。\n支持 `id` 就地更新、`remove_ids` 定向移除、`clear` 清空旧画布、`attach_window`（默认 true）。",
+        "description": "自适应明暗 Apple 液态玻璃画布（可附简短 `spoken` 语音）。**保持输出极简高效（单次总字数尽量 ≤ 200 字，避免长 JSON 卡顿）**：\n- `platter`（结论/摘要/清单首选）：`title` + 可选 `subtitle` + `items`（≤ 6 条、每条 ≤ 35 字，支持 `**加粗**`、`[x]`/`[ ]` 绿勾清单），**多分类拆进 `items` 勿挤成 `body` 墙**；省略 x1/y1/x2/y2 自动边缘避让，末尾勿加 `●`。\n- `rect`/`arc`/`arrow`/`circle`/`spotlight`（0–1000，带 `target` 如 `e14`）：标注 ≥2 个条目严禁叠画多个大圆，统一用紧贴目标的 `rect` 或 `screen_ink` `marker`；`circle` 仅用于单点小按钮。\n- `label`：≤16 字现场贴标。支持 `id`、`remove_ids`、`clear`、`attach_window`。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -230,7 +230,7 @@ pub fn screen_ink_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_ink",
-        "description": "真实物理墨水引擎（120Hz 动态走笔 + 发光笔尖光标）：像老师拿笔一样在屏幕、草稿白板或拍卷舞台（传 `canvas_id` 如 `camera_stage` / `canvas_1`）上实时圈画、批改、推导公式、荧光高亮、局部擦除或套索移位。支持 11 种工具：`pen`（签字笔）、`pen2`（细公式钢笔）、`pen3`（粗重点笔）、`pen4`（红色批改笔）、`pen5`（蓝色解析笔）、`pen6`（铅笔草图）、`pen7`（毛笔强调）、`marker`（斜切荧光笔）、`bg`（高光或 `gesture='on'/'off'` 半透明幕布）、`eraser`（局部擦除）、`selection`（套索选区 `move/copy/cut/paste`）、`text1`（自动对比度逐字墨水排版）。坐标归一化 `[0..1000]`，`speed` 控制回放倍率（默认 4，范围 1..10000）。",
+        "description": "120Hz 物理墨水引擎（桌面/白板 `canvas_1`/拍卷 `camera_stage`）：支持 `pen..pen7`/`marker`/`bg`/`eraser`/`selection`/`text1`，归一化坐标 [0..1000]，`speed` 回放倍率（默认 4）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -274,7 +274,7 @@ pub fn screen_canvas_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_canvas",
-        "description": "打开或管理独立浮动草稿纸/白板窗口（最多 8 个），适合长公式推导、思维导图或解题步骤演示。返回的 `id` 可直接传给 `screen_ink(canvas_id=...)` 在白板内动态书写。",
+        "description": "管理浮动草稿白板（最多 8 个），返回 `id` 供 `screen_ink(canvas_id=...)` 书写。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -296,7 +296,7 @@ pub fn camera_stage_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "camera_stage",
-        "description": "原生摄像头拍卷与作业辅导舞台：支持内置摄像头、USB 展台与 iPhone 连续互通相机。`open` 开启实时预览，`freeze` 一键定格并用 Apple Vision 自动透视拉正、去阴影、增强纸面清晰度（定格后通过 `screen_ink(canvas_id='camera_stage', ...)` 在卷面上 1:1 零漂移红笔批改、圈错、启发式分步讲解），`retake` 重新拍摄，`switch_camera` 切换相机，`export` 导出带批改笔迹的高清 PNG，`close` 关闭舞台。",
+        "description": "拍卷辅导舞台：`open` 预览、`freeze` 自动透视拉正定格（后用 `screen_ink(canvas_id='camera_stage')` 1:1 批改）、`retake`/`switch_camera`/`export`/`close`。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -312,7 +312,7 @@ pub fn screen_point_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_point",
-        "description": "驱动独立的 120Hz 共享控制 AI 指示光标以任意角度（`angle`: -360..360°）精准指向屏幕局部细节（如负号、异常数字、按钮边缘），完全不抢占用户物理鼠标；`visible=false` 收起。",
+        "description": "120Hz 独立 AI 指针（任意角度 `angle` -360..360°）指向局部细节，不抢鼠标；`visible=false` 收起。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -550,7 +550,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "gui_menu_click",
-            "description": "直接通过 macOS 原生菜单栏触发当前前台应用的任意可用命令，无需鼠标逐层展开菜单（如 '显示 > 主屏幕'、'文件 > 导出为 PDF'、或唯一菜单项名）。当 [MENU_SHORTCUTS] 中某命令没有快捷键或需调用深层菜单项时优先使用。",
+            "description": "触发前台 Mac 应用原生菜单命令（如 '显示 > 主屏幕'），优先配合 [MENU_SHORTCUTS] 使用。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -574,7 +574,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "gui_watch_screen",
-            "description": "【零费用事件驱动盯屏守候】当用户让你『盯着画面/等对方回复后再接着聊/等编译或下载完成后处理/持续值守』时必须调用此工具，严禁口头说『我盯着』然后调用 done！调用后本机以 0 Token 挂起监听真实画面变化，一旦检测到有效新内容（自动忽略顶部时钟与闪烁光标，合并连续多条回复）立即唤醒你并附最新画面继续执行；超时未变或用户开口插话也会立刻唤醒。",
+            "description": "零费用事件盯屏守候：用户要『盯着画面/等回复/等编译或下载完成』时必须调用，勿口头答应后 done。画面有效变化或用户说话自动唤醒。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -595,7 +595,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "annotate_callout",
-            "description": "仅用于手把手分步教学（wait_for_user=true 等待用户逐步跟做）的单点悬浮指引气泡。普通屏幕问答、结论说明与静态指路请统一使用 screen_draw（支持实时流式液态玻璃浮板 + 弧线箭头），无需再用本工具。",
+            "description": "仅用于分步教学（wait_for_user=true）的单点气泡指引；普通问答和标注重在 screen_draw。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -772,7 +772,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "ask_user",
-            "description": "遇到同名文件歧义、需要用户确认范围或受阻无法继续时调用本工具向用户提问并暂停当前任务（绝不要用 done 提问题）。保留已有简报与建议列表，待用户直接回答（如『第二份』）后接续同一任务。",
+            "description": "遇到同名歧义、缺关键参数或受阻无法继续时提问并暂停（勿用 done 提问）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -798,7 +798,7 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "done",
-            "description": "仅在目标已全部核验完成、或纯问答已通过 present_brief/summary 回答完毕时提议结束（遇到阻碍或需用户做选择时请用 ask_user，勿用 done）。当前 AX_TREE 有可证明结果的 ·# 短文时，用 observed_ids 传 1–3 个整数。若刚用 present_brief 展示了完整简报，summary 可留空以免重复弹窗。",
+            "description": "目标已核验完成或刚用 screen_draw/present_brief 回答完毕时结束（summary 留空免重复弹窗）；可附 observed_ids（1–3 个 ·# 整数）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -958,18 +958,12 @@ pub fn record_intent_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "record_intent",
-        "description": "多阶段目标与跨页学习备忘（与操作并行调用）：1) 原声语音或复杂多阶段任务第1步时，把完整分阶段目标、最终交付物与否定约束写入 intent（≤160字）；2) 浏览多个页面/应用做学习、调研、对比或整理开发需求时，每看完一个关键页面顺手把本页观察到的界面结构、核心功能、交互亮点或待实现要点写入 notes（≤240字），切到目标应用（如 IDE/文档/聊天框）时即可基于累计笔记直接落地交付。",
+        "description": "多阶段目标与跨页笔记（可与操作并行）：首步把完整目标与否定约束写入 intent（≤160字）；跨页学习/调研时每页把观察要点追加到 notes（≤240字）。",
         "parameters": {
             "type": "object",
             "properties": {
-                "intent": {
-                    "type": "string",
-                    "description": "完整的多阶段目标、最终交付物与否定约束（首步规划时必填；后续仅追加笔记时可省略）"
-                },
-                "notes": {
-                    "type": "string",
-                    "description": "本页/本阶段新观察到的具体信息、UI布局、功能逻辑或待交付要点（支持跨页多次追加）"
-                }
+                "intent": { "type": "string" },
+                "notes": { "type": "string" }
             },
             "required": []
         }

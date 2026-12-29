@@ -1,10 +1,29 @@
 use anyhow::{Context, Result};
+#[cfg(target_os = "macos")]
 use security_framework::passwords::{generic_password, set_generic_password, PasswordOptions};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "macos"))]
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 use zeroize::Zeroizing;
+
+static CONFIG_DIR_OVERRIDE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+#[cfg(not(target_os = "macos"))]
+static MEMORY_SECRETS: OnceLock<std::sync::Mutex<HashMap<(String, String), SecretKey>>> =
+    OnceLock::new();
+
+/// Override the default configuration directory (used on Android / PICO OS 6 where
+/// app-private storage lives under `Context.filesDir`).
+pub fn set_config_dir_override(dir: PathBuf) {
+    let lock = CONFIG_DIR_OVERRIDE.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(dir);
+    }
+}
 
 mod checkpoint;
 pub mod memory;
@@ -200,6 +219,7 @@ pub fn supports_thinking_disabled(model: &str) -> bool {
         || model.starts_with("doubao-seed-2-2-turbo")
         || model.starts_with("coze-2-2-turbo")
         || model.starts_with("doubao-seed-2-1-lite-ultra-vision")
+        || model.starts_with("doubao-seed-evolving")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -587,6 +607,13 @@ impl Default for Settings {
 
 impl Settings {
     pub fn config_dir() -> PathBuf {
+        if let Some(lock) = CONFIG_DIR_OVERRIDE.get() {
+            if let Ok(guard) = lock.read() {
+                if let Some(dir) = guard.as_ref() {
+                    return dir.clone();
+                }
+            }
+        }
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -972,6 +999,7 @@ pub fn save_openai_api_key(api_key: &str) -> Result<()> {
     save_keychain_secret(OPENAI_KEYCHAIN_SERVICE, OPENAI_KEYCHAIN_ACCOUNT, api_key)
 }
 
+#[cfg(target_os = "macos")]
 fn save_keychain_secret(service: &str, account: &str, api_key: &str) -> Result<()> {
     let trimmed = api_key.trim();
     if trimmed.is_empty() {
@@ -983,11 +1011,55 @@ fn save_keychain_secret(service: &str, account: &str, api_key: &str) -> Result<(
         .context("macOS Keychain write failed")
 }
 
+#[cfg(not(target_os = "macos"))]
+fn save_keychain_secret(service: &str, account: &str, api_key: &str) -> Result<()> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("API key cannot be empty");
+    }
+    let store = MEMORY_SECRETS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = store
+        .lock()
+        .map_err(|_| anyhow::anyhow!("secret store lock poisoned"))?;
+    guard.insert(
+        (service.to_owned(), account.to_owned()),
+        SecretKey::new(trimmed),
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn read_keychain_secret(service: &str, account: &str) -> Option<SecretKey> {
     let query = PasswordOptions::new_generic_password(service, account);
     let bytes = Zeroizing::new(generic_password(query).ok()?);
     let key = std::str::from_utf8(&bytes).ok()?.trim();
     (!key.is_empty()).then(|| SecretKey::new(key))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_keychain_secret(service: &str, account: &str) -> Option<SecretKey> {
+    let store = MEMORY_SECRETS.get()?;
+    let guard = store.lock().ok()?;
+    guard
+        .get(&(service.to_owned(), account.to_owned()))
+        .cloned()
+}
+
+/// Clear all in-memory runtime API keys on non-macOS targets (e.g., when a user removes a key).
+#[cfg(not(target_os = "macos"))]
+pub fn clear_runtime_secret(service_kind: &str) {
+    let pair = match service_kind {
+        "ark" => (KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT),
+        "realtime" => (REALTIME_SERVICE, REALTIME_ACCOUNT),
+        "openai" => (OPENAI_KEYCHAIN_SERVICE, OPENAI_KEYCHAIN_ACCOUNT),
+        "gemini" => (GEMINI_KEYCHAIN_SERVICE, GEMINI_KEYCHAIN_ACCOUNT),
+        _ => return,
+    };
+    if let Some(store) = MEMORY_SECRETS.get() {
+        if let Ok(mut guard) = store.lock() {
+            guard.remove(&(pair.0.to_owned(), pair.1.to_owned()));
+        }
+    }
 }
 
 pub fn read_dotenv_key(path: &Path, key_name: &str) -> Option<String> {
@@ -1050,6 +1122,7 @@ accent_hex = "#3B82F6FF""##,
         assert!(save_keychain_secret("unused", "unused", " \r\n").is_err());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "uses a disposable item in the current macOS login keychain"]
     fn isolated_keychain_round_trip() {
@@ -1174,12 +1247,12 @@ accent_hex = "#3B82F6FF""##,
             "doubao-seed-2-2-turbo-261215",
             "coze-2-2-turbo-261215",
             "doubao-seed-2-1-lite-ultra-vision-260920",
+            "doubao-seed-evolving",
         ] {
             assert!(supports_thinking_disabled(model), "{model}");
         }
         for model in [
             "doubao-seed-2-0-mini-260428",
-            "doubao-seed-evolving",
             "doubao-seed-2-1-pro-260915",
             "ep-custom",
         ] {
