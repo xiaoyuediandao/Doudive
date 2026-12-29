@@ -200,6 +200,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 
 @interface DoudiveFloatingPanel : NSPanel
 @property(nonatomic) BOOL yieldingKeyboard;
+@property(nonatomic) BOOL allowMenuBarOverlap;
 @property(nonatomic,copy) void (^geometryDidChange)(void);
 @end
 @implementation DoudiveFloatingPanel
@@ -235,7 +236,7 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 }
 - (BOOL)canBecomeMainWindow { return NO; }
 - (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
-    if (self.level >= NSMainMenuWindowLevel) return frameRect;
+    if (self.allowMenuBarOverlap || self.level >= NSMainMenuWindowLevel) return frameRect;
     return [super constrainFrameRect:frameRect toScreen:screen];
 }
 @end
@@ -804,7 +805,7 @@ static BOOL DDAppHasVisibleWindow(pid_t pid) {
     add(@"切换模式",@"cursorarrow.click",@selector(onCycleModeClicked:),@"");
     self.modeMenu=menu.itemArray.lastObject;
     [menu addItem:NSMenuItem.separatorItem];
-    add(@"火山豆包 · Seed Evolving (四模态推荐 · 1.2s)",@"flame",@selector(onSelectDoubaoTurbo:),@"");
+    add(@"火山豆包 · Seed 2.2 Turbo (全能推荐 · 1.3s)",@"flame",@selector(onSelectDoubaoTurbo:),@"");
     self.doubaoTurboMenuItem=menu.itemArray.lastObject;
     add(@"火山豆包 · Seed 2.1 Ultra Vision (极速 0.8s)",@"hare",@selector(onSelectDoubaoFast:),@"");
     self.doubaoFastMenuItem=menu.itemArray.lastObject;
@@ -3428,13 +3429,22 @@ void doudive_ui_set_telemetry(const char *telemetry_line) {
 }
 
 // The persisted runtime log is for diagnosing timing and failures, not for keeping what the user
-// said or what the model answered. Replace dictated text and answer bodies with a length marker
-// before the line reaches disk (the in-app activity log still shows the full text).
+// said, what the model extracted/noted, or what it drew/answered. Strip free-text payloads from
+// all content-bearing scopes before writing to disk (the in-app activity panel keeps full text).
 static NSString *DDRedactForDisk(NSString *line) {
     static NSArray<NSString *> *privateScopes;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        privateScopes = @[@"[VOICE] ", @"[DONE] 回答 · ", @"[DONE] OpenAI 实时 · "];
+        privateScopes = @[
+            @"[VOICE] ",
+            @"[INTENT] ",
+            @"[MEMORY] ",
+            @"[ECO] ",
+            @"[DRAW] ",
+            @"[INK] ",
+            @"[DONE] 回答 · ",
+            @"[DONE] OpenAI 实时 · ",
+        ];
     });
     NSRange tab = [line rangeOfString:@"\t"];
     NSUInteger bodyStart = (tab.location != NSNotFound && tab.location <= 12) ? NSMaxRange(tab) : 0;
@@ -3446,6 +3456,18 @@ static NSString *DDRedactForDisk(NSString *line) {
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         return [NSString stringWithFormat:@"%@%@<已隐藏 %lu 字>\n",
                 [line substringToIndex:bodyStart], scope, (unsigned long)body.length];
+    }
+    NSRange abPerf = [line rangeOfString:@"[AB-PERF] " options:NSAnchoredSearch
+                                   range:NSMakeRange(bodyStart, line.length - bodyStart)];
+    if (abPerf.location != NSNotFound) {
+        NSRange textField = [line rangeOfString:@" text=" options:0
+                                          range:NSMakeRange(NSMaxRange(abPerf), line.length - NSMaxRange(abPerf))];
+        if (textField.location != NSNotFound) {
+            NSString *val = [[line substringFromIndex:NSMaxRange(textField)]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            return [NSString stringWithFormat:@"%@ text=<已隐藏 %lu 字>\n",
+                    [line substringToIndex:textField.location], (unsigned long)val.length];
+        }
     }
     return [line copy];
 }

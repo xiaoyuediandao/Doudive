@@ -1025,11 +1025,12 @@ impl ResponsesClient {
         {
             let err_text = resp.text().await.unwrap_or_default();
             let low = err_text.to_ascii_lowercase();
-            if status.as_u16() == 404
-                || low.contains("modelnotopen")
-                || low.contains("fast")
-                || low.contains("service_tier")
-            {
+            let is_fast_tier_unsupported = !low.contains("previous_response")
+                && !low.contains("previousresponse")
+                && (low.contains("modelnotopen")
+                    || low.contains("service_tier")
+                    || low.contains("fast"));
+            if is_fast_tier_unsupported {
                 mark_ark_fast_tier_denied(&req_model);
                 warn!(
                     model = %req_model,

@@ -4190,6 +4190,10 @@ impl AstraUtteranceGate {
                                 duration_ms,
                                 speech_end,
                             });
+                        } else {
+                            // Always pair every SpeechOnset with a terminal event so cooldown
+                            // drops never leave downstream speech-freeze state dangling.
+                            events.push(AstraGateEvent::SpeechDiscarded);
                         }
                     }
                     doudive_audio::VadEvent::Discarded => {
@@ -7076,7 +7080,8 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     continue;
                 }
                 StreamEvent::ScreenInkDelta { call_id, delta } => {
-                    if !export_session.needs_receipt(export_scope)
+                    if settings.operating_mode != OperatingMode::DryRun
+                        && !export_session.needs_receipt(export_scope)
                         && !superseded_by_steer
                         && !saw_done_in_batch
                         && !exec.task_ledger.is_speech_frozen()
@@ -7607,16 +7612,16 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
                     feedback.push("Goal recorded".to_owned());
                 }
                 if !cleaned_notes.is_empty() {
-                    working_memory.record_finding(cleaned_notes);
+                    working_memory.record_observation_note(cleaned_notes);
                     remember(exec, format!("页面观察笔记：{}", clip(cleaned_notes, 160)));
                     bridge::append_log(&format!(
                         "[MEMORY] 跨页学习笔记（第 {} 条）：{}",
-                        working_memory.verified_findings.len(),
+                        working_memory.observation_notes.len(),
                         clip(cleaned_notes, 100)
                     ));
                     feedback.push(format!(
                         "Note saved ({} total)",
-                        working_memory.verified_findings.len()
+                        working_memory.observation_notes.len()
                     ));
                 }
                 let out_msg = if feedback.is_empty() {
@@ -7686,18 +7691,40 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
 
             if let AgentAction::ScreenInk { payload_json } = &inv.action {
                 skip_reason = "screen_ink";
-                let already_cleared = active_screen_ink_preview
+                let preview_state = active_screen_ink_preview
                     .take()
                     .filter(|p| p.call_id() == inv.call_id)
-                    .map(|p| p.take_cleared())
-                    .unwrap_or(false);
-                match crate::skydive_canvas::apply_screen_ink(
-                    &exec.frames,
-                    payload_json,
-                    front_wid_now,
-                    front_bundle_now.as_deref(),
-                    already_cleared,
-                ) {
+                    .map(|p| p.take_state());
+                if settings.operating_mode == OperatingMode::DryRun
+                    && crate::skydive_canvas::screen_ink_is_destructive(payload_json)
+                {
+                    step_outputs.push((
+                        inv.call_id,
+                        "Dry-Run preview only (destructive screen_ink clear/eraser not executed)."
+                            .into(),
+                    ));
+                    continue;
+                }
+                let ink_res = match preview_state {
+                    Some((already_cleared, prefix)) => {
+                        crate::skydive_canvas::apply_screen_ink_with_prefix(
+                            &exec.frames,
+                            payload_json,
+                            front_wid_now,
+                            front_bundle_now.as_deref(),
+                            already_cleared,
+                            &prefix,
+                        )
+                    }
+                    None => crate::skydive_canvas::apply_screen_ink(
+                        &exec.frames,
+                        payload_json,
+                        front_wid_now,
+                        front_bundle_now.as_deref(),
+                        false,
+                    ),
+                };
+                match ink_res {
                     Ok(out) => {
                         if out.applied_ops > 0 {
                             presented_brief_in_turn = true;
@@ -7734,6 +7761,14 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
 
             if let AgentAction::ScreenCanvas { payload_json } = &inv.action {
                 skip_reason = "screen_canvas";
+                if settings.operating_mode == OperatingMode::DryRun {
+                    bridge::append_log("[DRY-RUN] 预演模式已拦截 screen_canvas 副作用动作");
+                    step_outputs.push((
+                        inv.call_id,
+                        "Dry-Run preview only (screen_canvas not executed).".into(),
+                    ));
+                    continue;
+                }
                 match crate::skydive_canvas::apply_screen_canvas(payload_json) {
                     Ok(res) => {
                         presented_brief_in_turn = true;
@@ -7747,6 +7782,14 @@ pub(crate) async fn run_openai_flagship_loop_with_audio(
 
             if let AgentAction::CameraStage { payload_json } = &inv.action {
                 skip_reason = "camera_stage";
+                if settings.operating_mode == OperatingMode::DryRun {
+                    bridge::append_log("[DRY-RUN] 预演模式已拦截 camera_stage 相机动作");
+                    step_outputs.push((
+                        inv.call_id,
+                        "Dry-Run preview only (camera_stage not executed).".into(),
+                    ));
+                    continue;
+                }
                 match crate::skydive_canvas::apply_camera_stage(payload_json) {
                     Ok(res) => {
                         presented_brief_in_turn = true;

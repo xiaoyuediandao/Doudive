@@ -14,8 +14,7 @@ impl<'de> Deserialize<'de> for FlexF64 {
                 .map(FlexF64)
                 .ok_or_else(|| serde::de::Error::custom("invalid number")),
             serde_json::Value::String(s) => {
-                let token = s.split_whitespace().next().unwrap_or("");
-                let parsed = token.parse::<f64>().map_err(|e| {
+                let parsed = s.trim().parse::<f64>().map_err(|e| {
                     serde::de::Error::custom(format!("invalid numeric string: {e}"))
                 })?;
                 if !parsed.is_finite() {
@@ -2220,5 +2219,24 @@ mod tests {
             }
         );
         assert!(parse_tool_call("record_intent", r#"{"intent":"   ","notes":""}"#).is_err());
+    }
+
+    #[test]
+    fn flex_f64_accepts_clean_numeric_strings_and_rejects_ambiguous_coordinates() {
+        assert_eq!(
+            serde_json::from_str::<FlexF64>(r#""496""#).unwrap().0,
+            496.0
+        );
+        assert_eq!(
+            serde_json::from_str::<FlexF64>(r#"" 496.5 ""#).unwrap().0,
+            496.5
+        );
+        assert!(serde_json::from_str::<FlexF64>(r#""120 920""#).is_err());
+        assert!(serde_json::from_str::<FlexF64>(r#""120, 920""#).is_err());
+        assert!(parse_tool_call(
+            "gui_click",
+            r#"{"x": "120 920", "y": 400, "target": "项目"}"#
+        )
+        .is_err());
     }
 }

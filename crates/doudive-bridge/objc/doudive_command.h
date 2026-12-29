@@ -604,9 +604,16 @@ static const CGFloat DDParagraphInset=12;
 - (void)syncBarStyle {
     BOOL wantIsland = (DDCurrentBarStyle() == DDBarStyleIsland);
     self.islandMode = wantIsland;
+    [self.transition invalidate]; self.transition = nil;
     [self.hoverInTimer invalidate]; self.hoverInTimer = nil;
     [self.hoverOutTimer invalidate]; self.hoverOutTimer = nil;
     [self.islandAnimTimer invalidate]; self.islandAnimTimer = nil;
+    if (self.window && self.window.firstResponder == self.editor) {
+        [self.window makeFirstResponder:nil];
+    }
+    if ([self.window isKindOfClass:DoudiveFloatingPanel.class]) {
+        ((DoudiveFloatingPanel *)self.window).allowMenuBarOverlap = wantIsland;
+    }
 
     if (wantIsland) {
         if (self.glass.superview) [self.glass removeFromSuperview];
@@ -615,6 +622,7 @@ static const CGFloat DDParagraphInset=12;
         self.glass.hidden = YES;
         self.ring.hidden = YES;
         self.blossomMetal.hidden = YES;
+        if (self.blossomMetal) DDBlossomMetalSetActive(self.blossomMetal, NO, 18.0);
         self.dismiss.hidden = YES;
         [self.indicator orderOut:nil];
         [self.typingStatusPanel orderOut:nil];
@@ -641,10 +649,24 @@ static const CGFloat DDParagraphInset=12;
         self.islandExpanded = NO;
         self.islandExpand = 0.0;
     } else {
+        self.islandExpanded = NO;
+        self.islandExpand = 0.0;
         self.islandCanvas.hidden = YES;
-        if (!self.glass.superview) [self addSubview:self.glass];
-        if (!self.ring.superview) [self addSubview:self.ring];
-        if (!self.dismiss.superview) [self addSubview:self.dismiss];
+        // Restore Pill subviews in strict z-order (glass < ring < blossomMetal < dismiss)
+        // so repeated Island <-> Pill toggles never bury blossomMetal or scramble hit-testing.
+        if (!self.glass.superview) {
+            [self addSubview:self.glass positioned:NSWindowBelow relativeTo:self.islandCanvas];
+        }
+        if (!self.ring.superview) {
+            [self addSubview:self.ring positioned:NSWindowAbove relativeTo:self.glass];
+        }
+        if (self.blossomMetal) {
+            [self.blossomMetal removeFromSuperview];
+            [self addSubview:self.blossomMetal positioned:NSWindowAbove relativeTo:self.ring];
+        }
+        if (!self.dismiss.superview) {
+            [self addSubview:self.dismiss positioned:NSWindowAbove relativeTo:(self.blossomMetal ?: self.ring)];
+        }
         self.glass.hidden = NO;
         self.ring.hidden = NO;
         self.blossomMetal.hidden = NO;
@@ -669,6 +691,10 @@ static const CGFloat DDParagraphInset=12;
     }
     [self refresh];
     [self render:NO];
+    if (self.window) {
+        [self.window invalidateShadow];
+    }
+    [self setNeedsDisplay:YES];
     [self updateTrackingAreas];
 }
 
@@ -689,11 +715,14 @@ static const CGFloat DDParagraphInset=12;
 
     void (^finish)(void) = ^{
         self.islandExpand = target;
+        // Restore status-bar window level BEFORE final frame placement when collapsing so
+        // AppKit never constrains the collapsed notch downward below the menu bar.
+        if (!expanded && self.window) {
+            self.window.level = NSStatusWindowLevel + 1;
+        }
         [self layoutIslandAnimatedStep:YES];
         if (expanded && focusEditor && self.window) {
             [self focusEditorImmediately];
-        } else if (!expanded && self.window) {
-            self.window.level = NSStatusWindowLevel + 1;
         }
     };
 
@@ -758,10 +787,14 @@ static const CGFloat DDParagraphInset=12;
         [self.indicator orderOut:nil];[self.typingStatusPanel orderOut:nil];
         return;
     }
+    if ([self.window isKindOfClass:DoudiveFloatingPanel.class]) {
+        ((DoudiveFloatingPanel *)self.window).allowMenuBarOverlap = self.islandMode;
+    }
     if (self.islandMode) {
         self.window.level = NSStatusWindowLevel + 1;
         self.window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
             NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
+        [self layoutIslandAnimatedStep:YES];
     }
     [wc addObserver:self selector:@selector(keyChanged:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
     [c addObserver:self selector:@selector(screenChanged:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
@@ -1280,11 +1313,14 @@ static const CGFloat DDParagraphInset=12;
     [CATransaction setDisableActions:YES];
 
     if (self.window) {
+        if ([self.window isKindOfClass:DoudiveFloatingPanel.class]) {
+            ((DoudiveFloatingPanel *)self.window).allowMenuBarOverlap = YES;
+        }
         CGFloat left = round(m.centerX - winW * 0.5);
         CGFloat top = NSMaxY(m.screenFrame);
         NSRect wf = NSMakeRect(left, top - winH, winW, winH);
         if (!NSEqualRects(wf, self.window.frame)) {
-            [self.window setFrame:wf display:NO];
+            [self.window setFrame:wf display:final];
         }
     } else {
         self.frame = NSMakeRect(0, 0, winW, winH);

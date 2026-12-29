@@ -1290,6 +1290,23 @@ pub(crate) async fn dispatch_live_action_raw(
             "WatchScreen ({reason}) should be handled by the live event loop"
         ));
     }
+    let dry_run_blocked_side_effect = mode == OperatingMode::DryRun
+        && match &action {
+            AgentAction::CameraStage { .. }
+            | AgentAction::ScreenCanvas { .. }
+            | AgentAction::ClearAnnotations => true,
+            AgentAction::ScreenInk { payload_json } => {
+                crate::skydive_canvas::screen_ink_is_destructive(payload_json)
+            }
+            _ => false,
+        };
+    if dry_run_blocked_side_effect {
+        preview_action(&action, geom);
+        return Ok(format!(
+            "Dry-Run preview rendered (not executed): {}",
+            action.short_description()
+        ));
+    }
     if let Some((out, ticket)) = draw_overlay_action(&action, frames, geom, ax_snap.as_deref()) {
         if let Some(ticket) = ticket {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);

@@ -218,6 +218,11 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
 // Active human stroke
 @property (nonatomic, strong) DDInkStroke *activeUserStroke;
 @property (nonatomic, assign) NSUInteger autoSeq;
+// Cached spatial clusters invalidated on every stroke/geometry mutation (O(1) hover hit)
+@property (nonatomic, assign) NSUInteger strokesGeneration;
+@property (nonatomic, assign) NSUInteger clusterCacheGen;
+@property (nonatomic, strong) NSArray<NSValue *> *cachedClusterRects;
+@property (nonatomic, strong) NSArray<NSMutableIndexSet *> *cachedClusterGroups;
 @end
 
 @implementation DDInkView
@@ -234,8 +239,24 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
         _userColorHex = @"#EF4444";
         self.wantsLayer = YES;
         self.layer.backgroundColor = NSColor.clearColor.CGColor;
+        _strokesGeneration = 1;
+        _clusterCacheGen = 0;
     }
     return self;
+}
+
+- (void)invalidateClusterCache {
+    self.strokesGeneration++;
+    self.cachedClusterRects = nil;
+    self.cachedClusterGroups = nil;
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+    NSSize oldSize = self.frame.size;
+    [super setFrameSize:newSize];
+    if (!NSEqualSizes(oldSize, newSize)) {
+        [self invalidateClusterCache];
+    }
 }
 
 - (void)dealloc {
@@ -375,6 +396,7 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
             if (st.strokeId) [self.strokeById removeObjectForKey:st.strokeId];
         }];
         [self.strokes removeObjectsAtIndexes:drop];
+        [self invalidateClusterCache];
     }
 }
 
@@ -418,6 +440,7 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
             st.complete = YES;
         }
     }
+    if (list.count > 0) [self invalidateClusterCache];
 }
 
 - (DDInkStroke *)cloneStroke:(DDInkStroke *)src dx:(CGFloat)dx dy:(CGFloat)dy {
@@ -647,6 +670,7 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
     }
 
     if (applied > 0) {
+        [self invalidateClusterCache];
         [self ensureDisplayLink];
         [self setNeedsDisplay:YES];
     }
@@ -665,6 +689,7 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
     [self.strokes removeAllObjects];
     [self.strokeById removeAllObjects];
     [self.selectedStrokes removeAllObjects];
+    [self invalidateClusterCache];
     self.lassoPoints.length = 0;
     self.backdropVeilOn = NO;
     self.nibActive = NO;
@@ -684,7 +709,14 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
 // erases just that question/annotation group.
 - (NSArray<NSValue *> *)computeClusterRectsWithMembers:(NSArray<NSMutableIndexSet *> **)outMembers {
     NSUInteger n = self.strokes.count;
-    if (n == 0) return @[];
+    if (n == 0) {
+        if (outMembers) *outMembers = @[];
+        return @[];
+    }
+    if (self.clusterCacheGen == self.strokesGeneration && self.cachedClusterRects != nil) {
+        if (outMembers) *outMembers = self.cachedClusterGroups;
+        return self.cachedClusterRects;
+    }
     NSMutableArray<NSValue *> *rects = [NSMutableArray array];
     NSMutableArray<NSMutableIndexSet *> *groups = [NSMutableArray array];
     for (NSUInteger i = 0; i < n; i++) {
@@ -711,6 +743,9 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
         [rects addObject:[NSValue valueWithRect:cur]];
         [groups addObject:members];
     }
+    self.cachedClusterRects = rects;
+    self.cachedClusterGroups = groups;
+    self.clusterCacheGen = self.strokesGeneration;
     if (outMembers) *outMembers = groups;
     return rects;
 }
@@ -728,6 +763,7 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
                 if (st.strokeId) [self.strokeById removeObjectForKey:st.strokeId];
             }];
             [self.strokes removeObjectsAtIndexes:drop];
+            [self invalidateClusterCache];
             [self setNeedsDisplay:YES];
             if (self.onFeedback) {
                 self.onFeedback(@"Dismissed annotation.");
@@ -766,6 +802,7 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
     self.activeUserStroke = st;
     [self.strokes addObject:st];
     self.strokeById[st.strokeId] = st;
+    [self invalidateClusterCache];
     [self setNeedsDisplay:YES];
 }
 
@@ -784,6 +821,7 @@ static void DDInkToolDefaults(NSString *tool, BOOL darkBg, NSColor **outColor, C
     [self.activeUserStroke.rawPoints appendBytes:&gp length:sizeof(gp)];
     [self.activeUserStroke rebuildSamples];
     self.activeUserStroke.drawnLength = self.activeUserStroke.totalLength;
+    [self invalidateClusterCache];
     [self setNeedsDisplay:YES];
 }
 

@@ -1743,6 +1743,36 @@ pub(crate) fn present_skydive_reply(
 // Skydive-Grade 120Hz Physical Ink, Floating Whiteboards, Camera Stage & Cursor
 // ============================================================================
 
+static NEXT_INK_CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_ink_op_prefix() -> String {
+    let seq = NEXT_INK_CALL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("ink_{seq}")
+}
+
+/// Returns `true` when `screen_ink` requests a destructive mutation (`clear: true`, `eraser`,
+/// or `selection` cut) that must NOT execute against existing ink during Dry-Run mode.
+pub(crate) fn screen_ink_is_destructive(payload_json: &str) -> bool {
+    let Ok(raw) = serde_json::from_str::<Value>(payload_json) else {
+        return false;
+    };
+    if raw.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+        return true;
+    }
+    raw.get("ops")
+        .and_then(Value::as_array)
+        .or_else(|| raw.get("strokes").and_then(Value::as_array))
+        .is_some_and(|ops| {
+            ops.iter().any(|op| {
+                let tool = op.get("tool").and_then(Value::as_str).unwrap_or("");
+                let gesture = op.get("gesture").and_then(Value::as_str).unwrap_or("");
+                tool.eq_ignore_ascii_case("eraser")
+                    || (tool.eq_ignore_ascii_case("selection")
+                        && gesture.eq_ignore_ascii_case("cut"))
+            })
+        })
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ScreenInkOutcome {
     pub(crate) applied_ops: usize,
@@ -1758,6 +1788,7 @@ fn prepare_screen_ink_payload(
     front_bundle: Option<&str>,
     already_cleared: bool,
     streaming: bool,
+    op_prefix: &str,
 ) -> (Value, usize, Option<String>, String) {
     let latest = frames.latest();
     let geom = latest.as_ref().map(|f| f.geometry).unwrap_or_default();
@@ -1767,17 +1798,21 @@ fn prepare_screen_ink_payload(
         .map(|f| f.luma_sig.iter().map(|&b| f64::from(b)).sum::<f64>() / (f.luma_sig.len() as f64))
         .unwrap_or(160.0);
 
-    let clear = !already_cleared && raw.get("clear").and_then(Value::as_bool).unwrap_or(false);
-    let attach_window = raw
-        .get("attach_window")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
     let canvas_id = raw
         .get("canvas_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    // During incomplete streaming preview, NEVER commit an unaddressed `clear: true` before
+    // `canvas_id` arrives (e.g. `{"clear":true,"ops":[...],"canvas_id":"canvas_1"}`), so an
+    // off-screen whiteboard clear can never prematurely wipe desktop ink!
+    let raw_clear = raw.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    let clear = !already_cleared && raw_clear && (!streaming || canvas_id.is_some());
+    let attach_window = raw
+        .get("attach_window")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     let mut sanitized_ops = Vec::new();
     let mut text_snippets = Vec::new();
@@ -1804,7 +1839,7 @@ fn prepare_screen_ink_payload(
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                clean.insert("id".into(), json!(format!("ink_op_{idx}")));
+                clean.insert("id".into(), json!(format!("{op_prefix}_{idx}")));
             }
             if tool.eq_ignore_ascii_case("text1") {
                 let txt = clean
@@ -1886,6 +1921,7 @@ fn prepare_screen_ink_payload(
 /// Streams partial strokes & ink text directly to the 120Hz `DDInkView` as JSON deltas arrive.
 pub(crate) struct ScreenInkStreamPreview {
     call_id: String,
+    op_prefix: String,
     buf: String,
     front_window_id: Option<u32>,
     front_bundle: Option<String>,
@@ -1904,6 +1940,7 @@ impl ScreenInkStreamPreview {
     ) -> Self {
         Self {
             call_id,
+            op_prefix: next_ink_op_prefix(),
             buf: String::with_capacity(512),
             front_window_id,
             front_bundle,
@@ -1917,8 +1954,8 @@ impl ScreenInkStreamPreview {
         &self.call_id
     }
 
-    pub(crate) fn take_cleared(self) -> bool {
-        self.sent_clear
+    pub(crate) fn take_state(self) -> (bool, String) {
+        (self.sent_clear, self.op_prefix)
     }
 
     pub(crate) fn push_delta(&mut self, frames: &FrameHub, delta: &str) -> bool {
@@ -1945,6 +1982,7 @@ impl ScreenInkStreamPreview {
             self.front_bundle.as_deref(),
             self.sent_clear,
             true,
+            &self.op_prefix,
         );
         if applied_ops == 0 && !payload["clear"].as_bool().unwrap_or(false) {
             return false;
@@ -1972,6 +2010,25 @@ pub(crate) fn apply_screen_ink(
     front_bundle: Option<&str>,
     already_cleared: bool,
 ) -> Result<ScreenInkOutcome> {
+    let prefix = next_ink_op_prefix();
+    apply_screen_ink_with_prefix(
+        frames,
+        payload_json,
+        front_window_id,
+        front_bundle,
+        already_cleared,
+        &prefix,
+    )
+}
+
+pub(crate) fn apply_screen_ink_with_prefix(
+    frames: &FrameHub,
+    payload_json: &str,
+    front_window_id: Option<u32>,
+    front_bundle: Option<&str>,
+    already_cleared: bool,
+    op_prefix: &str,
+) -> Result<ScreenInkOutcome> {
     let raw: Value = serde_json::from_str(payload_json).context("invalid screen_ink JSON")?;
     let (payload, applied_ops, canvas_id, memory_summary) = prepare_screen_ink_payload(
         frames,
@@ -1980,6 +2037,7 @@ pub(crate) fn apply_screen_ink(
         front_bundle,
         already_cleared,
         false,
+        op_prefix,
     );
     let receipt = if cfg!(test) {
         1
@@ -2126,10 +2184,12 @@ mod tests {
             }
         }
         assert!(updates >= 2, "must stream incremental ink strokes");
-        let already_cleared = preview.take_cleared();
+        let (already_cleared, prefix) = preview.take_state();
         assert!(already_cleared);
 
-        let settled = apply_screen_ink(&frames, full, None, None, already_cleared).unwrap();
+        let settled =
+            apply_screen_ink_with_prefix(&frames, full, None, None, already_cleared, &prefix)
+                .unwrap();
         assert_eq!(settled.applied_ops, 2);
         assert_eq!(settled.canvas_id.as_deref(), Some("camera_stage"));
         assert!(settled.memory_summary.contains("注意负号"));
@@ -2760,5 +2820,40 @@ mod tests {
         let kept_platter = &p_kept["elements"][0];
         assert!((kept_platter["x1"].as_f64().unwrap() - 750.0).abs() < 0.1);
         assert!((kept_platter["y1"].as_f64().unwrap() - 40.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn ink_default_ids_are_unique_across_calls_and_streaming_preview_holds_unaddressed_clear() {
+        let frames = FrameHub::new();
+        let raw_stroke = json!({
+            "ops": [{"tool": "pen4", "points": [[100, 100], [200, 200]]}]
+        });
+        let p1_prefix = next_ink_op_prefix();
+        let p2_prefix = next_ink_op_prefix();
+        let (pay1, _, _, _) =
+            prepare_screen_ink_payload(&frames, &raw_stroke, None, None, false, false, &p1_prefix);
+        let (pay2, _, _, _) =
+            prepare_screen_ink_payload(&frames, &raw_stroke, None, None, false, false, &p2_prefix);
+        assert_ne!(
+            pay1["ops"][0]["id"], pay2["ops"][0]["id"],
+            "distinct calls omitting id must not collide on ink_op_0"
+        );
+
+        // Incomplete streaming preview with `clear: true` before `canvas_id` arrives must NOT
+        // clear desktop ink prematurely!
+        let mut preview = ScreenInkStreamPreview::new("call_1".into(), None, None);
+        let flushed = preview.push_delta(&frames, r#"{"clear":true,"ops":["#);
+        assert!(!flushed, "unaddressed clear during streaming must wait");
+        let (sent_clear, prefix) = preview.take_state();
+        assert!(!sent_clear);
+        assert!(prefix.starts_with("ink_"));
+
+        assert!(screen_ink_is_destructive(r#"{"clear":true,"ops":[]}"#));
+        assert!(screen_ink_is_destructive(
+            r#"{"ops":[{"tool":"eraser","points":[[100,100]]}]}"#
+        ));
+        assert!(!screen_ink_is_destructive(
+            r#"{"ops":[{"tool":"pen4","points":[[100,100],[200,200]]}]}"#
+        ));
     }
 }

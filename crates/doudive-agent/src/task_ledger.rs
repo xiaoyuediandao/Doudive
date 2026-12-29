@@ -872,6 +872,9 @@ struct LedgerInner {
     /// Explicit user send-hold veto ("先别发"/"暂不发送"/"保留草稿") that persists across
     /// subsequent native-audio follow-ups until the user explicitly authorizes sending.
     send_hold_vetoed: bool,
+    /// True ONLY when this task started as a native-audio utterance without local user text
+    /// (preventing model-authored summaries from granting or reopening send on typed tasks).
+    started_with_native_audio: bool,
     dirty_gen: u64,
     selection_gen: u64,
     saved_at_dirty_gen: Option<u64>,
@@ -942,6 +945,7 @@ impl Default for LedgerInner {
             attachment_digest: None,
             send_grant: None,
             send_hold_vetoed: false,
+            started_with_native_audio: false,
             dirty_gen: 0,
             selection_gen: 0,
             saved_at_dirty_gen: None,
@@ -1051,6 +1055,8 @@ impl TaskLedger {
         let takeover_epoch = g.takeover_epoch;
         let trimmed_goal = goal.trim().to_owned();
         let send_hold_vetoed = contains_send_hold(&trimmed_goal);
+        let started_with_native_audio =
+            trimmed_goal.starts_with("原声语音指令") || trimmed_goal.starts_with("原声回复");
         let prohibitions = extract_prohibitions(&trimmed_goal);
         *g = LedgerInner {
             session_gen,
@@ -1094,6 +1100,7 @@ impl TaskLedger {
                 native_audio_unrestricted: false,
             }),
             send_hold_vetoed,
+            started_with_native_audio,
             dirty_gen: 1,
             selection_gen: 1,
             saved_at_dirty_gen: None,
@@ -1586,6 +1593,7 @@ impl TaskLedger {
         if g.task_id == 0 || g.capability != TurnCapability::ExecuteAuthorized {
             return;
         }
+        g.started_with_native_audio = true;
         if contains_send_hold(&g.goal) {
             g.send_hold_vetoed = true;
         }
@@ -1611,12 +1619,15 @@ impl TaskLedger {
         }
     }
 
-    /// Synchronizes an intent string extracted from native audio (e.g. via Eco `record_intent` or
+    /// Synchronizes an intent string extracted from native audio (e.g. via `record_intent` or
     /// `[意图]`):
-    /// - Any explicit send-hold / veto (`"暂不发送"`, `"不发送"`, `"别发"`, `"先看看"`, `"保留草稿"`)
-    ///   IMMEDIATELY sets `send_hold_vetoed = true` and revokes `send_grant` even when
-    ///   "额外的安全检查" is OFF, persisting across subsequent audio clauses!
-    /// - Explicit send authorization clears `send_hold_vetoed` and grants send permission.
+    /// - Model summaries may ALWAYS tighten restrictions (`"暂不发送"`, `"不发送"`, `"别发"`,
+    ///   `"先看看"`, `"保留草稿"`) -> immediately sets `send_hold_vetoed = true` and revokes
+    ///   `send_grant`.
+    /// - Model summaries can NEVER overturn an existing `send_hold_vetoed`, NEVER grant send on a
+    ///   typed text task (`!started_with_native_audio`), and NEVER grant send on a neutral summary
+    ///   lacking explicit send authorization. Only real user instructions (`begin_task` /
+    ///   `apply_live_amendment`) may authorize or re-open send after a user hold!
     pub fn sync_extracted_intent(&self, intent: &str, require_extra_safety: bool) {
         let trimmed = intent.trim();
         if trimmed.is_empty() {
@@ -1632,8 +1643,11 @@ impl TaskLedger {
             g.requirements.needs_send_delivery = false;
             return;
         }
-        if contains_explicit_send(trimmed) {
-            g.send_hold_vetoed = false;
+        // Never allow a model-generated summary to clear a user veto or grant send on typed tasks.
+        if g.send_hold_vetoed || !g.started_with_native_audio {
+            return;
+        }
+        if contains_explicit_send(trimmed) && g.send_grant.is_none() {
             g.send_grant = Some(SendGrant {
                 granted_at_rev: g.intent_rev,
                 bound_window_sig: None,
@@ -1642,16 +1656,6 @@ impl TaskLedger {
                 bound_attachment_digest: None,
                 consumed: false,
                 native_audio_unrestricted: !require_extra_safety,
-            });
-        } else if !require_extra_safety && !g.send_hold_vetoed && g.send_grant.is_none() {
-            g.send_grant = Some(SendGrant {
-                granted_at_rev: g.intent_rev,
-                bound_window_sig: None,
-                bound_recipient_sig: None,
-                bound_draft_digest: None,
-                bound_attachment_digest: None,
-                consumed: false,
-                native_audio_unrestricted: true,
             });
         }
     }
@@ -3894,15 +3898,19 @@ impl TaskLedger {
                 g.failed_targets.remove(&ticket.target_family);
                 // Exploratory menu bar attempts (`menu:{pid}:*`, e.g. trying a non-existent app
                 // menu item) must NOT permanently lock `done()` once the agent accomplishes the
-                // goal via another verified action (hotkey, click, or another menu) on the same app.
-                if let Some(pid_part) = ticket
-                    .target_family
-                    .split(':')
-                    .nth(1)
-                    .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-                {
-                    let menu_prefix = format!("menu:{pid_part}:");
-                    g.failed_targets.retain(|k, _| !k.starts_with(&menu_prefix));
+                // goal via a real command/interaction (hotkey, click, type, or another menu) on
+                // the same app — but passive viewport scrolling (`scroll:{pid}`) must NEVER clear
+                // an unresolved menu command failure!
+                if !ticket.target_family.starts_with("scroll:") {
+                    if let Some(pid_part) = ticket
+                        .target_family
+                        .split(':')
+                        .nth(1)
+                        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        let menu_prefix = format!("menu:{pid_part}:");
+                        g.failed_targets.retain(|k, _| !k.starts_with(&menu_prefix));
+                    }
                 }
                 g.uncertain_posted_type_state.remove(&ticket.target_family);
                 g.requirements.verified_actions_at_rev =
@@ -5033,6 +5041,23 @@ fn clause_has_affirmative_execution_verb(clause: &str) -> bool {
         "拖拽",
         "滚动",
         "选中",
+        "关闭",
+        "关掉",
+        "退出",
+        "最小化",
+        "最大化",
+        "全屏",
+        "隐藏",
+        "切换",
+        "刷新",
+        "重命名",
+        "导出",
+        "导入",
+        "下载",
+        "上传",
+        "静音",
+        "播放",
+        "暂停",
         "按下",
         "你来改",
         "你来完成",
@@ -6014,6 +6039,13 @@ pub fn is_operational_task(goal: &str) -> bool {
         "copy ",
         "paste ",
         "move ",
+        "close ",
+        "quit ",
+        "hide ",
+        "minimize ",
+        "refresh ",
+        "reload ",
+        "export ",
     ];
     EN_VERBS.iter().any(|v| lower.contains(v))
 }
@@ -7039,5 +7071,77 @@ mod tests {
         let t_hk = ledger.prepare_write_ticket(&hk_act, Some(1325), Some("com.apple.Safari"));
         ledger.record_write_outcome(&t_hk, "gui_hotkey(cmd w)", Ok("Pressed cmd w"));
         assert!(ledger.check_done_evidence().is_ok());
+    }
+
+    #[test]
+    fn model_summary_cannot_grant_or_reopen_send_permission() {
+        // 1) Typed hold veto ("先别发") cannot be overturned by model rewriting summary into "发给同事".
+        let l1 = TaskLedger::new();
+        l1.begin_task_with_mode("把报告写到微信聊天框，先别发", OperatingMode::Live);
+        assert!(!l1.is_send_authorized());
+        l1.sync_extracted_intent("把报告发给同事", true);
+        assert!(!l1.is_send_authorized());
+        l1.sync_extracted_intent("把报告发给同事", false);
+        assert!(!l1.is_send_authorized());
+
+        // 2) Typed neutral goal ("写到聊天框", no send verb) cannot gain send permission via
+        //    record_intent summary even when extra safety is OFF.
+        let l2 = TaskLedger::new();
+        l2.begin_task_with_mode("把这段总结写到微信聊天框", OperatingMode::Live);
+        assert!(!l2.is_send_authorized());
+        l2.sync_extracted_intent("把这段总结写到微信聊天框", false);
+        assert!(!l2.is_send_authorized());
+        l2.sync_extracted_intent("把这段总结发给同事", false);
+        assert!(!l2.is_send_authorized());
+
+        // 3) Native-audio task: once vetoed by hold summary, later summary cannot re-open send.
+        let l3 = TaskLedger::new();
+        l3.begin_task_with_mode("原声语音指令（2100ms）", OperatingMode::Live);
+        l3.apply_native_audio_send_policy(false);
+        assert!(l3.is_send_authorized());
+        l3.sync_extracted_intent("写草稿暂不发送", false);
+        assert!(!l3.is_send_authorized());
+        l3.sync_extracted_intent("发给同事", false);
+        assert!(!l3.is_send_authorized());
+
+        // 4) Native-audio task with extra safety ON: explicit spoken send summary still works
+        //    when never vetoed, whereas neutral summary remains blocked.
+        let l4 = TaskLedger::new();
+        l4.begin_task_with_mode("原声语音指令（1900ms）", OperatingMode::Live);
+        l4.apply_native_audio_send_policy(true);
+        assert!(!l4.is_send_authorized());
+        l4.sync_extracted_intent("把文字写到聊天框", true);
+        assert!(!l4.is_send_authorized());
+        l4.sync_extracted_intent("把这句话直接发给张三", true);
+        assert!(l4.is_send_authorized());
+    }
+
+    #[test]
+    fn close_tab_requires_action_and_unrelated_scroll_cannot_clear_menu_failure() {
+        let ledger = TaskLedger::new();
+        ledger.begin_task_with_mode("关闭 Safari 标签页", OperatingMode::Live);
+        // Zero actions cannot falsely pass done().
+        assert!(ledger.check_done_evidence().is_err());
+
+        // Failed menu command followed by an unrelated scroll must STAY blocked!
+        let menu_act = AgentAction::MenuClick {
+            path: "文件 > 关闭标签页".into(),
+        };
+        let t_menu = ledger.prepare_write_ticket(&menu_act, Some(88), Some("com.apple.Safari"));
+        ledger.record_write_outcome(&t_menu, "gui_menu_click", Err("模拟菜单未找到"));
+        assert!(ledger.check_done_evidence().is_err());
+
+        let scroll_act = AgentAction::Scroll {
+            x: 500.0,
+            y: 500.0,
+            direction: "down".into(),
+            amount: 1,
+        };
+        let t_scroll = ledger.prepare_write_ticket(&scroll_act, Some(88), Some("com.apple.Safari"));
+        ledger.record_write_outcome(&t_scroll, "gui_scroll", Ok("Scrolled down"));
+        let err = ledger
+            .check_done_evidence()
+            .expect_err("unrelated scroll must not clear failed menu command");
+        assert!(err.contains("menu:88:"), "got: {err}");
     }
 }

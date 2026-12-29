@@ -716,9 +716,9 @@
         : (effectiveFast
             ? @"满血版 · 已开启 Fast (Priority · 2×单价)，关闭可直省 50%"
             : @"满血版 · 当前为 Standard 标准档（已关 Fast，直省 50%）");
-    BOOL isDoubaoEvolving = (backend == 0 && ([idText isEqualToString:@"doubao-seed-evolving"] || [idText isEqualToString:@"doubao-seed-2-2-turbo-261215"]));
+    BOOL isDoubaoTurbo = (backend == 0 && [idText isEqualToString:@"doubao-seed-2-2-turbo-261215"]);
     BOOL isDoubaoFast = (backend == 0 && [idText isEqualToString:@"doubao-seed-2-1-lite-ultra-vision-260920"]);
-    self.doubaoTurboMenuItem.state = (isDoubaoEvolving && !isArkFastOn) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.doubaoTurboMenuItem.state = (isDoubaoTurbo && !isArkFastOn) ? NSControlStateValueOn : NSControlStateValueOff;
     self.doubaoFastMenuItem.state = (isDoubaoFast && !isArkFastOn) ? NSControlStateValueOn : NSControlStateValueOff;
     self.arkFastMenuItem.state = isArkFastOn ? NSControlStateValueOn : NSControlStateValueOff;
     self.arkFastMenuItem.title = self.arkFastEndpoint.length
@@ -736,7 +736,7 @@
                 ? @"当前 · 火山豆包 Seed Evolving…"
                 : (isDoubaoFast
                     ? @"当前 · 火山豆包 2.1 极速…"
-                    : (isDoubaoEvolving ? @"当前 · 火山豆包 2.2 Turbo…" : @"当前 · 火山方舟…")));
+                    : (isDoubaoTurbo ? @"当前 · 火山豆包 2.2 Turbo…" : @"当前 · 火山方舟…")));
     } else if (backend == 1) {
         self.modelMenu.title = isEco
             ? @"当前 · OpenAI 6.3 + 6.2-Sol 极简…"

@@ -3092,3 +3092,45 @@ async fn baseline_four_hardening_guards_hold() {
         "message arriving during inference must trigger immediately when anchored at snap.seq, got {out:?}"
     );
 }
+
+#[test]
+fn active_barge_in_cooldown_always_emits_paired_speech_discarded_event() {
+    let mut gate = AstraUtteranceGate::new();
+    let voiced_chunk: Vec<f32> = (0..160)
+        .map(|i| 0.18 * (2.0 * std::f32::consts::PI * 220.0 * (i as f32) / 16_000.0).sin())
+        .collect();
+    let silent_chunk = vec![0.0_f32; 160];
+
+    let run_burst = |gate: &mut AstraUtteranceGate| -> (usize, usize, usize) {
+        let (mut starts, mut accepted, mut discarded) = (0, 0, 0);
+        for _ in 0..40 {
+            for ev in gate.push(&voiced_chunk, true, false) {
+                match ev {
+                    AstraGateEvent::SpeechOnset => starts += 1,
+                    AstraGateEvent::Utterance { .. } => accepted += 1,
+                    AstraGateEvent::SpeechDiscarded => discarded += 1,
+                }
+            }
+        }
+        for _ in 0..60 {
+            for ev in gate.push(&silent_chunk, true, false) {
+                match ev {
+                    AstraGateEvent::SpeechOnset => starts += 1,
+                    AstraGateEvent::Utterance { .. } => accepted += 1,
+                    AstraGateEvent::SpeechDiscarded => discarded += 1,
+                }
+            }
+        }
+        (starts, accepted, discarded)
+    };
+
+    let (s1, a1, d1) = run_burst(&mut gate);
+    assert_eq!((s1, a1, d1), (1, 1, 0), "first active utterance accepted");
+
+    // Second burst immediately inside ACTIVE_BARGE_IN_COOLDOWN (1.5s) MUST still pair its
+    // SpeechOnset with SpeechDiscarded instead of silently dropping without a terminal event.
+    let (s2, a2, d2) = run_burst(&mut gate);
+    assert_eq!(s2, 1, "second burst onset observed");
+    assert_eq!(a2, 0, "second burst suppressed by cooldown");
+    assert_eq!(d2, 1, "cooldown suppression must emit SpeechDiscarded");
+}

@@ -10029,8 +10029,22 @@ impl Execution {
             }
         }
         self.check()?;
-        // 2. Dry-Run Mode: render crisp target previews on 120fps overlay without injecting OS events!
-        if settings.operating_mode == OperatingMode::DryRun && action.is_mutating_os_action() {
+        // 2. Dry-Run Mode: render crisp target previews on 120fps overlay without injecting OS
+        // events or triggering camera/canvas/clear side effects!
+        let dry_run_blocked = settings.operating_mode == OperatingMode::DryRun
+            && (action.is_mutating_os_action()
+                || matches!(
+                    action,
+                    AgentAction::CameraStage { .. }
+                        | AgentAction::ScreenCanvas { .. }
+                        | AgentAction::ClearAnnotations
+                )
+                || matches!(
+                    action,
+                    AgentAction::ScreenInk { payload_json }
+                        if crate::skydive_canvas::screen_ink_is_destructive(payload_json)
+                ));
+        if dry_run_blocked {
             match action {
                 AgentAction::Click { x, y, target }
                 | AgentAction::Fill { x, y, target, .. }

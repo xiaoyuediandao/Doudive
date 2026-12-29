@@ -69,7 +69,11 @@ pub(crate) struct TaskWorkingMemory {
     pub amendments: Vec<String>,
     pub constraints: Vec<String>,
     pub visited_locations: Vec<String>,
+    /// System/tool-verified receipts & conclusions (never populated by raw model self-notes).
     pub verified_findings: Vec<String>,
+    /// Model-authored cross-page / cross-app observation notes (clearly labeled as notes, not
+    /// system-verified completion proof).
+    pub observation_notes: Vec<String>,
     /// `(action_summary, count)` for failed or no-effect operations.
     pub failed_actions: Vec<(String, u32)>,
     pub recent_steps: VecDeque<String>,
@@ -164,6 +168,17 @@ impl TaskWorkingMemory {
         self.verified_findings.push(clean);
     }
 
+    pub(crate) fn record_observation_note(&mut self, note: &str) {
+        let clean = clip_chars(note, MAX_FINDING_CHARS);
+        if clean.is_empty() || self.observation_notes.iter().any(|f| f == &clean) {
+            return;
+        }
+        if self.observation_notes.len() >= MAX_FINDINGS {
+            self.observation_notes.remove(0);
+        }
+        self.observation_notes.push(clean);
+    }
+
     pub(crate) fn record_step(&mut self, step_desc: &str) {
         let clean = clip_chars(step_desc, 90);
         if clean.is_empty() {
@@ -192,7 +207,10 @@ impl TaskWorkingMemory {
     /// model arrives with its complete multi-phase objective and accumulated learning notes instead
     /// of arriving empty-handed and asking the user what to do.
     pub(crate) fn render_cross_app_handoff(&self) -> String {
-        if self.primary_objective.is_empty() && self.verified_findings.is_empty() {
+        if self.primary_objective.is_empty()
+            && self.observation_notes.is_empty()
+            && self.verified_findings.is_empty()
+        {
             return String::new();
         }
         let mut lines = Vec::new();
@@ -214,11 +232,17 @@ impl TaskWorkingMemory {
                 self.visited_locations.join(" → ")
             ));
         }
-        if !self.verified_findings.is_empty() {
-            lines.push("- 已记录的跨页学习/观察笔记：".to_owned());
-            for (idx, finding) in self.verified_findings.iter().enumerate() {
-                lines.push(format!("  {}. {finding}", idx + 1));
+        if !self.observation_notes.is_empty() {
+            lines.push("- 已记录的跨页学习/观察笔记（模型笔记，非完成回执）：".to_owned());
+            for (idx, note) in self.observation_notes.iter().enumerate() {
+                lines.push(format!("  {}. {note}", idx + 1));
             }
+        }
+        if !self.verified_findings.is_empty() {
+            lines.push(format!(
+                "- 已核实工具回执：{}",
+                self.verified_findings.join("；")
+            ));
         }
         format!(
             "[跨应用任务交接备忘（已切换前台应用：请基于上述目标与累计观察笔记直接推进交付，严禁空手反问用户或提前 done）]\n{}\n",
@@ -273,6 +297,12 @@ impl TaskWorkingMemory {
             lines.push(format!(
                 "- 已查看的应用/页面：{}",
                 self.visited_locations.join(" → ")
+            ));
+        }
+        if !self.observation_notes.is_empty() {
+            lines.push(format!(
+                "- 跨页观察笔记（模型自记，待核实/参考）：{}",
+                self.observation_notes.join("；")
             ));
         }
         if !self.verified_findings.is_empty() {
@@ -372,10 +402,10 @@ mod tests {
             "打开本地图书App，点击并学习各个页面交互与结构，然后把学到的需求整理输入给Antigravity做开发",
         );
         mem.record_location("图书");
-        mem.record_finding(
+        mem.record_observation_note(
             "书库页：左侧固定导航栏含正在阅读/书库/合集/书店，右侧网格展示书籍封面与阅读进度条",
         );
-        mem.record_finding("阅读页：顶部浮动工具栏含目录、Aa字体主题(浅色/深色/护眼)、搜索与书签，支持选中文本高亮批注");
+        mem.record_observation_note("阅读页：顶部浮动工具栏含目录、Aa字体主题(浅色/深色/护眼)、搜索与书签，支持选中文本高亮批注");
         mem.record_location("Antigravity");
 
         let handoff = mem.render_cross_app_handoff();
@@ -384,5 +414,10 @@ mod tests {
         assert!(handoff.contains("1. 书库页"));
         assert!(handoff.contains("2. 阅读页"));
         assert!(handoff.contains("图书 → Antigravity"));
+
+        // Rebased full prompt must keep model observation notes separate from verified receipts!
+        let rebased = mem.render_for_prompt(true);
+        assert!(rebased.contains("跨页观察笔记（模型自记，待核实/参考）"));
+        assert!(!rebased.contains("已核实结论/证据"));
     }
 }
