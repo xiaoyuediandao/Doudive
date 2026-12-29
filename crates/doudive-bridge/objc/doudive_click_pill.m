@@ -12,6 +12,8 @@
 @property (nonatomic, strong) NSPanel *panel;
 @property (nonatomic, strong) NSTextField *titleLabel;
 @property (nonatomic, strong) NSTextField *timerLabel;
+@property (nonatomic, strong) NSButton *okBtn;
+@property (nonatomic, strong) NSButton *cancelBtn;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, assign) int32_t remaining;
 @property (nonatomic, strong) id globalKeyMonitor;
@@ -77,19 +79,20 @@ static DDClickPausePillController *gClickPill = nil;
     self.timerLabel.frame = NSMakeRect(154, 13, 28, 18);
     [inner addSubview:self.timerLabel];
 
-    NSButton *okBtn = [[NSButton alloc] initWithFrame:NSMakeRect(188, 9, 64, 26)];
-    okBtn.title = @"Tab 放行";
+    NSButton *okBtn = [[NSButton alloc] initWithFrame:NSMakeRect(188, 9, 86, 26)];
+    okBtn.title = @"Tab 确认继续";
     okBtn.bordered = NO;
     okBtn.wantsLayer = YES;
     okBtn.layer.cornerRadius = 13.0;
-    okBtn.layer.backgroundColor = [DDAccent() colorWithAlphaComponent:0.88].CGColor;
+    okBtn.layer.backgroundColor = [DDAccent() colorWithAlphaComponent:0.90].CGColor;
     okBtn.contentTintColor = NSColor.whiteColor;
-    okBtn.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold];
+    okBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
     okBtn.target = self;
     okBtn.action = @selector(onApprove:);
     [inner addSubview:okBtn];
+    self.okBtn = okBtn;
 
-    NSButton *cancelBtn = [[NSButton alloc] initWithFrame:NSMakeRect(256, 9, 46, 26)];
+    NSButton *cancelBtn = [[NSButton alloc] initWithFrame:NSMakeRect(278, 9, 44, 26)];
     cancelBtn.title = @"Esc";
     cancelBtn.bordered = NO;
     cancelBtn.wantsLayer = YES;
@@ -100,17 +103,43 @@ static DDClickPausePillController *gClickPill = nil;
     cancelBtn.target = self;
     cancelBtn.action = @selector(onCancel:);
     [inner addSubview:cancelBtn];
+    self.cancelBtn = cancelBtn;
 
     p.contentView = DDMakeLiquidGlassContainer(NSMakeRect(0, 0, w, h), 22.0, YES, inner, YES);
     self.panel = p;
 }
 
+static NSString *DDClickPillSemanticTabLabel(NSString *title) {
+    NSString *t = title ?: @"";
+    if ([t containsString:@"发邮件"] || [t containsString:@"邮件"]) return @"Tab 立即发邮件";
+    if ([t containsString:@"发送"] || [t containsString:@"发给"] || [t containsString:@"发消息"]) return @"Tab 立即发送";
+    if ([t containsString:@"删除"] || [t containsString:@"移除"] || [t containsString:@"清空"]) return @"Tab 确认删除";
+    if ([t containsString:@"支付"] || [t containsString:@"付款"] || [t containsString:@"下单"]) return @"Tab 确认支付";
+    if ([t containsString:@"提交"] || [t containsString:@"发布"]) return @"Tab 确认提交";
+    return @"Tab 确认继续";
+}
+
 - (void)showAtX:(double)lx y:(double)ly title:(NSString *)title countdown:(int32_t)secs {
     [self stopMonitors];
     [self ensurePanel];
-    self.titleLabel.stringValue = title.length ? title : @"确认点击";
+    NSString *displayTitle = title.length ? title : @"确认点击";
+    self.titleLabel.stringValue = displayTitle;
+    NSString *tabLabel = DDClickPillSemanticTabLabel(displayTitle);
+    self.okBtn.title = tabLabel;
     self.remaining = MAX(2, MIN(30, secs));
     self.timerLabel.stringValue = [NSString stringWithFormat:@"%ds", self.remaining];
+
+    CGFloat titleW = MIN(190.0, MAX(96.0, ceil([displayTitle sizeWithAttributes:@{NSFontAttributeName: self.titleLabel.font}].width) + 6.0));
+    CGFloat okW = MAX(84.0, ceil([tabLabel sizeWithAttributes:@{NSFontAttributeName: self.okBtn.font}].width) + 22.0);
+    CGFloat cancelW = 44.0, timerW = 28.0, pillH = 44.0;
+    CGFloat totalW = 14.0 + titleW + 6.0 + timerW + 8.0 + okW + 6.0 + cancelW + 10.0;
+    self.titleLabel.frame = NSMakeRect(14.0, 13.0, titleW, 18.0);
+    self.timerLabel.frame = NSMakeRect(14.0 + titleW + 6.0, 13.0, timerW, 18.0);
+    self.okBtn.frame = NSMakeRect(NSMaxX(self.timerLabel.frame) + 8.0, 9.0, okW, 26.0);
+    self.cancelBtn.frame = NSMakeRect(NSMaxX(self.okBtn.frame) + 6.0, 9.0, cancelW, 26.0);
+    [self.panel setContentSize:NSMakeSize(totalW, pillH)];
+    self.panel.contentView.frame = NSMakeRect(0, 0, totalW, pillH);
+    DDSetLiquidGlassCornerRadius(self.panel.contentView, 22.0);
 
     // Position capsule directly above `(lx, ly)` in AppKit coordinates, flipping below near top bar.
     NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;

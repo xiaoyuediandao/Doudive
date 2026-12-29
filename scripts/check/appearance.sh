@@ -11,7 +11,13 @@ src=crates/doudive-bridge/objc
 mkdir -p "$out"
 clang -fobjc-arc -O1 -Wall -Werror -Wno-deprecated-declarations -mmacosx-version-min=14.0 \
     -I "$src" scripts/check/appearance.m "$src/doudive_theme.m" \
-    -framework AppKit -framework ApplicationServices -framework CoreText -framework Carbon -framework QuartzCore -o "$out/check"
+    "$src/doudive_blossom_metal.m" "$src/doudive_ink_engine.m" \
+    "$src/doudive_canvas_window.m" "$src/doudive_camera_stage.m" \
+    "$src/doudive_agent_cursor.m" "$src/doudive_click_pill.m" \
+    -framework AppKit -framework ApplicationServices -framework CoreText -framework Carbon \
+    -framework QuartzCore -framework Metal -framework MetalKit -framework AVFoundation \
+    -framework Vision -framework CoreImage -framework CoreVideo -framework CoreMedia \
+    -o "$out/check"
 if [[ "${1:-}" == --frames ]]; then
     "$out/check" "$out/motion" --frames
     exit

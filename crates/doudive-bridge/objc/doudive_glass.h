@@ -33,8 +33,9 @@ static inline NSImage *DDLiquidGlassRoundedMaskImage(CGFloat radius) {
 }
 
 // Wraps `contentView` inside genuine single-layer macOS 26/27 `NSGlassEffectView`
-// (`style = 0` Regular) with deep translucent obsidian tint in dark mode so white text
-// stays razor-sharp even over bright white webpages, plus clean 9-slice fallback on older macOS.
+// (`style = 0` Regular) with true adaptive light/dark Apple Liquid Glass tinting (airy light
+// frosted glass over bright webpages, translucent obsidian glass over dark surfaces), plus a
+// crisp 9-slice `NSVisualEffectView` fallback on macOS 14/15.
 static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
                                           CGFloat cornerRadius,
                                           BOOL interactive,
@@ -50,20 +51,28 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
             if ([glass respondsToSelector:@selector(setCornerRadius:)]) {
                 [glass setValue:@(cornerRadius) forKey:@"cornerRadius"];
             }
-            if (darkFallback && [glass respondsToSelector:@selector(setTintColor:)]) {
-                NSColor *obsidianTint = [NSColor colorWithSRGBRed:0.05 green:0.06 blue:0.09 alpha:0.85];
-                [glass setValue:obsidianTint forKey:@"tintColor"];
+            if ([glass respondsToSelector:@selector(setTintColor:)]) {
+                NSColor *tint = darkFallback
+                    ? [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:0.64]
+                    : [NSColor colorWithSRGBRed:0.98 green:0.99 blue:1.00 alpha:0.74];
+                [glass setValue:tint forKey:@"tintColor"];
             }
             if (interactive && [glass respondsToSelector:@selector(setEffectIsInteractive:)]) {
                 [glass setValue:@(YES) forKey:@"effectIsInteractive"];
             }
             contentView.frame = NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame));
             contentView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            contentView.wantsLayer = YES;
+            contentView.layer.cornerRadius = cornerRadius;
+            contentView.layer.masksToBounds = YES;
             if (darkFallback) {
-                contentView.wantsLayer = YES;
-                contentView.layer.cornerRadius = cornerRadius;
-                contentView.layer.masksToBounds = YES;
-                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.07 blue:0.10 alpha:0.72].CGColor;
+                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:0.50].CGColor;
+                contentView.layer.borderWidth = 0.5;
+                contentView.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
+            } else {
+                contentView.layer.backgroundColor = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.68].CGColor;
+                contentView.layer.borderWidth = 0.5;
+                contentView.layer.borderColor = [[NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.16 alpha:1.0] colorWithAlphaComponent:0.11].CGColor;
             }
             [glass setValue:contentView forKey:@"contentView"];
             return (NSView *)glass;
@@ -80,9 +89,13 @@ static inline NSView *DDMakeLiquidGlassContainer(NSRect frame,
     ve.layer.cornerRadius = cornerRadius;
     ve.layer.masksToBounds = YES;
     if (darkFallback) {
-        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.07 blue:0.10 alpha:0.72].CGColor;
+        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:0.58].CGColor;
         ve.layer.borderWidth = 0.5;
-        ve.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.16].CGColor;
+        ve.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
+    } else {
+        ve.layer.backgroundColor = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.74].CGColor;
+        ve.layer.borderWidth = 0.5;
+        ve.layer.borderColor = [[NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.16 alpha:1.0] colorWithAlphaComponent:0.12].CGColor;
     }
     contentView.frame = NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame));
     contentView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;

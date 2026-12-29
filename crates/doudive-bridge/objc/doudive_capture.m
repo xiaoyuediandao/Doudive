@@ -51,6 +51,9 @@ static SCStreamConfiguration *displayConfiguration(size_t width, size_t height, 
 @property (nonatomic, assign) double logicalW;
 @property (nonatomic, assign) double logicalH;
 @property (nonatomic, assign) double scaleFactor;
+// Doudive content windows (camera_stage / screen_canvas) explicitly excepted from self-exclusion
+// so AI vision sees frozen exam papers and human-drawn whiteboard strokes in real time.
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *includedContentWindowIDs;
 
 // VideoToolbox H.264 + AAC micro-clip writer
 @property (nonatomic, strong) AVAssetWriter *writer;
@@ -85,9 +88,56 @@ static DoudiveCaptureManager *gCapture = nil;
     if ((self = [super init])) {
         _videoQueue = dispatch_queue_create("com.doudive.capture.video", DISPATCH_QUEUE_SERIAL);
         _writerQueue = dispatch_queue_create("com.doudive.capture.writer", DISPATCH_QUEUE_SERIAL);
+        _includedContentWindowIDs = [NSMutableSet set];
         _currentShowsCursor = NO;
     }
     return self;
+}
+
+- (SCContentFilter *)buildFilterForDisplay:(SCDisplay *)target content:(SCShareableContent *)content {
+    pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
+    NSMutableArray<SCRunningApplication *> *excludedApps = [NSMutableArray array];
+    for (SCRunningApplication *app in content.applications) {
+        if (app.processID == selfPid) {
+            [excludedApps addObject:app];
+        }
+    }
+    NSSet<NSNumber *> *wantedIds = nil;
+    @synchronized(self) {
+        wantedIds = [self.includedContentWindowIDs copy];
+    }
+    NSMutableArray<SCWindow *> *exceptedWindows = [NSMutableArray array];
+    if (wantedIds.count > 0) {
+        for (SCWindow *w in content.windows) {
+            if ([wantedIds containsObject:@(w.windowID)]) {
+                [exceptedWindows addObject:w];
+            }
+        }
+    }
+    return [[SCContentFilter alloc] initWithDisplay:target
+                              excludingApplications:excludedApps
+                                   exceptingWindows:exceptedWindows];
+}
+
+- (void)refreshContentFilter {
+    SCStream *activeStream = self.stream;
+    uint32_t activeDisplayId = self.displayId;
+    if (!activeStream) return;
+    __weak typeof(self) weakSelf = self;
+    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *err) {
+        __strong typeof(self) strong = weakSelf;
+        if (!strong || err || !content || content.displays.count == 0) return;
+        SCStream *cur = strong.stream;
+        if (!cur || cur != activeStream) return;
+        SCDisplay *target = content.displays.firstObject;
+        for (SCDisplay *d in content.displays) {
+            if (d.displayID == activeDisplayId) { target = d; break; }
+        }
+        SCContentFilter *filter = [strong buildFilterForDisplay:target content:content];
+        [cur updateContentFilter:filter completionHandler:^(NSError *uerr) {
+            (void)uerr;
+        }];
+    }];
 }
 
 - (void)captureFailed:(uint64_t)captureID {
@@ -194,17 +244,7 @@ static DoudiveCaptureManager *gCapture = nil;
                 strong.logicalH = bounds.size.height;
                 strong.scaleFactor = scale;
 
-                pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
-                NSMutableArray<SCRunningApplication *> *excludedApps = [NSMutableArray array];
-                for (SCRunningApplication *app in content.applications) {
-                    if (app.processID == selfPid) {
-                        [excludedApps addObject:app];
-                    }
-                }
-
-                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target
-                                                             excludingApplications:excludedApps
-                                                                  exceptingWindows:@[]];
+                SCContentFilter *filter = [strong buildFilterForDisplay:target content:content];
 
                 // Capture up to 2560px wide directly on GPU: preserves Retina CJK & tiny UI
                 // icons while matching Ark Seed 2.2 high-detail budget with 0ms CPU downscale.
@@ -788,4 +828,35 @@ void doudive_h264_enc_destroy(void *encoder) {
         enc->session = NULL;
     }
     free(enc);
+}
+
+void doudive_capture_include_window(uint32_t window_id) {
+    if (window_id == 0) return;
+    if (!gCapture) gCapture = [DoudiveCaptureManager new];
+    BOOL changed = NO;
+    @synchronized(gCapture) {
+        NSNumber *key = @(window_id);
+        if (![gCapture.includedContentWindowIDs containsObject:key]) {
+            [gCapture.includedContentWindowIDs addObject:key];
+            changed = YES;
+        }
+    }
+    if (changed) {
+        [gCapture refreshContentFilter];
+    }
+}
+
+void doudive_capture_exclude_window(uint32_t window_id) {
+    if (window_id == 0 || !gCapture) return;
+    BOOL changed = NO;
+    @synchronized(gCapture) {
+        NSNumber *key = @(window_id);
+        if ([gCapture.includedContentWindowIDs containsObject:key]) {
+            [gCapture.includedContentWindowIDs removeObject:key];
+            changed = YES;
+        }
+    }
+    if (changed) {
+        [gCapture refreshContentFilter];
+    }
 }

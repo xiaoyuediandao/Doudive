@@ -1201,22 +1201,6 @@ static const CGFloat DDParagraphInset=12;
     if (self.islandShortStatus) {
         BOOL doneFlash = [self.statusStage hasPrefix:@"Done ·"];
         BOOL isWarn = self.held || state == 5;
-        NSString *shortText = @"待命";
-        if (state == 5) shortText = @"待确认";
-        else if (self.held || state == 6) shortText = @"已暂停";
-        else if (doneFlash) shortText = @"已完成";
-        else if (state == 4) shortText = @"指引中";
-        else if (state == 2 || state == 3) shortText = @"工作中";
-        else if (self.voice && self.openingMic) shortText = @"开麦中";
-        else if (self.voice || state == 1) shortText = @"聆听中";
-
-        self.islandShortStatus.stringValue = shortText;
-        self.islandShortStatus.textColor = isWarn
-            ? DDPaletteColor(DDCurrentPalette(), DDWarning, YES)
-            : (doneFlash
-                ? DDPaletteColor(DDCurrentPalette(), DDSuccess, YES)
-                : (self.active ? NSColor.whiteColor : [NSColor.whiteColor colorWithAlphaComponent:0.74]));
-
         NSString *detail = @"";
         if (self.active && ![displayStatus isEqualToString:@"待命"]) {
             detail = displayStatus;
@@ -1226,9 +1210,29 @@ static const CGFloat DDParagraphInset=12;
                     break;
                 }
             }
-            if ([detail isEqualToString:shortText] || [detail isEqualToString:@"聆听中"]) detail = @"";
+            if ([detail isEqualToString:@"聆听中"] || [detail isEqualToString:@"核对画面"]
+                || [detail isEqualToString:@"处理指令"] || [detail isEqualToString:@"执行操作"]) {
+                detail = @"";
+            }
         }
-        self.islandStageDetail.stringValue = detail.length ? [NSString stringWithFormat:@"· %@", detail] : @"";
+        NSString *shortText = @"待命";
+        if (state == 5) shortText = @"待确认";
+        else if (self.held || state == 6) shortText = @"已暂停";
+        else if (doneFlash) shortText = @"已完成";
+        else if (state == 4) shortText = detail.length ? detail : @"指引中";
+        else if (state == 2 || state == 3) shortText = detail.length ? detail : @"工作中";
+        else if (self.voice && self.openingMic) shortText = @"开麦中";
+        else if (self.voice || state == 1) shortText = @"聆听中";
+
+        self.islandShortStatus.stringValue = shortText;
+        self.islandShortStatus.textColor = isWarn
+            ? DDPaletteColor(DDCurrentPalette(), DDWarning, YES)
+            : (doneFlash
+                ? DDPaletteColor(DDCurrentPalette(), DDSuccess, YES)
+                : (self.active ? NSColor.whiteColor : [NSColor.whiteColor colorWithAlphaComponent:0.74]));
+        self.islandStageDetail.stringValue = (detail.length && ![detail isEqualToString:shortText])
+            ? [NSString stringWithFormat:@"· %@", detail]
+            : @"";
     }
     if(was!=self.active) {
         if(self.taskActivityChanged)self.taskActivityChanged();
@@ -1281,8 +1285,15 @@ static const CGFloat DDParagraphInset=12;
     CGFloat screenW = NSWidth(m.screenFrame);
     CGFloat e = DDUnit(self.islandExpand);
 
-    // Compact pure-icon wings when collapsed; spacious 560pt wide editor when expanded.
-    CGFloat collapsedW = m.hasNotch ? MIN(screenW - 48.0, m.notchWidth + 184.0) : 224.0;
+    // Compact wings when collapsed, gently widening on demand to fit crisp micro-intent
+    // labels (4-6 CJK chars like "查找附件" / "标注要点") without ellipsis; spacious 560pt
+    // wide editor when expanded.
+    NSString *shortStr = self.islandShortStatus.stringValue ?: @"";
+    CGFloat shortTextW = ceil([shortStr sizeWithAttributes:@{NSFontAttributeName: self.islandShortStatus.font}].width) + 8.0;
+    CGFloat minWingW = MAX(92.0, MIN(132.0, 38.0 + shortTextW + 8.0));
+    CGFloat collapsedW = m.hasNotch
+        ? MIN(screenW - 48.0, m.notchWidth + minWingW * 2.0)
+        : MIN(screenW - 48.0, MAX(224.0, 126.0 + MIN(96.0, shortTextW)));
     CGFloat collapsedH = m.notchHeight;
     CGFloat expandedW = MIN(560.0, MAX(420.0, screenW - 56.0));
     CGFloat expHeaderH = MAX(38.0, m.notchHeight);
@@ -1338,10 +1349,12 @@ static const CGFloat DDParagraphInset=12;
     // Top Row (Left Status | Center Notch | Right Pure-Icon Button Safe Zone)
     CGFloat topH = round(collapsedH + (expHeaderH - collapsedH) * e);
     CGFloat deadW = m.hasNotch ? m.notchWidth : (e < 0.3 ? 16.0 : 20.0);
-    CGFloat leftMaxX = round(xL + (bodyW - deadW) * 0.5 - 6.0);
     CGFloat rightZoneMinX = m.hasNotch
         ? round(xL + (bodyW + deadW) * 0.5)
         : round(xR - 74.0);
+    CGFloat leftMaxX = m.hasNotch
+        ? round(xL + (bodyW - deadW) * 0.5 - 6.0)
+        : round(rightZoneMinX - 8.0);
     // Strict no-expand safe zone covering the entire right-wing action button region!
     self.islandButtonSafeRect = NSMakeRect(rightZoneMinX, 0, (xR + earR) - rightZoneMinX, topH);
 
@@ -1352,8 +1365,6 @@ static const CGFloat DDParagraphInset=12;
     self.islandCanvas.hitX = NSMidX(self.mark.frame);
 
     CGFloat statusX = NSMaxX(self.mark.frame) + 6.0;
-    NSString *shortStr = self.islandShortStatus.stringValue ?: @"";
-    CGFloat shortTextW = ceil([shortStr sizeWithAttributes:@{NSFontAttributeName: self.islandShortStatus.font}].width) + 8.0;
     CGFloat shortW = MIN(MAX(24.0, leftMaxX - statusX), shortTextW);
     CGFloat shortH = ceil(self.islandShortStatus.intrinsicContentSize.height);
     self.islandShortStatus.frame = NSMakeRect(statusX, round((topH - shortH) * 0.5), shortW, shortH);

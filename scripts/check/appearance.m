@@ -19,6 +19,9 @@ static void captureSettingsEvent(const char *raw) {
 #import "doudive_skydive_canvas.m"
 int32_t doudive_mic_permission_status(void) { return 0; }
 void doudive_mic_request_permission(void) { abort(); }
+void doudive_audio_play_cue(int32_t cue_kind) { (void)cue_kind; }
+void doudive_capture_include_window(uint32_t window_id) { (void)window_id; }
+void doudive_capture_exclude_window(uint32_t window_id) { (void)window_id; }
 
 static void require(BOOL ok, NSString *reason) {
     if (!ok) { fprintf(stderr,"FAIL %s\n",reason.UTF8String); exit(1); }
@@ -945,8 +948,8 @@ int main(int argc, char **argv) {
             [bar render:NO];
             require(!bar.islandWaveBtn.hidden && !bar.islandStopBtn.hidden && bar.islandStartBtn.hidden,
                     @"active collapsed right wing shows wave + stop");
-            require([bar.islandShortStatus.stringValue isEqualToString:@"工作中"],
-                    @"collapsed left wing shows concise working status");
+            require([bar.islandShortStatus.stringValue isEqualToString:@"查找附件"],
+                    @"collapsed left wing shows live contextual micro-intent");
             savePNG(inSRGB(capture(bar, 2)), @"island-collapsed-working");
 
             // Expanded spacious multi-line editor (zero extra tabs/menus!)

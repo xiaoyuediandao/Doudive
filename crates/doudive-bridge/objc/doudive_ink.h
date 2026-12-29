@@ -22,3 +22,9 @@
 DDInkView *DDCanvasWindowFindInkView(NSString *canvasId);
 DDInkView *DDCameraStageFindInkView(NSString *canvasId);
 void DDInkEmitFeedback(NSString *message);
+
+// Register/unregister Doudive's own content windows (camera stage / floating whiteboards) so
+// ScreenCaptureKit's `exceptingWindows:` keeps them live-visible to AI vision while continuing
+// to exclude floating HUD pills, platters, and desktop ink overlays.
+void doudive_capture_include_window(uint32_t window_id);
+void doudive_capture_exclude_window(uint32_t window_id);

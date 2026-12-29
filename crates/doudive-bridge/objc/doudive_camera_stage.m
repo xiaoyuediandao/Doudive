@@ -404,6 +404,9 @@ static DDCameraStageController *gCameraStage = nil;
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    if (self.panel.windowNumber > 0) {
+        doudive_capture_exclude_window((uint32_t)self.panel.windowNumber);
+    }
     @synchronized(self) { self.latestLiveCI = nil; }
     [self.inkView clearAllInk:NO];
     AVCaptureSession *sess = self.session;
@@ -445,12 +448,18 @@ bool doudive_camera_stage_apply_json(const char *json_utf8, char *out_buf, size_
         }
         if ([action isEqualToString:@"open"] || [action isEqualToString:@"focus"]) {
             [gCameraStage.panel orderFrontRegardless];
+            if (gCameraStage.panel.windowNumber > 0) {
+                doudive_capture_include_window((uint32_t)gCameraStage.panel.windowNumber);
+            }
             if (!gCameraStage.session || !gCameraStage.session.isRunning) {
                 [gCameraStage startCameraAtIndex:gCameraStage.cameraIndex];
             }
             reply = @"Opened camera tutoring stage (canvas_id=camera_stage)";
         } else if ([action isEqualToString:@"freeze"]) {
             [gCameraStage.panel orderFrontRegardless];
+            if (gCameraStage.panel.windowNumber > 0) {
+                doudive_capture_include_window((uint32_t)gCameraStage.panel.windowNumber);
+            }
             [gCameraStage freezeAndEnhance];
             reply = @"Freezing and enhancing camera paper (canvas_id=camera_stage)";
         } else if ([action isEqualToString:@"retake"]) {

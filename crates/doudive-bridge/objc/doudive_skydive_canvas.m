@@ -510,6 +510,7 @@ static id gSkyAppObserver = nil;
 static NSTimer *gSkyTrackTimer = nil;
 static BOOL gSkyHiddenByAppSwitch = NO;
 static BOOL gSkyPassThrough = NO;
+static BOOL gSkyDarkBackdrop = NO;
 static _Atomic uint64_t gSkyReceiptSeq = 1;
 static NSUInteger gSkyAutoIdSeq = 1;
 
@@ -877,38 +878,35 @@ static void DDSkydiveAddStrokePair(DDSkydiveElementRecord *rec,
                                    CGFloat width,
                                    BOOL animateDraw,
                                    CFTimeInterval delay) {
-    CAShapeLayer *halo = [CAShapeLayer layer];
-    halo.frame = gSkyView.bounds;
-    halo.path = path;
-    halo.fillColor = NSColor.clearColor.CGColor;
-    halo.strokeColor = [[NSColor whiteColor] colorWithAlphaComponent:0.88].CGColor;
-    halo.lineWidth = width + 3.0;
-    halo.lineCap = kCALineCapRound;
-    halo.lineJoin = kCALineJoinRound;
-    halo.opacity = 0.85f;
-
+    // Refined single-layer Apple HIG / Skydive vector stroke — zero cheap double white-halo
+    // sticker outline. On dark surfaces, adds a soft colored ambient glow; on bright pages,
+    // stays razor-clean and translucent so underlying text remains effortlessly legible.
     CAShapeLayer *main = [CAShapeLayer layer];
     main.frame = gSkyView.bounds;
     main.path = path;
     main.fillColor = fillColor ? fillColor.CGColor : NSColor.clearColor.CGColor;
     main.strokeColor = strokeColor.CGColor;
-    main.lineWidth = width;
+    main.lineWidth = MIN(width, gSkyDarkBackdrop ? 2.6 : 2.2);
     main.lineCap = kCALineCapRound;
     main.lineJoin = kCALineJoinRound;
-    main.shadowColor = [[NSColor blackColor] colorWithAlphaComponent:0.35].CGColor;
-    main.shadowOpacity = 0.55f;
-    main.shadowRadius = 6.0;
-    main.shadowOffset = CGSizeMake(0, 2);
+    if (gSkyDarkBackdrop) {
+        main.shadowColor = strokeColor.CGColor;
+        main.shadowOpacity = 0.36f;
+        main.shadowRadius = 6.0;
+        main.shadowOffset = CGSizeZero;
+    } else {
+        main.shadowColor = [[NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.16 alpha:1.0] colorWithAlphaComponent:0.20].CGColor;
+        main.shadowOpacity = 0.30f;
+        main.shadowRadius = 3.0;
+        main.shadowOffset = CGSizeMake(0, 1);
+    }
 
     if (animateDraw) {
-        DDSkydiveApplyStrokeDrawIn(halo, delay);
         DDSkydiveApplyStrokeDrawIn(main, delay);
     } else {
         DDSkydiveApplySpringAnimation(main, delay);
     }
-    [gSkyView.strokeRoot addSublayer:halo];
     [gSkyView.strokeRoot addSublayer:main];
-    [rec.layers addObject:halo];
     [rec.layers addObject:main];
     rec.screenBoundsLocal = CGRectUnion(rec.screenBoundsLocal, CGPathGetPathBoundingBox(path));
 }
@@ -1001,20 +999,34 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
     }
     if (items.count) {
         NSFont *itf = DDSkydiveFont(@"body", 13.5, NO);
+        NSString *checkGreen = darkBg ? @"#34D399" : @"#16A34A";
+        NSString *pendingGray = darkBg ? @"#94A3B8" : @"#94A3B8";
         NSUInteger idx = 0;
         for (id rawItem in items) {
             NSString *line = [rawItem isKindOfClass:NSString.class] ? DDSkydiveStripTrailingDot(rawItem) : @"";
             if (!line.length) continue;
             if (bodyDoc.length) [bodyDoc appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-            BOOL hasOwnLead = [line hasPrefix:@"[[sf:"] || [line hasPrefix:@"•"] || [line hasPrefix:@"✅"]
-                || [line hasPrefix:@"❌"] || [line hasPrefix:@"⚠️"] || [line hasPrefix:@"🖼️"]
-                || [line hasPrefix:@"🎬"] || [line hasPrefix:@"🎙️"] || [line hasPrefix:@"📄"];
-            NSString *prefixed = hasOwnLead ? line : [NSString stringWithFormat:@"•  %@", line];
-            NSMutableAttributedString *li = [DDSkydiveRichText(prefixed, itf, bodyInk, NSTextAlignmentLeft, 4.0, NO, darkBg) mutableCopy];
+            NSString *prefixed = nil;
+            BOOL hasOwnLead = NO;
+            if ([line hasPrefix:@"[x] "] || [line hasPrefix:@"[X] "] || [line hasPrefix:@"[✓] "]) {
+                NSString *rest = [[line substringFromIndex:4] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                prefixed = [NSString stringWithFormat:@"[[sf:checkmark.circle.fill:%@]]  %@", checkGreen, rest];
+                hasOwnLead = YES;
+            } else if ([line hasPrefix:@"[ ] "]) {
+                NSString *rest = [[line substringFromIndex:4] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                prefixed = [NSString stringWithFormat:@"[[sf:circle:%@]]  %@", pendingGray, rest];
+                hasOwnLead = YES;
+            } else {
+                hasOwnLead = [line hasPrefix:@"[[sf:"] || [line hasPrefix:@"•"] || [line hasPrefix:@"✅"]
+                    || [line hasPrefix:@"❌"] || [line hasPrefix:@"⚠️"] || [line hasPrefix:@"🖼️"]
+                    || [line hasPrefix:@"🎬"] || [line hasPrefix:@"🎙️"] || [line hasPrefix:@"📄"];
+                prefixed = hasOwnLead ? line : [NSString stringWithFormat:@"•  %@", line];
+            }
+            NSMutableAttributedString *li = [DDSkydiveRichText(prefixed, itf, bodyInk, NSTextAlignmentLeft, 4.5, NO, darkBg) mutableCopy];
             NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-            p.paragraphSpacingBefore = (idx == 0 && body.length) ? 5.5 : (idx == 0 ? 0.0 : 5.0);
-            p.headIndent = hasOwnLead ? 0.0 : 13.0;
-            p.lineSpacing = 4.0;
+            p.paragraphSpacingBefore = (idx == 0 && body.length) ? 6.0 : (idx == 0 ? 0.0 : 5.5);
+            p.headIndent = hasOwnLead ? 18.0 : 13.0;
+            p.lineSpacing = 4.5;
             [li addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, li.length)];
             [bodyDoc appendAttributedString:li];
             [copyLines addObject:line];
@@ -1120,7 +1132,9 @@ static NSTextField *DDSkydiveMakePlatterLabel(void) {
     return tf;
 }
 
-// Builds a genuine single-layer rounded Apple Liquid Glass floating platter.
+// Builds a genuine single-layer rounded Apple Liquid Glass floating platter that adapts
+// cleanly to underlying screen luminance (airy light frosted glass on bright webpages,
+// obsidian glass on dark surfaces).
 static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
                                                     NSString *eid,
                                                     uint32_t attachWinId,
@@ -1131,14 +1145,18 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     double ly1 = [el[@"y1"] doubleValue];
     double lx2 = [el[@"x2"] doubleValue];
     double ly2 = [el[@"y2"] doubleValue];
-    BOOL darkBg = YES;
+    BOOL darkBg = el[@"dark_bg"] ? [el[@"dark_bg"] boolValue] : gSkyDarkBackdrop;
     CGFloat radius = el[@"radius"] ? MAX(14.0, MIN(26.0, [el[@"radius"] doubleValue])) : 18.0;
-    CGFloat w = MAX(220.0, MIN(380.0, fabs(lx2 - lx1)));
+    CGFloat w = MAX(220.0, MIN(400.0, fabs(lx2 - lx1)));
     CGFloat topX = MIN(lx1, lx2);
     CGFloat topY = MIN(ly1, ly2);
 
-    NSColor *primaryInk = [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.98];
-    NSColor *secondaryInk = [NSColor colorWithSRGBRed:0.84 green:0.88 blue:0.94 alpha:0.84];
+    NSColor *primaryInk = darkBg
+        ? [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.96]
+        : [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.15 alpha:0.94];
+    NSColor *secondaryInk = darkBg
+        ? [NSColor colorWithSRGBRed:0.84 green:0.88 blue:0.94 alpha:0.84]
+        : [NSColor colorWithSRGBRed:0.32 green:0.37 blue:0.46 alpha:0.84];
 
     DDSkydivePlatterPanel *panel = [[DDSkydivePlatterPanel alloc]
         initWithContentRect:DDSkydiveToAppKitRect(topX, topY, w, 96.0)
@@ -1257,6 +1275,9 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
     uint64_t receipt = atomic_fetch_add(&gSkyReceiptSeq, 1);
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (payload[@"dark_bg"] != nil) {
+            gSkyDarkBackdrop = [payload[@"dark_bg"] boolValue];
+        }
         BOOL shouldClear = [payload[@"clear"] boolValue];
         if (shouldClear) {
             DDSkydiveClearAllNow();
@@ -1523,14 +1544,14 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
             } else if ([kind isEqualToString:@"circle"]) {
                 CGFloat cx = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat cy = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
-                CGFloat rawR = [el[@"radius"] doubleValue] > 0.0 ? (CGFloat)[el[@"radius"] doubleValue] : 36.0;
-                CGFloat fallbackR = MAX(14.0, MIN(220.0, rawR));
-                CGFloat rx = el[@"rx"] ? MAX(14.0, MIN(240.0, (CGFloat)[el[@"rx"] doubleValue])) : fallbackR;
-                CGFloat ry = el[@"ry"] ? MAX(14.0, MIN(240.0, (CGFloat)[el[@"ry"] doubleValue])) : fallbackR;
-                CGFloat width = [el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 3.2;
+                CGFloat rawR = [el[@"radius"] doubleValue] > 0.0 ? (CGFloat)[el[@"radius"] doubleValue] : 28.0;
+                CGFloat fallbackR = MAX(14.0, MIN(56.0, rawR));
+                CGFloat rx = el[@"rx"] ? MAX(14.0, MIN(160.0, (CGFloat)[el[@"rx"] doubleValue])) : fallbackR;
+                CGFloat ry = el[@"ry"] ? MAX(14.0, MIN(80.0, (CGFloat)[el[@"ry"] doubleValue])) : fallbackR;
+                CGFloat width = [el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 2.2;
                 NSColor *col = DDSkydiveColor(el[@"color"], DDAccent());
-                NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:0.10])
-                                            : [col colorWithAlphaComponent:0.08];
+                NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:0.06])
+                                            : [col colorWithAlphaComponent:0.05];
                 CGPathRef path = CGPathCreateWithEllipseInRect(CGRectMake(cx - rx, cy - ry, rx * 2.0, ry * 2.0), NULL);
                 DDSkydiveAddStrokePair(rec, path, col, fill, width, YES, delay);
                 CGPathRelease(path);
@@ -1550,10 +1571,10 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGFloat reqRad = el[@"radius"] ? MAX(0.0, MIN(24.0, [el[@"radius"] doubleValue])) : defaultRad;
                 CGFloat rad = MIN(reqRad, maxRad);
                 BOOL isFillOnly = [kind isEqualToString:@"fill"];
-                CGFloat width = isFillOnly ? 0.0 : ([el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 3.0);
+                CGFloat width = isFillOnly ? 0.0 : ([el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 2.2);
                 NSColor *col = DDSkydiveColor(el[@"color"], DDAccent());
-                NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:isFillOnly ? 0.24 : 0.09])
-                                            : [col colorWithAlphaComponent:isFillOnly ? 0.24 : 0.07];
+                NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:isFillOnly ? 0.18 : 0.06])
+                                            : [col colorWithAlphaComponent:isFillOnly ? 0.18 : 0.05];
                 CGPathRef path = CGPathCreateWithRoundedRect(box, rad, rad, NULL);
                 DDSkydiveAddStrokePair(rec, path, isFillOnly ? NSColor.clearColor : col, fill, width, !isFillOnly, delay);
                 CGPathRelease(path);

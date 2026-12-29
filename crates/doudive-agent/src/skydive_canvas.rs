@@ -332,7 +332,7 @@ impl ScreenDrawStreamPreview {
                             LockedStreamAnchor {
                                 element_id: stable_id.clone(),
                                 rect_norm,
-                                dark_bg: true,
+                                dark_bg: open.is_dark_bg(),
                                 max_width: 340.0,
                             }
                         });
@@ -492,7 +492,10 @@ impl ScreenDrawStreamPreview {
                         ) {
                             (Some(x1), Some(y1), Some(x2), Some(y2)) => {
                                 let rect = [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)];
-                                (rect, true)
+                                let luma = sample_region_luma(
+                                    luma_sig, rect[0], rect[1], rect[2], rect[3],
+                                );
+                                (rect, luma < 132.0)
                             }
                             _ => {
                                 let near = el
@@ -508,7 +511,7 @@ impl ScreenDrawStreamPreview {
                                     near,
                                     &used_norm,
                                 );
-                                (open.as_array(), true)
+                                (open.as_array(), open.is_dark_bg())
                             }
                         };
                         used_norm.push(rect_norm);
@@ -733,6 +736,52 @@ fn should_promote_label_to_platter(text: &str, has_spatial_pointer: bool) -> boo
         return true;
     }
     cleaned.contains('\n') || cleaned.chars().count() > 16
+}
+
+/// When a model dumps multiple labeled sentences into a single dense `body` paragraph
+/// (e.g. `"模型上新：A、B。12.16 升级：C。API 上线：D。"`), splits them into scannable
+/// bold-prefixed bullet `items` so platters never degrade into an unreadable wall of tiny text.
+fn split_dense_body_into_items(body: &str) -> (String, Vec<String>) {
+    let trimmed = body.trim();
+    if trimmed.chars().count() < 28 {
+        return (trimmed.to_owned(), Vec::new());
+    }
+    let parts: Vec<&str> = trimmed
+        .split(['。', '；', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return (trimmed.to_owned(), Vec::new());
+    }
+    let labeled_count = parts
+        .iter()
+        .filter(|p| {
+            p.find(['：', ':']).is_some_and(|idx| {
+                let head = p[..idx].trim();
+                !head.is_empty() && head.chars().count() <= 14
+            })
+        })
+        .count();
+    if labeled_count < 2 {
+        return (trimmed.to_owned(), Vec::new());
+    }
+    let items: Vec<String> = parts
+        .into_iter()
+        .take(8)
+        .map(|p| {
+            if let Some(idx) = p.find(['：', ':']) {
+                let sep_len = p[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
+                let head = p[..idx].trim().trim_matches('*').trim();
+                let tail = p[idx + sep_len..].trim();
+                if !head.is_empty() && head.chars().count() <= 14 && !tail.is_empty() {
+                    return format!("**{head}**：{tail}");
+                }
+            }
+            p.to_owned()
+        })
+        .collect();
+    (String::new(), items)
 }
 
 /// Converts plain or multi-line answer text into clean `(title, body, items)` for a Liquid Glass platter.
@@ -1165,7 +1214,7 @@ fn resolve_screen_draw_payload(
                         );
                         let (r, dark_bg) = if let Some(anchor) = locked.filter(|a| anchor_clear(a))
                         {
-                            (anchor.rect_norm, true)
+                            (anchor.rect_norm, anchor.dark_bg)
                         } else {
                             let near = el
                                 .get("near_x")
@@ -1180,7 +1229,7 @@ fn resolve_screen_draw_payload(
                                 near,
                                 &used_norm,
                             );
-                            (open.as_array(), true)
+                            (open.as_array(), open.is_dark_bg())
                         };
                         used_norm.push(r);
                         placed_cards.push((card_id.clone(), r));
@@ -1299,13 +1348,13 @@ fn resolve_screen_draw_payload(
                             .map(str::trim)
                             .unwrap_or(""),
                     );
-                    let body = strip_trailing_skydive_dot(
+                    let raw_body = strip_trailing_skydive_dot(
                         el.get("body")
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .unwrap_or(""),
                     );
-                    let items: Vec<String> = el
+                    let raw_items: Vec<String> = el
                         .get("items")
                         .and_then(Value::as_array)
                         .map(|a| {
@@ -1316,16 +1365,21 @@ fn resolve_screen_draw_payload(
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let (body, items) = if raw_items.is_empty() && !raw_body.is_empty() {
+                        split_dense_body_into_items(raw_body)
+                    } else {
+                        (raw_body.to_owned(), raw_items)
+                    };
 
                     let (est_w, est_h) = estimate_platter_norm_size_for_height(
                         title,
                         subtitle,
-                        body,
+                        &body,
                         &items,
                         geom.logical_height,
                     );
                     let (r, dark_bg) = if let Some(anchor) = locked.filter(|a| anchor_clear(a)) {
-                        (anchor.rect_norm, true)
+                        (anchor.rect_norm, anchor.dark_bg)
                     } else {
                         match (
                             el.get("x1").and_then(Value::as_f64),
@@ -1335,7 +1389,10 @@ fn resolve_screen_draw_payload(
                         ) {
                             (Some(x1), Some(y1), Some(x2), Some(y2)) => {
                                 let rect = [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)];
-                                (rect, true)
+                                let luma = sample_region_luma(
+                                    luma_sig, rect[0], rect[1], rect[2], rect[3],
+                                );
+                                (rect, luma < 132.0)
                             }
                             _ => {
                                 let near = el
@@ -1351,7 +1408,7 @@ fn resolve_screen_draw_payload(
                                     near,
                                     &used_norm,
                                 );
-                                (open.as_array(), true)
+                                (open.as_array(), open.is_dark_bg())
                             }
                         }
                     };
@@ -1390,6 +1447,33 @@ fn resolve_screen_draw_payload(
                 _ => {}
             }
         }
+
+        // Pre-scan all `circle` targets in this batch so dense multi-item lists (>= 3 circles)
+        // automatically downgrade to crisp, non-overlapping rounded pill highlights instead of
+        // giant overlapping Olympic rings obliterating text underneath!
+        let mut circle_logical_centers: Vec<(usize, f64, f64)> = Vec::new();
+        for (idx, el) in arr.iter().enumerate() {
+            if el
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("circle"))
+            {
+                let target_lbl = el.get("target").and_then(Value::as_str);
+                if let Some((raw_nx, raw_ny, snapped_box)) =
+                    resolve_circle_target_norm(el, target_lbl, ax_snap)
+                {
+                    let (cx, cy) = if let Some((ax1, ay1, ax2, ay2)) = snapped_box {
+                        let (lx1, ly1) = geom.norm_to_logical(ax1, ay1);
+                        let (lx2, ly2) = geom.norm_to_logical(ax2, ay2);
+                        ((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5)
+                    } else {
+                        geom.norm_to_logical(raw_nx, raw_ny)
+                    };
+                    circle_logical_centers.push((idx, cx, cy));
+                }
+            }
+        }
+        let circle_batch_count = circle_logical_centers.len();
 
         // Pass 2: resolve all spatial vectors & highlighters (`arc`, `arrow`, `line`, `polyline`,
         // `circle`, `rect`, `spotlight`) with 4-tier AX snapping and exact real-card edge binding.
@@ -1599,37 +1683,103 @@ fn resolve_screen_draw_payload(
                         let cx = (lx1 + lx2) * 0.5;
                         let cy = (ly1 + ly2) * 0.5;
                         let elongated = w > h * 1.55 || h > w * 1.55;
-                        let (rx, ry, radius) = if elongated {
-                            let rx = (w * 0.5 + 10.0).clamp(22.0, 220.0);
-                            let ry = (h * 0.5 + 8.0).clamp(18.0, 120.0);
-                            (rx, ry, rx.max(ry))
+                        // Dense multi-item lists (>= 3 marks) or large rectangular cards MUST render
+                        // as crisp, tight rounded highlight frames instead of giant overlapping rings!
+                        if (circle_batch_count >= 3 && w > 44.0 && h > 18.0)
+                            || (!elongated && w > 96.0 && h > 56.0)
+                        {
+                            json!({
+                                "kind": "rect",
+                                "x1": lx1.min(lx2),
+                                "y1": ly1.min(ly2),
+                                "x2": lx1.max(lx2),
+                                "y2": ly1.max(ly2),
+                                "radius": 10.0,
+                                "ax_snapped": true,
+                            })
+                        } else if elongated {
+                            let rx = (w * 0.5 + 10.0).clamp(22.0, 160.0);
+                            let ry = (h * 0.5 + 8.0).clamp(18.0, 64.0);
+                            json!({
+                                "kind": "circle",
+                                "x": cx,
+                                "y": cy,
+                                "radius": rx.max(ry),
+                                "rx": rx,
+                                "ry": ry,
+                                "ax_snapped": true,
+                            })
                         } else {
-                            let auto_r = (w.hypot(h) * 0.5 + 7.0).clamp(18.0, 140.0);
+                            let auto_r = (w.hypot(h) * 0.5 + 6.0).clamp(18.0, 52.0);
                             let r = explicit_r
                                 .map(|req| req.max(auto_r))
                                 .unwrap_or(auto_r)
-                                .clamp(18.0, 180.0);
-                            (r, r, r)
-                        };
-                        json!({
-                            "kind": "circle",
-                            "x": cx,
-                            "y": cy,
-                            "radius": radius,
-                            "rx": rx,
-                            "ry": ry,
-                            "ax_snapped": true,
-                        })
+                                .clamp(18.0, 56.0);
+                            json!({
+                                "kind": "circle",
+                                "x": cx,
+                                "y": cy,
+                                "radius": r,
+                                "rx": r,
+                                "ry": r,
+                                "ax_snapped": true,
+                            })
+                        }
                     } else {
                         let (lx, ly) = geom.norm_to_logical(raw_nx, raw_ny);
-                        let radius = explicit_r.unwrap_or(36.0).clamp(14.0, 220.0);
-                        json!({
-                            "kind": "circle",
-                            "x": lx,
-                            "y": ly,
-                            "radius": radius,
-                            "ax_snapped": false,
-                        })
+                        let mut min_dist = f64::INFINITY;
+                        let mut min_dy_same_col = f64::INFINITY;
+                        let mut min_dx_same_row = f64::INFINITY;
+                        for &(other_idx, ox, oy) in &circle_logical_centers {
+                            if other_idx == idx {
+                                continue;
+                            }
+                            let dx = (ox - lx).abs();
+                            let dy = (oy - ly).abs();
+                            let d = dx.hypot(dy);
+                            if d < min_dist {
+                                min_dist = d;
+                            }
+                            if dx < 120.0 && dy > 1.0 && dy < min_dy_same_col {
+                                min_dy_same_col = dy;
+                            }
+                            if dy < 60.0 && dx > 1.0 && dx < min_dx_same_row {
+                                min_dx_same_row = dx;
+                            }
+                        }
+                        if circle_batch_count >= 3 && min_dy_same_col < 180.0 {
+                            // Dense vertically-stacked items without AX bounds: emit sleek
+                            // non-overlapping rounded highlight pills instead of overlapping rings!
+                            let pill_h = (min_dy_same_col * 0.52).clamp(24.0, 38.0);
+                            let pill_w = if min_dx_same_row.is_finite() {
+                                (min_dx_same_row * 0.68).clamp(108.0, 210.0)
+                            } else {
+                                168.0
+                            };
+                            json!({
+                                "kind": "rect",
+                                "x1": lx - pill_w * 0.5,
+                                "y1": ly - pill_h * 0.5,
+                                "x2": lx + pill_w * 0.5,
+                                "y2": ly + pill_h * 0.5,
+                                "radius": 10.0,
+                                "ax_snapped": false,
+                            })
+                        } else {
+                            let max_r = if min_dist.is_finite() {
+                                (min_dist * 0.38).clamp(16.0, 48.0)
+                            } else {
+                                48.0
+                            };
+                            let radius = explicit_r.unwrap_or(28.0).clamp(16.0, max_r);
+                            json!({
+                                "kind": "circle",
+                                "x": lx,
+                                "y": ly,
+                                "radius": radius,
+                                "ax_snapped": false,
+                            })
+                        }
                     };
                     if let Some(col) = el.get("color").and_then(Value::as_str) {
                         obj["color"] = json!(col);
@@ -1683,6 +1833,11 @@ fn resolve_screen_draw_payload(
         }
     }
 
+    let avg_luma = if luma_sig.is_empty() {
+        160.0
+    } else {
+        luma_sig.iter().map(|&b| f64::from(b)).sum::<f64>() / (luma_sig.len() as f64)
+    };
     let rendered_count = resolved_elements.len();
     let payload = json!({
         "clear": clear,
@@ -1693,6 +1848,7 @@ fn resolve_screen_draw_payload(
         "display_origin_y": geom.origin_y,
         "display_width": geom.logical_width,
         "display_height": geom.logical_height,
+        "dark_bg": avg_luma < 132.0,
         "elements": resolved_elements,
     });
     let memory_summary = if !summary_parts.is_empty() {
@@ -2277,8 +2433,8 @@ mod tests {
         let (_, anchors) = preview.take_anchors();
         let a = anchors.get(&0).expect("platter anchor must lock");
         assert!(
-            a.dark_bg,
-            "platter must always render dark obsidian glass even over white video"
+            !a.dark_bg,
+            "platter must adapt to airy light Liquid Glass over bright white webpages"
         );
         let w = a.rect_norm[2] - a.rect_norm[0];
         assert!(
@@ -2855,5 +3011,114 @@ mod tests {
         assert!(!screen_ink_is_destructive(
             r#"{"ops":[{"tool":"pen4","points":[[100,100],[200,200]]}]}"#
         ));
+    }
+
+    #[test]
+    fn dense_multi_item_circles_downgrade_to_non_overlapping_rects_and_dense_body_splits_into_items(
+    ) {
+        let frames = FrameHub::new();
+        let geom = DisplayGeometry {
+            display_id: 1,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_width: 1440.0,
+            logical_height: 900.0,
+            scale_factor: 2.0,
+        };
+        // Bright white Model Plaza webpage (luma ~248).
+        frames.push_bgra(32, 32, 32 * 4, geom, vec![248u8; 32 * 32 * 4]);
+
+        // Reproduce the exact Volcengine Model Plaza scenario: 6 stacked `circle` items with
+        // huge radius=110 + one dense labeled `body` paragraph.
+        let input = json!({
+            "clear": true,
+            "elements": [
+                { "kind": "circle", "x": 255, "y": 730, "radius": 110 },
+                { "kind": "circle", "x": 255, "y": 820, "radius": 110 },
+                { "kind": "circle", "x": 255, "y": 910, "radius": 110 },
+                { "kind": "circle", "x": 605, "y": 730, "radius": 110 },
+                { "kind": "circle", "x": 605, "y": 820, "radius": 110 },
+                { "kind": "circle", "x": 605, "y": 910, "radius": 110 },
+                {
+                    "kind": "platter",
+                    "title": "按页面标签逐个说",
+                    "body": "模型上新：Doubao-Seedream-5.5、Coze-2.2-turbo、Doubao-Seed-2.2-turbo。12.16 升级：Doubao-Seed-Evolving。12.14 升级：DeepSeek-V4.1-Flash。API 上线：Doubao-Seed-2.1-lite。"
+                }
+            ]
+        });
+
+        let (payload, _, _, count) =
+            resolve_screen_draw_payload(&frames, &input.to_string(), None, None, None, false, None)
+                .unwrap();
+        assert_eq!(count, 7);
+        assert_eq!(
+            payload["dark_bg"], false,
+            "bright webpage sets dark_bg=false"
+        );
+
+        let els = payload["elements"].as_array().unwrap();
+        let platter = els.iter().find(|e| e["kind"] == "platter").unwrap();
+        assert_eq!(
+            platter["dark_bg"], false,
+            "platter on white webpage must adapt to airy light Liquid Glass"
+        );
+        let items = platter["items"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            4,
+            "dense labeled sentences must split into 4 bullet items"
+        );
+        assert!(items[0].as_str().unwrap().starts_with("**模型上新**："));
+        assert!(items[1].as_str().unwrap().starts_with("**12.16 升级**："));
+
+        // All 6 stacked circles must downgrade to compact non-overlapping `rect` highlight pills!
+        let rects: Vec<&Value> = els.iter().filter(|e| e["kind"] == "rect").collect();
+        assert_eq!(
+            rects.len(),
+            6,
+            "6 dense circles must convert to 6 sleek rects"
+        );
+        for (i, ri) in rects.iter().enumerate() {
+            let a = [
+                ri["x1"].as_f64().unwrap(),
+                ri["y1"].as_f64().unwrap(),
+                ri["x2"].as_f64().unwrap(),
+                ri["y2"].as_f64().unwrap(),
+            ];
+            assert!(
+                (a[3] - a[1]) <= 42.0,
+                "compact highlight height expected, got {}",
+                a[3] - a[1]
+            );
+            for (j, rj) in rects.iter().enumerate().skip(i + 1) {
+                let b = [
+                    rj["x1"].as_f64().unwrap(),
+                    rj["y1"].as_f64().unwrap(),
+                    rj["x2"].as_f64().unwrap(),
+                    rj["y2"].as_f64().unwrap(),
+                ];
+                assert!(
+                    !rects_overlap_norm(a, b),
+                    "highlight rects {i} and {j} must NEVER overlap: {a:?} vs {b:?}"
+                );
+            }
+        }
+
+        // Dark IDE backdrop must automatically switch back to dark obsidian Liquid Glass!
+        let dark_frames = FrameHub::new();
+        dark_frames.push_bgra(32, 32, 32 * 4, geom, vec![22u8; 32 * 32 * 4]);
+        let (dark_pay, _, _, _) = resolve_screen_draw_payload(
+            &dark_frames,
+            &json!({"elements": [{"kind": "platter", "title": "暗底检查", "body": "内容"}]})
+                .to_string(),
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dark_pay["dark_bg"], true);
+        assert_eq!(dark_pay["elements"][0]["dark_bg"], true);
     }
 }

@@ -184,6 +184,9 @@ static const NSUInteger kDDMaxCanvasWindows = 8;
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    if (self.panel.windowNumber > 0) {
+        doudive_capture_exclude_window((uint32_t)self.panel.windowNumber);
+    }
     [self.inkView clearAllInk:NO];
     if (self.onClosed) self.onClosed(self.canvasId);
 }
@@ -302,6 +305,9 @@ bool doudive_canvas_window_apply_json(const char *json_utf8, char *out_buf, size
             }
         }
         [wc.panel orderFrontRegardless];
+        if (wc.panel.windowNumber > 0) {
+            doudive_capture_include_window((uint32_t)wc.panel.windowNumber);
+        }
         reply = [NSString stringWithFormat:@"Opened canvas id=%@", cid];
     };
 
