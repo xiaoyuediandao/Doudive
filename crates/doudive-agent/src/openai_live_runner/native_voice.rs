@@ -613,9 +613,11 @@ async fn saturated_mic_discards_the_fragment_and_rearms_after_a_real_pause() {
         .try_recv()
         .expect("the next complete utterance must survive");
     assert!(packet.wav.starts_with(b"RIFF") && rx.is_empty());
-    let mut pcm = packet.wav[44..]
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+    let (samples, remainder) = packet.wav[44..].as_chunks::<2>();
+    assert!(remainder.is_empty());
+    let mut pcm = samples
+        .iter()
+        .map(|&sample| i16::from_le_bytes(sample))
         .skip_while(|&s| s == 0);
     for level in levels {
         let expected = (level * 32767.) as i16;
