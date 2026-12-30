@@ -815,7 +815,9 @@ fn route(raw: &str, occupied: bool, strict: bool, typed: bool) -> Route<'_> {
         if guide::clear_requested(text) {
             return Route::Clear;
         }
-        if let Some(style) = guide::requested(text) {
+        // Only a single location fits the one-target fast path. Keep
+        // explanations, sets of marks and walkthroughs in the shared planner.
+        if let Some(style) = crate::presentation::Presentation::for_goal(text).single_style(text) {
             return Route::Mark(text, style);
         }
     }
@@ -1020,6 +1022,16 @@ impl Surface {
     }
     pub(super) fn bounds(&self, g: DisplayGeometry) -> Option<[i32; 4]> {
         self.window.as_ref()?.normalized_bounds(g)
+    }
+    pub(super) fn editor_line(&self, g: DisplayGeometry) -> Option<[f64; 4]> {
+        if !bridge::frontmost_bundle_id()
+            .is_some_and(|b| b.eq_ignore_ascii_case("com.apple.TextEdit"))
+            || !doudive_macos_sys::check_accessibility()
+            || !self.current()
+        {
+            return None;
+        }
+        self.window.as_ref()?.first_editor_line(g)
     }
     pub(super) fn has_window(&self) -> bool {
         self.window.is_some()

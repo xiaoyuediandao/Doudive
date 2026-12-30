@@ -16,6 +16,8 @@
 @property (nonatomic, strong) NSButton *cancelBtn;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, assign) int32_t remaining;
+@property (nonatomic, assign) uint64_t requestID;
+@property (nonatomic, assign) NSTimeInterval presentedAt;
 @property (nonatomic, strong) id globalKeyMonitor;
 @property (nonatomic, strong) id localKeyMonitor;
 @end
@@ -37,15 +39,23 @@ static DDClickPausePillController *gClickPill = nil;
 }
 
 - (void)finishWithApproved:(BOOL)approved {
+    uint64_t request=self.requestID;
+    if (!request || !self.panel.visible) return;
+    self.requestID=0;
     [self stopMonitors];
     [self.panel orderOut:nil];
     DoudiveCallbacks cbs = doudive_get_callbacks();
     if (cbs.on_confirm_decision) {
-        cbs.on_confirm_decision(approved);
+        cbs.on_confirm_decision(request,approved);
     }
 }
 
-- (void)onApprove:(id)sender { (void)sender; [self finishWithApproved:YES]; }
+- (void)onApprove:(id)sender {
+    (void)sender;
+    NSEvent *event=NSApp.currentEvent;
+    if (event && (event.timestamp<self.presentedAt || DDIsAgentInput(event.CGEvent))) return;
+    [self finishWithApproved:YES];
+}
 - (void)onCancel:(id)sender { (void)sender; [self finishWithApproved:NO]; }
 
 - (void)ensurePanel {
@@ -119,8 +129,10 @@ static NSString *DDClickPillSemanticTabLabel(NSString *title) {
     return @"Tab 确认继续";
 }
 
-- (void)showAtX:(double)lx y:(double)ly title:(NSString *)title countdown:(int32_t)secs {
+- (void)showAtX:(double)lx y:(double)ly title:(NSString *)title countdown:(int32_t)secs request:(uint64_t)request {
     [self stopMonitors];
+    self.requestID=request;
+    self.presentedAt=NSProcessInfo.processInfo.systemUptime;
     [self ensurePanel];
     NSString *displayTitle = title.length ? title : @"确认点击";
     self.titleLabel.stringValue = displayTitle;
@@ -171,10 +183,10 @@ static NSString *DDClickPillSemanticTabLabel(NSString *title) {
     }];
 
     __weak typeof(self) weakSelf = self;
-    const NSEventModifierFlags blockMods = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption;
+    const NSEventModifierFlags blockMods = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
     self.globalKeyMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent *ev) {
         __strong typeof(self) s = weakSelf;
-        if (!s || !s.panel.visible) return;
+        if (!s || !s.panel.visible || s.requestID!=request || ev.timestamp<s.presentedAt || ev.isARepeat || DDIsAgentInput(ev.CGEvent)) return;
         BOOL plainKey = (ev.modifierFlags & blockMods) == 0;
         if (ev.keyCode == 48 && plainKey) { // Plain Tab only (never Cmd+Tab!)
             [s finishWithApproved:YES];
@@ -184,7 +196,7 @@ static NSString *DDClickPillSemanticTabLabel(NSString *title) {
     }];
     self.localKeyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *ev) {
         __strong typeof(self) s = weakSelf;
-        if (!s || !s.panel.visible) return ev;
+        if (!s || !s.panel.visible || s.requestID!=request || ev.timestamp<s.presentedAt || ev.isARepeat || DDIsAgentInput(ev.CGEvent)) return ev;
         BOOL plainKey = (ev.modifierFlags & blockMods) == 0;
         if (ev.keyCode == 48 && plainKey) { [s finishWithApproved:YES]; return nil; }
         if (ev.keyCode == 53 && plainKey) { [s finishWithApproved:NO]; return nil; }
@@ -194,7 +206,7 @@ static NSString *DDClickPillSemanticTabLabel(NSString *title) {
     self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
         (void)t;
         __strong typeof(self) s = weakSelf;
-        if (!s) return;
+        if (!s || s.requestID!=request) { [t invalidate]; return; }
         s.remaining--;
         if (s.remaining <= 0) {
             [s finishWithApproved:NO];
@@ -205,12 +217,13 @@ static NSString *DDClickPillSemanticTabLabel(NSString *title) {
 }
 
 - (void)hideNow {
+    self.requestID=0;
     [self stopMonitors];
     [self.panel orderOut:nil];
 }
 @end
 
-void doudive_click_pill_show(double lx, double ly, const char *title, const char *detail, int32_t countdown_secs) {
+void doudive_click_pill_show(double lx, double ly, const char *title, const char *detail, int32_t countdown_secs, uint64_t request_id) {
     NSString *t = title && *title ? [NSString stringWithUTF8String:title] : @"确认执行";
     if (detail && *detail) {
         NSString *d = [NSString stringWithUTF8String:detail];
@@ -218,7 +231,7 @@ void doudive_click_pill_show(double lx, double ly, const char *title, const char
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gClickPill) gClickPill = [[DDClickPausePillController alloc] init];
-        [gClickPill showAtX:lx y:ly title:t countdown:countdown_secs];
+        [gClickPill showAtX:lx y:ly title:t countdown:countdown_secs request:request_id];
     });
 }
 

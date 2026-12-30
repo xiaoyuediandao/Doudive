@@ -1,4 +1,4 @@
-//! A bounded local lead for GPT-Live. It is never a second executor.
+//! On-device streaming hints for native audio and Live.
 //! Acoustic silence closes a candidate; only complete reversible commands,
 //! read-only work or an explicit stop can beat the Live transcript. Partial
 //! words, ambiguous targets, typing and consequential actions stay on Live.
@@ -79,7 +79,11 @@ fn stop(text: &str) -> bool {
                 | "先别动"
                 | "别动"
                 | "别发"
+                | "先别发"
+                | "先别发送"
+                | "别发送"
                 | "不要发"
+                | "不要发送"
                 | "停止操作"
                 | "关麦"
                 | "关闭麦克风"
@@ -204,6 +208,10 @@ fn safe_early(text: &str, active: bool) -> bool {
     text.chars().count() >= 4 && (question_end(text) || crate::page_read::complete_query(text))
 }
 
+pub(crate) fn local_marker(text: &str) -> bool {
+    safe_early(text, false) && Presentation::for_goal(text).single_point(text)
+}
+
 // Live packets can be 200–500 ms apart. Only shorten the network hold
 // for complete suffixes, and only after the microphone itself is quiet.
 #[allow(dead_code)]
@@ -219,23 +227,62 @@ pub(crate) fn clear_end(text: &str) -> bool {
 /// Split only an explicit, sequential utterance. Do not act on a naked
 /// "open X" prefix: X can still turn into "X's website" or a question.
 fn ordered(text: &str) -> Option<(&str, &str)> {
-    let (pos, link) = ["然后", "接着", "再帮我", "再给我", "再把", "再打开", "再点"]
-        .into_iter()
-        .filter_map(|k| text.find(k).map(|pos| (pos, k)))
-        .min_by_key(|v| v.0)?;
-    let head = text[..pos]
-        .trim()
-        .trim_end_matches(['，', ',', '。', '、'])
-        .trim();
-    let tail = text[pos
-        + if link.starts_with('再') {
+    const SEPARATORS: [char; 7] = ['，', ',', '。', '、', ';', '；', '\n'];
+    let explicit = [
+        "然后",
+        "接着",
+        "接下来",
+        "随后",
+        "再帮我",
+        "再给我",
+        "再把",
+        "再打开",
+        "再点",
+        "再查",
+        "再搜",
+        "再切换",
+        "再看",
+    ]
+    .into_iter()
+    .filter_map(|k| text.find(k).map(|pos| (pos, k)))
+    .min_by_key(|v| v.0)
+    .map(|(pos, link)| {
+        let skip = if link.starts_with('再') {
             '再'.len_utf8()
         } else {
             link.len()
-        }..]
-        .trim_start_matches(['，', ',', ' ']);
+        };
+        (&text[..pos], &text[pos + skip..])
+    });
+    // Dictation may insert a comma instead of a sequencing word. Require
+    // an independent imperative, never punctuation by itself.
+    let spoken = text.split_once(SEPARATORS).filter(|(_, tail)| {
+        let verb = leading_filler(tail.trim_start()).trim_start();
+        [
+            "搜索",
+            "搜一下",
+            "查一下",
+            "打开",
+            "切换到",
+            "找到",
+            "看看",
+            "看一下",
+        ]
+        .iter()
+        .any(|prefix| verb.starts_with(prefix))
+    });
+    let (head, tail) = spoken.or(explicit)?;
+    let head = head.trim().trim_end_matches(SEPARATORS).trim();
+    if head.ends_with(['?', '？', '吗', '呢']) {
+        return None;
+    }
     native_launch::target(head)?;
-    Some((head, tail))
+    Some((
+        head,
+        tail.trim_start()
+            .trim_start_matches(SEPARATORS)
+            .trim_start(),
+    ))
 }
 
 struct Started {
@@ -245,11 +292,9 @@ struct Started {
 
 impl Started {
     fn verified(&self, rt: &DoudiveRuntime) -> bool {
-        let ids = rt.task_ledger.current_ids();
-        ids.0 > self.before
-            && ids.1 == 1
-            && rt.task_ledger.current_goal() == self.head
-            && rt.task_ledger.is_verified_done_or_answered().is_some()
+        rt.task_ledger
+            .verified_launch_bundle(&self.head, self.before)
+            .is_some()
     }
     fn suffix<'a>(&self, text: &'a str) -> Option<&'a str> {
         if let Some((head, tail)) = ordered(text) {
@@ -269,6 +314,7 @@ struct Candidate {
     original: Option<String>,
     stable: bool,
     since: Instant,
+    head_since: Instant,
     end: i64,
 }
 struct Echo {
@@ -293,6 +339,7 @@ pub(crate) struct Lead {
     last_loud: i64,
     last_at: Option<Instant>,
     padded: bool,
+    replayed: bool,
     fragmented: bool,
     issued: bool,
     preview: Option<Candidate>,
@@ -320,6 +367,7 @@ impl Lead {
             last_loud: 0,
             last_at: None,
             padded: false,
+            replayed: false,
             fragmented: false,
             issued: false,
             preview: None,
@@ -358,12 +406,13 @@ impl Lead {
             return None;
         }
         let candidate = self.preview.as_ref()?;
-        if candidate.since.elapsed() < Duration::from_millis(65) {
+        if candidate.head_since.elapsed() < Duration::from_millis(65) {
             return None;
         }
         let (head, tail) = ordered(&candidate.text)?;
-        if tail.is_empty()
+        if tail.chars().filter(|c| c.is_alphanumeric()).take(2).count() < 2
             || tail.starts_with(['不', '没'])
+            || candidate.text.contains(['?', '？', '吗', '呢'])
             || [
                 "别",
                 "不要",
@@ -379,6 +428,17 @@ impl Lead {
                 "不许",
                 "不打开",
                 "别动",
+                "不是",
+                "还是",
+                "改成",
+                "换成",
+                "假如",
+                "假设",
+                "怎么",
+                "能否",
+                "可不可以",
+                "是不是",
+                "先问",
             ]
             .iter()
             .any(|w| candidate.text.contains(w))
@@ -393,6 +453,7 @@ impl Lead {
         }
         let prefs = rt.settings.read();
         if prefs.operating_mode != OperatingMode::Live
+            || prefs.require_wake_word
             || crate::safety::ask_each(&prefs.custom_instructions)
             || crate::page_read::fixed_view(&prefs.custom_instructions)
             || crate::safety::ask_each(&candidate.text)
@@ -554,6 +615,81 @@ impl Lead {
         })
     }
 
+    // Native audio has one authoritative VAD and no second, remote transcript
+    // to subtract echoes from. Keep the decoder alive up to that boundary.
+    pub(crate) fn stream_native(
+        &mut self,
+        rt: &Arc<DoudiveRuntime>,
+        alive: &Arc<AtomicBool>,
+        pcm: &[f32],
+        quiet_ms: u64,
+    ) -> Option<&str> {
+        self.feed(
+            rt,
+            alive,
+            pcm,
+            quiet_ms == 0,
+            Some(Duration::from_millis(quiet_ms)),
+        )
+    }
+
+    pub(crate) fn native_final<'a>(&'a self, rt: &DoudiveRuntime) -> Option<&'a str> {
+        let p = self.preview.as_ref()?;
+        if self.engine.is_none()
+            || !self.padded
+            || self.fragmented
+            || !p.stable
+            || p.end + RATE / 12 < self.last_loud
+            || p.since.elapsed() < QUIET_AFTER_WORD
+        {
+            return None;
+        }
+        match &self.started {
+            Some(step) if step.verified(rt) => step.suffix(&p.text),
+            Some(_) => None,
+            None => Some(&p.text),
+        }
+    }
+
+    pub(crate) fn verified_launch(&self, rt: &DoudiveRuntime) -> Option<native_launch::Opened> {
+        let step = self.started.as_ref()?;
+        Some(native_launch::Opened {
+            name: native_launch::target(&step.head)?.to_owned(),
+            bundle: rt
+                .task_ledger
+                .verified_launch_bundle(&step.head, step.before)?,
+        })
+    }
+
+    /// Replay the original prefix once, including this frame and any
+    /// negation. After that, allow normal breaths without another reset.
+    pub(crate) fn resume_native(
+        &mut self,
+        audio: &doudive_audio::AudioPipeline,
+    ) -> Option<Vec<f32>> {
+        if !self.padded || self.replayed || self.fragmented || self.engine.is_none() {
+            return None;
+        }
+        let prefix = audio.preview_prefix()?;
+        self.reset_decoder();
+        self.replayed = true;
+        Some(prefix)
+    }
+
+    pub(crate) fn reset_native(&mut self) {
+        self.started = None;
+        self.replayed = false;
+        self.reset_decoder();
+    }
+
+    /// Only a closed question, a stop or a reversible, complete command
+    /// earns the short VAD tail. Preserve long pauses in arbitrary dictation.
+    pub(crate) fn brief_native(&self, rt: &DoudiveRuntime, busy: bool) -> bool {
+        self.native_final(rt).is_some_and(|text| {
+            safe_early(text, busy) || (!busy && crate::native_action::understood(rt, text))
+        })
+    }
+
     fn observe(&mut self, res: PreviewResult, rt: &Arc<DoudiveRuntime>, alive: &Arc<AtomicBool>) {
         if self.issued
             || res.end <= self.start
@@ -584,6 +720,17 @@ impl Lead {
             self.primed = crate::page_read::prime(rt, alive, &text);
         }
         let now = Instant::now();
+        // The tail can change on every packet while the complete first
+        // command stays the same. Time the command, not the growing tail.
+        let head_since = self
+            .preview
+            .as_ref()
+            .filter(|old| {
+                ordered(&old.text)
+                    .zip(ordered(&text))
+                    .is_some_and(|(a, b)| a.0 == b.0)
+            })
+            .map_or(now, |old| old.head_since);
         let since = self
             .preview
             .as_ref()
@@ -594,6 +741,7 @@ impl Lead {
             original,
             stable: res.stable,
             since,
+            head_since,
             end: res.end,
         });
     }
@@ -601,15 +749,14 @@ impl Lead {
     /// Feed real samples only once. A private pad asks the *on-device*
     /// decoder to finish a word without holding the user for a full model
     /// chunk. No synthetic audio ever goes to the microphone or Live.
-    pub(crate) fn audio(
+    fn feed(
         &mut self,
         rt: &Arc<DoudiveRuntime>,
         alive: &Arc<AtomicBool>,
         pcm: &[f32],
         loud: bool,
-        live: &str,
-        active: bool,
-    ) -> Option<LocalCommand> {
+        silence: Option<Duration>,
+    ) -> Option<&str> {
         let engine = self.engine.as_mut()?;
         if self.last_at.is_none() && !loud {
             self.leading.extend(pcm.iter().copied());
@@ -658,7 +805,7 @@ impl Lead {
             self.last_at = Some(Instant::now());
             self.padded = false;
         }
-        let quiet = self.last_at?.elapsed();
+        let quiet = silence.unwrap_or(self.last_at?.elapsed());
         if !self.padded && !self.fragmented && quiet < Duration::from_millis(1450) {
             // Normalize a quiet *accepted* utterance only for the local
             // recognizer. A louder packet drops gain immediately. Never
@@ -684,7 +831,14 @@ impl Lead {
             if loud {
                 self.last_loud = self.cursor;
             }
-            if quiet >= ENDPOINT {
+            let endpoint = if silence.is_some() && (self.replayed || self.cursor > RATE * 4) {
+                // Once replay is unavailable, don't finish the analyzer
+                // during another short hesitation. Keep the full prefix.
+                Duration::from_millis(320)
+            } else {
+                ENDPOINT
+            };
+            if quiet >= endpoint {
                 if !engine.pad(RATE as u32) {
                     self.engine = None;
                     return None;
@@ -693,9 +847,23 @@ impl Lead {
                 self.padded = true;
             }
         }
-        if let Some(r) = engine.take() {
-            self.observe(r, rt, alive);
-        }
+        let result = engine.take()?;
+        self.observe(result, rt, alive);
+        self.preview.as_ref().map(|p| p.text.as_str())
+    }
+
+    pub(crate) fn audio(
+        &mut self,
+        rt: &Arc<DoudiveRuntime>,
+        alive: &Arc<AtomicBool>,
+        pcm: &[f32],
+        loud: bool,
+        live: &str,
+        active: bool,
+    ) -> Option<LocalCommand> {
+        self.feed(rt, alive, pcm, loud, None);
+        self.engine.as_ref()?;
+        let quiet = self.last_at?.elapsed();
         let candidate = self.preview.as_ref()?;
         if self.issued
             || self.fragmented
@@ -802,6 +970,14 @@ fn only_a_verified_launch_can_be_removed_from_the_command() {
         ordered("打开浏览器然后打开首页"),
         Some(("打开浏览器", "打开首页"))
     );
+    for (s, tail) in [
+        ("打开浏览器，帮我搜索今天的天气", "帮我搜索今天的天气"),
+        ("打开浏览器随后查一下积分", "查一下积分"),
+        ("打开浏览器，接下来，打开首页", "打开首页"),
+        ("打开浏览器再搜一下", "搜一下"),
+    ] {
+        assert_eq!(ordered(s), Some(("打开浏览器", tail)), "{s}");
+    }
     assert!(native_launch::same_target(
         "打开默认浏览器",
         "帮我把浏览器打开"
@@ -812,6 +988,10 @@ fn only_a_verified_launch_can_be_removed_from_the_command() {
         "我要打开计算器吗然后呢",
         "点击购买然后确认",
         "打开计算器的网址然后保存",
+        "打开浏览器，还是用计算器",
+        "打开浏览器吗然后打开首页",
+        "打开浏览器，的设置在哪里",
+        "打开浏览器，",
         "打开计算器",
     ] {
         assert!(ordered(s).is_none(), "{s}");

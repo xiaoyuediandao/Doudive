@@ -124,17 +124,21 @@ fn interrupted_streamed_input_never_claims_nothing_was_typed() {
 #[test]
 fn first_tool_yields_to_corrections_including_during_settle() {
     let (tx, mut inbox) = mpsc::unbounded_channel();
+    let (wav_tx, mut audio) = mpsc::unbounded_channel();
+    wav_tx.send(voice_packet(1)).unwrap();
+    assert!(newer_input(&inbox, &audio, &[]));
+    audio.try_recv().unwrap();
     let mut updates = Vec::new();
-    assert!(!newer_input(&inbox, &updates));
+    assert!(!newer_input(&inbox, &audio, &updates));
     tx.send("等一下，选第二个".to_owned()).unwrap();
-    assert!(newer_input(&inbox, &updates));
+    assert!(newer_input(&inbox, &audio, &updates));
     assert!(!drain_flagship_updates(&mut inbox, &mut updates, |_| {}));
-    assert!(newer_input(&inbox, &updates));
+    assert!(newer_input(&inbox, &audio, &updates));
     assert_eq!(updates, ["等一下，选第二个"]);
     updates.clear();
-    assert!(!newer_input(&inbox, &updates));
+    assert!(!newer_input(&inbox, &audio, &updates));
     tx.send("先不要提交".to_owned()).unwrap();
-    assert!(newer_input(&inbox, &updates));
+    assert!(newer_input(&inbox, &audio, &updates));
 }
 
 #[test]
@@ -554,6 +558,7 @@ fn several_clauses_in_one_delta_flush_together() {
 fn same_screen_repeat_ignores_names_and_small_coordinate_drift() {
     let mut history = ClickHistory::default();
     let view = LiveSnapshot {
+        geometry: Default::default(),
         seq: 5,
         luma_sig: vec![42; 160 * 100],
         jpeg: Arc::new(Vec::new()),
@@ -2904,7 +2909,7 @@ async fn watch_screen_ignores_clock_coalesces_replies_and_yields_to_voice() {
     let (_t_tx2, mut t_rx2) = mpsc::unbounded_channel();
     let (mut a_open2, mut t_open2) = (true, true);
     let latest = hub.latest().unwrap();
-    a_tx2.send((vec![1, 2, 3], 600, Instant::now())).unwrap();
+    a_tx2.send(voice_packet(1)).unwrap();
     let out2 = watch_screen_until_change(
         &hub,
         &token,
@@ -2922,7 +2927,10 @@ async fn watch_screen_ignores_clock_coalesces_replies_and_yields_to_voice() {
     .await;
     assert!(matches!(
         out2,
-        WatchScreenOutcome::VoiceInterrupt((_, 600, _))
+        WatchScreenOutcome::VoiceInterrupt(NativeAudioPacket {
+            duration_ms: 600,
+            ..
+        })
     ));
 }
 
@@ -2949,41 +2957,90 @@ fn menu_click_and_watch_screen_parse_cleanly() {
     assert!(!watch.is_mutating_os_action());
 }
 
+fn voice_packet(n: u8) -> NativeAudioPacket {
+    NativeAudioPacket {
+        wav: vec![n],
+        duration_ms: 600,
+        speech_end: Instant::now(),
+        hold: false,
+    }
+}
+
 #[tokio::test]
-async fn startup_audio_buffers_during_startup_window_only_and_never_swallows_on_teardown() {
-    let dir = std::env::temp_dir().join(format!(
-        "doudive_startup_audio_test_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+async fn audio_fifo_is_owned_before_startup_and_released_without_a_timer() {
     let rt = DoudiveRuntime::for_isolated_test(
         tokio::runtime::Handle::current(),
         "http://127.0.0.1:1/v1",
-        dir.join("m.json"),
+        Default::default(),
     );
-    let alive = AtomicBool::new(true);
-
-    // 1) Outside startup window (`starting_native_audio_at == None`, `agent_audio_inbox == None`),
-    //    a fresh utterance MUST start work rather than being swallowed into `pending_startup_audio`.
-    *rt.starting_native_audio_at.lock() = None;
-    rt.deliver_native_audio_utterance(&alive, vec![1, 2, 3, 4], 400, Instant::now(), None);
-    assert!(
-        rt.pending_startup_audio.lock().is_empty(),
-        "utterance outside startup window must start work, never sit orphaned in pending_startup_audio"
-    );
-
-    // 2) While `starting_native_audio_at` is fresh AND task is running before inbox mounts,
-    //    a rapid follow-up clause queues into `pending_startup_audio` instead of killing work!
-    *rt.starting_native_audio_at.lock() = Some(Instant::now());
-    if rt.is_task_running() && rt.agent_audio_inbox.lock().is_none() {
-        rt.deliver_native_audio_utterance(&alive, vec![5, 6, 7, 8], 500, Instant::now(), None);
-        assert_eq!(rt.pending_startup_audio.lock().len(), 1);
+    rt.settings.write().openai_model = "gpt-6.3-astra".into();
+    let source = AtomicBool::new(true);
+    // No yield: the worker has not polled once. All five continuations
+    // must already belong to it, even before the model can start.
+    rt.deliver_native_audio(&source, voice_packet(0), None, None, None);
+    let (id, tx) = rt.agent_audio_inbox.lock().clone().unwrap();
+    for n in 1..=5 {
+        rt.deliver_native_audio(&source, voice_packet(n), None, None, None);
+        assert_eq!(rt.agent_audio_inbox.lock().as_ref().unwrap().0, id);
     }
+    let (replacement, _) = register_inbox(&rt.agent_audio_inbox, next_loop_id());
+    let (stale, late_rx) = register_inbox(&rt.agent_audio_inbox, id);
+    assert!(
+        late_rx.is_closed(),
+        "stale worker reacquired the microphone"
+    );
+    drop(stale);
     rt.stop_active_task();
-    let _ = std::fs::remove_dir_all(&dir);
+    tokio::task::yield_now().await;
+    assert!(tx.is_closed());
+    assert_eq!(
+        rt.agent_audio_inbox.lock().as_ref().unwrap().0,
+        replacement.id
+    );
+    drop(replacement);
+    assert!(rt.agent_audio_inbox.lock().is_none());
+}
+
+#[test]
+fn a_spoken_veto_is_restrictive_and_cannot_leak_to_the_next_task() {
+    let ledger = crate::task_ledger::TaskLedger::new();
+    let start = || {
+        ledger.begin_task_with_mode("原声语音指令（600ms）", OperatingMode::Live);
+        ledger.apply_native_audio_send_policy(false);
+        assert!(ledger.is_send_authorized());
+    };
+    start();
+    let old = ledger.freeze_for_speech();
+    let ids = ledger.current_ids();
+    ledger.veto_spoken_send(old);
+    assert_eq!(ids, ledger.current_ids());
+    assert!(!ledger.is_send_authorized());
+    ledger.release_speech_freeze(old);
+    ledger.apply_native_audio_send_policy(false);
+    assert!(!ledger.is_send_authorized());
+    start();
+    let next = ledger.freeze_for_speech();
+    ledger.veto_spoken_send(old);
+    ledger.release_speech_freeze(next);
+    assert!(ledger.is_send_authorized());
+}
+
+#[test]
+fn failed_audio_enqueue_preserves_the_ticket_and_a_veto_revokes_it() {
+    let ledger = crate::task_ledger::TaskLedger::new();
+    ledger.begin_task_with_mode("原声语音指令（2100ms）", OperatingMode::Live);
+    ledger.apply_native_audio_send_policy(false);
+    let ids = ledger.current_ids();
+    assert!(ledger.is_send_authorized());
+    assert!(ledger.publish_audio(true, || Err(())).is_err());
+    assert_eq!(ledger.current_ids(), ids);
+    assert!(ledger.is_send_authorized());
+    let freeze = ledger.freeze_for_speech();
+    ledger.publish_audio(true, || Ok::<_, ()>(())).unwrap();
+    ledger.release_speech_freeze(freeze);
+    ledger.apply_native_audio_send_policy(false);
+    assert_eq!(ledger.current_ids().1, ids.1 + 1);
+    assert!(!ledger.is_send_authorized());
 }
 
 #[tokio::test]
@@ -3201,4 +3258,56 @@ fn voice_context_captured_clips_are_not_reattached_on_compaction_or_rebase() {
     assert!(!vc.all_captured());
     assert!(vc.attach(&mut parts, false));
     assert_eq!(parts.len(), 1);
+}
+
+#[test]
+fn whisper_rejects_short_noise_and_streams_the_next_onset_without_waiting_for_silence() {
+    let mut gate = WhisperUtteranceGate::new();
+    // macOS delivers 10ms callbacks. A 150ms burst may wake the UI but must not
+    // leave uncommitted PCM on the server.
+    for frame in 1..=15 {
+        let events = gate.push(&[0.3; 160]);
+        if frame == 6 {
+            assert!(matches!(events.as_slice(), [WhisperGateEvent::Listening]));
+        } else {
+            assert!(events.is_empty());
+        }
+    }
+    assert!(gate.push(&[0.0; 3200]).is_empty());
+    let events = gate.push(&[-0.2; 2560]);
+    assert!(matches!(
+        events.as_slice(),
+        [WhisperGateEvent::Listening, WhisperGateEvent::SpeechOnset(pcm)]
+            if pcm.as_slice() == [-0.2; 2560]
+    ));
+    assert!(matches!(
+        gate.push(&[-0.1; 160]).as_slice(),
+        [WhisperGateEvent::Audio(pcm)] if pcm.as_slice() == [-0.1; 160]
+    ));
+}
+
+#[test]
+fn whisper_opening_replay_preserves_pcm_and_turns_across_callback_sizes() {
+    let first = [vec![0.; 1600], vec![0.2; 3200], vec![0.; 3200]].concat();
+    let second = [vec![-0.1; 4800], vec![0.; 3200]].concat();
+    let opening = [first.as_slice(), second.as_slice()].concat();
+    for size in [160, 320, opening.len()] {
+        let mut gate = WhisperUtteranceGate::new();
+        let mut turns = Vec::new();
+        let mut pcm = Vec::new();
+        for callback in opening.chunks(size) {
+            for event in gate.push(callback) {
+                match event {
+                    WhisperGateEvent::Listening => {}
+                    WhisperGateEvent::SpeechOnset(audio) | WhisperGateEvent::Audio(audio) => {
+                        pcm.extend(audio);
+                    }
+                    WhisperGateEvent::Commit { .. } => turns.push(std::mem::take(&mut pcm)),
+                }
+            }
+        }
+        assert!(pcm.is_empty());
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0] == first && turns[1] == second);
+    }
 }

@@ -13,7 +13,7 @@ extern "C" {
         width: u32,
         height: u32,
         stride: u32,
-        dense_report: bool,
+        mode: u8,
         observer: Observer,
         context: *mut c_void,
     ) -> bool;
@@ -143,7 +143,7 @@ fn crop_region(
     // limit for control targeting and bound the dense crop to 96 MB.
     let limit = match reading {
         Reading::Controls => 4096,
-        Reading::Report => 6144,
+        Reading::Report | Reading::LatinMarker | Reading::Marker => 6144,
     };
     if !(32..=limit).contains(&width)
         || !(14..=limit).contains(&height)
@@ -169,9 +169,28 @@ pub fn screen_text(frame: &RawFrame, bounds: [i32; 4]) -> Option<Vec<ScreenLine>
 }
 
 #[derive(Clone, Copy)]
+#[repr(u8)]
 enum Reading {
     Controls,
     Report,
+    LatinMarker,
+    Marker,
+}
+
+/// Read-only overlay placement. The short Latin pass avoids initializing
+/// the full text model for a single visible icon or product name.
+pub fn marker_text(
+    frame: &RawFrame,
+    bounds: [i32; 4],
+    latin_only: bool,
+) -> Option<Vec<ScreenLine>> {
+    let reading = if latin_only {
+        Reading::LatinMarker
+    } else {
+        Reading::Marker
+    };
+    let (rect, pixels) = crop_region(frame, bounds, reading)?;
+    recognize(frame, rect, &pixels, reading)
 }
 
 /// Dense commodity grids can contain several hundred lines. Low-confidence
@@ -271,6 +290,7 @@ fn recognize(
     let (min_confidence, limit) = match reading {
         Reading::Controls => (0.50, 96),
         Reading::Report => (0.30, 512),
+        Reading::LatinMarker | Reading::Marker => (0.5, 384),
     };
     let sx = 1000. / f64::from(frame.width);
     let sy = 1000. / f64::from(frame.height);
@@ -288,7 +308,7 @@ fn recognize(
             w,
             h,
             w * 4,
-            matches!(reading, Reading::Report),
+            reading as u8,
             observed,
             (&mut out as *mut Lines).cast(),
         )

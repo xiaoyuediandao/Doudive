@@ -55,7 +55,7 @@ pub(super) async fn exercise(check: &Check, mode: &str) -> Result<()> {
             (
                 "我想给这个项目补充一段说明，应该写在哪里？只指给我看，不要替我操作。",
                 "备注",
-                0,
+                1,
             ),
             ("请圈出绿色按钮，并用箭头指向它。", "绿色按钮", 3),
         ]
@@ -101,7 +101,7 @@ pub(super) async fn exercise(check: &Check, mode: &str) -> Result<()> {
             .zip(state)
             .map(|(a, b)| (a - b).abs())
             .fold(0., f64::max);
-        println!("GUIDE {n} target={expected} ms={elapsed} style={} max_error_pt={error:.1} visible={} badge_overlap={} inside={}",state[4],state[5]>0.,state[6],state[7]);
+        println!("GUIDE {n} target={expected} ms={elapsed} style={} max_error_pt={error:.1} visible={} badge_overlap={} inside={}",state[4],state[8]>0.,state[6],state[7]);
         for (control, [x, y, r, b]) in &positions {
             ensure!(
                 state[11] <= local[0] + x
@@ -121,8 +121,19 @@ pub(super) async fn exercise(check: &Check, mode: &str) -> Result<()> {
             );
         }
         ensure!(
-            state[4] == style as f64 && state[5] >= 2. && state[6] == 0. && state[7] == 1.,
-            "wrong mark, missing label or label covers the marked control"
+            state[4] == style as f64
+                && state[6] == 0.
+                && state[7] == 1.
+                && if style == 4
+                    || prompt.contains("提示")
+                    || prompt.contains("写上")
+                    || prompt.contains("标上")
+                {
+                    state[5] >= 2.
+                } else {
+                    state[5] == 0.
+                },
+            "wrong shape, incorrect caption or covered control"
         );
         if let Some((_, rest)) = prompt.split_once('「').filter(|_| bench) {
             let (caption, _) = rest.split_once('」').context("missing end quote")?;
@@ -601,7 +612,11 @@ pub(super) async fn native(check: &Check) -> Result<()> {
             ensure!(
                 diff <= 3.
                     && state[4] == style as f64
-                    && state[5] > 0.
+                    && if matches!(style, 2 | 4) {
+                        state[5] > 0.
+                    } else {
+                        state[5] == 0.
+                    }
                     && state[6] == 0.
                     && state[7] == 1.,
                 "native target displaced {name}, wanted={rect:?} got={state:?}"

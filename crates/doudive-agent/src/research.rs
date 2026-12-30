@@ -1088,7 +1088,7 @@ impl DoudiveRuntime {
             voice_origin: None,
             voice_scene: None,
             spoken_end: None,
-            voice_resume_prompt: None,
+            voice_context: None,
             voice_plan: Mutex::default(),
             layer_history: Mutex::default(),
         };

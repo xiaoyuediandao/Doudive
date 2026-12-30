@@ -8,7 +8,8 @@ use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 pub use text::{
-    may_review_qualifier, menu_text, product_text, same_mandarin_reading, screen_text, ScreenLine,
+    marker_text, may_review_qualifier, menu_text, product_text, same_mandarin_reading, screen_text,
+    ScreenLine,
 };
 
 #[repr(C)]
@@ -27,7 +28,7 @@ struct RawCallbacks {
     on_clear_memory: extern "C" fn(),
     on_clear_annotations: extern "C" fn(),
     on_test_connection: extern "C" fn(),
-    on_confirm_decision: extern "C" fn(bool),
+    on_confirm_decision: extern "C" fn(u64, bool),
     on_settings_json: extern "C" fn(*const c_char),
     on_memory_json: extern "C" fn(*const c_char),
     on_save_api_key: extern "C" fn(*const c_char),
@@ -170,6 +171,7 @@ extern "C" {
         detail: *const c_char,
         risk_pct: f64,
         countdown_secs: i32,
+        request_id: u64,
     );
     fn doudive_ui_hide_confirm();
 
@@ -221,6 +223,7 @@ extern "C" {
         text: *const c_char,
         rects: *const f64,
         count: i32,
+        red_arrow: bool,
     );
     fn doudive_overlay_tip(text: *const c_char);
     fn doudive_overlay_add_note(lx: f64, ly: f64, text: *const c_char) -> u64;
@@ -232,7 +235,9 @@ extern "C" {
     fn doudive_overlay_flash_border();
     fn doudive_overlay_clear();
     fn doudive_skydive_canvas_apply_json(json_utf8: *const c_char) -> u64;
+    fn doudive_skydive_canvas_retract(group_id: *const c_char);
     fn doudive_skydive_canvas_clear();
+    fn doudive_skydive_canvas_mounted(receipt: u64) -> bool;
     fn doudive_ink_apply_json(json_utf8: *const c_char) -> u64;
     fn doudive_ink_clear();
     fn doudive_ink_set_interactive(enabled: bool);
@@ -254,6 +259,7 @@ extern "C" {
         title: *const c_char,
         detail: *const c_char,
         countdown_secs: i32,
+        request_id: u64,
     );
     fn doudive_click_pill_hide();
 }
@@ -281,7 +287,10 @@ pub enum BridgeEvent {
     ClearMemory,
     ClearAnnotations,
     TestConnection,
-    ConfirmDecision(bool),
+    ConfirmDecision {
+        id: u64,
+        approved: bool,
+    },
     SettingsPatchJson(String),
     MemoryActionJson(String),
     SaveApiKey(SecretKey),
@@ -420,8 +429,8 @@ extern "C" fn cb_clear_ann() {
 extern "C" fn cb_test_conn() {
     emit(BridgeEvent::TestConnection);
 }
-extern "C" fn cb_confirm(ok: bool) {
-    emit(BridgeEvent::ConfirmDecision(ok));
+extern "C" fn cb_confirm(id: u64, approved: bool) {
+    emit(BridgeEvent::ConfirmDecision { id, approved });
 }
 extern "C" fn cb_settings(s: *const c_char) {
     emit(BridgeEvent::SettingsPatchJson(cstr_to_string(s)));
@@ -1178,7 +1187,19 @@ pub fn sanitize_pill_status_text(code: PillStatusCode, raw_hint: &str) -> &'stat
         PillStatusCode::Guiding => "Guiding · 屏幕领航",
         PillStatusCode::Confirming => "Paused · 需要确认",
         PillStatusCode::Thinking => {
-            if raw_hint.contains("附件") || raw_hint.contains("微信") {
+            const STAGES: &[&str] = &[
+                "Working · 定位目标",
+                "Working · 等待视觉定位",
+                "Working · 等待连接",
+                "Working · 等待模型响应",
+                "Working · 核对画面",
+                "Working · 核对计算结果",
+                "Working · 核对文件夹",
+                "Working · 核对输入",
+            ];
+            if let Some(stage) = STAGES.iter().find(|&&stage| stage == raw_hint) {
+                stage
+            } else if raw_hint.contains("附件") || raw_hint.contains("微信") {
                 "Working · 查找附件"
             } else if raw_hint.contains("原文")
                 || raw_hint.contains("读取")
@@ -1197,7 +1218,13 @@ pub fn sanitize_pill_status_text(code: PillStatusCode, raw_hint: &str) -> &'stat
             }
         }
         PillStatusCode::Executing => {
-            if raw_hint.starts_with("Done · 已保存") || raw_hint.contains("已保存修订稿")
+            if raw_hint == "Done · 已回答" {
+                "Done · 已回答"
+            } else if raw_hint == "Done · 已核对站点" {
+                "Done · 已核对站点"
+            } else if raw_hint == "Done · 已标注" {
+                "Done · 已标注"
+            } else if raw_hint.starts_with("Done · 已保存") || raw_hint.contains("已保存修订稿")
             {
                 "Done · 已保存修订稿"
             } else if raw_hint.starts_with("Done ·") {
@@ -1414,9 +1441,17 @@ pub fn clear_session_ui(new_session_gen: u64) {
     unsafe { doudive_ui_clear_session(new_session_gen) };
 }
 
-pub fn show_confirm_banner(title: &str, detail: &str, risk_pct: f64, countdown_secs: i32) {
+pub fn show_confirm_banner(
+    title: &str,
+    detail: &str,
+    risk_pct: f64,
+    countdown_secs: i32,
+    request_id: u64,
+) {
     if let (Ok(t), Ok(d)) = (CString::new(title), CString::new(detail)) {
-        unsafe { doudive_ui_show_confirm(t.as_ptr(), d.as_ptr(), risk_pct, countdown_secs) };
+        unsafe {
+            doudive_ui_show_confirm(t.as_ptr(), d.as_ptr(), risk_pct, countdown_secs, request_id)
+        };
     }
 }
 
@@ -1511,7 +1546,14 @@ pub fn brief_mounted(session_gen: u64, display_rev: u64) -> bool {
 pub fn visible_marker() -> u64 {
     unsafe { doudive_visible_marker() }
 }
-pub fn overlay_point(epoch: u64, rect: [f64; 4], style: i32, text: &str, obstacles: &[[f64; 4]]) {
+pub fn overlay_point(
+    epoch: u64,
+    rect: [f64; 4],
+    style: i32,
+    text: &str,
+    obstacles: &[[f64; 4]],
+    red_arrow: bool,
+) {
     if let Ok(c) = CString::new(text) {
         let [l, t, r, b] = rect;
         unsafe {
@@ -1525,6 +1567,7 @@ pub fn overlay_point(epoch: u64, rect: [f64; 4], style: i32, text: &str, obstacl
                 c.as_ptr(),
                 obstacles.as_ptr().cast(),
                 obstacles.len().min(192) as i32,
+                red_arrow,
             )
         };
     }
@@ -1590,6 +1633,16 @@ pub fn skydive_canvas_apply_json(json_utf8: &str) -> u64 {
         unsafe { doudive_skydive_canvas_apply_json(c.as_ptr()) }
     } else {
         0
+    }
+}
+
+pub fn skydive_canvas_mounted(receipt: u64) -> bool {
+    unsafe { doudive_skydive_canvas_mounted(receipt) }
+}
+
+pub fn skydive_canvas_retract(group_id: &str) {
+    if let Ok(group) = CString::new(group_id) {
+        unsafe { doudive_skydive_canvas_retract(group.as_ptr()) };
     }
 }
 
@@ -1698,10 +1751,17 @@ pub fn agent_cursor_hide() {
     unsafe { doudive_agent_cursor_hide() };
 }
 
-pub fn click_pill_show(lx: f64, ly: f64, title: &str, detail: &str, countdown_secs: i32) {
+pub fn click_pill_show(
+    lx: f64,
+    ly: f64,
+    title: &str,
+    detail: &str,
+    countdown_secs: i32,
+    request_id: u64,
+) {
     let t = CString::new(title).unwrap_or_default();
     let d = CString::new(detail).unwrap_or_default();
-    unsafe { doudive_click_pill_show(lx, ly, t.as_ptr(), d.as_ptr(), countdown_secs) };
+    unsafe { doudive_click_pill_show(lx, ly, t.as_ptr(), d.as_ptr(), countdown_secs, request_id) };
 }
 
 pub fn click_pill_hide() {
@@ -1823,5 +1883,36 @@ mod credential_tests {
         let _guard = PillPassThrough::acquire();
         drop(_guard);
         assert!(!PillPassThrough::avoid(100.0, 100.0));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn progress_labels_are_distinct_and_never_echo_user_data() {
+    use PillStatusCode::*;
+    for label in [
+        "Working · 等待模型响应",
+        "Working · 等待连接",
+        "Working · 核对画面",
+        "Working · 核对输入",
+        "Working · 核对计算结果",
+        "Working · 核对文件夹",
+        "Working · 等待视觉定位",
+        "Working · 定位目标",
+    ] {
+        assert_eq!(sanitize_pill_status_text(Thinking, label), label);
+        let injected = format!("{label} Alice，未命名2，x=120");
+        let text = sanitize_pill_status_text(Thinking, &injected);
+        for private in ["Alice", "未命名2", "120"] {
+            assert!(!text.contains(private));
+        }
+    }
+    for label in [
+        "Done · 已回答",
+        "Done · 已标注",
+        "Done · 已核验完成",
+        "Done · 已核对站点",
+    ] {
+        assert_eq!(sanitize_pill_status_text(Executing, label), label);
     }
 }

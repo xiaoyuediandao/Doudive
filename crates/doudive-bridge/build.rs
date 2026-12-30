@@ -83,6 +83,7 @@ fn main() {
     println!("cargo:rerun-if-changed=objc/doudive_blossom_metal.m");
     println!("cargo:rerun-if-changed=objc/doudive_guide.m");
     println!("cargo:rerun-if-changed=objc/doudive_placement.h");
+    println!("cargo:rerun-if-changed=objc/doudive_marker.h");
     println!("cargo:rerun-if-changed=objc/doudive_ui.m");
     println!("cargo:rerun-if-changed=objc/doudive_answer.inc");
     println!("cargo:rerun-if-changed=objc/doudive_command.h");

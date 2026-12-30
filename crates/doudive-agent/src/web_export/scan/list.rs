@@ -262,7 +262,9 @@ impl Scan {
             .interrupt
             .input_flag_for_epoch(&ctx.owner_token, false, ctx.ticket.takeover_epoch)
             .context("HUMAN_TAKEOVER: 已取消搜索")?;
-        let input = InputController::new(permit, None).with_extra_abort(Some(self.barge.clone()));
+        let input = InputController::new(permit, None)
+            .with_extra_abort(Some(self.barge.clone()))
+            .with_policy_abort(ctx.ticket.input_revoked.clone());
         ensure!(!interrupted(), "STALE_INTENT: 已取消搜索");
         self.check(CheckStage::FinalCommit)?;
         bridge::set_status(bridge::PillStatusCode::Executing, "正在搜索商品");

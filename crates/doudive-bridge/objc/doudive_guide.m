@@ -6,10 +6,7 @@
 #import <math.h>
 #import <stdatomic.h>
 
-// Keep in sync with guide::Style at the bridge boundary.
-typedef NS_ENUM(NSInteger, DDGuideStyle) {
-    DDGuideFrame, DDGuideArrow, DDGuideCircle, DDGuideBoth, DDGuideCheck
-};
+#import "doudive_marker.h"
 
 // A transparent, mouse-ignoring window on the target display. AppKit draws
 // in flipped points, so screen scale never enters hit geometry or layout.
@@ -21,6 +18,7 @@ typedef NS_ENUM(NSInteger, DDGuideStyle) {
 @property NSPoint to;
 @property (copy) NSString *tip;
 @property DDGuideStyle style;
+@property BOOL redArrow;
 @property NSRect textRect;
 @property BOOL rendered;
 @property (strong) CADisplayLink *light;
@@ -49,13 +47,13 @@ static void clearMarker(void) {
     markerWindow=nil;
 }
 
-static void DDGuideOutline(NSBezierPath *p,CGFloat thickness){
+static void DDGuideOutline(NSBezierPath *p,CGFloat thickness,NSColor *ink){
     p.lineCapStyle=NSLineCapStyleRound;
     p.lineJoinStyle=NSLineJoinStyleRound;
     [[DDColor(DDSurface) colorWithAlphaComponent:.98] setStroke];
     p.lineWidth=thickness+2.8;
     [p stroke];
-    [DDAccent() setStroke];
+    [ink setStroke];
     p.lineWidth=thickness;
     [p stroke];
 }
@@ -82,6 +80,13 @@ static NSPoint DDGuideEdge(NSRect r, NSPoint point) {
 - (BOOL)isOpaque{return NO;}
 - (NSView *)hitTest:(NSPoint)p{(void)p;return nil;}
 - (void)layoutMarker{
+    if (!self.tip.length) {
+        _badge=_textRect=NSZeroRect;
+        DDMarkerLeader leader=DDMarkerPlace(self.bounds,DDMarkerOutline(self.target,self.style),self.nearby);
+        _from=leader.tail;
+        _to=leader.tip;
+        return;
+    }
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];
     paragraph.alignment=NSTextAlignmentCenter;
     paragraph.lineBreakMode=NSLineBreakByCharWrapping;
@@ -91,7 +96,7 @@ static NSPoint DDGuideEdge(NSRect r, NSPoint point) {
     NSRect box=NSInsetRect(self.target,-6,-6);
     CGFloat x=NSMidX(box),y=NSMidY(box);
     CGFloat sw=NSWidth(self.bounds),sh=NSHeight(self.bounds);
-    CGFloat gap=self.style==DDGuideArrow||self.style==DDGuideBoth?60:27;
+    CGFloat gap=DDMarkerHasArrow(self.style)?60:27;
     CGFloat pad=18, icon=self.style==DDGuideCheck?22:0;
     CGFloat width=MIN(ceil([self.tip sizeWithAttributes:self.attributes].width)+32+icon,sw-2*pad);
     CGFloat textWidth=width-32-icon;
@@ -161,7 +166,7 @@ static NSPoint DDGuideEdge(NSRect r, NSPoint point) {
 // Leave the target, text, and arrow in place from the first frame. A short
 // spark follows the leader to the target and dissolves on contact.
 - (void)illuminate {
-    if(DDReducedMotion())return;
+    if(!self.tip.length || DDReducedMotion())return;
     self.begin=CACurrentMediaTime();
     self.light=[self displayLinkWithTarget:self selector:@selector(advance:)];
     self.light.preferredFrameRateRange=CAFrameRateRangeMake(24,60,60);
@@ -195,27 +200,48 @@ static NSPoint DDGuideEdge(NSRect r, NSPoint point) {
 }
 - (void)drawRect:(NSRect)dirty{
     (void)dirty;
+    NSColor *ink=self.redArrow && DDMarkerHasArrow(self.style) ? DDMarkerRed() : DDAccent();
+    if (!self.tip.length) {
+        CGPathRef path=DDMarkerCreatePath(self.target,self.style,(DDMarkerLeader){_from,_to});
+        CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
+        CGContextSaveGState(ctx);
+        CGContextSetLineCap(ctx,kCGLineCapRound);
+        CGContextSetLineJoin(ctx,kCGLineJoinRound);
+        CGFloat width=self.style==DDGuideArrow?3.2:2.5;
+        CGContextSetStrokeColorWithColor(ctx,[NSColor.whiteColor colorWithAlphaComponent:.94].CGColor);
+        CGContextSetLineWidth(ctx,width+2.3);
+        CGContextAddPath(ctx,path);
+        CGContextStrokePath(ctx);
+        CGContextSetLineWidth(ctx,width);
+        CGContextSetStrokeColorWithColor(ctx,ink.CGColor);
+        CGContextAddPath(ctx,path);
+        CGContextStrokePath(ctx);
+        CGContextRestoreGState(ctx);
+        CGPathRelease(path);
+        _rendered=YES;
+        return;
+    }
     NSRect box=NSInsetRect(self.target,-6,-6);
     if(self.style!=DDGuideArrow){
-        BOOL circle=(self.style==DDGuideCircle||self.style==DDGuideBoth) && NSWidth(box)<1.65*NSHeight(box) && NSHeight(box)<1.65*NSWidth(box);
+        BOOL circle=self.style==DDGuideCircle||self.style==DDGuideBoth;
         CGFloat corner=MIN(14,NSHeight(box)*.35);
         NSBezierPath *p=circle?[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(box,-4,-4)]:
             [NSBezierPath bezierPathWithRoundedRect:box xRadius:corner yRadius:corner];
         [[DDAccent() colorWithAlphaComponent:.045]setFill];
         [p fill];
-        DDGuideOutline(p,2.6);
+        DDGuideOutline(p,2.6,DDAccent());
     }
     NSBezierPath *pointer=[NSBezierPath bezierPath];
     [pointer moveToPoint:_from];
     [pointer lineToPoint:_to];
-    if(self.style==DDGuideArrow||self.style==DDGuideBoth){
+    if(DDMarkerHasArrow(self.style)){
         CGFloat angle=atan2(_from.y-_to.y,_from.x-_to.x);
         for(int s=-1;s<=1;s+=2){
             [pointer moveToPoint:_to];
             [pointer lineToPoint:NSMakePoint(_to.x+12*cos(angle+s*.54),_to.y+12*sin(angle+s*.54))];
         }
-        DDGuideOutline(pointer,2.8);
-    }else{DDGuideOutline(pointer,2);}
+        DDGuideOutline(pointer,2.8,ink);
+    }else{DDGuideOutline(pointer,2,DDAccent());}
     [self drawSpark];
     [NSGraphicsContext saveGraphicsState];
     NSShadow *shadow=[NSShadow new];
@@ -235,7 +261,7 @@ static NSPoint DDGuideEdge(NSRect r, NSPoint point) {
         [tick moveToPoint:NSMakePoint(x,y)];
         [tick lineToPoint:NSMakePoint(x+5,y+5)];
         [tick lineToPoint:NSMakePoint(x+14,y-6)];
-        DDGuideOutline(tick,2.6);
+        DDGuideOutline(tick,2.6,DDAccent());
     }
     [_tip drawWithRect:_textRect options:NSStringDrawingUsesLineFragmentOrigin attributes:_attributes];
     _rendered=YES;
@@ -249,9 +275,9 @@ void doudive_guide_clear(void){
     else dispatch_async(dispatch_get_main_queue(),^{clearMarker();});
 }
 
-void doudive_overlay_point(uint64_t epoch,double left,double top,double right,double bottom,int32_t style,const char *text,const double *rects,int32_t count){
+void doudive_overlay_point(uint64_t epoch,double left,double top,double right,double bottom,int32_t style,const char *text,const double *rects,int32_t count,bool redArrow){
     NSString *label=text?[NSString stringWithUTF8String:text]:@"";
-    if(!label.length || right<=left || bottom<=top || count<0 || count>192)return;
+    if((!label.length && style==DDGuideCheck) || right<=left || bottom<=top || count<0 || count>192)return;
     atomic_store(&requestedMarker,epoch);
     NSData *protectedAreas=[NSData dataWithBytes:rects length:4*count*sizeof(double)];
     dispatch_async(dispatch_get_main_queue(),^{
@@ -267,6 +293,7 @@ void doudive_overlay_point(uint64_t epoch,double left,double top,double right,do
             DDGuideView *v=[[DDGuideView alloc] initWithFrame:(NSRect){NSZeroPoint,f.size}];
             v.target=NSIntersectionRect(v.bounds,NSMakeRect(left-origin.x,top-origin.y,right-left,bottom-top));
             v.style=style;
+            v.redArrow=redArrow;
             v.tip=label;
             const double *items=protectedAreas.bytes;
             NSMutableArray *positions=[NSMutableArray array];
@@ -278,7 +305,13 @@ void doudive_overlay_point(uint64_t epoch,double left,double top,double right,do
             [v layoutMarker];
             // Keep layout in display points, but only allocate and composite
             // the area containing the mark, its leader and the animated glow.
-            NSRect painted=NSInsetRect(NSUnionRect(v.target,v.badge),-44,-44);
+            NSRect markArea=NSUnionRect(v.target,v.badge);
+            if (!v.tip.length) {
+                CGPathRef ink=DDMarkerCreatePath(v.target,style,(DDMarkerLeader){v.from,v.to});
+                markArea=NSUnionRect(v.target,CGPathGetPathBoundingBox(ink));
+                CGPathRelease(ink);
+            }
+            NSRect painted=NSInsetRect(markArea,-44,-44);
             NSRect region=NSIntegralRect(NSIntersectionRect(v.bounds,painted));
             NSRect frame=NSMakeRect(NSMinX(f)+NSMinX(region),NSMaxY(f)-NSMaxY(region),
                                     NSWidth(region),NSHeight(region));
@@ -294,9 +327,14 @@ void doudive_overlay_point(uint64_t epoch,double left,double top,double right,do
             [v setBoundsOrigin:region.origin];
             markerWindow=win;
             uint64_t serial=++markerSerial;
-            [win orderFrontRegardless];
+            DD_PRESENT_MARKER_WINDOW(win);
             [win displayIfNeeded];
-            if(atomic_load(&requestedMarker)!=epoch){clearMarker();return;}
+            // An occluded window may defer drawing. Obtain the native draw
+            // before publishing the receipt, even on an inactive display.
+            if (!v.rendered) [v display];
+            if(atomic_load(&requestedMarker)!=epoch || !win.visible || !v.rendered || v.window!=win){
+                clearMarker();return;
+            }
             atomic_store(&visibleMarker,epoch);
             [v illuminate];
             // Only the event kind matters. Neither key codes nor text are read.
@@ -307,7 +345,7 @@ void doudive_overlay_point(uint64_t epoch,double left,double top,double right,do
             appChange=[NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
                 (void)n;if(markerSerial==serial)clearMarker();
             }];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,label.length ? 30*NSEC_PER_SEC : DDMarkerLifetime),dispatch_get_main_queue(),^{
                 if(markerSerial==serial)clearMarker();
             });
             break;
@@ -330,11 +368,11 @@ bool doudive_guide_test(double *out,const char *image,const char *path){
         NSRect actual=[markerWindow convertRectToScreen:[v convertRect:v.target toView:nil]];
         NSRect box=NSMakeRect(NSMinX(actual)-NSMinX(screen),NSMaxY(screen)-NSMaxY(actual),
                               NSWidth(actual),NSHeight(actual));
-        if(!NSContainsRect(v.bounds,v.target) || !NSContainsRect(v.badge,v.textRect))return;
+        if(!NSContainsRect(v.bounds,v.target) || (v.tip.length && !NSContainsRect(v.badge,v.textRect)))return;
         out[0]=NSMinX(box);out[1]=NSMinY(box);out[2]=NSMaxX(box);out[3]=NSMaxY(box);
         out[4]=v.style; out[5]=v.tip.length;
         out[6]=NSIntersectsRect(v.badge,box)?1:0;
-        out[7]=NSContainsRect(v.bounds,v.badge)?1:0;
+        out[7]=(!v.tip.length || NSContainsRect(v.bounds,v.badge))?1:0;
         out[8]=markerSerial;
         out[9]=NSMinX(v.badge);out[10]=NSMinY(v.badge);out[11]=NSMaxX(v.badge);out[12]=NSMaxY(v.badge);
         ok=true;

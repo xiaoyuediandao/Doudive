@@ -84,6 +84,8 @@ pub const kAXErrorSuccess: AXError = 0;
 pub const kAXErrorCannotComplete: AXError = -25204;
 pub const kAXValueCGPointType: u32 = 1;
 pub const kAXValueCGSizeType: u32 = 2;
+pub const kAXValueCGRectType: u32 = 3;
+pub const kAXValueCFRangeType: u32 = 4;
 pub const kCFNumberSInt64Type: c_int = 4;
 pub const kCFNumberFloat64Type: c_int = 6;
 
@@ -277,6 +279,12 @@ extern "C" {
     pub fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    pub fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        parameter: CFTypeRef,
         value: *mut CFTypeRef,
     ) -> AXError;
     pub fn AXUIElementIsAttributeSettable(

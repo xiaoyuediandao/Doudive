@@ -500,6 +500,7 @@ pub struct InputController {
     cursor_sync: Option<CursorSyncFn>,
     ledger: Option<TextLedger>,
     extra_abort: Option<Arc<AtomicBool>>,
+    policy_abort: Option<Arc<AtomicBool>>,
 }
 
 fn drag_progress(i: usize, steps: usize, nudge: f64) -> f64 {
@@ -520,6 +521,7 @@ impl InputController {
             cursor_sync,
             ledger: None,
             extra_abort: None,
+            policy_abort: None,
         }
     }
 
@@ -535,8 +537,19 @@ impl InputController {
         self
     }
 
+    /// A one-way signal owned by the write ticket. It must not change
+    /// the identity of the hardware or speech interruption flags.
+    pub fn with_policy_abort(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.policy_abort = Some(flag);
+        self
+    }
+
     fn check_aborted(&self) -> Result<()> {
         if self.abort_flag.load(Ordering::Acquire)
+            || self
+                .policy_abort
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
             || self
                 .extra_abort
                 .as_ref()
@@ -653,6 +666,35 @@ impl InputController {
         self.check_aborted()
     }
 
+    // One physical press. A stop before down suppresses the whole press.
+    // A stop during a hold must release only the button/key we just pressed.
+    fn paired_press(&self, hold_ms: u64, mut post: impl FnMut(bool) -> Result<()>) -> Result<()> {
+        self.check_aborted()?;
+        post(true)?;
+        let held = self.sleep_interruptible(hold_ms);
+        post(false)?;
+        held.and_then(|_| self.check_aborted())
+    }
+
+    fn pointer_press(&self, x: f64, y: f64, right: bool, count: i64, hold_ms: u64) -> Result<()> {
+        let (down, up, button) = if right {
+            (
+                kCGEventRightMouseDown,
+                kCGEventRightMouseUp,
+                kCGMouseButtonRight,
+            )
+        } else {
+            (
+                kCGEventLeftMouseDown,
+                kCGEventLeftMouseUp,
+                kCGMouseButtonLeft,
+            )
+        };
+        self.paired_press(hold_ms, |pressed| {
+            self.post_mouse(if pressed { down } else { up }, x, y, button, count)
+        })
+    }
+
     /// Smooth cubic-Bezier cursor glide (Skydive feel) that checks `abort_flag` every 6ms.
     pub fn move_smooth(&self, target_x: f64, target_y: f64, speed: ActionSpeed) -> Result<()> {
         self.ensure_input()?;
@@ -763,10 +805,7 @@ impl InputController {
         self.pointer_preflight(self.move_smooth(x, y, speed))?;
         thread::sleep(Duration::from_millis(35));
         self.pointer_preflight(Ok(()))?;
-        self.post_mouse(kCGEventLeftMouseDown, x, y, kCGMouseButtonLeft, 1)?;
-        thread::sleep(Duration::from_millis(55));
-        self.post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 1)?;
-        Ok(())
+        self.pointer_press(x, y, false, 1, 55)
     }
 
     /// Recheck the target after pointer movement, immediately before mouse-down.
@@ -854,10 +893,7 @@ impl InputController {
         {
             crate::control_stamp("press");
         }
-        self.post_mouse(kCGEventLeftMouseDown, x, y, kCGMouseButtonLeft, 1)?;
-        thread::sleep(Duration::from_millis(hold_ms));
-        self.post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 1)?;
-        Ok(())
+        self.pointer_press(x, y, false, 1, hold_ms)
     }
 
     /// Click an open dropdown / listbox option after a fast single hover + hit check.
@@ -892,27 +928,24 @@ impl InputController {
 
     pub fn double_click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
         self.pointer_preflight(self.move_smooth(x, y, speed))?;
-        self.post_mouse(kCGEventLeftMouseDown, x, y, kCGMouseButtonLeft, 1)?;
-        thread::sleep(Duration::from_millis(20));
-        self.post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 1)?;
-        thread::sleep(Duration::from_millis(45));
-        self.check_aborted()?;
-        self.post_mouse(kCGEventLeftMouseDown, x, y, kCGMouseButtonLeft, 2)?;
-        thread::sleep(Duration::from_millis(20));
-        self.post_mouse(kCGEventLeftMouseUp, x, y, kCGMouseButtonLeft, 2)?;
-        Ok(())
+        self.pointer_press(x, y, false, 1, 20)?;
+        self.sleep_interruptible(45)?;
+        self.pointer_press(x, y, false, 2, 20)
     }
 
     pub fn right_click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
         self.pointer_preflight(self.move_smooth(x, y, speed))?;
-        self.post_mouse(kCGEventRightMouseDown, x, y, kCGMouseButtonRight, 1)?;
-        thread::sleep(Duration::from_millis(match speed {
-            ActionSpeed::Fast => 10,
-            ActionSpeed::Balanced => 24,
-            ActionSpeed::Deliberate => 55,
-        }));
-        self.post_mouse(kCGEventRightMouseUp, x, y, kCGMouseButtonRight, 1)?;
-        Ok(())
+        self.pointer_press(
+            x,
+            y,
+            true,
+            1,
+            match speed {
+                ActionSpeed::Fast => 10,
+                ActionSpeed::Balanced => 24,
+                ActionSpeed::Deliberate => 55,
+            },
+        )
     }
 
     /// Holds left or right mouse button at `(x, y)` for `duration_ms` (clamped `150..=5000`),
@@ -2281,16 +2314,19 @@ impl InputController {
                 }
                 CGEventSetIntegerValueField(event, kCGEventSourceUserData, DOUDIVE_EVENT_MAGIC);
             }
-            self.posted.store(true, Ordering::Release);
-            CGEventPost(kCGHIDEventTap, down);
-            // A zero-duration unicode down/up pair may be coalesced while
-            // the destination is processing an edit in a previous field.
-            thread::sleep(Duration::from_millis(if text.is_empty() { 10 } else { 4 }));
-            CGEventPost(kCGHIDEventTap, up);
+            // Keep a nonzero hold to avoid coalescing unicode keys. Both
+            // allocated events are released even on a pre-down cancellation.
+            let result = self.paired_press(if text.is_empty() { 10 } else { 4 }, |pressed| {
+                if pressed {
+                    self.posted.store(true, Ordering::Release);
+                }
+                CGEventPost(kCGHIDEventTap, if pressed { down } else { up });
+                Ok(())
+            });
             CFRelease(down);
             CFRelease(up);
+            result
         }
-        Ok(())
     }
 
     fn post_modifier_flag_event(
@@ -2408,7 +2444,7 @@ impl InputController {
             &mut pressed,
             release_gap_ms,
         );
-        result
+        result.and_then(|_| self.check_aborted())
     }
 
     /// Sends a full hardware-style modifier chord (`kCGEventFlagsChanged` modifier press →
@@ -2583,12 +2619,40 @@ impl InputController {
         interval_ms: u64,
         frontmost_bundle_id: Option<&str>,
     ) -> Result<usize> {
+        self.press_key_sequence_guarded(keys, interval_ms, frontmost_bundle_id, || true)
+    }
+
+    /// Check focus again between keys. Never resume a partially sent burst
+    /// against a newly focused window, even in the same application.
+    pub fn press_key_sequence_guarded(
+        &self,
+        keys: &[String],
+        interval_ms: u64,
+        frontmost_bundle_id: Option<&str>,
+        still_focused: impl Fn() -> bool,
+    ) -> Result<usize> {
         self.ensure_input()?;
-        let mut parsed = validate_key_sequence(keys, frontmost_bundle_id, shortcuts())?;
+        let mirror = frontmost_bundle_id == Some("com.apple.ScreenContinuity");
+        let parsed = validate_key_sequence(keys, frontmost_bundle_id, shortcuts())?;
+        self.send_sequence(parsed, interval_ms, still_focused, |kc, flags| {
+            if flags != 0 {
+                self.key_pair_with_modifier_chord_for(kc, flags, mirror)
+            } else {
+                self.key_pair(kc, flags, &[])
+            }
+        })
+    }
+
+    fn send_sequence(
+        &self,
+        mut parsed: Vec<(CGKeyCode, CGEventFlags)>,
+        interval_ms: u64,
+        still_focused: impl Fn() -> bool,
+        mut emit: impl FnMut(CGKeyCode, CGEventFlags) -> Result<()>,
+    ) -> Result<usize> {
         let (capped_len, pace_ms) = cap_key_sequence_budget(parsed.len(), interval_ms);
         parsed.truncate(capped_len);
         let total = parsed.len();
-        let mirror = frontmost_bundle_id == Some("com.apple.ScreenContinuity");
         let mut count = 0usize;
         for (idx, (kc, flags)) in parsed.into_iter().enumerate() {
             if let Err(err) = self.check_aborted() {
@@ -2597,11 +2661,12 @@ impl InputController {
                 }
                 return Err(err);
             }
-            let send_res = if flags != 0 {
-                self.key_pair_with_modifier_chord_for(kc, flags, mirror)
-            } else {
-                self.key_pair(kc, flags, &[])
-            };
+            anyhow::ensure!(
+                still_focused(),
+                "已执行 {count}/{total} 个按键，焦点改变，已停止"
+            );
+            self.check_aborted()?;
+            let send_res = emit(kc, flags);
             if let Err(err) = send_res {
                 if count > 0 {
                     anyhow::bail!("已执行 {count}/{total} 个按键后失败：{err}");
@@ -2642,6 +2707,14 @@ impl InputController {
             .status()
             .map_err(|_| UnconfirmedLaunch::Page)?;
         anyhow::ensure!(status.success(), UnconfirmedLaunch::Page);
+        Ok(())
+    }
+
+    /// Activating an existing document must never fall back to launching
+    /// another process or opening a new document via Launch Services.
+    pub fn activate_existing(&self, activate: impl FnOnce() -> bool) -> Result<()> {
+        self.pointer_preflight(Ok(()))?;
+        anyhow::ensure!(activate(), UnconfirmedLaunch::Application);
         Ok(())
     }
 
@@ -2828,6 +2901,11 @@ fn parse_hotkey_chord(
     frontmost_bundle_id: Option<&str>,
 ) -> Result<(CGKeyCode, CGEventFlags)> {
     let normalized = normalize_macos_hotkey(keys, frontmost_bundle_id);
+    if normalized == "keypadmultiply"
+        && frontmost_bundle_id.is_some_and(|b| b.eq_ignore_ascii_case("com.apple.calculator"))
+    {
+        return Ok((67, 0));
+    }
     let mut flags = 0;
     let mut primary = None;
     for tok in normalized.split_whitespace() {
@@ -2849,6 +2927,16 @@ fn parse_hotkey_chord(
 }
 
 pub fn normalize_macos_hotkey(raw: &str, frontmost_bundle_id: Option<&str>) -> String {
+    // Only a standalone multiplication operator in Calculator. Never
+    // reinterpret a modifier chord or change literal text in another app.
+    if frontmost_bundle_id.is_some_and(|b| b.eq_ignore_ascii_case("com.apple.calculator"))
+        && matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "*" | "×" | "multiply" | "kp_multiply" | "shift+8" | "shift 8"
+        )
+    {
+        return "keypadmultiply".into();
+    }
     let pre = raw
         .trim()
         .replace('⌘', "cmd ")
@@ -4310,5 +4398,126 @@ mod interrupted_gesture {
             plain_ops,
             vec![KeystrokeOp::Unicode("hello world".encode_utf16().collect())]
         );
+    }
+}
+
+#[cfg(test)]
+mod desktop_regressions {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn calculator_operator_is_a_single_key_only_in_calculator() {
+        let calc = Some("com.apple.calculator");
+        for spelling in ["*", "×", "multiply", "kp_multiply", "shift+8", "shift 8"] {
+            let keys = ["escape", "1", "2", "3", spelling, "4", "5", "6", "="].map(String::from);
+            let parsed = validate_key_sequence(&keys, calc, 0).unwrap();
+            assert_eq!(
+                parsed,
+                vec![
+                    (53, 0),
+                    (18, 0),
+                    (19, 0),
+                    (20, 0),
+                    (67, 0),
+                    (21, 0),
+                    (23, 0),
+                    (22, 0),
+                    (24, 0)
+                ]
+            );
+        }
+        for other in [None, Some("com.apple.TextEdit")] {
+            assert!(parse_hotkey_chord("×", other).is_err());
+            assert_eq!(
+                parse_hotkey_chord("shift+8", other).unwrap(),
+                (28, kCGEventFlagMaskShift)
+            );
+        }
+        assert_ne!(parse_hotkey_chord("cmd+shift+8", calc).unwrap().0, 67);
+    }
+
+    #[test]
+    fn stops_before_during_or_after_a_press_never_post_another_down() {
+        for stage in ["before", "held", "up", "after"] {
+            for reason in ["stop", "speech", "share"] {
+                let started = Instant::now();
+                let token = Arc::new(AtomicBool::new(stage == "before"));
+                let other = Arc::new(AtomicBool::new(false));
+                let ctl = match reason {
+                    "speech" => {
+                        InputController::new(other, None).with_extra_abort(Some(token.clone()))
+                    }
+                    "share" => InputController::new(other, None).with_policy_abort(token.clone()),
+                    _ => InputController::new(token.clone(), None),
+                };
+                let mut steps = Vec::new();
+                let mut post = |down: bool| {
+                    steps.push(if down { "down" } else { "up" });
+                    if (down && stage == "held") || (!down && stage == "up") {
+                        token.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                };
+                let initial = ctl.paired_press(2, &mut post);
+                if stage == "after" {
+                    token.store(true, Ordering::Release);
+                }
+                let next = ctl.paired_press(2, &mut post);
+                let ok = match stage {
+                    "before" => steps.is_empty(),
+                    _ => steps == ["down", "up"],
+                } && next.is_err()
+                    && initial.is_ok() == (stage == "after");
+                println!(
+                    "DD_CASE {}",
+                    serde_json::json!({
+                        "id":format!("press_{reason}_{stage}"),
+                        "input":match reason{"speech"=>"语音软中断","share"=>"共享授权失效",_=>"停止输入"},
+                        "initial":format!("两次模拟按压，注入时机 {stage}"),
+                        "trace":steps,"expected":if stage=="before"{"无按压"}else{"一次按下和一次释放，无第二次按下"},
+                        "actual":format!("first_ok={} next_ok={}",initial.is_ok(),next.is_ok()),
+                        "terminal":"interrupted","elapsed_us":started.elapsed().as_micros(),"ok":ok,
+                        "unexpected_dispatches":steps.iter().filter(|e|**e=="down").count().saturating_sub(usize::from(stage!="before")),"recoveries":0
+                    })
+                );
+                assert!(ok);
+            }
+        }
+    }
+
+    #[test]
+    fn burst_stops_between_digits_on_window_change_or_takeover() {
+        for mode in ["window", "takeover"] {
+            let started = Instant::now();
+            let token = Arc::new(AtomicBool::new(false));
+            let ctl = InputController::new(token.clone(), None);
+            let focus = Cell::new(true);
+            let mut events = Vec::new();
+            let result = ctl.send_sequence(
+                vec![(18, 0), (19, 0), (20, 0)],
+                15,
+                || focus.get(),
+                |kc, _| {
+                    events.push(kc);
+                    if mode == "window" {
+                        focus.set(false);
+                    } else {
+                        token.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                },
+            );
+            let ok = result.is_err() && events == [18];
+            println!(
+                "DD_CASE {}",
+                serde_json::json!({
+                    "id":format!("burst_{mode}"),"input":"按 1 2 3","initial":format!("第一个键后注入 {mode}"),"trace":events,
+                    "expected":"仅键码 18，余键全部中止","actual":format!("{result:?}"),"terminal":"interrupted",
+                    "elapsed_us":started.elapsed().as_micros(),"ok":ok,"unexpected_dispatches":events.len().saturating_sub(1),"recoveries":0
+                })
+            );
+            assert!(ok);
+        }
     }
 }

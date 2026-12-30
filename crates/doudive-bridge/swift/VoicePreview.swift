@@ -5,6 +5,17 @@ import Foundation
 import Speech
 
 @available(macOS 26.0, *)
+private protocol Hypothesis: SpeechModuleResult {
+    var text: AttributedString { get }
+    var alternatives: [AttributedString] { get }
+}
+
+@available(macOS 26.0, *)
+extension DictationTranscriber.Result: Hypothesis {}
+@available(macOS 26.0, *)
+extension SpeechTranscriber.Result: Hypothesis {}
+
+@available(macOS 26.0, *)
 private final class VoicePreview: @unchecked Sendable {
     private let lock = NSLock()
     private let stream: AsyncStream<AnalyzerInput>.Continuation
@@ -26,17 +37,33 @@ private final class VoicePreview: @unchecked Sendable {
 
     private func consume(_ inputs: AsyncStream<AnalyzerInput>) async {
         defer { stream.finish() }
-        guard SpeechTranscriber.isAvailable,
-              let locale = await SpeechTranscriber.installedLocales.first(where: {
-                  $0.identifier.replacingOccurrences(of: "-", with: "_") == "zh_CN"
-              }), !Task.isCancelled else { return }
-        let recognizer = SpeechTranscriber(locale: locale, transcriptionOptions: [],
+        let mandarin: @Sendable (Locale) -> Bool = {
+            $0.identifier.replacingOccurrences(of: "-", with: "_") == "zh_CN"
+        }
+        // On-device short dictation delivers smaller revisions than the
+        // general transcriber. Never download an asset or start a second mic.
+        if let locale = await DictationTranscriber.installedLocales.first(where: mandarin) {
+            var options = DictationTranscriber.Preset.progressiveShortDictation
+            options.reportingOptions.insert(.alternativeTranscriptions)
+            let module = DictationTranscriber(locale: locale, preset: options)
+            await analyze(inputs, module, module.results)
+        } else if SpeechTranscriber.isAvailable,
+                  let locale = await SpeechTranscriber.installedLocales.first(where: mandarin) {
+            let module = SpeechTranscriber(locale: locale, transcriptionOptions: [],
                                            reportingOptions: [.volatileResults, .fastResults, .alternativeTranscriptions],
                                            attributeOptions: [])
+            await analyze(inputs, module, module.results)
+        }
+    }
+
+    private func analyze<Results: AsyncSequence>(_ inputs: AsyncStream<AnalyzerInput>,
+                                                 _ recognizer: any SpeechModule, _ results: Results)
+        async where Results.Element: Hypothesis {
         guard let supported = await SpeechAnalyzer.bestAvailableAudioFormat(
                   compatibleWith: [recognizer], considering: format),
               supported.isEqual(format), !Task.isCancelled else { return }
-        let analyzer = SpeechAnalyzer(modules: [recognizer])
+        let analyzer = SpeechAnalyzer(modules: [recognizer],
+                                      options: .init(priority: .userInitiated, modelRetention: .lingering))
         do {
             // Supply a short, static navigation vocabulary. Contextual hints
             // are optional on older language assets. No window text is used.
@@ -58,7 +85,7 @@ private final class VoicePreview: @unchecked Sendable {
             var last: Int64 = 0
             var words = ""
             var choices: [String] = []
-            for try await result in recognizer.results {
+            for try await result in results {
                 if Task.isCancelled { break }
                 let from = result.range.start.seconds * 16000
                 let to = result.range.end.seconds * 16000
@@ -69,7 +96,7 @@ private final class VoicePreview: @unchecked Sendable {
                 let end = Int64(to.rounded())
                 if result.isFinal {
                     if first == nil { first = start }
-                    guard end >= last, words.count + text.count < 350 else {
+                    guard start >= last, words.count + text.count < 350 else {
                         throw CancellationError()
                     }
                     // Only the final segment can contribute alternate
@@ -79,8 +106,15 @@ private final class VoicePreview: @unchecked Sendable {
                     }
                     words += text
                     last = end
-                } else if first == nil {
-                    lock.withLock { pending = (start, end, false, [text]) }
+                }
+                // The recognizer can finalize a range in the middle of a
+                // sentence. Keep publishing the complete prefix, including
+                // later revisions, until the acoustic endpoint is confirmed.
+                // An overlapping suffix must never duplicate finalized words.
+                if result.isFinal || start >= last {
+                    let partial = result.isFinal ? words : words + text
+                    guard partial.count < 350 else { throw CancellationError() }
+                    lock.withLock { pending = (first ?? start, end, false, [partial]) }
                 }
             }
             try await finish.value
@@ -89,7 +123,7 @@ private final class VoicePreview: @unchecked Sendable {
                 lock.withLock { pending = (first, last, true, [words] + choices.filter { $0 != words }) }
             }
         } catch {
-            // The owning Rust session keeps receiving the normal Live stream.
+            // Rust still owns the original audio and its normal endpoint.
         }
         await analyzer.cancelAndFinishNow()
     }

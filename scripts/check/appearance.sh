@@ -2,11 +2,15 @@
 # Offline, foreground-free tests. The optional gallery export uses libwebp.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --export && "$1" != --motion && "$1" != --frames && "$1" != --icon ) ]]; then
-    echo "usage: $0 [--export|--frames|--motion|--icon]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && ! "$1" =~ ^--(export|motion|frames|icon|markers|cards|editor|consent)$ ) ]]; then
+    echo "usage: $0 [--export|--frames|--motion|--icon|--markers|--cards|--editor|--consent]" >&2
     exit 2
 fi
 out=target/appearance
+# Concurrent regression runs must not replace the checker another run is using.
+if [[ "${1:-}" =~ ^--(markers|cards|editor|consent)$ ]]; then
+    out="${DD_APPEARANCE_CHECK_DIR:-$out}"
+fi
 src=crates/doudive-bridge/objc
 mkdir -p "$out"
 clang -fobjc-arc -O1 -Wall -Werror -Wno-deprecated-declarations -mmacosx-version-min=14.0 \
@@ -18,7 +22,10 @@ clang -fobjc-arc -O1 -Wall -Werror -Wno-deprecated-declarations -mmacosx-version
     -framework QuartzCore -framework Metal -framework MetalKit -framework AVFoundation \
     -framework Vision -framework CoreImage -framework CoreVideo -framework CoreMedia \
     -o "$out/check"
-if [[ "${1:-}" == --frames ]]; then
+if [[ "${1:-}" =~ ^--(markers|cards|editor|consent)$ ]]; then
+    "$out/check" "$out" "$1"
+    exit
+elif [[ "${1:-}" == --frames ]]; then
     "$out/check" "$out/motion" --frames
     exit
 elif [[ "${1:-}" == --icon ]]; then

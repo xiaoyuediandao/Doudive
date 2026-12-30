@@ -13,6 +13,18 @@ static void captureSettingsEvent(const char *raw) {
     NSData *data = [[NSString stringWithUTF8String:raw] dataUsingEncoding:NSUTF8StringEncoding];
     lastSettingsEvent = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
 }
+// Exercise the real WindowServer mount on an offscreen, non-key window.
+// Regular negative tests never order a window at all.
+static BOOL testOrderMarkerWindow = NO;
+static void orderTestMarkerWindow(NSWindow *w) {
+    if (!testOrderMarkerWindow) return;
+    CGFloat edge = 0;
+    for (NSScreen *s in NSScreen.screens) edge=MAX(edge,NSMaxX(s.frame));
+    [w setFrameOrigin:NSMakePoint(edge+512,-512)];
+    [w setLevel:kCGDesktopWindowLevel-1];
+    [w orderFrontRegardless];
+}
+#define DD_PRESENT_MARKER_WINDOW(window) orderTestMarkerWindow(window)
 #import "doudive_ui.m"
 #import "doudive_guide.m"
 #import "doudive_overlay.m"
@@ -503,11 +515,51 @@ static void whitePanel(DDCommandBar *bar,NSString *base) {
 }
 
 
+#import "markers.inc"
+#import "marker_pixels.inc"
+#import "cards.inc"
+#import "editor.inc"
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc!=2 && argc!=3) return 2;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        if(argc==3 && !strcmp(argv[2],"--pixel-fixture")){
+            folder=[NSString stringWithUTF8String:argv[1]];
+            generateLabels();
+            return 0;
+        }
+        if(argc==3 && !strcmp(argv[2],"--pixel-render")){
+            folder=[NSString stringWithUTF8String:argv[1]];
+            renderLabel(@"paper");
+            renderLabel(@"shifted");
+            puts("PASS offscreen arrows on measured labels");
+            return 0;
+        }
+        if(argc==2 || !strcmp(argv[2],"--consent")){
+            consentChecks();
+            if(argc==3) return 0;
+        }
+        if(argc==2 || !strcmp(argv[2],"--editor")){
+            editorChecks();
+            if(argc==3) return 0;
+        }
+        if(argc==2 || !strcmp(argv[2],"--cards")){
+            folder=[NSString stringWithUTF8String:argv[1]];
+            cardChecks();
+            if(argc==3) return 0;
+        }
+        if(argc==2 || !strcmp(argv[2],"--markers")){
+            folder=[NSString stringWithUTF8String:argv[1]];
+            markerChecks();
+            if(argc==3) {
+                guidePositions();
+                denseGuidePositions();
+                puts("PASS 720 caption layouts and dense-screen placement");
+                return 0;
+            }
+        }
         if(argc==3 && !strcmp(argv[2],"--icon")){
             folder=[NSString stringWithUTF8String:argv[1]];
             exportDockIcon();

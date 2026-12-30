@@ -745,26 +745,24 @@ pub(crate) fn snap_to_ax_center(
 
 /// Maps `annotate_callout` style names onto the bridge `DDGuideStyle` enum values.
 pub(crate) fn callout_style_code(style: &str) -> i32 {
-    match style.trim().to_ascii_lowercase().as_str() {
-        "frame" => 0,
-        "arrow" => 1,
-        "circle" => 2,
-        "check" => 4,
-        _ => 3, // DDGuideBoth: target outline + animated leader arrow + Tips pill
-    }
+    crate::presentation::MarkerStyle::from_tool(style) as i32
 }
 
 /// Computes the logical `[left, top, right, bottom]` rect and snapped normalized center `(nx, ny)`
-/// for a callout target, preferring verified AX element bounds over a compact default rect.
+/// for every callout, including captioned cues and guided steps on a canvas.
 pub(crate) fn callout_logical_rect(
     geom: doudive_vision::DisplayGeometry,
     x: f64,
     y: f64,
+    bounds: Option<[f64; 4]>,
     target: &str,
     ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
 ) -> ([f64; 4], (f64, f64)) {
     let target_opt = (!target.trim().is_empty()).then_some(target);
-    if let Some((nx1, ny1, nx2, ny2)) = resolve_ax_bounds_for_pointer(x, y, target_opt, ax_snap) {
+    let hit = resolve_ax_bounds_by_id_only(target_opt, ax_snap)
+        .or_else(|| bounds.map(|[l, t, r, b]| (l, t, r, b)))
+        .or_else(|| resolve_ax_bounds_for_pointer(x, y, target_opt, ax_snap));
+    if let Some((nx1, ny1, nx2, ny2)) = hit {
         let (lx1, ly1) = geom.norm_to_logical(nx1, ny1);
         let (lx2, ly2) = geom.norm_to_logical(nx2, ny2);
         let l = lx1.min(lx2);
@@ -816,4 +814,29 @@ pub(crate) fn collect_callout_obstacles(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod callout_tests {
+    use super::*;
+    #[test]
+    fn a_caption_uses_the_provided_region_on_an_offset_display() {
+        let geom = doudive_vision::DisplayGeometry {
+            origin_x: -1600.,
+            origin_y: 35.,
+            logical_width: 1600.,
+            logical_height: 900.,
+            ..Default::default()
+        };
+        let (rect, center) = callout_logical_rect(
+            geom,
+            300.,
+            400.,
+            Some([200., 380., 500., 440.]),
+            "导入",
+            None,
+        );
+        assert_eq!(rect, [-1280., 377., -800., 431.]);
+        assert_eq!(center, (350., 410.));
+    }
 }

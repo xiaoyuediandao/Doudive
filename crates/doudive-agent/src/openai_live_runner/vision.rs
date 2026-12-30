@@ -5,6 +5,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct LiveSnapshot {
+    pub(super) geometry: doudive_vision::DisplayGeometry,
     pub(super) seq: u64,
     pub(super) luma_sig: Vec<u8>,
     pub(super) jpeg: Arc<Vec<u8>>,
@@ -76,6 +77,121 @@ pub(super) fn is_action_oscillating(recent: &VecDeque<String>) -> bool {
         }
     }
     false
+}
+
+/// Repetition of a Finder *route* is different from the ordinary repeated
+/// click heuristic: Back is often a keyboard shortcut. Remember only
+/// successful navigation, the window and a short, in-memory luma signature.
+#[derive(Default)]
+pub(crate) struct FolderHistory(VecDeque<FolderStep>);
+
+#[derive(PartialEq, Eq)]
+enum FolderKey {
+    Click(i32, i32),
+    Double(i32, i32),
+    Shortcut(String),
+}
+
+pub(crate) struct FolderStep {
+    // Task revision, process, window and display identify the route.
+    scope: (u64, i32, u32, u32),
+    key: FolderKey,
+    luma: Vec<u8>,
+}
+
+impl FolderStep {
+    pub(crate) fn navigation(
+        goal: &str,
+        bundle: Option<&str>,
+        scope: (u64, i32, u32, u32),
+        action: &AgentAction,
+        luma: &[u8],
+    ) -> Option<Self> {
+        if !bundle.is_some_and(|b| b.eq_ignore_ascii_case("com.apple.finder"))
+            || luma.is_empty()
+            || scope.1 <= 0
+            || scope.2 == 0
+            || ![
+                "只浏览",
+                "仅浏览",
+                "只查看",
+                "仅查看",
+                "停在",
+                "不要进入",
+                "不要打开子",
+                "别进入",
+                "不要点开",
+            ]
+            .iter()
+            .any(|p| goal.contains(p))
+            || [
+                "依次", "分别", "重复", "反复", "连续", "多次", "循环", "来回", "比较", "对比",
+                "遍历", "每个", "逐个", "逐一",
+            ]
+            .iter()
+            .any(|p| goal.contains(p))
+        {
+            return None;
+        }
+        let grid = |s: f64| (s / 6.).round() as i32;
+        let key = match action {
+            AgentAction::Click { x, y, .. } => FolderKey::Click(grid(*x), grid(*y)),
+            AgentAction::DoubleClick { x, y, .. } => FolderKey::Double(grid(*x), grid(*y)),
+            AgentAction::Hotkey { keys, .. } => {
+                let k = doudive_macos_sys::input::normalize_macos_hotkey(keys, bundle);
+                if !matches!(
+                    k.as_str(),
+                    "cmd ["
+                        | "cmd ]"
+                        | "cmd up"
+                        | "cmd down"
+                        | "cmd shift o"
+                        | "shift cmd o"
+                        | "cmd leftbracket"
+                        | "cmd rightbracket"
+                ) {
+                    return None;
+                }
+                FolderKey::Shortcut(k)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            scope,
+            key,
+            luma: luma.to_vec(),
+        })
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        if self.key != other.key || self.scope != other.scope {
+            return false;
+        }
+        let (global, tile) = luma_change_metrics(&self.luma, &other.luma);
+        !is_significant_change(global, tile)
+    }
+}
+
+impl FolderHistory {
+    // Require two complete passes before blocking a third attempt.
+    pub(crate) fn repeats(&self, next: &FolderStep) -> bool {
+        let n = self.0.len();
+        (1..=3).any(|len| {
+            n >= 2 * len
+                && next.same(&self.0[n - len])
+                && (n - len..n).all(|i| self.0[i].same(&self.0[i - len]))
+        })
+    }
+    pub(crate) fn record(&mut self, step: Option<FolderStep>) {
+        if let Some(step) = step {
+            if self.0.len() >= 6 {
+                self.0.pop_front();
+            }
+            self.0.push_back(step);
+        } else {
+            self.0.clear();
+        }
+    }
 }
 
 /// A model can describe the same control several ways. Look for a return
@@ -489,7 +605,7 @@ pub(super) enum WatchScreenOutcome {
     TimedOut {
         elapsed_secs: u64,
     },
-    VoiceInterrupt((Vec<u8>, u64, Instant)),
+    VoiceInterrupt(NativeAudioPacket),
     TextInterrupt(String),
     Cancelled,
     CaptureStopped,
@@ -509,7 +625,7 @@ pub(super) async fn watch_screen_until_change(
     token: &AtomicBool,
     changes: &mut tokio::sync::watch::Receiver<()>,
     is_stopped: impl Fn() -> bool,
-    audio_inbox: &mut mpsc::UnboundedReceiver<(Vec<u8>, u64, Instant)>,
+    audio_inbox: &mut mpsc::UnboundedReceiver<NativeAudioPacket>,
     audio_inbox_open: &mut bool,
     inbox: &mut mpsc::UnboundedReceiver<String>,
     inbox_open: &mut bool,
@@ -1090,6 +1206,7 @@ pub(super) async fn capture_live_desktop_snapshot_with_opts(
     };
 
     Some(LiveSnapshot {
+        geometry: geom,
         seq,
         luma_sig,
         jpeg,

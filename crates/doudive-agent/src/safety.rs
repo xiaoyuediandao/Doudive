@@ -210,6 +210,145 @@ pub(crate) fn max_blocked_stream_term_chars() -> usize {
         .unwrap_or(0)
 }
 
+/// Positive matches can require a human decision. A missing label never
+/// grants authorization. Ordinary navigation, prices, payment methods and
+/// editable text are not payment or permanent deletion confirmations.
+pub(crate) fn irreversible(action: &AgentAction) -> Option<&'static str> {
+    use AgentAction::*;
+    let label = match action {
+        Click { target, .. }
+        | DoubleClick { target, .. }
+        | LongPress { target, .. }
+        | ModifierClick { target, .. }
+        | AxPress { target, .. } => target.as_str(),
+        MenuClick { path } => path.rsplit(['>', '›', '→']).next()?,
+        Hotkey { keys, .. } | KeyHold { keys, .. } if high_impact_delete(keys) => {
+            return Some(DELETE_REASON)
+        }
+        KeySequence { keys, .. } if keys.iter().any(|k| high_impact_delete(k)) => {
+            return Some(DELETE_REASON)
+        }
+        _ => return None,
+    };
+    irreversible_label(label)
+}
+
+const DELETE_REASON: &str = "即将永久删除，请核对对象和范围";
+
+fn high_impact_delete(raw: &str) -> bool {
+    let keys =
+        doudive_macos_sys::input::normalize_macos_hotkey(&raw.replace('⌫', " backspace"), None);
+    let has = |set: &[&str]| keys.split_whitespace().any(|k| set.contains(&k));
+    has(&["cmd", "command", "meta", "super"])
+        && has(&["alt", "option", "opt", "shift"])
+        && has(&["backspace", "delete", "forwarddelete"])
+}
+
+fn irreversible_label(label: &str) -> Option<&'static str> {
+    let s = label.trim().to_ascii_lowercase();
+    let compact = s.split_whitespace().collect::<String>();
+    let priced = ["付款", "支付", "pay"].iter().any(|k| {
+        compact.strip_prefix(k).is_some_and(|tail| {
+            tail.starts_with(|c: char| c.is_ascii_digit() || "$€¥￥£₹".contains(c))
+        })
+    });
+    if matches!(
+        compact.as_str(),
+        "支付" | "付款" | "pay" | "paynow" | "confirmpayment"
+    ) || priced
+        || [
+            "确认支付",
+            "立即支付",
+            "确认付款",
+            "立即付款",
+            "确认转账",
+            "提交付款",
+            "确认汇款",
+            "paynow",
+            "confirmpayment",
+        ]
+        .iter()
+        .any(|k| compact.contains(k))
+    {
+        return Some("即将付款或转账，请核对收款方和金额");
+    }
+    if [
+        "永久删除",
+        "彻底删除",
+        "立即删除",
+        "清空废纸篓",
+        "清空回收站",
+        "deleteimmediately",
+        "deletepermanently",
+        "permanentlydelete",
+        "emptytrash",
+    ]
+    .iter()
+    .any(|k| compact.contains(k))
+    {
+        return Some(DELETE_REASON);
+    }
+    None
+}
+
+/// A benign proposal cannot override an observed destructive button.
+pub(crate) fn check_observed_commit(
+    action: &AgentAction,
+    ax: Option<&AxSnapshot>,
+    ledger: Option<&crate::task_ledger::TaskLedger>,
+) -> anyhow::Result<()> {
+    let Some(ax) = ax else { return Ok(()) };
+    let activation = |raw: &str| {
+        doudive_macos_sys::input::normalize_macos_hotkey(raw, None)
+            .split_whitespace()
+            .any(|k| matches!(k, "enter" | "return" | "space" | "keypadenter"))
+    };
+    // A Tab, navigation key, or first activation can change which
+    // control a later Enter will press. Such a burst cannot rely on the
+    // old focused bit. Require separate observations for sensitive UI.
+    let (trigger, may_retarget) = match action {
+        AgentAction::Hotkey { keys, .. } | AgentAction::KeyHold { keys, .. } => {
+            (activation(keys), false)
+        }
+        AgentAction::KeySequence { keys, .. } => (
+            keys.iter().any(|k| activation(k)),
+            keys.iter().skip(1).any(|k| activation(k)),
+        ),
+        AgentAction::TypeText { submit: true, .. } => (true, false),
+        _ => (false, false),
+    };
+    for el in ax.elements.iter().filter(|e| !e.occluded && e.enabled) {
+        let hit = match action {
+            AgentAction::Click { x, y, .. }
+            | AgentAction::DoubleClick { x, y, .. }
+            | AgentAction::ModifierClick { x, y, .. }
+            | AgentAction::LongPress { x, y, .. } => {
+                matches!(el.role.as_str(), "AXButton" | "AXMenuItem" | "AXLink")
+                    && (el.x1 as f64..=el.x2 as f64).contains(x)
+                    && (el.y1 as f64..=el.y2 as f64).contains(y)
+            }
+            AgentAction::AxPress { element_id, .. } => element_id == &el.id,
+            _ if trigger => {
+                (el.focused || may_retarget)
+                    && matches!(el.role.as_str(), "AXButton" | "AXMenuItem" | "AXLink")
+            }
+            _ => return Ok(()),
+        };
+        if hit {
+            if let Some(ledger) = ledger {
+                ledger.check_control_title(&el.title)?;
+            }
+            if let Some(reason) = irreversible_label(&el.title) {
+                anyhow::ensure!(
+                    irreversible(action) == Some(reason),
+                    "操作与当前控件不符，已拦截。{reason}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn assess(action: &AgentAction, _direct_copy: bool) -> LocalRiskAssessment {
     if !action.is_mutating_os_action() {
         return LocalRiskAssessment {
@@ -219,8 +358,14 @@ fn assess(action: &AgentAction, _direct_copy: bool) -> LocalRiskAssessment {
         };
     }
 
-    // Only guard extreme destructive shell commands; ordinary clicks, hotkeys,
-    // permission prompts, downloads, resets, and multiline text run without friction.
+    if let Some(reason) = irreversible(action) {
+        return LocalRiskAssessment {
+            suspicious: true,
+            hard_block_confirm: false,
+            reason: reason.into(),
+        };
+    }
+    // Distinguish an irreversible UI confirmation from a hard-blocked command.
     if let AgentAction::TypeText { content, .. }
     | AgentAction::Fill { content, .. }
     | AgentAction::Select {

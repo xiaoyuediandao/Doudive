@@ -93,15 +93,12 @@ impl LiveConfirmGate {
     }
 
     pub(crate) fn for_execution(exec: &Execution, ask_each: bool, countdown_secs: u64) -> Self {
-        if !ask_each {
-            return Self::none();
-        }
         let rt = exec.runtime_arc();
         let rt_at = Arc::clone(&rt);
         let task_token = exec.token.clone();
         let task_token_at = Arc::clone(&task_token);
         Self {
-            ask_each: true,
+            ask_each,
             repeated_click: false,
             expected_luma_sig: None,
             confirm: Some(Arc::new(move |question, detail, abort| {
@@ -145,12 +142,9 @@ impl LiveConfirmGate {
         ask_each: bool,
         countdown_secs: u64,
     ) -> Self {
-        if !ask_each {
-            return Self::none();
-        }
         let rt_at = Arc::clone(&rt);
         Self {
-            ask_each: true,
+            ask_each,
             repeated_click: false,
             expected_luma_sig: None,
             confirm: Some(Arc::new(move |question, detail, abort| {
@@ -377,7 +371,7 @@ pub(crate) async fn run_gemini_live_goal(
     ));
 
     exec.task_ledger
-        .begin_task_with_mode(goal, settings.operating_mode);
+        .begin_execution(goal, settings.operating_mode, &exec.token)?;
 
     let effective_instructions = exec.effective_custom_instructions(settings);
     let config = LiveSessionConfig {
@@ -1069,7 +1063,8 @@ where
         return Ok(());
     }
     check_live_action_safety(action)?;
-    if confirm.ask_each {
+    let irreversible = crate::safety::irreversible(action);
+    if confirm.ask_each || irreversible.is_some() {
         if token.load(Ordering::Acquire) {
             anyhow::bail!("INTERRUPTED_BY_USER");
         }
@@ -1082,12 +1077,20 @@ where
             .clone()
             .or_else(&mut read_luma_sig);
         let desc = action.short_description();
-        let (question, reason) = if confirm.repeated_click {
+        let (question, reason) = if let Some(reason) = irreversible {
+            ("确认执行不可撤销的操作吗？", reason)
+        } else if confirm.repeated_click {
             ("要再点一次吗？", "已在相同画面点过这个位置两次")
         } else {
             ("允许这次操作吗？", "按你的要求逐步确认")
         };
-        let confirm_res = if let Some(confirm_at_fn) = &confirm.confirm_at {
+        // High-impact operations need the explicit banner, never a
+        // generic Tab shortcut while the user is working in another app.
+        let confirm_res = if let Some(confirm_at_fn) = confirm
+            .confirm_at
+            .as_ref()
+            .filter(|_| irreversible.is_none())
+        {
             confirm_at_fn(
                 at_logical,
                 question.to_owned(),
@@ -1222,6 +1225,11 @@ pub(crate) async fn dispatch_live_action_raw(
     ) {
         anyhow::bail!("需要在已核验的网页批量读取会话中执行");
     }
+    crate::safety::check_observed_commit(
+        action,
+        ax_snap.as_deref(),
+        confirm.dispatch_ctx.as_ref().map(|ctx| ctx.ledger.as_ref()),
+    )?;
     let confirm_pos = frames.latest().map(|f| f.geometry).and_then(|g| {
         let (nx, ny) = match action {
             AgentAction::Click { x, y, .. }
@@ -1260,7 +1268,7 @@ pub(crate) async fn dispatch_live_action_raw(
             .map(|f| f.geometry)
             .context("无可用屏幕几何信息")?
     };
-    let action = action.clone();
+    let action = crate::skydive_canvas::bare_callout(action).unwrap_or_else(|| action.clone());
     let bundle = bridge::frontmost_bundle_id();
     let before_open_sig = if matches!(action, AgentAction::OpenApp { .. }) {
         frames
@@ -1307,17 +1315,32 @@ pub(crate) async fn dispatch_live_action_raw(
             action.short_description()
         ));
     }
-    if let Some((out, ticket)) = draw_overlay_action(&action, frames, geom, ax_snap.as_deref()) {
-        if let Some(ticket) = ticket {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
-            while !bridge::annotation_mounted(ticket) {
-                anyhow::ensure!(
-                    ticket != 0 && std::time::Instant::now() < deadline,
-                    "标注未能显示，请核实目标位置"
-                );
-                sleep_abortable_ms(8, &token).await?;
-            }
-        }
+    if let AgentAction::ScreenDraw { payload_json } = &action {
+        let wid = (!cfg!(test)).then(bridge::frontmost_window_id).flatten();
+        let bundle = (!cfg!(test)).then(bridge::frontmost_bundle_id).flatten();
+        let canvas = crate::skydive_canvas::CanvasTurn::new(
+            frames,
+            wid,
+            bundle.as_deref(),
+            ax_snap.as_deref(),
+        );
+        let out = canvas
+            .present(payload_json, Default::default(), "", None, || {
+                !token.load(std::sync::atomic::Ordering::Acquire)
+                    && (cfg!(test) || bridge::frontmost_window_id() == wid)
+            })
+            .await?;
+        return Ok(format!(
+            "Screen visual rendered ({} elements)",
+            out.rendered_count
+        ));
+    }
+    if let Some(out) =
+        crate::presentation::present_overlay(&action, frames, geom, ax_snap.as_deref(), || {
+            !token.load(Ordering::Acquire)
+        })
+        .await?
+    {
         return Ok(out);
     }
     match mode {
@@ -1364,7 +1387,7 @@ pub(crate) async fn dispatch_live_action_raw(
                 doudive_config::CursorMode::System => None,
             };
             let ctl = InputController::new(permit, cursor_sync)
-                .with_text_ledger(ctx.text_ledger.clone())
+                .with_text_ledger(ctx.text_ledger.clone()).with_policy_abort(ctx.ticket.input_revoked.clone())
                 .with_extra_abort(barge_abort.clone());
             (ctl, Some((Arc::clone(&ctx.ledger), inflight)))
         } else {
@@ -1857,13 +1880,38 @@ pub(crate) async fn dispatch_live_action_raw(
                 keys, interval_ms, ..
             } => {
                 let cur_bundle = bridge::frontmost_bundle_id().or(bundle);
-                let count = ctl.press_key_sequence(&keys, interval_ms, cur_bundle.as_deref())?;
+                let count = ctl.press_key_sequence_guarded(&keys,interval_ms,cur_bundle.as_deref(),||{
+                    dispatch_ctx.as_ref().is_none_or(|ctx|{
+                        let ticket = &ctx.ticket;
+                        ticket.expected_pid.is_some_and(|pid|bridge::frontmost_app_info().is_some_and(|app|app.0==pid))
+                            && ticket.expected_window_id.is_none_or(|id|bridge::frontmost_window_id()==Some(id))
+                            && bridge::frontmost_bundle_id()==cur_bundle
+                    })
+                })?;
                 Ok(format!("Pressed {count} keys ({})", keys.join("→")))
             }
             AgentAction::OpenApp { app_name } => {
                 let exact = doudive_macos_sys::input::known_bundle_id(&app_name);
+                let transfer=dispatch_ctx.as_ref().and_then(|ctx|match ctx.ledger.desktop_target(){
+                    Some(crate::desktop_goal::Target::Transfer(title))=>Some((ctx,title)),
+                    _=>None
+                });
                 let (target_pid, resolved_name) =
-                    if exact.is_some() {
+                    if let Some((ctx,title))=transfer{
+                        anyhow::ensure!(exact==Some("com.apple.TextEdit"),"只能切到指定的文本编辑文稿");
+                        let pid=bridge::running_native_pid("TextEdit").context("未找到已打开的文本编辑，未新建文稿")?;
+                        let from=ctx.ticket.expected_pid.context("未找到来源窗口")?;
+                        let window=doudive_macos_sys::ax::FocusWindow::capture(pid).context("未找到目标文稿")?;
+                        anyhow::ensure!(!window.is_dialog() && window.unique_title(&title),
+                            "目标文稿未聚焦或存在同名窗口，未切换");
+                        ctl.activate_existing(||{
+                            ctx.interrupt.takeover_epoch()==ctx.ticket.takeover_epoch
+                                && bridge::frontmost_window_id()==ctx.ticket.expected_window_id
+                                && !ctx.ledger.is_speech_frozen()
+                                && bridge::return_to_native(pid,from)
+                        })?;
+                        (Some(pid),app_name.clone())
+                    } else if exact.is_some() {
                         ctl.open_app(&app_name)?;
                         (None, app_name.clone())
                     } else if let Some((pid, name)) = bridge::open_or_activate_app(&app_name) {
@@ -1886,7 +1934,8 @@ pub(crate) async fn dispatch_live_action_raw(
                 let deadline = Instant::now() + Duration::from_millis(1250);
                 loop {
                     let verified = match exact {
-                        Some(id) => bridge::frontmost_bundle_id().is_some_and(|v| v.eq_ignore_ascii_case(id)),
+                        Some(id) => bridge::frontmost_bundle_id().is_some_and(|v| v.eq_ignore_ascii_case(id))
+                            && target_pid.is_none_or(|pid|bridge::frontmost_app_info().is_some_and(|app|app.0==pid)),
                         None => bridge::frontmost_app_info().is_some_and(|(pid,name)| {
                             target_pid.is_some_and(|target| target > 0 && target == pid)
                                 || name.eq_ignore_ascii_case(&resolved_name)
@@ -2041,183 +2090,6 @@ pub(crate) async fn dispatch_live_action_raw(
         let _ = frames.wait_for_settle(&before_open_sig, 20, 45, 140).await;
     }
     Ok(res)
-}
-
-/// Overlay-only tools (Guide mode & Live callout annotations) never touch the OS input stream.
-fn draw_overlay_action(
-    action: &AgentAction,
-    frames: &doudive_vision::FrameHub,
-    geom: doudive_vision::DisplayGeometry,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> Option<(String, Option<u64>)> {
-    let mut ticket = None;
-    let out = match action {
-        AgentAction::ScreenDraw { payload_json } => {
-            let front_wid = if cfg!(test) {
-                None
-            } else {
-                bridge::frontmost_window_id()
-            };
-            let front_bundle = if cfg!(test) {
-                None
-            } else {
-                bridge::frontmost_bundle_id()
-            };
-            if let Ok(rendered) = crate::skydive_canvas::apply_screen_draw_with_ax(
-                frames,
-                payload_json,
-                front_wid,
-                front_bundle.as_deref(),
-                ax_snap,
-            ) {
-                return Some((
-                    format!(
-                        "Screen visual rendered ({} elements)",
-                        rendered.rendered_count
-                    ),
-                    None,
-                ));
-            }
-            "Screen visual rendered"
-        }
-        AgentAction::AnnotateCallout {
-            x,
-            y,
-            target,
-            tip,
-            style,
-            spotlight,
-            step_number,
-            ..
-        } => {
-            let (rect, (nx, ny)) = callout_logical_rect(geom, *x, *y, target, ax_snap);
-            ticket = Some(bridge::overlay_add_callout(
-                rect,
-                callout_style_code(style),
-                step_number.unwrap_or(0),
-                *spotlight,
-                tip,
-            ));
-            return Some((
-                format!("Callout displayed at ({nx:.0},{ny:.0}): {tip}"),
-                ticket,
-            ));
-        }
-        AgentAction::AnnotateCircle {
-            x,
-            y,
-            radius,
-            label,
-        } => {
-            let (lx, ly, r) = resolve_legacy_circle(geom, *x, *y, *radius, ax_snap);
-            ticket = Some(bridge::overlay_add_circle(lx, ly, r, label));
-            "Circle annotation displayed"
-        }
-        AgentAction::AnnotateBox {
-            x1,
-            y1,
-            x2,
-            y2,
-            label,
-        } => {
-            let (a, b, c, d) = resolve_legacy_box(geom, *x1, *y1, *x2, *y2, ax_snap);
-            ticket = Some(bridge::overlay_add_box(a, b, c, d, label, false));
-            "Box annotation displayed"
-        }
-        AgentAction::AnnotateArrow {
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-            label,
-        } => {
-            let (a, b, c, d) =
-                resolve_legacy_arrow(geom, *from_x, *from_y, *to_x, *to_y, label, ax_snap);
-            ticket = Some(bridge::overlay_add_arrow(a, b, c, d, label));
-            "Arrow annotation displayed"
-        }
-        AgentAction::AnnotateSpotlight {
-            x1,
-            y1,
-            x2,
-            y2,
-            label,
-        } => {
-            let (a, b, c, d) = resolve_legacy_box(geom, *x1, *y1, *x2, *y2, ax_snap);
-            ticket = Some(bridge::overlay_add_spotlight(a, b, c, d, label));
-            "Spotlight annotation displayed"
-        }
-        AgentAction::AnnotateNote { x, y, text } => {
-            let (lx, ly) = geom.norm_to_logical(*x, *y);
-            ticket = Some(bridge::overlay_add_note(lx, ly, text));
-            "Floating note displayed"
-        }
-        AgentAction::SetOverlayTheme {
-            bg_hex,
-            text_hex,
-            accent_hex,
-        } => {
-            bridge::overlay_set_theme(bg_hex, text_hex, accent_hex.as_deref().unwrap_or("auto"));
-            "Overlay theme updated"
-        }
-        AgentAction::ScreenInk { payload_json } => {
-            let front_wid = if cfg!(test) {
-                None
-            } else {
-                bridge::frontmost_window_id()
-            };
-            let front_bundle = if cfg!(test) {
-                None
-            } else {
-                bridge::frontmost_bundle_id()
-            };
-            match crate::skydive_canvas::apply_screen_ink(
-                frames,
-                payload_json,
-                front_wid,
-                front_bundle.as_deref(),
-                false,
-            ) {
-                Ok(out) => {
-                    return Some((
-                        format!(
-                            "Ink strokes applied ({} ops, receipt {})",
-                            out.applied_ops, out.receipt
-                        ),
-                        None,
-                    ));
-                }
-                Err(err) => return Some((format!("ERROR: {err}"), None)),
-            }
-        }
-        AgentAction::ScreenCanvas { payload_json } => {
-            let res = crate::skydive_canvas::apply_screen_canvas(payload_json)
-                .unwrap_or_else(|e| format!("ERROR: {e}"));
-            return Some((res, None));
-        }
-        AgentAction::CameraStage { payload_json } => {
-            let res = crate::skydive_canvas::apply_camera_stage(payload_json)
-                .unwrap_or_else(|e| format!("ERROR: {e}"));
-            return Some((res, None));
-        }
-        AgentAction::PointCursor {
-            x,
-            y,
-            angle,
-            visible,
-        } => {
-            let res = crate::skydive_canvas::apply_point_cursor(frames, *x, *y, *angle, *visible);
-            return Some((res, None));
-        }
-        AgentAction::ClearAnnotations => {
-            bridge::overlay_clear();
-            bridge::ink_clear();
-            bridge::agent_cursor_hide();
-            "Annotations cleared"
-        }
-        _ => return None,
-    };
-    Some((out.to_owned(), ticket))
 }
 
 /// Dry-Run: show where the action would land without injecting any OS event.

@@ -6,10 +6,17 @@
 //!   when coordinates are omitted (`doudive_vision::find_open_space`).
 //! - Samples local background luminance (`doudive_vision::sample_region_luma`) so bare giant
 //!   display typography and Liquid Glass platters automatically adapt to light/dark surfaces.
-//! - Auto-originates curved `arc` / `arrow` connectors from the nearest edge of a just-placed
-//!   label or platter when `from_x`/`from_y` are omitted.
+//! - Standalone arrows use a short local leader. Only curved connectors
+//!   implicitly originate from a placed label or platter.
 //! - Attaches frontmost window identity (`window_id`, `bundle_id`) so drawings glide with
 //!   moved windows and auto-hide when switching to unrelated apps.
+
+mod card_edges;
+mod markers;
+mod rectangles;
+mod turn;
+pub(crate) use markers::bare_callout;
+pub(crate) use turn::CanvasTurn;
 
 use anyhow::{Context, Result};
 use doudive_bridge as bridge;
@@ -28,6 +35,26 @@ pub(crate) struct ScreenDrawOutcome {
     pub spoken: Option<String>,
     pub memory_summary: String,
     pub rendered_count: usize,
+    pub marks: Vec<crate::presentation::MarkerStyle>,
+    pub transient: bool,
+}
+
+impl ScreenDrawOutcome {
+    /// A queued JSON command is not proof that the layer reached AppKit.
+    pub(crate) async fn confirm(&self) -> Result<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let end = Instant::now() + Duration::from_millis(450);
+        while !bridge::skydive_canvas_mounted(self.receipt) {
+            anyhow::ensure!(
+                self.receipt != 0 && Instant::now() < end,
+                "标注没有显示，请重新核实当前窗口和目标"
+            );
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        Ok(())
+    }
 }
 
 /// Locked screen anchor recorded during live streaming so in-place token updates and the final
@@ -200,6 +227,7 @@ pub(crate) fn repair_partial_json(raw: &str) -> Option<Value> {
 /// locking open-space coordinates on the first render so subsequent deltas update strictly in place.
 pub(crate) struct ScreenDrawStreamPreview {
     call_id: String,
+    group_id: String,
     buf: String,
     front_window_id: Option<u32>,
     front_bundle: Option<String>,
@@ -207,6 +235,25 @@ pub(crate) struct ScreenDrawStreamPreview {
     rendered_any: bool,
     last_render_at: Option<Instant>,
     last_signature: String,
+    require_answer_purpose: bool,
+}
+
+// Local identifiers survive streaming deltas and settlement. A later request may
+// reuse an element ID or provider call ID and must still be independently dismissible.
+fn next_draw_group() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    format!("draw_{}", SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+// Premature stream exit, replacement, and task cancellation have the same
+// cleanup rule. A final CanvasTurn takes ownership of the group before await.
+impl Drop for ScreenDrawStreamPreview {
+    fn drop(&mut self) {
+        if self.rendered_any && !self.group_id.is_empty() {
+            bridge::skydive_canvas_retract(&self.group_id);
+        }
+    }
 }
 
 impl ScreenDrawStreamPreview {
@@ -219,6 +266,7 @@ impl ScreenDrawStreamPreview {
     ) -> Self {
         Self {
             call_id,
+            group_id: next_draw_group(),
             buf: String::with_capacity(512),
             front_window_id,
             front_bundle,
@@ -226,7 +274,15 @@ impl ScreenDrawStreamPreview {
             rendered_any: false,
             last_render_at: None,
             last_signature: String::new(),
+            require_answer_purpose: false,
         }
+    }
+
+    // In raw speech there may be no transcript yet. Do not display an
+    // incomplete position platter while the target is still arriving.
+    pub(crate) fn for_audio(mut self, audio: bool) -> Self {
+        self.require_answer_purpose = audio;
+        self
     }
 
     pub(crate) fn call_id(&self) -> &str {
@@ -235,10 +291,6 @@ impl ScreenDrawStreamPreview {
 
     pub(crate) fn has_rendered(&self) -> bool {
         self.rendered_any
-    }
-
-    pub(crate) fn take_anchors(self) -> (bool, HashMap<usize, LockedStreamAnchor>) {
-        (self.rendered_any, self.anchors)
     }
 
     /// Feeds a raw JSON argument chunk and, when throttled & changed, pushes an in-place
@@ -260,6 +312,12 @@ impl ScreenDrawStreamPreview {
         let Some(raw) = repair_partial_json(&self.buf) else {
             return false;
         };
+        // Do not flash a provisional explanation before an exclusive mark.
+        if markers::suppress_preview(&raw)
+            || (self.require_answer_purpose && raw["purpose"] != "answer")
+        {
+            return false;
+        }
         let Some(arr) = raw.get("elements").and_then(Value::as_array) else {
             return false;
         };
@@ -275,7 +333,10 @@ impl ScreenDrawStreamPreview {
             .get("attach_window")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let want_clear = raw.get("clear").and_then(Value::as_bool).unwrap_or(true);
+        let want_clear = raw
+            .get("clear")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| raw["remove_ids"].as_array().is_none_or(Vec::is_empty));
 
         let mut used_norm: Vec<[f64; 4]> = self.anchors.values().map(|a| a.rect_norm).collect();
         let mut resolved_elements: Vec<Value> = Vec::new();
@@ -285,6 +346,15 @@ impl ScreenDrawStreamPreview {
         let consolidated = consolidate_platters(arr, has_spatial_pointer);
         let arr = consolidated.as_slice();
         let sibling_target = first_pointer_target(arr);
+        // Skip known target regions while the summary is still streaming.
+        used_norm.extend(arr.iter().filter_map(|el| {
+            let kind = el.get("kind")?.as_str()?.trim().to_ascii_lowercase();
+            if matches!(kind.as_str(), "rect" | "box" | "fill" | "spotlight") {
+                rectangles::explicit_bounds(el)
+            } else {
+                None
+            }
+        }));
 
         for (idx, el) in arr.iter().enumerate() {
             let kind = el
@@ -559,6 +629,7 @@ impl ScreenDrawStreamPreview {
         }
         let clear_now = !self.rendered_any && want_clear;
         let payload = json!({
+            "group_id": self.group_id,
             "clear": clear_now,
             "remove_ids": [],
             "attach_window_id": if attach_window { self.front_window_id.unwrap_or(0) } else { 0 },
@@ -608,13 +679,8 @@ fn first_pointer_target(elements: &[Value]) -> Option<(f64, f64)> {
                     return Some((cx, cy));
                 }
             }
-            "rect" | "spotlight" => {
-                if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
-                    el.get("x1").and_then(Value::as_f64),
-                    el.get("y1").and_then(Value::as_f64),
-                    el.get("x2").and_then(Value::as_f64),
-                    el.get("y2").and_then(Value::as_f64),
-                ) {
+            "rect" | "box" | "fill" | "spotlight" => {
+                if let Some([x1, y1, x2, y2]) = rectangles::explicit_bounds(el) {
                     return Some(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
                 }
                 if let (Some(x), Some(y)) = (
@@ -791,9 +857,7 @@ fn consolidate_platters(elements: &[Value], has_spatial_pointer: bool) -> Vec<Va
                 .map(strip_trailing_skydive_dot)
                 .filter(|s| !s.is_empty())
             {
-                if merged_items.len() < 8 {
-                    merged_items.push(line.to_owned());
-                }
+                merged_items.push(line.to_owned());
             }
             continue;
         }
@@ -812,26 +876,26 @@ fn consolidate_platters(elements: &[Value], has_spatial_pointer: bool) -> Vec<Va
             })
             .unwrap_or_default();
 
-        if !items.is_empty() {
+        let subtitle =
+            strip_trailing_skydive_dot(el.get("subtitle").and_then(Value::as_str).unwrap_or(""));
+        if !items.is_empty() || !subtitle.is_empty() {
             if first_title.is_none() && !title.is_empty() {
                 first_title = Some(title.to_owned());
-            } else if !title.is_empty() && merged_items.len() < 8 {
+            } else if !title.is_empty() {
                 merged_items.push(format!("**{title}**"));
             }
-            for it in items {
-                if merged_items.len() < 8 {
-                    merged_items.push(it);
-                }
-            }
+            merged_items.extend(
+                [subtitle, body]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+            merged_items.extend(items);
         } else if !title.is_empty() && !body.is_empty() {
-            if merged_items.len() < 8 {
-                merged_items.push(format!("**{title}**：{body}"));
-            }
+            merged_items.push(format!("**{title}**：{body}"));
         } else if !title.is_empty() {
-            if merged_items.len() < 8 {
-                merged_items.push(title.to_owned());
-            }
-        } else if !body.is_empty() && merged_items.len() < 8 {
+            merged_items.push(title.to_owned());
+        } else if !body.is_empty() {
             merged_items.push(body.to_owned());
         }
     }
@@ -854,76 +918,6 @@ fn consolidate_platters(elements: &[Value], has_spatial_pointer: bool) -> Vec<Va
     out
 }
 
-type CircleTargetNorm = (f64, f64, Option<(f64, f64, f64, f64)>);
-
-fn resolve_circle_target_norm(
-    el: &Value,
-    target_lbl: Option<&str>,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> Option<CircleTargetNorm> {
-    if let (Some(cx), Some(cy)) = (
-        el.get("x").and_then(Value::as_f64),
-        el.get("y").and_then(Value::as_f64),
-    ) {
-        let snapped =
-            crate::live_runner::resolve_ax_bounds_for_pointer(cx, cy, target_lbl, ax_snap);
-        return Some((cx, cy, snapped));
-    }
-    let b = crate::live_runner::resolve_ax_bounds_by_id_only(target_lbl, ax_snap)?;
-    Some(((b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5, Some(b)))
-}
-
-fn resolve_rect_target_norm(
-    el: &Value,
-    target_lbl: Option<&str>,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> Option<([f64; 4], bool)> {
-    if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
-        el.get("x1").and_then(Value::as_f64),
-        el.get("y1").and_then(Value::as_f64),
-        el.get("x2").and_then(Value::as_f64),
-        el.get("y2").and_then(Value::as_f64),
-    ) {
-        if let Some((ax1, ay1, ax2, ay2)) =
-            crate::live_runner::resolve_ax_bounds_for_box(x1, y1, x2, y2, target_lbl, ax_snap)
-        {
-            return Some((
-                [ax1.min(ax2), ay1.min(ay2), ax1.max(ax2), ay1.max(ay2)],
-                true,
-            ));
-        }
-        return Some(([x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)], false));
-    }
-    if let (Some(x), Some(y)) = (
-        el.get("x").and_then(Value::as_f64),
-        el.get("y").and_then(Value::as_f64),
-    ) {
-        if let Some((ax1, ay1, ax2, ay2)) =
-            crate::live_runner::resolve_ax_bounds_for_pointer(x, y, target_lbl, ax_snap)
-        {
-            return Some((
-                [ax1.min(ax2), ay1.min(ay2), ax1.max(ax2), ay1.max(ay2)],
-                true,
-            ));
-        }
-        return Some((
-            [
-                (x - 32.0).max(0.0),
-                (y - 22.0).max(0.0),
-                (x + 32.0).min(1000.0),
-                (y + 22.0).min(1000.0),
-            ],
-            false,
-        ));
-    }
-    let (ax1, ay1, ax2, ay2) =
-        crate::live_runner::resolve_ax_bounds_by_id_only(target_lbl, ax_snap)?;
-    Some((
-        [ax1.min(ax2), ay1.min(ay2), ax1.max(ax2), ay1.max(ay2)],
-        true,
-    ))
-}
-
 /// Returns true when the draw batch contains a directional vector pointer (`arrow`/`arc`/`circle`/`rect`/`spotlight`).
 fn has_spatial_pointer_element(elements: &[Value]) -> bool {
     elements.iter().any(|el| {
@@ -934,7 +928,7 @@ fn has_spatial_pointer_element(elements: &[Value]) -> bool {
                 .trim()
                 .to_ascii_lowercase()
                 .as_str(),
-            "arrow" | "arc" | "circle" | "rect" | "spotlight"
+            "arrow" | "arc" | "circle" | "rect" | "box" | "fill" | "spotlight"
         )
     })
 }
@@ -980,7 +974,6 @@ fn split_dense_body_into_items(body: &str) -> (String, Vec<String>) {
     }
     let items: Vec<String> = parts
         .into_iter()
-        .take(8)
         .map(|p| {
             if let Some(idx) = p.find(['：', ':']) {
                 let sep_len = p[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
@@ -1032,20 +1025,18 @@ fn text_to_platter_fields(raw: &str) -> (String, String, Vec<String>) {
         return (String::new(), only.clone(), Vec::new());
     }
 
-    let first = &lines[0];
-    let rest: Vec<String> = lines[1..].iter().take(7).cloned().collect();
-    if first.chars().count() <= 26 {
-        if rest.len() == 1 {
-            (first.clone(), rest[0].clone(), Vec::new())
+    // The native body now scrolls. Keep the entire response for display
+    // and copying, including the last row of a streaming update.
+    if lines[0].chars().count() <= 26 {
+        let mut lines = lines.into_iter();
+        let first = lines.next().unwrap_or_default();
+        if lines.len() == 1 {
+            (first, lines.next().unwrap_or_default(), Vec::new())
         } else {
-            (first.clone(), String::new(), rest)
+            (first, String::new(), lines.collect())
         }
     } else {
-        (
-            String::new(),
-            String::new(),
-            lines.into_iter().take(8).collect(),
-        )
+        (String::new(), String::new(), lines)
     }
 }
 
@@ -1088,12 +1079,15 @@ fn estimate_platter_norm_size_for_height(
             .clamp(1.0, 8.0);
         h_px += blines * 20.0 + 10.0;
     }
-    for it in items.iter().take(10) {
+    for it in items {
+        if h_px >= 440.0 {
+            break;
+        }
         let ilines = ((it.chars().count() as f64) / 18.0).ceil().clamp(1.0, 3.0);
         h_px += ilines * 19.0 + 6.0;
     }
     let ref_h = logical_height.max(600.0);
-    let h_norm = (h_px / ref_h * 1000.0).clamp(56.0, 390.0);
+    let h_norm = (h_px.min(440.0) / ref_h * 1000.0).clamp(56.0, 740.0);
     (w_norm, h_norm)
 }
 
@@ -1137,26 +1131,6 @@ pub(crate) fn apply_screen_draw(
         front_window_id,
         front_bundle,
         None,
-        false,
-        None,
-    )
-}
-
-/// Resolves a model `screen_draw` payload with live AX target snapping for arrows/circles/rects.
-pub(crate) fn apply_screen_draw_with_ax(
-    frames: &FrameHub,
-    payload_json: &str,
-    front_window_id: Option<u32>,
-    front_bundle: Option<&str>,
-    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-) -> anyhow::Result<ScreenDrawOutcome> {
-    apply_screen_draw_with_stream_anchors(
-        frames,
-        payload_json,
-        front_window_id,
-        front_bundle,
-        ax_snap,
-        false,
         None,
     )
 }
@@ -1169,27 +1143,60 @@ pub(crate) fn apply_screen_draw_with_stream_anchors(
     front_window_id: Option<u32>,
     front_bundle: Option<&str>,
     ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
-    already_cleared_by_stream: bool,
-    locked_anchors: Option<&HashMap<usize, LockedStreamAnchor>>,
+    preview: Option<&ScreenDrawStreamPreview>,
 ) -> anyhow::Result<ScreenDrawOutcome> {
-    let (payload, spoken, memory_summary, rendered_count) = resolve_screen_draw_payload(
-        frames,
-        payload_json,
-        front_window_id,
-        front_bundle,
-        ax_snap,
-        already_cleared_by_stream,
-        locked_anchors,
-    )?;
+    let mut raw = serde_json::from_str(payload_json)?;
+    markers::normalize(&mut raw, None, "")?;
+    let group = preview
+        .map(|p| p.group_id.clone())
+        .unwrap_or_else(next_draw_group);
+    CanvasTurn::new(frames, front_window_id, front_bundle, ax_snap)
+        .submit(&raw, preview, &group, None)
+}
+
+fn submit_payload(
+    resolved: (Value, Option<String>, String, usize),
+    group: &str,
+    plan: Option<&crate::presentation::MarkerPlan>,
+) -> Result<ScreenDrawOutcome> {
+    let (mut payload, spoken, memory_summary, rendered_count) = resolved;
+    payload["group_id"] = json!(group);
+    let marks: Vec<_> = payload["elements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            use crate::presentation::MarkerStyle;
+            match markers::kind(item) {
+                "arrow" => Some(MarkerStyle::Arrow),
+                "arc" if item["from_x"].is_number() && item["arrow"] != false => {
+                    Some(MarkerStyle::Arrow)
+                }
+                "circle" => Some(MarkerStyle::Circle),
+                "rect" | "box" | "spotlight" => Some(MarkerStyle::Frame),
+                _ => None,
+            }
+        })
+        .collect();
+    if let Some(plan) = plan {
+        anyhow::ensure!(
+            plan.satisfied_by(&marks),
+            "可核实的标注数量或样式与请求不符，请一次提供全部目标与各自的样式"
+        );
+    }
+    let transient = payload["transient"] == true;
     let receipt = bridge::skydive_canvas_apply_json(&payload.to_string());
     Ok(ScreenDrawOutcome {
         receipt,
         spoken,
         memory_summary,
         rendered_count,
+        marks,
+        transient,
     })
 }
 
+#[cfg(test)]
 fn resolve_screen_draw_payload(
     frames: &FrameHub,
     payload_json: &str,
@@ -1199,17 +1206,39 @@ fn resolve_screen_draw_payload(
     already_cleared_by_stream: bool,
     locked_anchors: Option<&HashMap<usize, LockedStreamAnchor>>,
 ) -> anyhow::Result<(Value, Option<String>, String, usize)> {
-    let raw: Value = serde_json::from_str(payload_json)?;
+    let mut raw: Value = serde_json::from_str(payload_json)?;
+    markers::normalize(&mut raw, None, "")?;
+    resolve_prepared(
+        frames,
+        &raw,
+        front_window_id,
+        front_bundle,
+        ax_snap,
+        already_cleared_by_stream,
+        locked_anchors,
+    )
+}
+
+fn resolve_prepared(
+    frames: &FrameHub,
+    raw: &Value,
+    front_window_id: Option<u32>,
+    front_bundle: Option<&str>,
+    ax_snap: Option<&doudive_macos_sys::AxSnapshot>,
+    already_cleared_by_stream: bool,
+    locked_anchors: Option<&HashMap<usize, LockedStreamAnchor>>,
+) -> anyhow::Result<(Value, Option<String>, String, usize)> {
     let frame = frames.latest();
     let geom = frame.as_ref().map(|f| f.geometry).unwrap_or_default();
     let luma_sig: &[u8] = frame.as_ref().map(|f| f.luma_sig.as_slice()).unwrap_or(&[]);
     let motion_map = frames.recent_motion_map(MOTION_HISTORY_WINDOW);
 
-    let clear = if already_cleared_by_stream {
-        false
-    } else {
-        raw.get("clear").and_then(Value::as_bool).unwrap_or(true)
-    };
+    // Removing specific entries is a patch unless clear=true was explicit.
+    let clear = !already_cleared_by_stream
+        && raw
+            .get("clear")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| raw["remove_ids"].as_array().is_none_or(Vec::is_empty));
     let attach_window = raw
         .get("attach_window")
         .and_then(Value::as_bool)
@@ -1240,124 +1269,47 @@ fn resolve_screen_draw_payload(
         let mut target_avoids: Vec<[f64; 4]> = Vec::new();
         let mut exact_target_boxes: Vec<[f64; 4]> = Vec::new();
         let mut sibling_target: Option<(f64, f64)> = None;
-        for el in arr {
-            let kind = el
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let target_lbl = el.get("target").and_then(Value::as_str);
-            match kind.as_str() {
-                "circle" => {
-                    if let Some((cx, cy, snapped)) =
-                        resolve_circle_target_norm(el, target_lbl, ax_snap)
-                    {
-                        if let Some((x1, y1, x2, y2)) = snapped {
-                            sibling_target.get_or_insert(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
-                            exact_target_boxes.push([
-                                x1.min(x2),
-                                y1.min(y2),
-                                x1.max(x2),
-                                y1.max(y2),
-                            ]);
-                            target_avoids.push([
-                                (x1.min(x2) - 24.0).max(0.0),
-                                (y1.min(y2) - 24.0).max(0.0),
-                                (x1.max(x2) + 24.0).min(1000.0),
-                                (y1.max(y2) + 24.0).min(1000.0),
-                            ]);
-                        } else {
-                            sibling_target.get_or_insert((cx, cy));
-                            exact_target_boxes.push([
-                                (cx - 28.0).max(0.0),
-                                (cy - 28.0).max(0.0),
-                                (cx + 28.0).min(1000.0),
-                                (cy + 28.0).min(1000.0),
-                            ]);
-                            target_avoids.push([
-                                (cx - 55.0).max(0.0),
-                                (cy - 55.0).max(0.0),
-                                (cx + 55.0).min(1000.0),
-                                (cy + 55.0).min(1000.0),
-                            ]);
-                        }
-                    }
+        let rect_targets = rectangles::resolve_rectangles(arr, ax_snap, frame.as_deref());
+        let aims: Vec<_> = arr
+            .iter()
+            .map(|el| {
+                if !matches!(
+                    markers::kind(el).to_ascii_lowercase().as_str(),
+                    "circle" | "arrow" | "arc" | "line"
+                ) {
+                    return None;
                 }
-                "rect" | "box" | "fill" | "spotlight" => {
-                    if let Some(([rx1, ry1, rx2, ry2], _)) =
-                        resolve_rect_target_norm(el, target_lbl, ax_snap)
-                    {
-                        sibling_target.get_or_insert(((rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5));
-                        exact_target_boxes.push([rx1, ry1, rx2, ry2]);
-                        target_avoids.push([
-                            (rx1 - 16.0).max(0.0),
-                            (ry1 - 16.0).max(0.0),
-                            (rx2 + 16.0).min(1000.0),
-                            (ry2 + 16.0).min(1000.0),
-                        ]);
-                    }
+                markers::Aim::resolve(el, ax_snap)
+            })
+            .collect();
+        for (idx, el) in arr.iter().enumerate() {
+            let kind = markers::kind(el).to_ascii_lowercase();
+            let (area, margin) = if let Some(rect) = rect_targets[idx] {
+                (rect.bounds, 16.)
+            } else if let Some(aim) = aims[idx].filter(|_| kind != "line") {
+                let (cx, cy) = aim.point;
+                if let Some(bounds) = aim.bounds {
+                    (bounds, 24.)
+                } else {
+                    let r = if kind == "circle" || el.get("radius").is_some() {
+                        28.
+                    } else {
+                        12.
+                    };
+                    ([cx - r, cy - r, cx + r, cy + r], 28.)
                 }
-                "arc"
-                    if el.get("radius").is_some()
-                        && (el.get("start_angle").is_some() || el.get("end_angle").is_some()) =>
-                {
-                    if let (Some(cx), Some(cy)) = (
-                        el.get("x").and_then(Value::as_f64),
-                        el.get("y").and_then(Value::as_f64),
-                    ) {
-                        sibling_target.get_or_insert((cx, cy));
-                        target_avoids.push([
-                            (cx - 55.0).max(0.0),
-                            (cy - 55.0).max(0.0),
-                            (cx + 55.0).min(1000.0),
-                            (cy + 55.0).min(1000.0),
-                        ]);
-                    }
-                }
-                "arrow" | "arc" => {
-                    let target_hit = pointer_target_coords(el)
-                        .map(|(tx, ty)| {
-                            (
-                                tx,
-                                ty,
-                                crate::live_runner::resolve_ax_bounds_for_pointer(
-                                    tx, ty, target_lbl, ax_snap,
-                                ),
-                            )
-                        })
-                        .or_else(|| {
-                            crate::live_runner::resolve_ax_bounds_by_id_only(target_lbl, ax_snap)
-                                .map(|b| ((b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5, Some(b)))
-                        });
-                    if let Some((tx, ty, snapped)) = target_hit {
-                        if let Some((x1, y1, x2, y2)) = snapped {
-                            sibling_target.get_or_insert(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
-                            exact_target_boxes.push([
-                                x1.min(x2),
-                                y1.min(y2),
-                                x1.max(x2),
-                                y1.max(y2),
-                            ]);
-                            target_avoids.push([
-                                (x1.min(x2) - 24.0).max(0.0),
-                                (y1.min(y2) - 24.0).max(0.0),
-                                (x1.max(x2) + 24.0).min(1000.0),
-                                (y1.max(y2) + 24.0).min(1000.0),
-                            ]);
-                        } else {
-                            sibling_target.get_or_insert((tx, ty));
-                            target_avoids.push([
-                                (tx - 45.0).max(0.0),
-                                (ty - 45.0).max(0.0),
-                                (tx + 45.0).min(1000.0),
-                                (ty + 45.0).min(1000.0),
-                            ]);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            } else {
+                continue;
+            };
+            let [l, t, r, b] = area;
+            sibling_target.get_or_insert(((l + r) * 0.5, (t + b) * 0.5));
+            exact_target_boxes.push(area);
+            target_avoids.push([
+                (l - margin).max(0.),
+                (t - margin).max(0.),
+                (r + margin).min(1000.),
+                (b + margin).min(1000.),
+            ]);
         }
         used_norm.extend(target_avoids.iter().copied());
         let anchor_clear = |anchor: &LockedStreamAnchor| {
@@ -1367,9 +1319,47 @@ fn resolve_screen_draw_payload(
         };
         let mut badge_occupied: Vec<[f64; 4]> = Vec::new();
 
-        if sibling_target.is_none() {
-            sibling_target = first_pointer_target(arr);
-        }
+        // A preview reserves a small placeholder. Recheck the full answer's
+        // footprint, including the upward shift AppKit applies above the Dock.
+        let place_platter = |el: &Value,
+                             locked: Option<&LockedStreamAnchor>,
+                             est_w: f64,
+                             est_h: f64,
+                             occupied: &[[f64; 4]]| {
+            let proposed = locked.map(|a| a.rect_norm).or_else(|| {
+                el["kind"]
+                    .as_str()?
+                    .trim()
+                    .eq_ignore_ascii_case("platter")
+                    .then(|| rectangles::explicit_bounds(el))?
+            });
+            let min_w = 220_000.0 / geom.logical_width.max(600.0);
+            if let Some([x, y, right, bottom]) = proposed {
+                let w = (right - x).max(min_w);
+                let h = (bottom - y).max(est_h);
+                let left = x.min(988.0 - w).max(0.0);
+                let top = y.min(950.0 - h).max(0.0);
+                // The card can shrink to its text. Reserve both the requested
+                // position and its clamped position, but do not move it needlessly.
+                let footprint = [left, top, (x + w).min(1000.0), (y + h).min(1000.0)];
+                if !occupied.iter().any(|&r| rects_overlap_norm(footprint, r)) {
+                    return [x, y, right, bottom];
+                }
+            }
+            let near = el["near_x"]
+                .as_f64()
+                .zip(el["near_y"].as_f64())
+                .or(sibling_target);
+            find_open_space_with_motion(
+                luma_sig,
+                motion_map.as_deref(),
+                est_w.max(min_w),
+                est_h,
+                near,
+                occupied,
+            )
+            .as_array()
+        };
 
         // Pass 1: resolve all `label` and `platter` cards FIRST so arrows/arcs always have a
         // rendered `from_element_id` regardless of JSON element ordering.
@@ -1413,25 +1403,9 @@ fn resolve_screen_draw_payload(
                             &items,
                             geom.logical_height,
                         );
-                        let r = if let Some(anchor) = locked.filter(|a| anchor_clear(a)) {
-                            anchor.rect_norm
-                        } else {
-                            let near = el
-                                .get("near_x")
-                                .and_then(Value::as_f64)
-                                .zip(el.get("near_y").and_then(Value::as_f64))
-                                .or(sibling_target);
-                            let open = find_open_space_with_motion(
-                                luma_sig,
-                                motion_map.as_deref(),
-                                est_w,
-                                est_h,
-                                near,
-                                &used_norm,
-                            );
-                            open.as_array()
-                        };
+                        let r = place_platter(el, locked, est_w, est_h, &used_norm);
                         used_norm.push(r);
+                        badge_occupied.push(r);
                         placed_cards.push((card_id.clone(), r));
                         let (lx1, ly1) = geom.norm_to_logical(r[0], r[1]);
                         let (lx2, ly2) = geom.norm_to_logical(r[2], r[3]);
@@ -1587,36 +1561,7 @@ fn resolve_screen_draw_payload(
                         &items,
                         geom.logical_height,
                     );
-                    let r = if let Some(anchor) = locked.filter(|a| anchor_clear(a)) {
-                        anchor.rect_norm
-                    } else {
-                        match (
-                            el.get("x1").and_then(Value::as_f64),
-                            el.get("y1").and_then(Value::as_f64),
-                            el.get("x2").and_then(Value::as_f64),
-                            el.get("y2").and_then(Value::as_f64),
-                        ) {
-                            (Some(x1), Some(y1), Some(x2), Some(y2)) => {
-                                [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)]
-                            }
-                            _ => {
-                                let near = el
-                                    .get("near_x")
-                                    .and_then(Value::as_f64)
-                                    .zip(el.get("near_y").and_then(Value::as_f64))
-                                    .or(sibling_target);
-                                let open = find_open_space_with_motion(
-                                    luma_sig,
-                                    motion_map.as_deref(),
-                                    est_w,
-                                    est_h,
-                                    near,
-                                    &used_norm,
-                                );
-                                open.as_array()
-                            }
-                        }
-                    };
+                    let r = place_platter(el, locked, est_w, est_h, &used_norm);
                     used_norm.push(r);
                     badge_occupied.push(r);
                     placed_cards.push((card_id.clone(), r));
@@ -1654,32 +1599,17 @@ fn resolve_screen_draw_payload(
             }
         }
 
-        // Pre-scan all `circle` targets in this batch so dense multi-item lists (>= 3 circles)
-        // automatically downgrade to crisp, non-overlapping rounded pill highlights instead of
-        // giant overlapping Olympic rings obliterating text underneath!
-        let mut circle_logical_centers: Vec<(usize, f64, f64)> = Vec::new();
-        for (idx, el) in arr.iter().enumerate() {
-            if el
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| k.trim().eq_ignore_ascii_case("circle"))
-            {
-                let target_lbl = el.get("target").and_then(Value::as_str);
-                if let Some((raw_nx, raw_ny, snapped_box)) =
-                    resolve_circle_target_norm(el, target_lbl, ax_snap)
-                {
-                    let (cx, cy) = if let Some((ax1, ay1, ax2, ay2)) = snapped_box {
-                        let (lx1, ly1) = geom.norm_to_logical(ax1, ay1);
-                        let (lx2, ly2) = geom.norm_to_logical(ax2, ay2);
-                        ((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5)
-                    } else {
-                        geom.norm_to_logical(raw_nx, raw_ny)
-                    };
-                    circle_logical_centers.push((idx, cx, cy));
-                }
-            }
-        }
-        let circle_batch_count = circle_logical_centers.len();
+        // Limit point-only radii by actual neighbour distance, in logical
+        // points. The number of targets never changes a requested shape.
+        let circle_logical_centers: Vec<_> = arr
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| markers::kind(el).eq_ignore_ascii_case("circle"))
+            .filter_map(|(idx, _)| {
+                let (x, y) = aims[idx]?.point;
+                Some((idx, geom.norm_to_logical(x, y)))
+            })
+            .collect();
 
         // Pass 2: resolve all spatial vectors & highlighters (`arc`, `arrow`, `line`, `polyline`,
         // `circle`, `rect`, `spotlight`) with 4-tier AX snapping and exact real-card edge binding.
@@ -1701,8 +1631,6 @@ fn resolve_screen_draw_payload(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .or_else(|| locked.map(|a| a.element_id.clone()));
-            let target_lbl = el.get("target").and_then(Value::as_str);
-
             match kind.as_str() {
                 "arc"
                     if el.get("radius").is_some()
@@ -1749,54 +1677,63 @@ fn resolve_screen_draw_payload(
                     resolved_elements.push(obj);
                 }
                 "arrow" | "arc" | "line" => {
-                    let (raw_tx, raw_ty, snapped_box) =
-                        if let Some((tx, ty)) = pointer_target_coords(el) {
-                            let sb = if kind != "line" {
-                                crate::live_runner::resolve_ax_bounds_for_pointer(
-                                    tx, ty, target_lbl, ax_snap,
-                                )
-                            } else {
-                                None
-                            };
-                            (tx, ty, sb)
-                        } else if kind != "line" {
-                            let Some(b) = crate::live_runner::resolve_ax_bounds_by_id_only(
-                                target_lbl, ax_snap,
-                            ) else {
-                                continue;
-                            };
-                            ((b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5, Some(b))
-                        } else {
-                            continue;
-                        };
-                    let (tx, ty, target_rect_logical) =
-                        if let Some((ax1, ay1, ax2, ay2)) = snapped_box {
-                            let (lx1, ly1) = geom.norm_to_logical(ax1, ay1);
-                            let (lx2, ly2) = geom.norm_to_logical(ax2, ay2);
-                            let lbox = [lx1.min(lx2), ly1.min(ly2), lx1.max(lx2), ly1.max(ly2)];
-                            (((ax1 + ax2) * 0.5), ((ay1 + ay2) * 0.5), Some(lbox))
-                        } else {
-                            (raw_tx, raw_ty, None)
-                        };
-
-                    let (fx, fy, from_element_id) = match (
-                        el.get("from_x").and_then(Value::as_f64),
-                        el.get("from_y").and_then(Value::as_f64),
-                    ) {
-                        (Some(x), Some(y)) => (x, y, None),
-                        // Auto-connect to the nearest placed platter/label (order-independent!).
-                        _ => {
-                            let nearest = placed_cards.iter().min_by(|(_, a), (_, b)| {
-                                let da = ((a[0] + a[2]) * 0.5 - tx).hypot((a[1] + a[3]) * 0.5 - ty);
-                                let db = ((b[0] + b[2]) * 0.5 - tx).hypot((b[1] + b[3]) * 0.5 - ty);
-                                da.total_cmp(&db)
+                    let Some(aim) = aims[idx] else {
+                        continue;
+                    };
+                    let (tx, ty) = aim.point;
+                    let target_rect_logical = aim.bounds.map(|[l, t, r, b]| {
+                        let (x1, y1) = geom.norm_to_logical(l, t);
+                        let (x2, y2) = geom.norm_to_logical(r, b);
+                        [x1, y1, x2, y2]
+                    });
+                    let source =
+                        el["from_x"]
+                            .as_f64()
+                            .zip(el["from_y"].as_f64())
+                            .filter(|&(x, y)| {
+                                (0.0..=1000.0).contains(&x) && (0.0..=1000.0).contains(&y)
                             });
-                            let Some((cid, card)) = nearest else {
-                                continue;
-                            };
-                            let (ex, ey) = box_edge_toward(*card, tx, ty);
-                            (ex, ey, Some(cid.clone()))
+                    // Only a connector can infer its source from the explanation.
+                    // Standalone pointers are placed beside the actual target.
+                    let nearest = (kind == "arc" && source.is_none())
+                        .then(|| {
+                            placed_cards.iter().min_by(|(_, a), (_, b)| {
+                                let dist = |v: &[f64; 4]| {
+                                    ((v[0] + v[2]) * 0.5 - tx).hypot((v[1] + v[3]) * 0.5 - ty)
+                                };
+                                dist(a).total_cmp(&dist(b))
+                            })
+                        })
+                        .flatten();
+                    let (fx, fy, from_element_id) = if let Some((x, y)) = source {
+                        (x, y, None)
+                    } else if let Some((cid, card)) = nearest {
+                        let (ex, ey) = box_edge_toward(*card, tx, ty);
+                        (ex, ey, Some(cid.clone()))
+                    } else if kind != "line" && el["arrow"].as_bool() != Some(false) {
+                        let (x, y) = geom.norm_to_logical(tx, ty);
+                        let bounds = target_rect_logical.unwrap_or([x, y, x, y]);
+                        let mut avoid =
+                            crate::live_runner::collect_callout_obstacles(geom, bounds, ax_snap);
+                        for [l, t, r, b] in &exact_target_boxes {
+                            let (x1, y1) = geom.norm_to_logical(*l, *t);
+                            let (x2, y2) = geom.norm_to_logical(*r, *b);
+                            avoid.push([x1, y1, x2, y2]);
                         }
+                        let mut obj = json!({"kind":"arrow","standalone":true,"to_x":x,"to_y":y,
+                            "target_rect":bounds,"avoid":avoid});
+                        for field in ["width", "color"] {
+                            if let Some(v) = el.get(field) {
+                                obj[field] = v.clone();
+                            }
+                        }
+                        if let Some(eid) = id {
+                            obj["id"] = json!(eid);
+                        }
+                        resolved_elements.push(obj);
+                        continue;
+                    } else {
+                        continue;
                     };
                     let (lfx, lfy) = geom.norm_to_logical(fx, fy);
                     let (ltx, lty) = if let Some(tbox) = target_rect_logical {
@@ -1805,6 +1742,9 @@ fn resolve_screen_draw_payload(
                     } else {
                         geom.norm_to_logical(tx, ty)
                     };
+                    if (ltx - lfx).hypot(lty - lfy) < 6.0 {
+                        continue;
+                    }
                     let mut obj = json!({
                         "kind": kind,
                         "from_x": lfx,
@@ -1872,120 +1812,27 @@ fn resolve_screen_draw_payload(
                     resolved_elements.push(obj);
                 }
                 "circle" => {
-                    let Some((raw_nx, raw_ny, snapped_box)) =
-                        resolve_circle_target_norm(el, target_lbl, ax_snap)
-                    else {
+                    let Some(aim) = aims[idx] else {
                         continue;
                     };
-                    let explicit_r = el
-                        .get("radius")
-                        .and_then(Value::as_f64)
-                        .filter(|r| r.is_finite() && *r > 0.0);
-                    let mut obj = if let Some((ax1, ay1, ax2, ay2)) = snapped_box {
-                        let (lx1, ly1) = geom.norm_to_logical(ax1, ay1);
-                        let (lx2, ly2) = geom.norm_to_logical(ax2, ay2);
-                        let w = (lx2 - lx1).abs();
-                        let h = (ly2 - ly1).abs();
-                        let cx = (lx1 + lx2) * 0.5;
-                        let cy = (ly1 + ly2) * 0.5;
-                        let elongated = w > h * 1.55 || h > w * 1.55;
-                        // Dense multi-item lists (>= 3 marks) or large rectangular cards MUST render
-                        // as crisp, tight rounded highlight frames instead of giant overlapping rings!
-                        if (circle_batch_count >= 3 && w > 44.0 && h > 18.0)
-                            || (!elongated && w > 96.0 && h > 56.0)
-                        {
-                            json!({
-                                "kind": "rect",
-                                "x1": lx1.min(lx2),
-                                "y1": ly1.min(ly2),
-                                "x2": lx1.max(lx2),
-                                "y2": ly1.max(ly2),
-                                "radius": 10.0,
-                                "ax_snapped": true,
-                            })
-                        } else if elongated {
-                            let rx = (w * 0.5 + 10.0).clamp(22.0, 160.0);
-                            let ry = (h * 0.5 + 8.0).clamp(18.0, 64.0);
-                            json!({
-                                "kind": "circle",
-                                "x": cx,
-                                "y": cy,
-                                "radius": rx.max(ry),
-                                "rx": rx,
-                                "ry": ry,
-                                "ax_snapped": true,
-                            })
-                        } else {
-                            let auto_r = (w.hypot(h) * 0.5 + 6.0).clamp(18.0, 52.0);
-                            let r = explicit_r
-                                .map(|req| req.max(auto_r))
-                                .unwrap_or(auto_r)
-                                .clamp(18.0, 56.0);
-                            json!({
-                                "kind": "circle",
-                                "x": cx,
-                                "y": cy,
-                                "radius": r,
-                                "rx": r,
-                                "ry": r,
-                                "ax_snapped": true,
-                            })
-                        }
+                    let (lx, ly) = geom.norm_to_logical(aim.point.0, aim.point.1);
+                    let mut obj = if let Some([l, t, r, b]) = aim.bounds {
+                        let (x1, y1) = geom.norm_to_logical(l, t);
+                        let (x2, y2) = geom.norm_to_logical(r, b);
+                        json!({"kind":"circle","x":lx,"y":ly,"target_rect":[x1,y1,x2,y2],"ax_snapped":aim.ax_snapped})
                     } else {
-                        let (lx, ly) = geom.norm_to_logical(raw_nx, raw_ny);
-                        let mut min_dist = f64::INFINITY;
-                        let mut min_dy_same_col = f64::INFINITY;
-                        let mut min_dx_same_row = f64::INFINITY;
-                        for &(other_idx, ox, oy) in &circle_logical_centers {
-                            if other_idx == idx {
-                                continue;
-                            }
-                            let dx = (ox - lx).abs();
-                            let dy = (oy - ly).abs();
-                            let d = dx.hypot(dy);
-                            if d < min_dist {
-                                min_dist = d;
-                            }
-                            if dx < 120.0 && dy > 1.0 && dy < min_dy_same_col {
-                                min_dy_same_col = dy;
-                            }
-                            if dy < 60.0 && dx > 1.0 && dx < min_dx_same_row {
-                                min_dx_same_row = dx;
-                            }
-                        }
-                        if circle_batch_count >= 3 && min_dy_same_col < 180.0 {
-                            // Dense vertically-stacked items without AX bounds: emit sleek
-                            // non-overlapping rounded highlight pills instead of overlapping rings!
-                            let pill_h = (min_dy_same_col * 0.52).clamp(24.0, 38.0);
-                            let pill_w = if min_dx_same_row.is_finite() {
-                                (min_dx_same_row * 0.68).clamp(108.0, 210.0)
-                            } else {
-                                168.0
-                            };
-                            json!({
-                                "kind": "rect",
-                                "x1": lx - pill_w * 0.5,
-                                "y1": ly - pill_h * 0.5,
-                                "x2": lx + pill_w * 0.5,
-                                "y2": ly + pill_h * 0.5,
-                                "radius": 10.0,
-                                "ax_snapped": false,
-                            })
-                        } else {
-                            let max_r = if min_dist.is_finite() {
-                                (min_dist * 0.38).clamp(16.0, 48.0)
-                            } else {
-                                48.0
-                            };
-                            let radius = explicit_r.unwrap_or(28.0).clamp(16.0, max_r);
-                            json!({
-                                "kind": "circle",
-                                "x": lx,
-                                "y": ly,
-                                "radius": radius,
-                                "ax_snapped": false,
-                            })
-                        }
+                        let distance = circle_logical_centers
+                            .iter()
+                            .filter(|(other, _)| *other != idx)
+                            .map(|(_, (x, y))| (lx - x).hypot(ly - y))
+                            .fold(f64::INFINITY, f64::min);
+                        let max_radius = (distance * 0.40).clamp(6., 48.);
+                        let radius = el["radius"]
+                            .as_f64()
+                            .filter(|r| *r > 0.)
+                            .unwrap_or(23.)
+                            .clamp(6., max_radius);
+                        json!({"kind":"circle","x":lx,"y":ly,"radius":radius,"ax_snapped":false})
                     };
                     if let Some(col) = el.get("color").and_then(Value::as_str) {
                         obj["color"] = json!(col);
@@ -2002,11 +1849,10 @@ fn resolve_screen_draw_payload(
                     resolved_elements.push(obj);
                 }
                 "rect" | "box" | "fill" | "spotlight" => {
-                    let Some(([rx1, ry1, rx2, ry2], ax_snapped)) =
-                        resolve_rect_target_norm(el, target_lbl, ax_snap)
-                    else {
+                    let Some(target) = rect_targets[idx] else {
                         continue;
                     };
+                    let [rx1, ry1, rx2, ry2] = target.bounds;
                     let (lx1, ly1) = geom.norm_to_logical(rx1, ry1);
                     let (lx2, ly2) = geom.norm_to_logical(rx2, ry2);
                     let mut obj = json!({
@@ -2015,7 +1861,8 @@ fn resolve_screen_draw_payload(
                         "y1": ly1,
                         "x2": lx2,
                         "y2": ly2,
-                        "ax_snapped": ax_snapped,
+                        "ax_snapped": target.ax_snapped,
+                        "enclose": el["_printed"]==true,
                     });
                     if let Some(col) = el.get("color").and_then(Value::as_str) {
                         obj["color"] = json!(col);
@@ -2026,7 +1873,7 @@ fn resolve_screen_draw_payload(
                     if let Some(rad) = el.get("radius").and_then(Value::as_f64) {
                         obj["radius"] = json!(rad);
                     }
-                    if let Some(w) = el.get("width").and_then(Value::as_f64) {
+                    if let Some(w) = target.stroke {
                         obj["width"] = json!(w);
                     }
                     if let Some(eid) = id {
@@ -2045,8 +1892,29 @@ fn resolve_screen_draw_payload(
         luma_sig.iter().map(|&b| f64::from(b)).sum::<f64>() / (luma_sig.len() as f64)
     };
     let rendered_count = resolved_elements.len();
+    let mut ids = std::collections::HashSet::new();
+    for id in resolved_elements.iter().filter_map(|el| el["id"].as_str()) {
+        anyhow::ensure!(id.is_empty() || ids.insert(id), "同一批标注不能共用元素 ID");
+    }
+    anyhow::ensure!(
+        rendered_count > 0
+            || !remove_ids.is_empty()
+            || raw["elements"].as_array().is_none_or(Vec::is_empty),
+        "无法定位标注。矩形需提供可见目标的 AX ID 或完整的 x1,y1,x2,y2 两角坐标"
+    );
+    let transient = matches!(resolved_elements.as_slice(),[el] if el["standalone"]==true)
+        || (markers::purpose(raw).is_some() && rendered_count == 1);
+    if markers::purpose(raw).is_some() {
+        anyhow::ensure!(
+            raw["elements"]
+                .as_array()
+                .is_some_and(|a| a.len() == rendered_count),
+            "部分目标缺少可靠的位置，请重新确认后再标注"
+        );
+    }
     let payload = json!({
         "clear": clear,
+        "transient":transient,
         "remove_ids": remove_ids,
         "attach_window_id": if attach_window { front_window_id.unwrap_or(0) } else { 0 },
         "attach_bundle_id": if attach_window { front_bundle.unwrap_or("") } else { "" },
@@ -2596,23 +2464,37 @@ mod tests {
             "must live-stream multiple progressive updates"
         );
         assert!(preview.has_rendered());
-        let (cleared, anchors) = preview.take_anchors();
-        assert!(cleared);
-        assert!(anchors.contains_key(&0));
+        assert!(preview.anchors.contains_key(&0));
 
         // Final settled render reuses the locked anchor seamlessly without jumping.
-        let settled = apply_screen_draw_with_stream_anchors(
-            &frames,
-            full,
-            None,
-            None,
-            None,
-            cleared,
-            Some(&anchors),
-        )
-        .unwrap();
+        let settled =
+            apply_screen_draw_with_stream_anchors(&frames, full, None, None, None, Some(&preview))
+                .unwrap();
         assert_eq!(settled.rendered_count, 1);
         assert!(settled.memory_summary.contains("当前账号尚未开通体验权限"));
+    }
+
+    #[test]
+    fn scrolling_cards_keep_rows_from_text_and_consolidated_attachments() {
+        let rows: Vec<_> = (1..=35).map(|i| format!("合成项目 {i} · 简介")).collect();
+        let plain = format!("模型广场最新模型\n- {}", rows.join("\n- "));
+        let (title, body, items) = text_to_platter_fields(&plain);
+        assert_eq!(title, "模型广场最新模型");
+        assert!(body.is_empty());
+        assert_eq!(items, rows);
+        let merged = consolidate_platters(
+            &[
+                json!({"kind":"platter","title":title,"items":&items[..19]}),
+                json!({"kind":"platter","items":&items[19..]}),
+            ],
+            false,
+        );
+        assert_eq!(merged[0]["items"], json!(rows));
+        let dense = (1..=14)
+            .map(|i| format!("条目{i}：说明文字"))
+            .collect::<Vec<_>>()
+            .join("；");
+        assert_eq!(split_dense_body_into_items(&dense).1.len(), 14);
     }
 
     #[test]
@@ -2642,8 +2524,7 @@ mod tests {
             r#"{"clear":true,"elements":[{"kind":"platter","title":"现在在干嘛","body":"Gmail 演示自动续写邮件正文"}]}"#,
         );
         assert!(preview.flush(&frames));
-        let (_, anchors) = preview.take_anchors();
-        let a = anchors.get(&0).expect("platter anchor must lock");
+        let a = preview.anchors.get(&0).expect("platter anchor must lock");
         assert!(
             a.dark_bg,
             "platter must stay unified translucent Dark Obsidian Liquid Glass over bright white webpages"
@@ -2914,7 +2795,7 @@ mod tests {
             ],
         };
 
-        // 1) Wide 140x28 button circled with undersized radius=15 -> must emit snug oval rx=80, ry=22!
+        // Pass the original shape through to the shared native outline builder.
         let input = json!({
             "elements": [
                 { "kind": "circle", "x": 260, "y": 495, "radius": 15, "target": "e14 低延迟(Fast)推理" },
@@ -2937,20 +2818,15 @@ mod tests {
         assert_eq!(c1["ax_snapped"], true);
         assert!((c1["x"].as_f64().unwrap() - 270.0).abs() < 0.1);
         assert!((c1["y"].as_f64().unwrap() - 514.0).abs() < 0.1);
-        let rx = c1["rx"].as_f64().unwrap();
-        let ry = c1["ry"].as_f64().unwrap();
-        assert!(
-            rx >= 78.0 && ry <= 26.0 && rx > ry * 2.5,
-            "wide button must fit snug oval instead of giant or clipped circle: rx={rx}, ry={ry}"
-        );
+        assert_eq!(c1["target_rect"], json!([200., 500., 340., 528.]));
+        assert!(c1.get("radius").is_none());
 
         // 2) ID-only compact square icon without x/y -> exact center and crisp circle!
         let c2 = &payload["elements"][1];
         assert_eq!(c2["ax_snapped"], true);
         assert!((c2["x"].as_f64().unwrap() - 812.0).abs() < 0.1);
         assert!((c2["y"].as_f64().unwrap() - 112.0).abs() < 0.1);
-        assert!((c2["rx"].as_f64().unwrap() - c2["ry"].as_f64().unwrap()).abs() < 0.1);
-        assert!(c2["rx"].as_f64().unwrap() >= 22.0);
+        assert_eq!(c2["target_rect"], json!([800., 100., 824., 124.]));
     }
 
     #[test]
@@ -3257,8 +3133,7 @@ mod tests {
     }
 
     #[test]
-    fn dense_multi_item_circles_downgrade_to_non_overlapping_rects_and_dense_body_splits_into_items(
-    ) {
+    fn dense_multi_item_circles_keep_shape_and_dense_body_splits_into_items() {
         let frames = FrameHub::new();
         let geom = DisplayGeometry {
             display_id: 1,
@@ -3314,35 +3189,18 @@ mod tests {
         assert!(items[0].as_str().unwrap().starts_with("**模型上新**："));
         assert!(items[1].as_str().unwrap().starts_with("**12.16 升级**："));
 
-        // All 6 stacked circles must downgrade to compact non-overlapping `rect` highlight pills!
-        let rects: Vec<&Value> = els.iter().filter(|e| e["kind"] == "rect").collect();
+        let circles: Vec<_> = els.iter().filter(|e| e["kind"] == "circle").collect();
         assert_eq!(
-            rects.len(),
+            circles.len(),
             6,
-            "6 dense circles must convert to 6 sleek rects"
+            "do not invent rectangular row bounds from points"
         );
-        for (i, ri) in rects.iter().enumerate() {
-            let a = [
-                ri["x1"].as_f64().unwrap(),
-                ri["y1"].as_f64().unwrap(),
-                ri["x2"].as_f64().unwrap(),
-                ri["y2"].as_f64().unwrap(),
-            ];
-            assert!(
-                (a[3] - a[1]) <= 42.0,
-                "compact highlight height expected, got {}",
-                a[3] - a[1]
-            );
-            for (j, rj) in rects.iter().enumerate().skip(i + 1) {
-                let b = [
-                    rj["x1"].as_f64().unwrap(),
-                    rj["y1"].as_f64().unwrap(),
-                    rj["x2"].as_f64().unwrap(),
-                    rj["y2"].as_f64().unwrap(),
-                ];
+        for (i, a) in circles.iter().enumerate() {
+            for b in &circles[i + 1..] {
+                let delta = |k: &str| a[k].as_f64().unwrap() - b[k].as_f64().unwrap();
                 assert!(
-                    !rects_overlap_norm(a, b),
-                    "highlight rects {i} and {j} must NEVER overlap: {a:?} vs {b:?}"
+                    delta("x").hypot(delta("y"))
+                        > a["radius"].as_f64().unwrap() + b["radius"].as_f64().unwrap()
                 );
             }
         }

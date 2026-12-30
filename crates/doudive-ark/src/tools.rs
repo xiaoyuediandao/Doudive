@@ -132,6 +132,9 @@ pub fn form_schema() -> Value {
     })
 }
 
+/// Keep typed, audio and provider-specific prompts on the same visual contract.
+pub const MARKER_RULE: &str = "只问「在哪、指给我看」时用 screen_draw，先写 purpose=locate，只给一个 arrow，target 填可见原文或 AX 编号和名称，x,y 给目标中心。无需起点、卡片、文字、框、点击或移动鼠标。明确要求圈选用 purpose=circle 和 circle，框选用 purpose=frame 和 rect。多目标一次标完，按原意保留形状。需要讲解或总结时用 purpose=answer。";
+
 /// Skydive-style native desktop visual canvas tool (`screen_draw`).
 pub fn screen_draw_tool_schema() -> Value {
     let mut props = serde_json::Map::new();
@@ -173,7 +176,10 @@ pub fn screen_draw_tool_schema() -> Value {
     props.insert("tint".into(), json!({ "type": "string" }));
     props.insert("color".into(), json!({ "type": "string" }));
     props.insert("fill".into(), json!({ "type": "string" }));
-    props.insert("width".into(), json!({ "type": "number" }));
+    props.insert(
+        "width".into(),
+        json!({ "type": "number", "description": "描边粗细（pt），矩形大小由两个角确定。" }),
+    );
     props.insert("radius".into(), json!({ "type": "number" }));
     for coord in [
         "x",
@@ -203,10 +209,11 @@ pub fn screen_draw_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_draw",
-        "description": "统一深色黑曜石液态玻璃桌面画布（可附简短 `spoken` 语音），日常问答、总结与页面标注的唯一首选。**保持输出极简高效（单次总字数尽量 ≤ 200 字）**：\n- `platter`（结论/摘要/清单首选，**单次最多 1 个 `platter`**）：统一深色黑曜石液态玻璃浮板；`title` + 可选 `subtitle` + `items`（≤ 6 条、每条 ≤ 35 字，支持 `**加粗**`、`[x]`/`[ ]` 绿勾清单），**多条结论全部合并进同一个 `platter` 的 `items`，严禁拆成多个零散 `platter`**；省略 x1/y1/x2/y2 自动边缘避让，末尾勿加 `●`。\n- `rect`/`box`/`fill`/`arc`/`line`/`polyline`/`circle`（0–1000，带 `target` 如 `e14`）：标 ≥2 个条目严禁叠画大圆，统一用紧贴目标的 `rect` 或细弯弧 `arc`；`circle` 仅用于单点小按钮。\n- `label`：≤16 字深色胶囊短标签（自动避让目标框不遮挡正文）。支持 `id`、`remove_ids`、`clear`、`attach_window`。",
+        "description": format!("{MARKER_RULE}\n- 画面坐标为全屏 0–1000，优先给 target。rect、box、fill、spotlight 给准确目标或左上 x1,y1 和右下 x2,y2，单点无法确定边界。箭头落在文字旁。仅连线需要 from_x,from_y 和 to_x,to_y。描述多个位置用 purpose=annotate。\n- 结论、摘要、清单可附 spoken。只用一个 platter，省略坐标自动避让。将结论合并进同一张卡的 title、subtitle、body 或 items，≤200 字，≤6 条，每条 ≤35 字，支持 **加粗**、[x] 和 [ ] 绿勾清单，勿加 ●。label 只作短标签。支持 id、remove_ids、clear、attach_window。"),
         "parameters": {
             "type": "object",
             "properties": {
+                "purpose": { "type": "string", "enum": ["locate","circle","frame","annotate","answer"] },
                 "clear": { "type": "boolean" },
                 "remove_ids": { "type": "array", "items": { "type": "string" } },
                 "attach_window": { "type": "boolean" },
@@ -312,7 +319,7 @@ pub fn screen_point_tool_schema() -> Value {
     json!({
         "type": "function",
         "name": "screen_point",
-        "description": "120Hz 独立 AI 指针（任意角度 `angle` -360..360°）指向局部细节，不抢鼠标；`visible=false` 收起。",
+        "description": "明确演示光标移动时使用。问位置优先 screen_draw 的 arrow。独立 AI 指针（任意角度 `angle` -360..360°）指向局部细节，不抢鼠标；`visible=false` 收起。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -595,15 +602,16 @@ pub fn skydive_tools_schema(mode: OperatingMode) -> Vec<Value> {
         json!({
             "type": "function",
             "name": "annotate_callout",
-            "description": "仅用于分步教学（wait_for_user=true）的单点气泡指引；普通问答和标注重在 screen_draw。",
+            "description": "定位单个目标或分步教学。只问位置用 style=arrow，target 写屏幕原文，tip 写目标名。圈选用 circle，框选用 frame。只在用户要求一步步跟做时设置 wait_for_user=true 和 step_number。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "x": { "type": "number", "description": "Target center X in [0, 1000]" },
                     "y": { "type": "number", "description": "Target center Y in [0, 1000]" },
                     "target": { "type": "string", "description": "Optional AX_TREE id + name (e.g. 'e12 设置') for exact bounding box snap" },
-                    "tip": { "type": "string", "description": "Concise callout tip text shown in the floating pill" },
-                    "style": { "type": "string", "enum": ["both", "arrow", "circle", "check", "frame"], "description": "Visual callout style (default 'both': target highlight + animated leader arrow + Tips pill)" },
+                    "bounds": { "type":"array", "items":{"type":"number"}, "minItems":4, "maxItems":4, "description":"圈、框无 AX 的目标时给可见边界 [左,上,右,下]，0 到 1000，包含目标中心" },
+                    "tip": { "type": "string", "description": "用户要求的旁注或当前教学提示。只问位置时填目标名称，名称仅供定位。" },
+                    "style": { "type": "string", "enum": ["arrow", "circle", "frame", "both", "frame_arrow", "check"], "description": "问位置用 arrow。明确要求圈和箭头用 both，框和箭头用 frame_arrow。" },
                     "spotlight": { "type": "boolean", "description": "Dim rest of screen to focus attention on this target" },
                     "step_number": { "type": "integer", "description": "Optional step badge 1-9 for multi-point explanations or walkthroughs" },
                     "wait_for_user": { "type": "boolean", "description": "Set true in step-by-step teaching mode to pause until the user clicks/acts on this step before advancing" }
@@ -946,7 +954,7 @@ pub(crate) fn scoped_system_prompt(mode: OperatingMode, custom: &str, program: b
 实时纠偏：若动作后画面无变化，说明该方向受阻、未获焦点或坐标偏移——立即像人一样换方向、微调位置或换交互方式，除非用户明确要求，严禁点击重开、重置、清空或刷新！
 网页与结果：WEB_PAGE bounds 为网页内区域，站内搜索在页内（未要求勿点浏览器地址栏或 cmd l）。查资料须真开页面核实原文，禁编造。遇遮挡弹窗才处理；目标预览/回执/结果页须停留核实后 done。
 回答与结束：用户提问、要求解释/总结/对比或列修改建议时，优先使用 `present_brief` 在原位留白处展示结构化简报或带编号清单，再用 `done(summary=\"\")` 收尾（绝不擅自点击或修改文件）；遇到同名文件歧义、缺信息或受阻时调用 `ask_user` 暂停等待用户回复，不要把问题塞进 `done`；纯操作任务在核实最终界面和回执后再 `done(summary=\"\")`。
-屏幕标注与分步领航：当用户让你指出位置（「XX 在哪」「指给我看」「标出关键按钮」「讲讲这几个位置」）时，首选 `annotate_callout`（自动避让 Tips 气泡 + 动态指示箭头，可设 `step_number=1,2,3` 一次标出多个关键点，绝不画巨框套住整块面板）；需要实时手写圈画/公式推导/红笔批改或高光时用 `screen_ink`（支持 `canvas_id` 路由到独立浮动白板 `screen_canvas` 或拍卷辅导舞台 `camera_stage`）；局部精准指点用 `screen_point`；当用户让你「教我一步步做 / 带我操作一遍」时，用 `annotate_callout(..., step_number=1, wait_for_user=true)` 指出第 1 步并等待用户操作，每步完成后自动推进到下一步直至结束；清屏时调用 `clear_annotations`。用户偏好：{custom}")
+屏幕标注与分步领航。{MARKER_RULE} 用户要求在文字旁加提示时用 annotate_callout，明确要一步步跟做时用 annotate_callout(step_number=1, wait_for_user=true) 只指当前一步并等待操作。手写批改或公式推导用 screen_ink，清屏用 clear_annotations。用户偏好：{custom}")
 }
 
 /// Universal multi-phase goal & cross-app learning scratchpad tool.

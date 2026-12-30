@@ -2345,7 +2345,7 @@ fn main() -> Result<()> {
     bridge::init_bridge(move |ev| match ev {
         BridgeEvent::StopClicked
         | BridgeEvent::EditorFocus(_)
-        | BridgeEvent::ConfirmDecision(_)
+        | BridgeEvent::ConfirmDecision { .. }
         | BridgeEvent::BriefAction(_)
         | BridgeEvent::TextSubmit(_)
         | BridgeEvent::ToggleVoice(_) => app.handle_bridge_event(ev),

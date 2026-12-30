@@ -4,10 +4,90 @@
 use crate::task_ledger::{BriefProposal, BriefSection};
 use doudive_ark::AgentAction;
 
+pub(crate) mod intent;
+mod overlay;
+mod plan;
+pub(crate) use overlay::present_overlay;
+pub(crate) use plan::MarkerPlan;
+pub(crate) mod target;
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkerStyle {
+    Frame = 0,
+    Arrow = 1,
+    Circle = 2,
+    Both = 3,
+    Check = 4,
+    FrameArrow = 5,
+}
+
+impl MarkerStyle {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Frame => "frame",
+            Self::Arrow => "arrow",
+            Self::Circle => "circle",
+            Self::Both => "both",
+            Self::Check => "check",
+            Self::FrameArrow => "frame_arrow",
+        }
+    }
+
+    pub(crate) fn purpose(self) -> Option<&'static str> {
+        match self {
+            Self::Arrow => Some("locate"),
+            Self::Circle => Some("circle"),
+            Self::Frame => Some("frame"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_tool(style: &str) -> Self {
+        match style.trim().to_ascii_lowercase().as_str() {
+            "frame" | "box" | "rect" => Self::Frame,
+            "arrow" => Self::Arrow,
+            "circle" => Self::Circle,
+            "check" => Self::Check,
+            "frame_arrow" => Self::FrameArrow,
+            _ => Self::Both,
+        }
+    }
+
+    /// A caption is itself a user request. A locator's description is
+    /// retained for grounding but need not be repeated over the screen.
+    pub(crate) fn needs_caption(self, goal: &str) -> bool {
+        self == Self::Check
+            || intent::quoted_tip(goal).is_some()
+            || intent::has(
+                &intent::command(goal).to_ascii_lowercase(),
+                &[
+                    "写上",
+                    "旁边写",
+                    "旁边标上",
+                    "加个提示",
+                    "加一个提示",
+                    "旁边提示",
+                    "旁注",
+                    "加个标签",
+                    "加个说明",
+                    "label it",
+                    "caption",
+                ],
+            )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkerScope {
+    Single,
+    Multiple,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Presentation {
     pub point: bool,
-    style: Option<&'static str>,
+    style: Option<MarkerStyle>,
     pub walkthrough: bool,
     pub brief: bool,
     pub checklist: bool,
@@ -16,8 +96,9 @@ pub(crate) struct Presentation {
 impl Presentation {
     pub fn for_goal(text: &str) -> Self {
         let lower = text.trim().to_ascii_lowercase();
-        let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
-        if crate::orchestrator::literal_or_clear(&lower) {
+        let command = intent::command(&lower);
+        let has = |words: &[&str]| intent::has(&command, words);
+        if intent::literal_instruction(&lower) || intent::clear_requested(&lower) {
             return Self::default();
         }
         let walkthrough = has(&[
@@ -30,12 +111,7 @@ impl Presentation {
             "walk me through",
             "guide me step by step",
         ]) && !has(&["不用教", "不要教", "你来操作", "你帮我操作", "只说步骤"]);
-        let style = if walkthrough || has(&["不要画", "别画", "不用标", "不用画", "只用文字"])
-        {
-            None
-        } else {
-            crate::orchestrator::marker_style(&lower)
-        };
+        let style = (!walkthrough).then(|| intent::requested(&lower)).flatten();
         let numbered_suggestions =
             has(&["列", "给我", "提"]) && has(&["条建议", "项建议", "条意见"]);
         let checklist = (numbered_suggestions
@@ -79,43 +155,11 @@ impl Presentation {
         }
     }
 
-    pub fn single_point(self, goal: &str) -> bool {
-        self.point
-            && !self.walkthrough
-            && !self.brief
-            && ![
-                "解释",
-                "为什么",
-                "同时",
-                "分别",
-                "然后",
-                "并说",
-                "告诉我",
-                "清单",
-                "以及",
-                "两个",
-                "三个",
-                "两处",
-                "三处",
-                "全部",
-                "所有",
-                "依次",
-                "说明",
-                "区别",
-                "步骤",
-                " and ",
-                "explain",
-                "both",
-            ]
-            .iter()
-            .any(|s| goal.contains(s))
-    }
-
     pub fn request(self) -> Option<&'static str> {
         if self.walkthrough {
             Some("本次是跟做教学。请调用 annotate_callout(wait_for_user=true, step_number=1) 只标当前一步，等待用户操作。")
         } else if self.point {
-            Some("需要在当前画面直接标出目标。先调用 annotate_callout，并提供真实目标、准确坐标和简短提示。仅输出文字或 done 不算标注。无法定位请用 ask_user。")
+            Some("请在画面直接标出目标。单点定位用 annotate_callout，按需指定样式，单纯问路只画一支箭头。多个目标用 screen_draw 一批画完。需讲解再补充说明。仅输出文字或 done 不算标注。")
         } else if self.checklist {
             Some("请用 present_brief 的 checklist 展示可选的建议，提供稳定 id、操作类型及对应依据。不要把建议写进 done。")
         } else if self.brief {
@@ -132,16 +176,56 @@ impl Presentation {
             style,
             wait_for_user,
             step_number,
+            target,
+            tip,
+            spotlight,
             ..
         } = action
         {
             if let Some(preferred) = self.style {
-                preferred.clone_into(style);
+                preferred.name().clone_into(style);
                 if self.single_point(goal) {
                     *wait_for_user = false;
                     *step_number = None;
+                    *spotlight = goal.contains("聚光") || goal.contains("遮罩");
+                    if let Some(caption) = intent::quoted_tip(goal) {
+                        *tip = caption;
+                    } else if !preferred.needs_caption(goal) {
+                        if target.trim().is_empty() {
+                            if let Some(name) = target::location_name(goal) {
+                                name.clone_into(target);
+                            }
+                        }
+                        tip.clear();
+                    }
                 }
             }
+        } else if let Some((style, MarkerScope::Single)) = self.bare_marks(goal) {
+            // Older providers can still issue the original primitive tools.
+            // Pass only the proposed location to the same canvas resolver.
+            let el = match action {
+                AgentAction::AnnotateArrow { to_x, to_y, .. } => {
+                    serde_json::json!({"kind":"arrow","x":to_x,"y":to_y})
+                }
+                AgentAction::PointCursor {
+                    x,
+                    y,
+                    visible: true,
+                    ..
+                } => serde_json::json!({"kind":"arrow","x":x,"y":y}),
+                AgentAction::AnnotateCircle { x, y, radius, .. } => {
+                    serde_json::json!({"kind":"circle","x":x,"y":y,"radius":radius})
+                }
+                AgentAction::AnnotateBox { x1, y1, x2, y2, .. }
+                | AgentAction::AnnotateSpotlight { x1, y1, x2, y2, .. } => {
+                    serde_json::json!({"kind":"rect","x1":x1,"y1":y1,"x2":x2,"y2":y2})
+                }
+                _ => return,
+            };
+            *action = AgentAction::ScreenDraw {
+                payload_json: serde_json::json!({"purpose":style.purpose(),"elements":[el]})
+                    .to_string(),
+            };
         }
     }
 
@@ -153,8 +237,26 @@ impl Presentation {
             AgentAction::AnnotateBox { .. } | AgentAction::AnnotateSpotlight { .. } => "frame",
             _ => return,
         };
-        if self.style == Some(received)
-            || (received == "both" && matches!(self.style, Some("frame" | "arrow")))
+        self.mounted_style(received);
+    }
+
+    pub(crate) fn mounted_canvas(&mut self, marks: &[MarkerStyle]) {
+        let arrow = marks.contains(&MarkerStyle::Arrow);
+        let combined = match self.style {
+            Some(MarkerStyle::Both) => arrow && marks.contains(&MarkerStyle::Circle),
+            Some(MarkerStyle::FrameArrow) => arrow && marks.contains(&MarkerStyle::Frame),
+            _ => false,
+        };
+        if combined || self.style.is_some_and(|s| marks.contains(&s)) {
+            self.point = false;
+            self.style = None;
+        }
+    }
+
+    fn mounted_style(&mut self, received: &str) {
+        if self.style.map(MarkerStyle::name) == Some(received)
+            || (received == "both"
+                && matches!(self.style, Some(MarkerStyle::Frame | MarkerStyle::Arrow)))
         {
             self.point = false;
             self.style = None;
@@ -233,6 +335,7 @@ mod tests {
         ] {
             let mut wanted = Presentation::for_goal(text);
             let mut marker = AgentAction::AnnotateCallout {
+                bounds: None,
                 x: 102.,
                 y: 220.,
                 target: "设置".to_owned(),
@@ -259,6 +362,50 @@ mod tests {
     }
 
     #[test]
+    fn marker_scope_is_independent_of_quoted_words_and_additional_requests() {
+        for q in [
+            "Evolving在哪",
+            "用箭头和画圈标出「设置」",
+            "「查找和替换」在哪",
+            "圈出「对比和说明」",
+            "Evolving 在哪，不用解释。",
+        ] {
+            assert!(Presentation::for_goal(q).single_point(q), "{q}");
+        }
+        for q in ["框出前三张卡片", "圈出设置和帮助", "分别用箭头指出两个按钮"]
+        {
+            let p = Presentation::for_goal(q);
+            assert_eq!(p.marker_scope(q), Some(MarkerScope::Multiple), "{q}");
+            assert!(p.bare_marks(q).is_some(), "{q}");
+        }
+        for q in [
+            "Evolving在哪，介绍下有什么用",
+            "用箭头指向设置并解释",
+            "框出搜索框，给我简报",
+            "教我一步步操作",
+        ] {
+            assert!(Presentation::for_goal(q).bare_marks(q).is_none(), "{q}");
+        }
+        for q in [
+            "指出这段话的问题",
+            "Evolving在哪些方面有优势",
+            "输入「圈出按钮」",
+            "只用文字回答设置在哪",
+            "清除屏幕上的标注",
+        ] {
+            assert!(!Presentation::for_goal(q).point, "{q}");
+        }
+        assert_eq!(
+            Presentation::for_goal("不要圈，用箭头指向设置").style,
+            Some(MarkerStyle::Arrow)
+        );
+        assert_eq!(
+            Presentation::for_goal("用方框框住设置并用箭头指向它").style,
+            Some(MarkerStyle::FrameArrow)
+        );
+    }
+
+    #[test]
     fn quoted_text_never_requests_a_marker_or_edit() {
         assert_eq!(
             Presentation::for_goal("输入「画个箭头」"),
@@ -266,7 +413,7 @@ mod tests {
         );
         assert_eq!(
             Presentation::for_goal("箭头指出设置在哪？").style,
-            Some("arrow")
+            Some(MarkerStyle::Arrow)
         );
         assert!(Presentation::for_goal("教我一步步导出文档").walkthrough);
         let panel = answer_panel("## 两处差异\n- 第一处在右上\n- **第二处**在左下", None);

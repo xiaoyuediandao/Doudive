@@ -3,6 +3,7 @@
 //! or ambiguous, ask the visual model about the current frame, without
 //! exposing an input or navigation tool.
 use super::*;
+use crate::presentation::target::same_region;
 use doudive_macos_sys::{AxSnapshot, ReadableElement};
 use serde::Deserialize;
 #[path = "guide/follow.rs"]
@@ -10,360 +11,25 @@ pub(super) mod follow;
 #[path = "guide/visual.rs"]
 mod visual;
 
-#[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Style {
-    Frame = 0,
-    Arrow = 1,
-    Circle = 2,
-    Both = 3,
-    Check = 4,
-}
+pub(super) use crate::presentation::MarkerStyle as Style;
 
-fn has(text: &str, terms: &[&str]) -> bool {
-    terms.iter().any(|p| text.contains(p))
-}
-pub(super) fn literal_instruction(text: &str) -> bool {
-    let mut t = text.trim();
-    for _ in 0..3 {
-        let Some(s) = [
-            "请帮我",
-            "麻烦你",
-            "请你",
-            "帮我",
-            "麻烦",
-            "请",
-            "please ",
-            "can you ",
-            "could you ",
-        ]
-        .iter()
-        .find_map(|p| t.strip_prefix(p)) else {
-            break;
-        };
-        t = s.trim_start_matches([' ', '，', ',']);
-    }
-    // Only a control name *at the start* is a possible location
-    // question. Quoted words inside a dictation cannot start an overlay.
-    if [
-        "输入框",
-        "输入栏",
-        "输入区",
-        "搜索框",
-        "搜索栏",
-        "搜索按钮",
-        "搜索入口",
-        "粘贴按钮",
-    ]
-    .iter()
-    .any(|w| t.starts_with(w))
-    {
-        return false;
-    }
-    if [
-        "输入",
-        "打字",
-        "键入",
-        "粘贴",
-        "填写",
-        "搜索",
-        "检索",
-        "写入",
-        "发给",
-        "打出",
-        "搜一下",
-        "type ",
-        "enter ",
-        "paste ",
-        "write ",
-        "search for ",
-    ]
-    .iter()
-    .any(|s| t.starts_with(s))
-    {
-        return true;
-    }
-    if let Some((lead, _)) = t.split_once(['“', '「', '『', '"']) {
-        return [
-            "输入",
-            "填入",
-            "粘贴",
-            "搜索",
-            "输入内容",
-            "替换成",
-            "设置为",
-            "改为",
-            "写入",
-            "写上",
-            "填上",
-            "type",
-            "paste",
-            "replace with",
-        ]
-        .iter()
-        .any(|v| lead.trim_end_matches([' ', '：', ':']).ends_with(v));
-    }
-    false
-}
-pub(super) fn clear_requested(text: &str) -> bool {
-    let t = intent(text).trim().to_ascii_lowercase();
-    !literal_instruction(&t)
-        && (has(
-            &t,
-            &[
-                "清除", "清掉", "取消", "擦掉", "去掉", "收起", "移除", "隐藏", "clear ", "remove ",
-            ],
-        ) && has(
-            &t,
-            &[
-                "屏幕标",
-                "屏幕上的标",
-                "屏幕上的圈",
-                "屏幕上的对勾",
-                "屏幕上的提示",
-                "刚才的圈",
-                "刚才的对勾",
-                "刚才的提示",
-                "刚才的标",
-                "这些标",
-                "这些圈",
-                "那个圈",
-                "你的标",
-                "箭头",
-                "标注",
-                "高亮框",
-                "annotations",
-                "screen marks",
-                "drawing",
-            ],
-        ) && !has(
-            &t,
-            &["文档", "段落", "幻灯片", "图片里", "文本里", "word", "文件"],
-        ))
-}
+pub(crate) use crate::presentation::intent::{
+    clear_requested, clip_label, has, instruction, literal_instruction, quoted, quoted_tip,
+    requested,
+};
 
-pub(super) fn requested(text: &str) -> Option<Style> {
-    if text.len() > 1600 {
-        return None;
-    }
-    let s = intent(text)
-        .trim()
-        .trim_end_matches(['?', '？', '。', '!', '！'])
-        .to_ascii_lowercase();
-    if literal_instruction(&s) || clear_requested(&s) {
-        return None;
-    }
-    let circle = has(
-        &s,
-        &[
-            "圈起来",
-            "圈出来",
-            "圈一下",
-            "圈出",
-            "用圆圈",
-            "画个圆圈",
-            "画一个圆圈",
-            "圈住",
-            "圈选",
-            "打个圈",
-            "打个圆圈",
-            "打圈",
-            "画一个圈",
-            "画个圈",
-            "画圈",
-            "circle ",
-            "highlight ",
-        ],
-    );
-    let arrow = has(
-        &s,
-        &[
-            "用箭头",
-            "画个箭头",
-            "画一个箭头",
-            "箭头指",
-            "画箭头",
-            "箭头标",
-            "an arrow",
-            "with arrow",
-            "draw arrow",
-        ],
-    );
-    let guide = has(
-        &s,
-        &[
-            "指给我",
-            "帮我指",
-            "指一下",
-            "指一指",
-            "指出来",
-            "指出位置",
-            "在屏幕上画",
-            "画出来给我看",
-            "在屏幕上指",
-            "直接标出",
-            "标出这个",
-            "标给我",
-            "标一下",
-            "标记一下",
-            "标记出来",
-            "标注一下",
-            "标出来",
-            "标出位置",
-            "屏幕上标",
-            "加个标注",
-            "加个提示",
-            "加一个提示",
-            "显示一个提示",
-            "旁边提示",
-            "旁边写上",
-            "旁边标上",
-            "高亮一下",
-            "框出来",
-            "框出",
-            "画框标",
-            "用方框",
-            "框起来",
-            "框一下",
-            "框住",
-            "point to ",
-            "point out ",
-            "show me where",
-            "mark the ",
-        ],
-    );
-    let where_is = has(
-        &s,
-        &[
-            "在哪里",
-            "在哪儿",
-            "在哪个位置",
-            "哪个按钮",
-            "应该点哪",
-            "应该按哪",
-            "该点哪",
-            "该勾哪",
-            "勾选哪",
-            "在哪勾选",
-            "怎么勾选",
-            "哪里点",
-            "哪里可以",
-            "怎么打开这个",
-            "怎么开启这个",
-            "在哪边",
-            "在哪呢",
-            "在哪呀",
-            "在哪个地方",
-            "在哪里点",
-            "从哪儿打开",
-            "要点哪",
-            "where is ",
-            "where's ",
-            "where do i ",
-            "which button",
-            "what do i click",
-        ],
-    ) || s.ends_with("在哪")
-        || s.ends_with("哪一个")
-        || s.ends_with("点哪");
-    let passive = has(
-        &s,
-        &[
-            "别点",
-            "不要点",
-            "不要操作",
-            "别操作",
-            "不要替我",
-            "不要动",
-            "不用点",
-            "别动",
-            "不要输入",
-            "只指",
-            "只标",
-            "只圈",
-            "只用箭头",
-            "do not click",
-            "don't click",
-            "without clicking",
-        ],
-    );
-    let perform = has(
-        &s,
-        &[
-            "帮我点击",
-            "点一下",
-            "点击它",
-            "然后点",
-            "找到并点",
-            "并点击",
-            "并打开",
-            "然后打开",
-            "打开后",
-            "按下",
-            "帮我打开",
-            "帮我改",
-            "并填写",
-            "帮我输入",
-            "然后输入",
-            "再点",
-            "再输入",
-            "click on ",
-            "then click",
-            "and click",
-            "then type",
-            "and open ",
-        ],
-    );
-    if perform && !passive {
-        return None;
-    }
-    // A check drawn *beside* a control is a cue. A request to change
-    // the state of a checkbox still belongs to the ordinary executor.
-    if has(
-        &s,
-        &[
-            "画个勾",
-            "画一个勾",
-            "画个对勾",
-            "画一个对勾",
-            "画对勾",
-            "draw a checkmark",
-        ],
-    ) || (has(&s, &["旁边", "屏幕上", "标记", "标注"]) || passive)
-        && has(&s, &["打个勾", "打个对勾", "打对勾", "打勾"])
-    {
-        return Some(Style::Check);
-    }
-    if circle && arrow {
-        return Some(Style::Both);
-    }
-    if arrow {
-        return Some(Style::Arrow);
-    }
-    if circle {
-        return Some(Style::Circle);
-    }
-    if guide {
-        return Some(Style::Frame);
-    }
-    if where_is
-        && !has(
-            &s,
-            &[
-                "文件存",
-                "在哪里下载到",
-                "附近有",
-                "出生",
-                "哪座城市",
-                "哪一年",
-                "去哪儿玩",
-                "是哪里人",
-            ],
-        )
-    {
-        return Some(Style::Arrow);
-    }
-    None
+// Includes waiting for capture, AX, a possible remote request, and a
+// visible receipt. A transport's own timeout covers only one of these.
+pub(super) const MARKER_LIMIT: Duration = Duration::from_secs(10);
+
+/// Bound at admission, before waiting for the inspector, screen or
+/// provider. An old worker must not borrow the next turn's fresh grant.
+struct MarkerRequest<'a> {
+    ids: (u64, u64, u64),
+    epoch: u64,
+    share_epoch: u64,
+    owner: Option<&'a AtomicBool>,
+    local_probe: bool,
 }
 
 #[derive(Deserialize)]
@@ -406,135 +72,9 @@ fn allowed(view: &AxSnapshot, rect: [f64; 4]) -> bool {
     })
 }
 
-// A small icon can disappear while the global thumbnail barely changes.
-// For a visual-only answer, compare a bounded sample of the indicated
-// area. Skip tiny colour changes from antialiasing and animated carets.
-fn same_region(first: &RawFrame, now: &RawFrame, rect: [f64; 4]) -> bool {
-    if first.seq == now.seq {
-        return true;
-    }
-    if first.width != now.width || first.height != now.height {
-        return false;
-    }
-    let px = |n: f64, extent: u32| (n.clamp(0., 1000.) * extent as f64 / 1000.) as usize;
-    let [l, t, r, b] = rect;
-    let (l, r) = (px(l, first.width), px(r, first.width));
-    let (t, b) = (px(t, first.height), px(b, first.height));
-    if r <= l || b <= t {
-        return false;
-    }
-    let mut changed = 0;
-    let mut count = 0;
-    for y in (t..b).step_by((b - t).div_ceil(32)) {
-        for x in (l..r).step_by((r - l).div_ceil(32)) {
-            let offset = |f: &RawFrame| y * f.bytes_per_row as usize + 4 * x;
-            let (a, z) = (offset(first), offset(now));
-            let (Some(before), Some(after)) = (first.bgra.get(a..a + 3), now.bgra.get(z..z + 3))
-            else {
-                return false;
-            };
-            changed += usize::from((0..3).any(|c| before[c].abs_diff(after[c]) >= 50));
-            count += 1;
-        }
-    }
-    changed * 10 < count
-}
-
 fn box_for(el: &ReadableElement) -> [f64; 4] {
     [el.x1, el.y1, el.x2, el.y2].map(f64::from)
 }
-fn clip_label(text: &str) -> String {
-    let value = text.trim();
-    if value.contains("://")
-        || value.contains('@')
-        || value.chars().filter(char::is_ascii_digit).count() > 4
-        || value.contains("[secure]")
-    {
-        return String::new();
-    }
-    value
-        .chars()
-        .filter(|c| !c.is_control() && !('\u{202a}'..='\u{202e}').contains(c))
-        .take(32)
-        .collect()
-}
-
-// Quoted control names and captions are data. A label may itself
-// contain a command, the name of another button or a marker style.
-pub(crate) fn quoted(text: &str) -> Option<(&str, &str, &str)> {
-    let (start, left) = text
-        .char_indices()
-        .find(|(_, c)| matches!(c, '「' | '『' | '“' | '"' | '‘' | '«'))?;
-    let right = match left {
-        '「' => '」',
-        '『' => '』',
-        '“' => '”',
-        '‘' => '’',
-        '«' => '»',
-        _ => left,
-    };
-    let (label, after) = text[start + left.len_utf8()..].split_once(right)?;
-    Some((&text[..start], label, after))
-}
-
-fn intent(text: &str) -> std::borrow::Cow<'_, str> {
-    let Some((before, _, mut rest)) = quoted(text) else {
-        return text.into();
-    };
-    // Preserve word boundaries even if an upstream voice or keyboard
-    // parser trimmed trailing punctuation after a quoted label.
-    let mut command = String::with_capacity(text.len());
-    command.push_str(before);
-    command.push('\u{fffc}');
-    while let Some((prefix, _, after)) = quoted(rest) {
-        command.push_str(prefix);
-        command.push('\u{fffc}');
-        rest = after;
-    }
-    command.push_str(rest);
-    command.into()
-}
-
-fn caption(question: &str) -> Option<(&str, &str, &str)> {
-    let mut rest = question;
-    while let Some((before, label, after)) = quoted(rest) {
-        let lead = before.trim_end_matches([' ', '：', ':']);
-        if [
-            "写上",
-            "标上",
-            "旁边写",
-            "旁边标",
-            "旁注",
-            "提示",
-            "label it",
-        ]
-        .iter()
-        .any(|marker| lead.ends_with(marker))
-        {
-            return Some((
-                &question[..question.len() - rest.len() + before.len()],
-                label,
-                after,
-            ));
-        }
-        rest = after;
-    }
-    None
-}
-
-fn instruction(question: &str) -> std::borrow::Cow<'_, str> {
-    match caption(question) {
-        Some((before, _, after)) => format!("{before} {after}").into(),
-        None => question.into(),
-    }
-}
-
-fn quoted_tip(question: &str) -> Option<String> {
-    let (_, label, _) = caption(question)?;
-    let tip = clip_label(label);
-    (!tip.is_empty()).then_some(tip)
-}
-
 fn describe(el: &ReadableElement) -> String {
     let label = clip_label(&el.title);
     if label.is_empty() {
@@ -552,12 +92,46 @@ fn describe(el: &ReadableElement) -> String {
     }
 }
 
+fn first_line_request(question: &str) -> bool {
+    let plain = instruction(question);
+    if quoted(&plain).is_some() {
+        return false;
+    }
+    let plain = plain
+        .split_whitespace()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let head = plain
+        .split(['，', ',', '。', '；', ';'])
+        .next()
+        .unwrap_or("");
+    ["指向", "指出", "标出", "标记", "圈出", "指一下", "标一下"]
+        .iter()
+        .any(|v| {
+            head.rsplit_once(v).is_some_and(|(_, target)| {
+                matches!(
+                    target,
+                    "第一行"
+                        | "首行"
+                        | "文稿第一行"
+                        | "文稿的第一行"
+                        | "第一行文字"
+                        | "第一行文本"
+                        | "当前文稿第一行"
+                        | "当前文稿的第一行"
+                        | "textedit第一行"
+                        | "textedit的第一行"
+                )
+            })
+        })
+}
+
 fn named(question: &str, view: &AxSnapshot) -> Option<Target> {
     let text = instruction(question).to_lowercase();
     let explicit = match quoted(&text) {
         Some((_, name, rest)) if quoted(rest).is_none() => Some(name.trim()),
         Some(_) => return None,
-        None => None,
+        None => crate::presentation::target::location_name(&text),
     };
     let mut found = view.elements.iter().filter(|e| {
         let name = e.title.trim();
@@ -629,9 +203,20 @@ fn resolve(value: Value, question: &str, view: &AxSnapshot) -> Option<Target> {
 
 impl DoudiveRuntime {
     pub(super) fn clear_marks(&self) {
+        self.clear_marker(None);
+    }
+    fn clear_mark_if_current(&self, epoch: u64) {
+        self.clear_marker(Some(epoch));
+    }
+    fn clear_marker(&self, expected: Option<u64>) {
         let mut state = self.guide_anchor.lock();
+        if expected.is_some_and(|id| id != self.current_guide_epoch()) {
+            return;
+        }
         self.guide_epoch.fetch_add(1, Ordering::AcqRel);
         state.take();
+        #[cfg(test)]
+        self.test_visible_marker.store(0, Ordering::Release);
         bridge::overlay_clear();
         bridge::ink_clear();
         bridge::agent_cursor_hide();
@@ -643,24 +228,39 @@ impl DoudiveRuntime {
         self: &Arc<Self>,
         question: &str,
         ids: (u64, u64, u64),
+        share_epoch: u64,
+        token: &AtomicBool,
     ) -> bool {
         let Some(style) = requested(question) else {
             return false;
         };
-        if cfg!(test) || !self.settings.read().enable_ax_tree {
+        if cfg!(test) {
             return false;
         }
         let epoch = self.guide_epoch.load(Ordering::Acquire);
         let result = self
-            .locate(question.to_owned(), style, epoch, true, Some(ids))
+            .locate(
+                question.to_owned(),
+                style,
+                MarkerRequest {
+                    ids,
+                    epoch,
+                    share_epoch,
+                    owner: Some(token),
+                    local_probe: true,
+                },
+            )
             .await;
         #[cfg(feature = "desktop-check")]
         if let Err(e) = &result {
             eprintln!("MARK verify failed: {e}");
         }
-        result.is_ok()
-            && self.guide_epoch.load(Ordering::Acquire) == epoch
-            && bridge::visible_marker() == epoch
+        if result.is_err() {
+            self.clear_mark_if_current(epoch);
+            return false;
+        }
+        self.guide_epoch.load(Ordering::Acquire) == epoch
+            && self.marker_visible(epoch)
             && self.task_ledger.current_ids() == ids
     }
 
@@ -678,13 +278,38 @@ impl DoudiveRuntime {
             self.clear_marks();
             let id = self.guide_epoch.load(Ordering::Acquire);
             let me = self.clone();
+            let request = MarkerRequest {
+                ids: self.task_ledger.current_ids(),
+                epoch: id,
+                share_epoch: self.task_ledger.share_epoch(),
+                owner: None,
+                local_probe: false,
+            };
             self.rt_handle.spawn(async move {
-                let _guard = me.inspection.lock().await;
+                let deadline = tokio::time::Instant::now() + MARKER_LIMIT;
+                let Ok(_guard) = tokio::time::timeout_at(deadline, me.inspection.lock()).await
+                else {
+                    if me.stamp() == stamp && me.current_guide_epoch() == id {
+                        me.tip("标注等待超时，请稍后重试");
+                    }
+                    return;
+                };
                 if me.stamp() == stamp && me.guide_epoch.load(Ordering::Acquire) == id {
                     if stamp.paused {
                         me.ensure_capture();
                     }
-                    let _ = me.locate(question, style, id, false, None).await;
+                    let result =
+                        tokio::time::timeout_at(deadline, me.locate(question, style, request))
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(anyhow::anyhow!("标注超时，请检查画面或网络连接"))
+                            });
+                    if let Err(err) = result {
+                        if me.stamp() == stamp && me.current_guide_epoch() == id {
+                            me.clear_mark_if_current(id);
+                            me.tip(&format!("未能标注 · {err}"));
+                        }
+                    }
                     if stamp.paused {
                         let slot = me.active_task.lock();
                         if !slot.stamp().occupied && me.voice_mode.lock().is_none() {
@@ -698,47 +323,121 @@ impl DoudiveRuntime {
         let origin = session.map_or(Origin::Typed, |s| Origin::Voice(s, stamp));
         self.start_work(
             origin,
-            None,
+            Some(question.clone()),
             move |job| async move {
                 job.check()?;
-                let id = job.guide_epoch.load(Ordering::Acquire);
-                let result = job.runtime.locate(question, style, id, true, None).await;
-                // An obsolete network or focus error would otherwise put
-                // a failure tip over the new cue after a clear or replace.
-                if job.guide_epoch.load(Ordering::Acquire) == id {
-                    result
-                } else {
-                    Ok(())
-                }
+                // A standalone locator owns a new, strictly read-only task.
+                // Side questions above borrow the current task without
+                // resetting a pause, a veto, or any sharing permission.
+                let (task, rev) =
+                    job.task_ledger
+                        .begin_execution(&question, OperatingMode::Guide, &job.token)?;
+                let ids = (task, rev, 1);
+                let share_epoch = job.task_ledger.share_epoch();
+                job.check()?;
+                job.task_ledger
+                    .set_working_stage(crate::task_ledger::SanitizedStage::Guiding);
+                let id = job.current_guide_epoch();
+                job.runtime
+                    .locate(
+                        question,
+                        style,
+                        MarkerRequest {
+                            ids,
+                            epoch: id,
+                            share_epoch,
+                            owner: Some(&job.token),
+                            local_probe: false,
+                        },
+                    )
+                    .await?;
+                job.check()?;
+                ensure!(
+                    job.current_guide_epoch() == id
+                        && job.marker_visible(id)
+                        && job
+                            .task_ledger
+                            .finish_native_point(ids, share_epoch, &job.token),
+                    "未确认当前标注已显示"
+                );
+                Ok(())
             },
             false,
         );
+    }
+
+    fn marker_visible(&self, epoch: u64) -> bool {
+        #[cfg(test)]
+        if self.test_ax_override.lock().is_some() {
+            return self.test_visible_marker.load(Ordering::Acquire) == epoch;
+        }
+        bridge::visible_marker() == epoch
     }
 
     async fn locate(
         self: &Arc<Self>,
         question: String,
         style: Style,
-        epoch: u64,
-        remember: bool,
-        native_task: Option<(u64, u64, u64)>,
+        request: MarkerRequest<'_>,
     ) -> Result<()> {
-        let share_epoch = self.task_ledger.share_epoch();
+        let MarkerRequest {
+            ids,
+            epoch,
+            share_epoch,
+            owner,
+            local_probe,
+        } = request;
+        let remember = owner.is_some();
+        let current = || {
+            !owner.is_some_and(|token| token.load(Ordering::Acquire))
+                && self.current_guide_epoch() == epoch
+                && self.task_ledger.current_ids() == ids
+                && !self.task_ledger.is_hard_stopped()
+        };
+        ensure!(current(), "标注任务已停止或切换");
         let start = Instant::now();
         let settings = self.settings.read().clone();
         let (frame, _) = self.grab_frame().await?;
         let geom = frame.geometry;
-        let (pid, app) = bridge::frontmost_app_info().context("请将要看的窗口放在前面")?;
+        let surface = crate::openai_live_runner::ReadSurface::bind(self, Some(geom), share_epoch)?;
+        let validate = || -> Result<()> {
+            ensure!(current(), "标注任务已停止或切换");
+            surface.validate(self)
+        };
+        #[cfg(test)]
+        let synthetic = self.test_ax_override.lock().clone();
+        #[cfg(not(test))]
+        let synthetic: Option<Arc<AxSnapshot>> = None;
+        validate()?;
+        let (pid, app) = synthetic
+            .as_ref()
+            .map(|ax| (ax.app_pid, ax.app_name.clone()))
+            .or_else(bridge::frontmost_app_info)
+            .context("请将要看的窗口放在前面")?;
+        ensure!(
+            surface.front_pid() == Some(pid),
+            "目标窗口已变化，未继续定位"
+        );
         #[cfg(feature = "desktop-check")]
         if let Some(test) = *self.fixture_pid.lock() {
             ensure!(test == pid, "测试窗口失去焦点");
         }
         let ax_enabled = settings.enable_ax_tree;
-        let window = tokio::task::spawn_blocking(move || focus::Surface::capture(ax_enabled));
+        let simulated = synthetic.is_some();
+        let window = tokio::task::spawn_blocking(move || {
+            if simulated {
+                None
+            } else {
+                focus::Surface::capture(ax_enabled)
+            }
+        });
         let mut handles = AxEngine::new().with_native_container(bridge::native_container);
         let ax = handles.clone();
         let question_for_ax = question.clone();
         let mut view = tokio::task::spawn_blocking(move || {
+            if let Some(view) = synthetic {
+                return (*view).clone();
+            }
             if !ax_enabled {
                 return AxSnapshot {
                     app_name: app,
@@ -751,7 +450,7 @@ impl DoudiveRuntime {
                 };
             }
             let first = ax.observe_frontmost_with_hint(Some(pid), Some(&app), geom, 88);
-            if native_task.is_none() && needs_retry(&first, &question_for_ax) {
+            if !local_probe && needs_retry(&first, &question_for_ax) {
                 // This full read already gives lazily activated renderers
                 // their wake interval. Do not add another fixed delay.
                 ax.retry_frontmost_with_hint(Some(pid), Some(&app), geom, 150)
@@ -764,9 +463,49 @@ impl DoudiveRuntime {
             return Ok(());
         }
         let window = window.await?;
-        let mut local = named(&question, &view);
-        if native_task.is_some()
-            && local.is_none()
+        // An explicit request for the first line of the focused editor
+        // should not require a visual round trip. This box is display-only.
+        // Never turn its location into a follow-up click handle.
+        let mut local = None;
+        if ax_enabled && view.app_pid == pid && view.web.is_none() && first_line_request(&question)
+        {
+            let mut rect = None;
+            #[cfg(test)]
+            if simulated {
+                rect = self
+                    .test_scene_override
+                    .lock()
+                    .as_ref()
+                    .filter(|s| {
+                        !s.focus_ambiguous
+                            && s.front_bundle.as_deref() == Some("com.apple.TextEdit")
+                            && s.front_pid == Some(pid)
+                            && s.window_id.is_some()
+                    })
+                    .and_then(|s| s.first_line_rect);
+            }
+            if let Some(w) = window.as_ref().filter(|w| w.pid_value() == pid).cloned() {
+                rect = tokio::time::timeout(
+                    Duration::from_millis(380),
+                    tokio::task::spawn_blocking(move || w.editor_line(geom)),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+            }
+            if let Some(rect) = rect.filter(|r| allowed(&view, *r)) {
+                local = Some(Target {
+                    id: None,
+                    rect,
+                    tip: quoted_tip(&question).unwrap_or_else(|| "第一行".into()),
+                });
+            }
+        }
+        if local.is_none() {
+            local = named(&question, &view);
+        }
+        if local.is_none()
             && view.app_pid == pid
             && window.as_ref().is_some_and(|w| w.pid_value() == pid)
             && !crate::task_ledger::is_privacy_blocked_bundle(
@@ -774,15 +513,7 @@ impl DoudiveRuntime {
             )
         {
             let clip = window.as_ref().and_then(|w| w.bounds(geom));
-            let (raw, query, observed) = (frame.clone(), question.clone(), view.clone());
-            local = tokio::time::timeout(
-                Duration::from_millis(170),
-                tokio::task::spawn_blocking(move || visual::mark(&query, &raw, &observed, clip)),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten();
+            local = visual::probe(question.clone(), frame.clone(), view.clone(), clip).await;
         }
         #[cfg(feature = "desktop-check")]
         eprintln!(
@@ -791,7 +522,7 @@ impl DoudiveRuntime {
             view.incomplete,
             view.elements.len()
         );
-        if native_task.is_some() {
+        if local_probe {
             let Some(t) = &local else {
                 return Ok(());
             };
@@ -831,24 +562,8 @@ impl DoudiveRuntime {
             let raw = frame.clone();
             let jpeg =
                 tokio::task::spawn_blocking(move || encode_frame_jpeg(&raw, 1560, 82)).await??;
-            let surface = crate::openai_live_runner::build_egress_surface(
-                self,
-                bridge::frontmost_app_info().map(|p| p.0),
-                bridge::frontmost_bundle_id(),
-                bridge::frontmost_window_id(),
-                Some(geom.display_id),
-            );
-            ensure!(
-                surface.front_pid == Some(pid) && self.guide_epoch.load(Ordering::Acquire) == epoch,
-                "目标窗口已变化，未发送定位请求"
-            );
-            for kind in [
-                crate::task_ledger::EgressKind::TerraKeyframe,
-                crate::task_ledger::EgressKind::AxContext,
-            ] {
-                self.task_ledger
-                    .verify_egress(kind, &surface, Some(share_epoch))?;
-            }
+            validate()?;
+            bridge::set_status(PillStatusCode::Thinking, "Working · 等待视觉定位");
             let result = client
                 .locate(
                     settings.effective_action_model(),
@@ -866,7 +581,7 @@ impl DoudiveRuntime {
         // control can move without materially changing the whole frame.
         // Re-find that exact object, never a recycled ID or a namesake.
         // The synchronous local path already has a fresh observation.
-        if !local_only && ax_enabled {
+        if !local_only && ax_enabled && !simulated {
             let ax = handles.isolated_read();
             let (fresh, ax) = tokio::task::spawn_blocking(move || {
                 let s = ax.retry_frontmost_with_hint(Some(pid), None, geom, 150);
@@ -927,15 +642,16 @@ impl DoudiveRuntime {
         ensure!(
             latest.geometry == geom
                 && (target.id.is_some() || same_region(&frame, &latest, target.rect))
-                && bridge::frontmost_app_info().is_some_and(|a| a.0 == pid)
+                && (simulated || bridge::frontmost_app_info().is_some_and(|a| a.0 == pid))
                 && doudive_vision::luma_diff_ratio(&frame.luma_sig, &latest.luma_sig) < 0.12,
             "窗口已变化，请重新指明目标"
         );
         let checked = window.clone();
-        if !tokio::task::spawn_blocking(move || {
-            checked.as_ref().is_some_and(focus::Surface::current)
-        })
-        .await?
+        if !simulated
+            && !tokio::task::spawn_blocking(move || {
+                checked.as_ref().is_some_and(focus::Surface::current)
+            })
+            .await?
         {
             anyhow::bail!("窗口已变化，请重新指明目标");
         }
@@ -983,29 +699,51 @@ impl DoudiveRuntime {
             target.id.is_some(),
             saved.is_some()
         );
-        if let Some(ids) = native_task {
+        validate()?;
+        if remember {
             ensure!(
-                self.task_ledger.current_ids() == ids
-                    && !self.task_ledger.is_speech_frozen()
-                    && self.task_ledger.share_epoch() == share_epoch
-                    && !self.task_ledger.is_paused()
-                    && !self.task_ledger.is_hard_stopped(),
-                "标注目标已经改变"
+                !self.task_ledger.is_speech_frozen() && !self.task_ledger.is_paused(),
+                "用户正在接管，已停止标注"
             );
         }
         if !self.publish_mark(saved, epoch, || {
-            bridge::overlay_point(epoch, [l, t, r, b], style as i32, &target.tip, &obstacles)
+            let label = if style.needs_caption(&question) {
+                &target.tip
+            } else {
+                ""
+            };
+            #[cfg(test)]
+            if simulated {
+                if !self
+                    .test_scene_override
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|s| s.suppress_marker_receipt)
+                {
+                    self.test_visible_marker.store(epoch, Ordering::Release);
+                }
+                return;
+            }
+            bridge::overlay_point(
+                epoch,
+                [l, t, r, b],
+                style as i32,
+                label,
+                &obstacles,
+                crate::presentation::intent::red_arrow(&question),
+            )
         }) {
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_millis(450);
-        while bridge::visible_marker() != epoch {
+        while !self.marker_visible(epoch) {
             ensure!(
                 self.guide_epoch.load(Ordering::Acquire) == epoch && Instant::now() < deadline,
                 "屏幕标注未能显示，请重新定位"
             );
             tokio::time::sleep(Duration::from_millis(8)).await;
         }
+        validate()?;
         #[cfg(feature = "desktop-check")]
         eprintln!(
             "MARK style={style:?} local={local_only} at={:?} elapsed_ms={} read_ms={read_ms}",
@@ -1025,6 +763,26 @@ impl DoudiveRuntime {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_line_is_not_an_instruction_to_point_at_a_button_or_quote() {
+        for q in [
+            "用红箭头指向第一行，禁止编辑或保存",
+            "请标出第一行文字",
+            "请标记 TextEdit 的第一行",
+        ] {
+            assert!(first_line_request(q), "{q}");
+        }
+        for q in [
+            "用箭头指向第一行的按钮",
+            "请标出第二行",
+            "请指向第三段的第一行",
+            "圈出“第一行”",
+            "标记表格第一行",
+        ] {
+            assert!(!first_line_request(q), "{q}");
+        }
+    }
+
     fn el(id: &str, label: &str, x: i32) -> ReadableElement {
         ReadableElement {
             occluded: false,

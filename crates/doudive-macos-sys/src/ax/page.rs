@@ -141,6 +141,13 @@ impl Document {
         self.current_page(true)
     }
 
+    /// A retained background web area can still answer URL queries. Desktop
+    /// action and completion checks need a positive hit on the original area
+    /// even outside the sites with special-purpose reading policies.
+    pub fn foreground_tab(&self) -> bool {
+        self.verify_page(true, true)
+    }
+
     fn current_page(&self, strict: bool) -> bool {
         self.verify_page(strict, false)
     }
@@ -254,7 +261,9 @@ impl Document {
         self.is_jd_search() && self.reading_hit(x, y)
     }
 
-    fn reading_hit(&self, x: f64, y: f64) -> bool {
+    /// Geometry and focus evidence for an independently authorized scroll.
+    /// No permission to read or navigate a site is conferred by this hit.
+    pub fn reading_hit(&self, x: f64, y: f64) -> bool {
         let (l, t, r, b) = self.viewport;
         if !(l..r).contains(&x)
             || !(t..b).contains(&y)

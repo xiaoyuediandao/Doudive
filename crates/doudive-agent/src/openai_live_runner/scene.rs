@@ -186,6 +186,109 @@ pub(crate) fn build_egress_surface(
     }
 }
 
+/// Short read-only operations outside the planner still pass through the
+/// same egress gate. Retain only the identity observed with the capture.
+/// A later safe window must not authorize an earlier sensitive frame.
+pub(crate) struct ReadSurface {
+    initial: crate::task_ledger::EgressSurface,
+    pub(super) geometry: Option<doudive_vision::DisplayGeometry>,
+    share_epoch: u64,
+}
+
+impl ReadSurface {
+    fn sample(rt: &DoudiveRuntime, display_id: Option<u32>) -> crate::task_ledger::EgressSurface {
+        if cfg!(test) {
+            return build_egress_surface(rt, None, None, None, display_id);
+        }
+        build_egress_surface(
+            rt,
+            bridge::frontmost_app_info().map(|a| a.0),
+            bridge::frontmost_bundle_id(),
+            bridge::frontmost_window_id(),
+            display_id,
+        )
+    }
+
+    pub(super) fn capture(
+        rt: &DoudiveRuntime,
+        geometry: Option<doudive_vision::DisplayGeometry>,
+        share_epoch: u64,
+    ) -> Self {
+        let initial = Self::sample(rt, geometry.map(|g| g.display_id));
+        Self {
+            initial,
+            geometry,
+            share_epoch,
+        }
+    }
+
+    pub(crate) fn bind(
+        rt: &DoudiveRuntime,
+        geometry: Option<doudive_vision::DisplayGeometry>,
+        share_epoch: u64,
+    ) -> Result<Self> {
+        let view = Self::capture(rt, geometry, share_epoch);
+        view.check(rt, &view.initial)?;
+        Ok(view)
+    }
+
+    pub(crate) fn front_pid(&self) -> Option<i32> {
+        self.initial.front_pid
+    }
+
+    fn check(
+        &self,
+        rt: &DoudiveRuntime,
+        surface: &crate::task_ledger::EgressSurface,
+    ) -> Result<()> {
+        use crate::task_ledger::EgressKind;
+        if let Some(geometry) = self.geometry {
+            anyhow::ensure!(
+                rt.settings
+                    .read()
+                    .locked_display_id
+                    .filter(|&id| id != 0)
+                    .is_none_or(|id| id == geometry.display_id),
+                "EGRESS_BLOCKED: 画面不属于选定的显示器"
+            );
+            rt.task_ledger.verify_egress(
+                EgressKind::TerraKeyframe,
+                surface,
+                Some(self.share_epoch),
+            )?;
+        }
+        rt.task_ledger
+            .verify_egress(EgressKind::AxContext, surface, Some(self.share_epoch))
+    }
+
+    pub(crate) fn validate(&self, rt: &DoudiveRuntime) -> Result<()> {
+        self.check(rt, &self.initial)?;
+        if self.geometry.is_some() {
+            #[cfg(test)]
+            let permitted = !rt
+                .test_scene_override
+                .lock()
+                .as_ref()
+                .is_some_and(|s| s.screen_permission_denied);
+            #[cfg(not(test))]
+            let permitted = doudive_macos_sys::check_screen_recording();
+            anyhow::ensure!(permitted, "EGRESS_BLOCKED: 无录屏权限，未使用已缓存画面");
+        }
+        let surface = Self::sample(rt, self.initial.display_id);
+        self.check(rt, &surface)?;
+        anyhow::ensure!(
+            surface.front_pid == self.initial.front_pid
+                && surface.front_bundle == self.initial.front_bundle
+                && surface.window_id == self.initial.window_id
+                && self
+                    .geometry
+                    .is_none_or(|g| rt.frames.latest().is_some_and(|f| f.geometry == g)),
+            "窗口或显示器已变化，已停止使用旧画面"
+        );
+        Ok(())
+    }
+}
+
 /// Re-samples the live frontmost scene immediately before commit using the EXACT SAME two-tier
 /// `(base_window_sig, ax_struct_sig, window_id, recipient_sig)` comparison rule as step start.
 pub(super) fn refresh_scene_before_commit(

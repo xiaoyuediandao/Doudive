@@ -9,7 +9,7 @@ use doudive_config::{resolve_openai_api_key, ModelSpeed, DEFAULT_OPENAI_BASE_URL
 use doudive_vision::DisplayGeometry;
 use std::time::Instant;
 
-fn spoken_fixture(dir: &Path, phrase: &str) -> Vec<f32> {
+pub(super) fn spoken_fixture(dir: &Path, phrase: &str) -> Vec<f32> {
     let path = dir.join("synthetic.wav");
     let status = std::process::Command::new("/usr/bin/say")
         .args([
@@ -36,7 +36,7 @@ fn spoken_fixture(dir: &Path, phrase: &str) -> Vec<f32> {
         .collect()
 }
 
-fn speech_end_ms(pcm: &[f32]) -> u128 {
+pub(super) fn speech_end_ms(pcm: &[f32]) -> u128 {
     pcm.chunks(160)
         .enumerate()
         .filter(|(_, chunk)| {
@@ -45,6 +45,137 @@ fn speech_end_ms(pcm: &[f32]) -> u128 {
         .map(|(n, _)| (n as u128 + 1) * 10)
         .next_back()
         .unwrap()
+}
+
+/// Replay the actual microphone callback cadence through both native providers.
+/// Neither a cloud call nor a real app launch is needed for a verified sequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires installed Mandarin SpeechTranscriber and DOUDIVE_TEST_LOCAL_VOICE=1"]
+async fn device_native_audio_first_action() {
+    use doudive_config::LiveBackendKind::{OpenAi, Volcengine};
+    assert_eq!(
+        std::env::var("DOUDIVE_TEST_LOCAL_VOICE").as_deref(),
+        Ok("1")
+    );
+    doudive_bridge::set_mirror_logs_to_stdout(true);
+    let dir = temp_test_dir("native-voice");
+    let sequence = spoken_fixture(&dir, "先打开计算器然后帮我打开系统设置");
+    let short = spoken_fixture(&dir, "打开计算器。");
+    let mut veto = spoken_fixture(&dir, "不要");
+    veto.resize(speech_end_ms(&veto) as usize * 16 + 16 * 260, 0.);
+    veto.extend_from_slice(&short);
+    let mut pauses = Vec::new();
+    for phrase in ["请你", "帮我", "先别发送"] {
+        pauses.extend(spoken_fixture(&dir, phrase));
+        pauses.resize(speech_end_ms(&pauses) as usize * 16 + 16 * 210, 0.);
+    }
+    for (backend, example, mut pcm) in [
+        (Volcengine, "sequence", sequence.clone()),
+        (OpenAi, "sequence", sequence),
+        (Volcengine, "short", short),
+        (Volcengine, "veto", veto),
+        (Volcengine, "pauses", pauses),
+    ] {
+        let end = speech_end_ms(&pcm);
+        pcm.extend([0.; 16000]);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let rt = DoudiveRuntime::for_isolated_test(
+            tokio::runtime::Handle::current(),
+            &url,
+            dir.join("empty.json"),
+        );
+        let settings = {
+            let mut s = rt.settings.write();
+            s.live_backend = backend;
+            s.base_url = url;
+            s.active_model = "doubao-seed-2-1-lite-ultra-vision-260920".into();
+            s.openai_model = "gpt-6.3-astra".into();
+            s.enable_session_cache = false;
+            s.enable_auto_memory = false;
+            s.clone()
+        };
+        assert!(settings.use_unified_native_audio());
+        *rt.test_scene_override.lock() = Some(TestSceneOverride {
+            front_pid: Some(26),
+            front_bundle: Some("desktop.Fixture".into()),
+            ..Default::default()
+        });
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let out = calls.clone();
+        let weak = Arc::downgrade(&rt);
+        let start = Instant::now();
+        *rt.test_action_intercept.lock() = Some(Arc::new(move |action| {
+            let AgentAction::OpenApp { app_name } = action else {
+                anyhow::bail!("unexpected action")
+            };
+            let id = doudive_macos_sys::input::known_bundle_id(app_name).unwrap();
+            out.lock()
+                .push((start.elapsed().as_millis(), app_name.clone()));
+            *weak.upgrade().unwrap().test_scene_override.lock() = Some(TestSceneOverride {
+                front_pid: Some(101),
+                front_bundle: Some(id.into()),
+                ..Default::default()
+            });
+            Ok("activated synthetic app".into())
+        }));
+        let (wav_tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let forwarded = matches!(example, "veto" | "pauses");
+        if forwarded {
+            *rt.agent_audio_inbox.lock() = Some((101, wav_tx));
+        }
+        let key = rt.openai_key.read().0.clone();
+        rt.attach_synthetic_ears(OpenAiEarsHandle::start(rt.clone(), key, settings));
+        let mut first_task = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        for frame in pcm.chunks(160) {
+            tick.tick().await;
+            rt.handle_bridge_event(BridgeEvent::AudioPcm(frame.to_vec()));
+            if rt.task_ledger.current_ids().0 > 0 {
+                first_task.get_or_insert(start.elapsed().as_millis());
+            }
+        }
+        let entries = calls.lock().clone();
+        println!(
+            "NATIVE {backend:?} {example} end_ms={end} first_task_ms={first_task:?} dispatch={entries:?}"
+        );
+        match example {
+            "veto" | "pauses" => {
+                // A gap can finalize the local word 不要. Resuming must
+                // never promote the remaining 打开计算器 into an action.
+                assert!(entries.is_empty() && first_task.is_none());
+                let packet = received
+                    .try_recv()
+                    .expect("full audio, including the negation");
+                assert!(received.try_recv().is_err());
+                if example == "pauses" {
+                    assert!(packet.hold, "two breaths must not hide a late send veto");
+                }
+                let ms = packet.duration_ms;
+                let expected: Vec<_> = pcm[..ms as usize * 16]
+                    .iter()
+                    .map(|s| (s * 32767.) as i16)
+                    .collect();
+                assert!(ms as u128 > end);
+                assert!(packet.wav == doudive_audio::encode_wav_16k_mono(&expected));
+            }
+            "short" => assert!(
+                matches!(entries.as_slice(), [(at, name)] if *at >= end && *at < end + 460 && name == "计算器")
+            ),
+            _ => assert!(matches!(entries.as_slice(), [(at, first), (second, next)]
+                if *at < end && first == "计算器" && *second > end && *second < end + 460 && next == "系统设置")),
+        }
+        if !forwarded {
+            assert!(rt.task_ledger.is_verified_done_or_answered().is_some());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                .await
+                .is_err()
+        );
+        rt.stop_active_task();
+    }
+    let _ = fs::remove_dir_all(dir);
 }
 
 /// Optional installed-asset check. No network connection, microphone or

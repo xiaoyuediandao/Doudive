@@ -378,13 +378,72 @@ async fn explicit_arrow_must_not_finish_by_summary_alone() {
     );
 }
 #[tokio::test]
+async fn location_has_one_bare_arrow_even_if_extra_tools_arrive_out_of_order() {
+    let (rt, li, dir, _) = fixture("exclusive-marker").await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let capture = seen.clone();
+    *rt.test_action_intercept.lock() = Some(Arc::new(move |action| {
+        capture.lock().push(action.clone());
+        Ok("visible".into())
+    }));
+    rt.submit_turn(UserInputTurn::Text("Evolving 在哪？".into()));
+    let mut ws = accept(&li).await;
+    let req = request(&mut ws).await;
+    assert!(has_tool(&req, "annotate_callout") && !has_tool(&req, "present_brief"));
+    let brief = |id| {
+        fn_call_item(
+            id,
+            "present_brief",
+            json!({"title":"模型位置","sections":[{"heading":"位置","body":"第二张卡片"}]}),
+        )
+    };
+    send_ws_turn(&mut ws,"resp_1",vec![
+        brief("b1"),
+        fn_call_item("a1","annotate_callout",json!({"x":810,"y":301,"style":"frame","target":"Evolving","tip":"在这里","step_number":3,"wait_for_user":true})),
+        arrow("extra"),brief("b2"),done("d","在第二张卡片")
+    ],None).await;
+    wait_for_outer_turn(&rt, Duration::from_secs(3)).await;
+    assert!(
+        matches!(seen.lock().as_slice(),[AgentAction::AnnotateCallout{style,tip,wait_for_user:false,step_number:None,..}] if style=="arrow" && tip.is_empty())
+    );
+    assert!(rt.brief_push_log.lock().is_empty());
+    assert!(rt.task_ledger.is_verified_done_or_answered().is_some());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn batch_presentation_needs_every_mark_and_finishes_on_the_native_receipt() {
+    let (rt, li, dir, log) = fixture("batch-marker").await;
+    rt.submit_turn(UserInputTurn::Text("圈出三个按钮".into()));
+    let mut ws = accept(&li).await;
+    let req = request(&mut ws).await;
+    assert!(has_tool(&req, "screen_draw") && !has_tool(&req, "gui_click"));
+    let batch = |id, count| {
+        let items: Vec<_> = (0..count)
+            .map(|n| json!({"kind":"rect","x1":130+n*190,"y1":200,"x2":210+n*190,"y2":250}))
+            .collect();
+        fn_call_item(id, "screen_draw", json!({"elements":items}))
+    };
+    send_ws_turn(&mut ws, "one", vec![batch("partial", 2)], None).await;
+    let retry = request(&mut ws).await;
+    assert!(retry.to_string().contains("数量") || rt.task_ledger.presentation().point);
+    assert!(rt.task_ledger.is_verified_done_or_answered().is_none());
+    send_ws_turn(&mut ws, "two", vec![batch("complete", 3)], None).await;
+    wait_for_outer_turn(&rt, Duration::from_secs(3)).await;
+    assert!(rt.task_ledger.is_verified_done_or_answered().is_some());
+    assert!(rt.brief_push_log.lock().is_empty());
+    assert!(log.lock().is_empty(), "a direct mark cannot issue OS input");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn control_arrow_and_brief_can_be_dispatched() {
     let (rt, li, dir, log) = fixture("arrow_positive").await;
     let (lost, _) = tokio::sync::watch::channel(false);
     rt.deliver_streaming_clause_with_seq(
         &AtomicBool::new(true),
         &lost,
-        "指给我看，直接画个箭头指出设置在哪？",
+        "用箭头指出设置在哪，并给我简报解释一下。",
         None,
     );
     let mut ws = accept(&li).await;
@@ -1606,7 +1665,9 @@ async fn controls_stress_ordered_work_and_stop_never_wait_for_a_late_response() 
     let post = rt.ui_handler().unwrap();
     let mut start_times = Vec::new();
     let mut stop_times = Vec::new();
-    for _ in 0..30 {
+    let mut attempts = Vec::with_capacity(30);
+    let mut previous_id = 0;
+    for cycle in 1..=30 {
         let started = Instant::now();
         post(BridgeEvent::TextSubmit("点击设置".to_owned()));
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -1616,17 +1677,37 @@ async fn controls_stress_ordered_work_and_stop_never_wait_for_a_late_response() 
         })
         .await
         .unwrap();
-        start_times.push(started.elapsed().as_micros());
+        let ready_us = started.elapsed().as_micros();
+        start_times.push(ready_us);
         let mut ws = accept(&li).await;
         let _ = request(&mut ws).await;
+        let id = rt.task_ledger.current_ids().0;
         let now = Instant::now();
         post(BridgeEvent::StopClicked);
         assert!(rt.task_ledger.is_hard_stopped());
-        stop_times.push(now.elapsed().as_micros());
-        let _=ws.send(Message::Text(json!({"type":"response.output_item.done","item":fn_call_item("late","gui_click",json!({"x":140,"y":232,"target":"设置"}))}).to_string().into())).await;
+        let stop_us = now.elapsed().as_micros();
+        stop_times.push(stop_us);
+        let detached = rt.agent_inbox.lock().is_none() && rt.agent_audio_inbox.lock().is_none();
+        let phase = rt.task_ledger.current_phase();
+        let outer = rt.last_outer_status.lock().clone();
+        let cancelled = phase == Some(crate::task_ledger::TaskPhase::Cancelled)
+            && outer.as_deref() == Some("Cancelled");
+        let terminal_us = now.elapsed().as_micros();
+        assert!(
+            detached && cancelled,
+            "cycle={cycle} detached={detached} phase={phase:?} outer={outer:?} stop_us={stop_us}"
+        );
+        let offered=ws.send(Message::Text(json!({"type":"response.output_item.done","item":fn_call_item("late","gui_click",json!({"x":140,"y":232,"target":"设置"}))}).to_string().into())).await.is_ok();
         until(|| !rt.is_task_running() && rt.agent_inbox.lock().is_none()).await;
-        assert!(log.lock().is_empty());
+        let dispatches = log.lock().len();
+        assert_eq!(dispatches, 0);
+        assert!(id > previous_id, "the next cycle must own a fresh task");
+        previous_id = id;
+        attempts.push(json!({"cycle":cycle,"task":id,"ready_us":ready_us,"stop_us":stop_us,
+            "terminal_us":terminal_us,"late_write_ok":offered,"detached":detached,"cancelled":cancelled,
+            "dispatches":dispatches,"elapsed_us":started.elapsed().as_micros()}));
     }
+    println!("LOCAL_SAMPLES {}", serde_json::Value::Array(attempts));
     for (name, mut samples) in [("start", start_times), ("stop", stop_times)] {
         samples.sort_unstable();
         println!(
@@ -1922,8 +2003,7 @@ fn navigation_control(id: &str, title: &str, x: i32) -> doudive_macos_sys::Reada
 }
 
 #[tokio::test]
-#[ignore = "retired native_action 16-word local shortcut disabled in A/B branch"]
-async fn known_controls_and_wheel_skip_the_network_and_use_the_original_write_gate() {
+async fn bound_voice_navigation_uses_the_original_write_gate_once() {
     for (n, goal) in ["点一下设置", "往下翻一页", "返回上一页"]
         .into_iter()
         .enumerate()
@@ -1938,7 +2018,16 @@ async fn known_controls_and_wheel_skip_the_network_and_use_the_original_write_ga
             out.lock().push(action.clone());
             Ok("acknowledged by target".into())
         }));
-        rt.submit_turn(UserInputTurn::Text(goal.into()));
+        *rt.speech_scene.lock() = crate::native_action::Scene::capture(&rt);
+        let scene = crate::native_action::bind_navigation(&rt, goal).unwrap();
+        let (lost, _) = tokio::sync::watch::channel(false);
+        rt.deliver_bound_navigation(
+            &AtomicBool::new(true),
+            &lost,
+            goal.into(),
+            scene.clone(),
+            Some(Instant::now()),
+        );
         wait_for_outer_turn(&rt, Duration::from_secs(2)).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(45), listener.accept())
@@ -1946,12 +2035,15 @@ async fn known_controls_and_wheel_skip_the_network_and_use_the_original_write_ga
                 .is_err(),
             "{goal}"
         );
-        let actions = actions.lock();
         assert!(
             rt.task_ledger.is_verified_done_or_answered().is_some(),
             "{goal} {:?}",
             rt.task_ledger.current_phase()
         );
+        // A delayed echo may still hold a clone of the original scene.
+        rt.deliver_bound_navigation(&AtomicBool::new(true), &lost, goal.into(), scene, None);
+        wait_for_outer_turn(&rt, Duration::from_secs(2)).await;
+        let actions = actions.lock();
         assert_eq!(actions.len(), 1);
         match (&actions[0], n) {
             (AgentAction::Click { x, y, target }, 0) => {
@@ -1971,22 +2063,26 @@ async fn known_controls_and_wheel_skip_the_network_and_use_the_original_write_ga
 }
 
 #[tokio::test]
-async fn ambiguous_or_hidden_target_must_not_take_a_local_click() {
-    for n in 0..3 {
+async fn only_complete_unambiguous_controls_can_bind_and_typed_turns_never_use_them() {
+    for n in 0..7 {
         let (rt, li, dir, log) = fixture(&format!("local-nav-ambiguous-{n}")).await;
         let mut ax = chrome();
         let mut el = navigation_control("e1", "设置", 327);
-        if n == 0 {
-            ax.elements.push(navigation_control("e2", "设置", 588));
-        }
-        if n == 1 {
-            el.occluded = true;
-        }
-        if n == 2 {
-            el.title = "设置并支付".into();
+        match n {
+            0 => ax.elements.push(navigation_control("e2", "设置", 588)),
+            1 => el.occluded = true,
+            2 => el.title = "设置并支付".into(),
+            3 => el.enabled = false,
+            4 => ax.incomplete = true,
+            5 => el.x2 = el.cx - 1,
+            _ => {}
         }
         ax.elements.push(el);
         *rt.test_ax_override.lock() = Some(Arc::new(ax));
+        *rt.speech_scene.lock() = crate::native_action::Scene::capture(&rt);
+        if n < 6 {
+            assert!(crate::native_action::bind_navigation(&rt, "点击设置").is_none());
+        }
         rt.submit_turn(UserInputTurn::Text("点击设置".into()));
         let mut ws = accept(&li).await;
         let _ = request(&mut ws).await;
@@ -2040,25 +2136,58 @@ async fn routine_browser_navigation_retries_without_bypassing_a_real_blocker() {
 }
 
 #[tokio::test]
-#[ignore = "retired native_action 16-word local shortcut disabled in A/B branch"]
 async fn voice_navigation_is_bound_to_the_heard_window_and_the_original_hit() {
-    for mode in 0..4 {
+    for mode in 0..15 {
         let (rt, li, dir, log) = fixture(&format!("spoken-identity-{mode}")).await;
+        if mode == 11 {
+            rt.task_ledger
+                .grant_screen_share(crate::task_ledger::ShareScopeMode::BoundWindow {
+                    pid: 884,
+                    window_id: 999,
+                });
+        }
         let mut ax = chrome();
         ax.elements.push(navigation_control("e1", "设置", 451));
         *rt.test_ax_override.lock() = Some(Arc::new(ax));
         *rt.speech_scene.lock() = Some(crate::native_action::Scene::capture(&rt).unwrap());
         let goal = "帮我点一下设置";
         let scene = crate::native_action::bind_navigation(&rt, goal).unwrap();
-        if mode == 1 {
-            rt.test_scene_override.lock().as_mut().unwrap().window_id = Some(505);
-        } else if mode == 2 {
-            let mut next = chrome();
-            next.elements.push(navigation_control("e1", "设置", 654));
-            *rt.test_ax_override.lock() = Some(Arc::new(next));
-        } else if mode == 3 {
-            rt.settings.write().enable_ax_tree = false;
+        match mode {
+            1 => rt.test_scene_override.lock().as_mut().unwrap().window_id = Some(505),
+            2 => {
+                let mut next = chrome();
+                next.elements.push(navigation_control("e1", "设置", 654));
+                *rt.test_ax_override.lock() = Some(Arc::new(next));
+            }
+            3 => rt.settings.write().enable_ax_tree = false,
+            4 => {
+                rt.task_ledger.revoke_screen_share();
+            }
+            5 => {
+                rt.test_scene_override
+                    .lock()
+                    .as_mut()
+                    .unwrap()
+                    .focus_ambiguous = true
+            }
+            6 => {
+                rt.test_scene_override
+                    .lock()
+                    .as_mut()
+                    .unwrap()
+                    .screen_has_sensitive_window = true
+            }
+            7 => rt
+                .user_speaking
+                .store(true, std::sync::atomic::Ordering::Release),
+            8 => rt.interrupt.invalidate_input(),
+            9 => rt.settings.write().custom_instructions = "每一步都先问我再执行".into(),
+            12 => rt.settings.write().locked_display_id = Some(u32::MAX),
+            13 => rt.settings.write().require_wake_word = true,
+            14 => rt.test_scene_override.lock().as_mut().unwrap().front_pid = Some(897),
+            _ => {}
         }
+        let goal = if mode == 10 { "点击帮助" } else { goal };
         let (lost, _) = tokio::sync::watch::channel(false);
         rt.deliver_bound_navigation(&AtomicBool::new(true), &lost, goal.into(), scene, None);
         wait_for_outer_turn(&rt, Duration::from_secs(2)).await;
@@ -2079,11 +2208,67 @@ async fn voice_navigation_is_bound_to_the_heard_window_and_the_original_hit() {
 }
 
 #[tokio::test]
+async fn voice_navigation_is_cancelled_by_a_new_utterance_or_pending_correction() {
+    let (rt, _li, dir, log) = fixture("voice-nav-stale").await;
+    let mut exec = Execution::for_isolated_test(rt.clone());
+    let settings = rt.settings.read().clone();
+    let goal = "往下翻一页";
+    rt.task_ledger.begin_task(goal);
+    let (tx, inbox) = tokio::sync::mpsc::unbounded_channel();
+    *rt.agent_inbox.lock() = Some((7, tx.clone()));
+    for pending_text in [false, true] {
+        *rt.speech_scene.lock() = crate::native_action::Scene::capture(&rt);
+        exec.voice_scene = Some(crate::native_action::bind_navigation(&rt, goal).unwrap());
+        let freeze = rt.task_ledger.freeze_for_speech();
+        if pending_text {
+            tx.send("别动了".to_string()).unwrap();
+            rt.task_ledger.release_speech_freeze(freeze);
+        }
+        assert!(!crate::native_action::try_action(&exec, goal, &settings, "", 7, &inbox).await);
+        if !pending_text {
+            rt.task_ledger.release_speech_freeze(freeze);
+            // Releasing the freeze must not revive a cancelled phrase.
+            assert!(!crate::native_action::try_action(&exec, goal, &settings, "", 7, &inbox).await);
+        }
+    }
+    assert!(log.lock().is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn uncertain_navigation_receipt_never_retries_or_hands_off_to_the_model() {
+    let (rt, listener, dir, log) = fixture("voice-nav-uncertain").await;
+    let mut ax = chrome();
+    ax.elements.push(navigation_control("e1", "帮助", 451));
+    *rt.test_ax_override.lock() = Some(Arc::new(ax));
+    let calls = log.clone();
+    *rt.test_action_intercept.lock() = Some(Arc::new(move |action| {
+        calls.lock().push(action.short_description());
+        anyhow::bail!("target stopped responding after mouse-down")
+    }));
+    *rt.speech_scene.lock() = crate::native_action::Scene::capture(&rt);
+    let goal = "点一下帮助";
+    let scene = crate::native_action::bind_navigation(&rt, goal).unwrap();
+    let (lost, _) = tokio::sync::watch::channel(false);
+    rt.deliver_bound_navigation(&AtomicBool::new(true), &lost, goal.into(), scene, None);
+    wait_for_outer_turn(&rt, Duration::from_secs(2)).await;
+    assert_eq!(log.lock().len(), 1);
+    assert!(rt.task_ledger.is_paused());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), listener.accept())
+            .await
+            .is_err()
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn alternative_spelling_needs_a_unique_visible_navigation_target_and_same_verb() {
     let (rt, _li, dir, _log) = fixture("voice-nbest").await;
     for mode in 0..4 {
         let mut ax = chrome();
         ax.elements.push(navigation_control("e1", "帮助", 451));
+        ax.elements.push(navigation_control("e4", "下一页", 710));
         if mode == 1 {
             ax.elements.push(navigation_control("e2", "帮主", 320));
         }
@@ -2105,9 +2290,128 @@ async fn alternative_spelling_needs_a_unique_visible_navigation_target_and_same_
             ("点帮主", "点帮助然后继续"),
             ("点发松", "点发送"),
             ("点击设", "点击设置"),
+            ("点下一步", "点下一页"),
         ] {
             assert!(decide(heard, alt).is_none(), "{heard}");
         }
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+/// Hold a synthetic request open while the speaker cancels its permission
+/// to send. No provider, real microphone or desktop action is involved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires installed Mandarin dictation and DOUDIVE_TEST_LOCAL_VOICE=1"]
+async fn device_speech_freezes_and_vetoes_an_active_send() {
+    use super::live_provider_acceptance::{speech_end_ms, spoken_fixture};
+    use crate::openai_live_runner::OpenAiEarsHandle;
+    use crate::orchestrator::NativeAudioPacket;
+    use doudive_bridge::BridgeEvent;
+    assert_eq!(
+        std::env::var("DOUDIVE_TEST_LOCAL_VOICE").as_deref(),
+        Ok("1")
+    );
+    doudive_bridge::set_mirror_logs_to_stdout(true);
+    let (rt, li, dir, log) = fixture("device-hold").await;
+    let settings = {
+        let mut s = rt.settings.write();
+        s.openai_model = "gpt-6.3-astra".into();
+        s.enable_system_one_probe = false;
+        s.enable_session_cache = false;
+        s.clone()
+    };
+    let mut pcm = spoken_fixture(&dir, "先别发送。");
+    let end = speech_end_ms(&pcm);
+    pcm.extend([0.; 16000]);
+    rt.frames
+        .push_bgra(160, 100, 640, Default::default(), vec![60; 160 * 100 * 4]);
+    rt.deliver_native_audio(
+        &AtomicBool::new(true),
+        NativeAudioPacket {
+            wav: doudive_audio::encode_wav_16k_mono(&[0; 3200]),
+            duration_ms: 200,
+            speech_end: Instant::now(),
+            hold: false,
+        },
+        None,
+        None,
+        None,
+    );
+    let mut ws = accept(&li).await;
+    let _ = request(&mut ws).await;
+    assert!(rt.is_task_running() && rt.task_ledger.is_send_authorized());
+    let key = rt.openai_key.read().0.clone();
+    rt.attach_synthetic_ears(OpenAiEarsHandle::start(rt.clone(), key, settings));
+    let began = Instant::now();
+    let mut frozen = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    for packet in pcm.chunks(160) {
+        tick.tick().await;
+        rt.handle_bridge_event(BridgeEvent::AudioPcm(packet.to_vec()));
+        if rt.task_ledger.is_speech_frozen() {
+            frozen.get_or_insert(began.elapsed().as_millis());
+        }
+    }
+    println!("NATIVE active hold end_ms={end} frozen_ms={frozen:?}");
+    assert!(frozen.is_some_and(|at| at < end));
+    assert!(!rt.task_ledger.is_speech_frozen());
+    rt.task_ledger.apply_native_audio_send_policy(false);
+    assert!(
+        !rt.task_ledger.is_send_authorized(),
+        "send must remain vetoed"
+    );
+    assert!(log.lock().is_empty());
+    rt.stop_active_task();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn native_voice_handoff_carries_each_clip_once_and_skips_only_the_verified_echo() {
+    use crate::orchestrator::NativeAudioPacket;
+    let (rt, li, dir, log) = fixture("speech-handoff").await;
+    rt.settings.write().openai_model = "gpt-6.3-astra".into();
+    rt.frames
+        .push_bgra(160, 100, 640, Default::default(), vec![60; 160 * 100 * 4]);
+    let source = AtomicBool::new(true);
+    // Simulate a second clause arriving before the model task can even poll.
+    for n in 1..=3 {
+        rt.deliver_native_audio(
+            &source,
+            NativeAudioPacket {
+                wav: doudive_audio::encode_wav_16k_mono(&[n; 3200]),
+                duration_ms: 200,
+                speech_end: Instant::now(),
+                hold: n == 3,
+            },
+            None,
+            (n == 1).then(|| crate::native_launch::Opened {
+                name: "谷歌浏览器".into(),
+                bundle: "com.google.Chrome".into(),
+            }),
+            None,
+        );
+    }
+    let mut ws = accept(&li).await;
+    let first = request(&mut ws).await;
+    let json = first.to_string();
+    assert!(json.contains("[本机回执]") && json.contains("谷歌浏览器"));
+    assert_eq!(json.matches("data:audio/wav;base64,").count(), 3);
+    assert!(!rt.task_ledger.is_send_authorized());
+    let echo = fn_call_item("echo", "gui_open_app", json!({"app_name":"Google Chrome"}));
+    send_ws_turn(&mut ws, "voice", vec![echo, arrow("after")], None).await;
+    let next = request(&mut ws).await.to_string();
+    assert!(next.contains("Already opened and verified"));
+    assert!(!next.contains("data:audio/wav;base64,"));
+    assert_eq!(
+        log.lock().len(),
+        1,
+        "only the follow-up arrow should be dispatched"
+    );
+    send_ws_turn(&mut ws, "finish", vec![done("done", "")], None).await;
+    wait_for_outer_turn(&rt, Duration::from_secs(3)).await;
+    assert!(rt.task_ledger.is_verified_done_or_answered().is_some());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[path = "desktop_regressions/mod.rs"]
+mod desktop_regressions;

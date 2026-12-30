@@ -209,7 +209,9 @@ impl Scan {
             CursorMode::Secondary => Some(Arc::new(|x, y| bridge::overlay_move_cursor(x, y, true))),
             CursorMode::System => None,
         };
-        let input = InputController::new(permit, cursor).with_extra_abort(Some(self.barge.clone()));
+        let input = InputController::new(permit, cursor)
+            .with_extra_abort(Some(self.barge.clone()))
+            .with_policy_abort(ctx.ticket.input_revoked.clone());
         let _pass = bridge::PillPassThrough::acquire();
         let speed = self.rt.settings.read().action_speed;
         input.scroll_if((x, y), "down", amount, speed, || {
@@ -511,7 +513,9 @@ impl Scan {
             .interrupt
             .input_flag_for_epoch(&ctx.owner_token, false, ctx.ticket.takeover_epoch)
             .context("HUMAN_TAKEOVER: 已取消搜索")?;
-        let input = InputController::new(permit, None).with_extra_abort(Some(self.barge.clone()));
+        let input = InputController::new(permit, None)
+            .with_extra_abort(Some(self.barge.clone()))
+            .with_policy_abort(ctx.ticket.input_revoked.clone());
         ensure!(!interrupted(), "STALE_INTENT: 已停止搜索");
         self.check(CheckStage::FinalCommit)?;
         let timer = Instant::now();

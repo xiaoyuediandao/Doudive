@@ -288,6 +288,17 @@ impl AudioPipeline {
         s.utterance.clone()
     }
 
+    /// Reopen a prematurely finalized local preview after a breath. Return
+    /// the entire prefix or nothing. Never turn a suffix into a new request.
+    pub fn preview_prefix(&self) -> Option<Vec<f32>> {
+        let s = self.inner.lock();
+        (s.utterance_mode
+            && s.in_speech
+            && !s.overflow
+            && s.utterance.len() <= SAMPLE_RATE as usize * 4)
+            .then(|| s.utterance.iter().map(|&v| f32::from(v) / 32768.).collect())
+    }
+
     /// Only a timing hint for downstream local readers. This neither
     /// closes the turn nor exposes audio or inferred words.
     pub fn pending_pause(&self) -> Option<(u64, u64)> {
@@ -630,6 +641,10 @@ impl AudioPipeline {
             || awaiting_address && phrase < SAMPLE_RATE as usize * 3 / 2
         {
             SAMPLE_RATE as usize * 68 / 100
+        } else if s.utterance_mode && brief {
+            // Here brief requires a complete on-device final covering the
+            // last voiced sample. A Live partial never gets this privilege.
+            SAMPLE_RATE as usize / 5
         } else if phrase > 5 * SAMPLE_RATE as usize {
             SAMPLE_RATE as usize * 46 / 100
         } else if s.streaming && !brief {

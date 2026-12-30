@@ -1,6 +1,7 @@
 #import "doudive_bridge.h"
 #import "doudive_theme.h"
 #import "doudive_placement.h"
+#import "doudive_marker.h"
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
@@ -253,7 +254,11 @@ static const CGFloat DDBubbleInsetX = 18;
 }
 
 - (void)colorShape:(CAShapeLayer *)shape {
-    if ([shape.name isEqual:@"spotlight"]) return;
+    if ([shape.name isEqual:@"spotlight"] || [shape.name isEqual:@"marker_edge"]) return;
+    if ([shape.name isEqual:@"marker"]) {
+        shape.strokeColor=self.themeAccent.CGColor;
+        return;
+    }
     if ([shape.name isEqual:@"callout_halo"]) {
         shape.strokeColor = [self.themeBg colorWithAlphaComponent:0.96].CGColor;
         shape.fillColor = NSColor.clearColor.CGColor;
@@ -323,8 +328,8 @@ static const CGFloat DDBubbleInsetX = 18;
 - (NSArray<NSValue *> *)occupiedFrames {
     NSMutableArray *frames = [NSMutableArray array];
     for (CALayer *other in self.annotationsRoot.sublayers) {
-        if ([other.name isEqual:@"spotlight"] || [other.name isEqual:@"ripple"] || [other.name isEqual:@"callout_halo"]) continue;
-        CGRect avoid = [other.name isEqual:@"arrow"]
+        if ([other.name isEqual:@"spotlight"] || [other.name isEqual:@"ripple"] || [other.name isEqual:@"callout_halo"] || [other.name isEqual:@"marker_edge"]) continue;
+        CGRect avoid = ([other.name isEqual:@"arrow"] || [other.name isEqual:@"marker"])
             ? CGPathGetPathBoundingBox(((CAShapeLayer *)other).path) : other.frame;
         [frames addObject:[NSValue valueWithRect:CGRectInset(avoid, -8, -8)]];
     }
@@ -409,6 +414,8 @@ static _Atomic(bool) gOverlayCursorVisible = false;
 static _Atomic uint64_t gAnnotationNext = 1;
 static _Atomic uint64_t gAnnotationCancelledBefore = 0;
 static _Atomic uint64_t gAnnotationReceipts[128];
+static BOOL gAnnotationFading = NO; // main queue only
+static void DDClearOverlayLayers(void);
 
 bool doudive_annotation_mounted(uint64_t receipt) {
     return receipt && receipt >= atomic_load(&gAnnotationCancelledBefore)
@@ -420,6 +427,9 @@ static uint64_t DDQueueAnnotation(dispatch_block_t draw) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayView || gOverlayView.hidden
             || gOverlayView.window != gOverlayWin || receipt < atomic_load(&gAnnotationCancelledBefore)) return;
+        // Cancel the old fade before appending a new batch. Simply removing
+        // its animation would restore the old ink next to the new marker.
+        if (gAnnotationFading) DDClearOverlayLayers();
         CALayer *root = gOverlayView.annotationsRoot;
         NSUInteger count = root.sublayers.count;
         draw();
@@ -467,7 +477,8 @@ static CGPoint DDCalloutEdge(CGRect r, CGPoint point) {
 static void DDFadeOutAnnotations(uint64_t epoch) {
     if (!gOverlayView || gAnnotationEpoch != epoch) return;
     DDClearCalloutMonitors();
-    if (gOverlayView.annotationsRoot.sublayers.count == 0) return;
+    if (!gOverlayView.annotationsRoot.sublayers.count || gAnnotationFading) return;
+    gAnnotationFading = YES;
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     fade.fromValue = @(1.0f);
     fade.toValue = @(0.0f);
@@ -478,15 +489,7 @@ static void DDFadeOutAnnotations(uint64_t epoch) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.33 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (!gOverlayView || gAnnotationEpoch != epoch) return;
-        NSArray<CALayer *> *subs = [gOverlayView.annotationsRoot.sublayers copy];
-        for (CALayer *l in subs) {
-            [l removeFromSuperlayer];
-        }
-        [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        gOverlayView.annotationsRoot.opacity = 1.0f;
-        [CATransaction commit];
+        DDClearOverlayLayers();
     });
 }
 
@@ -500,7 +503,7 @@ static void DDScheduleAnnotationAutoFade(void) {
     [CATransaction setDisableActions:YES];
     gOverlayView.annotationsRoot.opacity = 1.0f;
     [CATransaction commit];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, DDMarkerLifetime),
                    dispatch_get_main_queue(), ^{
         DDFadeOutAnnotations(epoch);
     });
@@ -513,7 +516,7 @@ static void DDArmCalloutAutoDismiss(uint64_t epoch) {
                    dispatch_get_main_queue(), ^{
         if (!gOverlayView || gAnnotationEpoch != epoch) return;
         gCalloutClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:
-            (NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown) handler:^(NSEvent *e) {
+            (NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskScrollWheel) handler:^(NSEvent *e) {
                 (void)e;
                 if (gAnnotationEpoch == epoch) DDFadeOutAnnotations(epoch);
             }];
@@ -528,7 +531,29 @@ static void DDArmCalloutAutoDismiss(uint64_t epoch) {
     });
 }
 
-void doudive_overlay_init(void) {
+static void DDClearOverlayLayers(void) {
+    if (!gOverlayView) return;
+    ++gAnnotationEpoch;
+    gAnnotationFading = NO;
+    // Only this queue publishes receipts. Invalidate mounted layers without
+    // cancelling a successor submitted from another thread but not drawn yet.
+    for (size_t i=0;i<sizeof gAnnotationReceipts/sizeof *gAnnotationReceipts;i++) {
+        atomic_store(&gAnnotationReceipts[i],0);
+    }
+    gCalloutAvoid = NSZeroRect;
+    DDClearCalloutMonitors();
+    [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    gOverlayView.annotationsRoot.opacity = 1.0f;
+    [CATransaction commit];
+    NSArray<CALayer *> *subs = [gOverlayView.annotationsRoot.sublayers copy];
+    for (CALayer *l in subs) {
+        [l removeFromSuperlayer];
+    }
+}
+
+static void DDInitOverlay(NSNotificationCenter *workspace, NSNotificationCenter *application) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gOverlayWin) return;
         NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
@@ -552,11 +577,30 @@ void doudive_overlay_init(void) {
 
         DoudiveOverlayView *view = [[DoudiveOverlayView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
         win.contentView = view;
-        [win orderFrontRegardless];
+        DD_PRESENT_MARKER_WINDOW(win);
 
         gOverlayWin = win;
         gOverlayView = view;
+
+        // The overlay lives for the process. An app can stay frontmost while
+        // Spaces or display geometry change. Retire stale coordinates now,
+        // including work queued before this notification, without clearing cards.
+        void (^changed)(NSNotification *) = ^(NSNotification *note) {
+            (void)note;
+            atomic_store(&gAnnotationCancelledBefore,atomic_load(&gAnnotationNext));
+            doudive_guide_clear();
+            DDSkydiveRetireSpatialMarks();
+            DDClearOverlayLayers();
+        };
+        [workspace addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:changed];
+        [application addObserverForName:NSApplicationDidChangeScreenParametersNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:changed];
     });
+}
+
+void doudive_overlay_init(void) {
+    DDInitOverlay(NSWorkspace.sharedWorkspace.notificationCenter, NSNotificationCenter.defaultCenter);
 }
 
 // Repositions the single borderless overlay window onto whichever NSScreen contains `(lx, ly)`
@@ -721,7 +765,7 @@ uint64_t doudive_overlay_add_arrow(double lx1, double ly1, double lx2, double ly
 // and a crisp contrast-haloed animated leader arrow shooting from the Tips pill into the target.
 uint64_t doudive_overlay_add_callout(double lx1, double ly1, double lx2, double ly2, int32_t style, int32_t step_number, bool spotlight, const char *tip) {
     NSString *lbl = tip ? [NSString stringWithUTF8String:tip] : @"";
-    if (!lbl.length) return 0;
+    if (!lbl.length && (step_number || style==DDGuideCheck)) return 0;
     return DDQueueAnnotation(^{
         if (!gOverlayView) return;
         CGPoint orig = DDOverlayOriginForPoint((lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5);
@@ -753,11 +797,22 @@ uint64_t doudive_overlay_add_callout(double lx1, double ly1, double lx2, double 
             [gOverlayView.annotationsRoot addSublayer:dim];
         }
 
+        if (!lbl.length) {
+            CGRect area=DDOverlayBox(lx1-orig.x,ly1-orig.y,lx2-orig.x,ly2-orig.y,1);
+            DDMarkerLeader leader=DDMarkerPlace(gOverlayView.bounds,DDMarkerOutline(area,style),[gOverlayView occupiedFrames]);
+            CGPathRef path=DDMarkerCreatePath(area,style,leader);
+            for (CALayer *layer in DDMarkerLayers(gOverlayView.bounds,path,gOverlayView.themeAccent,style==DDGuideArrow?3.2:2.5,0))
+                [gOverlayView.annotationsRoot addSublayer:layer];
+            CGPathRelease(path);
+            doudive_pill_avoid(CGRectGetMidX(area)+orig.x,CGRectGetMidY(area)+orig.y);
+            DDScheduleAnnotationAutoFade();
+            DDArmCalloutAutoDismiss(gAnnotationEpoch);
+            return;
+        }
+
         // 1) Target frame or circle (style: 0=frame, 1=arrow-only, 2=circle, 3=both, 4=check)
         if (style != 1) {
-            BOOL circle = (style == 2 || style == 3)
-                && CGRectGetWidth(target) < 1.65 * CGRectGetHeight(target)
-                && CGRectGetHeight(target) < 1.65 * CGRectGetWidth(target);
+            BOOL circle = style == DDGuideCircle || style == DDGuideBoth;
             CGFloat corner = MIN(14.0, floor(MIN(CGRectGetWidth(target), CGRectGetHeight(target)) * 0.35));
             CGRect outlineRect = circle ? CGRectInset(target, -4, -4) : target;
             CGPathRef tp = circle
@@ -833,7 +888,8 @@ uint64_t doudive_overlay_add_callout(double lx1, double ly1, double lx2, double 
         }
         card.frame = bestFrame;
 
-        // 3) Leader arrow shooting from Tips card edge straight to target edge
+        // 3) A label for a circle or frame does not imply an additional arrow.
+        if (DDMarkerHasArrow(style)) {
         CGPoint cardCenter = CGPointMake(CGRectGetMidX(bestFrame), CGRectGetMidY(bestFrame));
         CGPoint targetCenter = CGPointMake(tx, ty);
         CGPoint from = DDCalloutEdge(CGRectInset(bestFrame, -4, -4), targetCenter);
@@ -883,14 +939,13 @@ uint64_t doudive_overlay_add_callout(double lx1, double ly1, double lx2, double 
 
         [gOverlayView.annotationsRoot addSublayer:aHalo];
         [gOverlayView.annotationsRoot addSublayer:arrow];
+        }
         [gOverlayView.annotationsRoot addSublayer:card];
 
         CGRect reserved = CGRectUnion(target, card.frame);
         gCalloutAvoid = NSMakeRect(NSMinX(gOverlayWin.frame)+CGRectGetMinX(reserved),
             NSMaxY(gOverlayWin.frame)-CGRectGetMaxY(reserved), reserved.size.width, reserved.size.height);
         doudive_pill_avoid(tx + orig.x, ty + orig.y);
-        // Subtle arrival pulse right where the leader arrow meets the target.
-        doudive_overlay_click_ripple(to.x + orig.x, to.y + orig.y);
         DDScheduleAnnotationAutoFade();
         DDArmCalloutAutoDismiss(gAnnotationEpoch);
     });
@@ -979,19 +1034,7 @@ void doudive_overlay_clear(void) {
     doudive_skydive_canvas_clear();
     atomic_store_explicit(&gOverlayCursorVisible, false, memory_order_release);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gOverlayView) return;
-        ++gAnnotationEpoch;
-        gCalloutAvoid = NSZeroRect;
-        DDClearCalloutMonitors();
-        [gOverlayView.annotationsRoot removeAnimationForKey:@"dd_auto_fade"];
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        gOverlayView.annotationsRoot.opacity = 1.0f;
-        [CATransaction commit];
-        NSArray<CALayer *> *subs = [gOverlayView.annotationsRoot.sublayers copy];
-        for (CALayer *l in subs) {
-            [l removeFromSuperlayer];
-        }
+        DDClearOverlayLayers();
         gOverlayView.cursorLayer.hidden = YES;
     });
 }

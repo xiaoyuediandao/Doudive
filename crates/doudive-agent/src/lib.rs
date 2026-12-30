@@ -1,4 +1,5 @@
 mod brief_sources;
+mod desktop_goal;
 pub mod live_runner;
 mod native_action;
 mod native_launch;

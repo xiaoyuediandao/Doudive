@@ -1,7 +1,6 @@
 // Skydive-inspired native macOS desktop canvas:
 // - Bare giant open-space display typography (`label`: hero/largetitle/title1/title2/headline/body/caption + [[sf:symbol]])
-// - Single-layer native Apple Liquid Glass floating platters (`platter`: macOS 26/27 NSGlassEffectView,
-//   zero rectangular backing / zero double border, 8pt big-tech spacing grid, hover copy & close)
+// - Compact charcoal cards with hover controls and a scrollable body
 // - Zero-flicker in-place live streaming updates (`streaming: true` with subtle trailing dot ` ●`)
 // - Smooth animated vector & marker ink (`arrow`, `arc`, `line`, `polyline`, `circle`, `rect`, `spotlight`)
 // - Window-bound tracking & displacement (`CGWindowListCopyWindowInfo`, hides cleanly on unrelated app switch)
@@ -9,6 +8,7 @@
 #import "doudive_bridge.h"
 #import "doudive_ink.h"
 #import "doudive_theme.h"
+#import "doudive_marker.h"
 #import "doudive_glass.h"
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -28,17 +28,13 @@ static NSView *DDSkydiveMakeLiquidGlass(NSRect frame,
     return DDMakeLiquidGlassContainer(frame, cornerRadius, interactive, contentView, darkBg);
 }
 
-static void DDSkydiveSetGlassCornerRadius(NSView *glassView, CGFloat cornerRadius) {
-    DDSetLiquidGlassCornerRadius(glassView, cornerRadius);
-}
-
 static NSColor *DDSkydiveColor(NSString *hex, NSColor *fallback) {
     if (![hex isKindOfClass:NSString.class] || hex.length < 3) return fallback;
     NSString *low = hex.lowercaseString;
     if ([low isEqualToString:@"auto"] || [low isEqualToString:@"accent"]) return DDAccent();
     if ([low isEqualToString:@"white"]) return NSColor.whiteColor;
     if ([low isEqualToString:@"black"]) return [NSColor colorWithSRGBRed:0.07 green:0.08 blue:0.10 alpha:1.0];
-    if ([low isEqualToString:@"red"] || [low isEqualToString:@"crimson"]) return [NSColor colorWithSRGBRed:0.90 green:0.24 blue:0.27 alpha:1.0];
+    if ([low isEqualToString:@"red"] || [low isEqualToString:@"crimson"]) return DDMarkerRed();
     if ([low isEqualToString:@"orange"] || [low isEqualToString:@"amber"]) return [NSColor colorWithSRGBRed:0.90 green:0.52 blue:0.08 alpha:1.0];
     if ([low isEqualToString:@"yellow"]) return [NSColor colorWithSRGBRed:0.88 green:0.68 blue:0.10 alpha:1.0];
     if ([low isEqualToString:@"green"] || [low isEqualToString:@"emerald"]) return [NSColor colorWithSRGBRed:0.13 green:0.68 blue:0.38 alpha:1.0];
@@ -345,15 +341,26 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 }
 @end
 
-// --- Flipped inner layout canvas inside NSGlassEffectView (strict 8pt grid) ---
+// Solid fill keeps the same contrast over white documents and dark video.
 @interface DDSkydiveFlippedContent : NSView
+@property CGFloat radius;
 @end
 @implementation DDSkydiveFlippedContent
 - (BOOL)isFlipped { return YES; }
-- (BOOL)isOpaque { return NO; }
+- (BOOL)mouseDownCanMoveWindow { return YES; }
+- (void)drawRect:(NSRect)dirtyRect {
+    NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.25,.25)
+                                                       xRadius:self.radius yRadius:self.radius];
+    [DDSkydiveColor(@"#34363B",NSColor.darkGrayColor) setFill];
+    [shape fill];
+    [[NSColor.whiteColor colorWithAlphaComponent:.26] setStroke];
+    shape.lineWidth=.5;
+    [shape stroke];
+}
 @end
 
-// --- Single-Layer Native Liquid Glass Floating Platter Window ---
+@class DDSkydivePlatterPanel;
+static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *el, BOOL streaming);
 @interface DDSkydivePlatterPanel : NSPanel
 @property (nonatomic, copy) NSString *elementId;
 @property (nonatomic, assign) uint32_t attachedWindowId;
@@ -367,10 +374,13 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 @property (nonatomic, assign) CGFloat cardWidth;
 @property (nonatomic, assign) CGFloat requestedRadius;
 @property (nonatomic, copy) NSString *copyableText;
-@property (nonatomic, strong) NSView *glassContainer;
+@property (nonatomic, assign) NSUInteger copyFeedbackRevision;
+@property (nonatomic, copy) NSDictionary *spec;
+@property (nonatomic) BOOL collapsed;
+@property (nonatomic, strong) NSButton *foldButton;
+@property (nonatomic, strong) NSScrollView *bodyScroll;
 @property (nonatomic, strong) DDSkydiveFlippedContent *innerContent;
 @property (nonatomic, strong) NSTextField *headerField;
-@property (nonatomic, strong) NSView *dividerLine;
 @property (nonatomic, strong) NSTextField *bodyField;
 @property (nonatomic, strong) NSButton *closeButton;
 @property (nonatomic, strong) NSButton *clipButton;
@@ -394,7 +404,8 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
     if (event.type == NSEventTypeLeftMouseDown) {
         [self.springTimer invalidate];
         self.springTimer = nil;
-        self.trackingDrag = YES;
+        NSView *hit = [self.contentView hitTest:event.locationInWindow];
+        self.trackingDrag = ![hit isKindOfClass:NSButton.class];
         self.baseOrigin = self.frame.origin;
     }
     [super sendEvent:event];
@@ -450,8 +461,9 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 
 - (void)setHoverControlsVisible:(BOOL)visible {
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.16;
+        ctx.duration = DDReducedMotion() ? 0.0 : 0.16;
         self.closeButton.animator.alphaValue = visible ? 1.0 : 0.0;
+        self.foldButton.animator.alphaValue = visible ? 1.0 : 0.0;
         self.clipButton.animator.alphaValue = (visible && self.copyableText.length) ? 1.0 : 0.0;
     }];
 }
@@ -466,6 +478,15 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
     [self setHoverControlsVisible:NO];
 }
 
+- (void)onFoldTapped:(id)sender {
+    if (self.foldButton.hidden) return;
+    NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+    self.logicalTopX = NSMinX(self.frame);
+    self.logicalTopY = (primary ? NSMaxY(primary.frame) : 900) - NSMaxY(self.frame);
+    self.collapsed = !self.collapsed;
+    DDSkydiveLayoutPlatter(self, self.spec, NO);
+}
+
 - (void)onCloseTapped:(id)sender {
     (void)sender;
     DDInkEmitFeedback(@"Dismissed annotation.");
@@ -475,19 +496,34 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 - (void)onCopyTapped:(id)sender {
     (void)sender;
     if (!self.copyableText.length) return;
+#ifdef DD_ANSWER_TEST_PASTEBOARD
+    NSPasteboard *pb = DD_ANSWER_TEST_PASTEBOARD;
+#else
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
+#endif
     [pb clearContents];
-    [pb setString:self.copyableText forType:NSPasteboardTypeString];
-    self.clipButton.image = [NSImage imageWithSystemSymbolName:@"checkmark" accessibilityDescription:@"已复制"];
+    BOOL copied = [pb setString:self.copyableText forType:NSPasteboardTypeString];
+    NSString *feedback = copied ? @"已复制" : @"复制失败";
+    self.clipButton.image = [NSImage imageWithSystemSymbolName:copied ? @"checkmark" : @"exclamationmark.triangle"
+                                     accessibilityDescription:feedback];
+    self.clipButton.toolTip = feedback;
+    [self.clipButton setAccessibilityLabel:feedback];
+    NSUInteger revision = ++self.copyFeedbackRevision;
     __weak typeof(self) weak = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (weak.copyFeedbackRevision != revision) return;
         weak.clipButton.image = [NSImage imageWithSystemSymbolName:@"doc.on.doc" accessibilityDescription:@"复制"];
+        weak.clipButton.toolTip = @"复制";
+        [weak.clipButton setAccessibilityLabel:@"复制"];
     });
 }
 @end
 
 // --- Tracked Element Metadata ---
 @interface DDSkydiveElementRecord : NSObject
+@property (nonatomic, copy) NSString *drawGroup;
+@property (nonatomic, assign) CGPoint windowOffset;
+@property (nonatomic, assign) BOOL transientMark;
 @property (nonatomic, copy) NSString *elementId;
 @property (nonatomic, assign) uint32_t attachedWindowId;
 @property (nonatomic, copy) NSString *attachedBundleId;
@@ -496,9 +532,14 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 @property (nonatomic, strong) DDSkydiveLabelView *labelView;
 @property (nonatomic, strong) DDSkydivePlatterPanel *platterPanel;
 @property (nonatomic, assign) CGRect screenBoundsLocal;
+@property (nonatomic, assign) uint64_t receipt;
+@property (nonatomic, assign) CGPathRef hoverPath;
 @end
 
 @implementation DDSkydiveElementRecord
+- (void)dealloc {
+    if (_hoverPath) CGPathRelease(_hoverPath);
+}
 - (instancetype)init {
     if ((self = [super init])) {
         _layers = [NSMutableArray array];
@@ -531,6 +572,16 @@ static BOOL gSkyHiddenByAppSwitch = NO;
 static BOOL gSkyPassThrough = NO;
 static BOOL gSkyDarkBackdrop = NO;
 static _Atomic uint64_t gSkyReceiptSeq = 1;
+static _Atomic uint64_t gSkyMounted[128];
+static _Atomic uint64_t gSkyCancelledBefore = 0;
+static uint64_t gSkySpatialFloor = 0; // main queue only
+static NSString *gSkyHoveredId = nil;
+static NSMutableOrderedSet<NSString *> *gSkyDismissed = nil;
+
+bool doudive_skydive_canvas_mounted(uint64_t receipt) {
+    return receipt && receipt >= atomic_load(&gSkyCancelledBefore)
+        && atomic_load(&gSkyMounted[receipt % 128]) == receipt;
+}
 static NSUInteger gSkyAutoIdSeq = 1;
 
 static void DDSkydiveStopTracking(void) {
@@ -555,10 +606,25 @@ static void DDSkydiveStopTracking(void) {
     }
 }
 
+// A receipt covers the entire batch. Once an element is replaced or
+// removed the old ticket must not be usable by a delayed completion.
+static void DDSkydiveSetReceipt(DDSkydiveElementRecord *rec, uint64_t ticket) {
+    uint64_t previous = rec.receipt;
+    if (previous && previous != ticket) {
+        atomic_compare_exchange_strong(&gSkyMounted[previous % 128], &previous, 0);
+    }
+    rec.receipt = ticket;
+}
+
 static void DDSkydiveRemoveElement(NSString *eid, BOOL animate) {
     DDSkydiveElementRecord *rec = gSkyElements[eid];
     if (!rec) return;
+    DDSkydiveSetReceipt(rec, 0);
     [gSkyElements removeObjectForKey:eid];
+    if ([gSkyHoveredId isEqual:eid]) {
+        gSkyHoveredId = nil;
+        [gSkyClosePill orderOut:nil];
+    }
     for (CALayer *l in rec.layers) {
         [l removeFromSuperlayer];
     }
@@ -599,18 +665,47 @@ static void DDSkydiveClearAllNow(void) {
     DDSkydiveStopTracking();
 }
 
+static void DDSkydiveRememberDismissal(NSString *key) {
+    if (!gSkyDismissed) gSkyDismissed = [NSMutableOrderedSet orderedSet];
+    [gSkyDismissed addObject:key];
+    if (gSkyDismissed.count > 96) [gSkyDismissed removeObjectAtIndex:0];
+}
+
+static void DDSkydiveDismissElement(DDSkydiveElementRecord *rec) {
+    if (rec.drawGroup.length) {
+        DDSkydiveRememberDismissal([rec.drawGroup stringByAppendingFormat:@"/%@",rec.elementId]);
+    }
+    // Dismissing one answer clears only its own marks. Other cards
+    // and unrelated draw groups remain independently controllable.
+    if (rec.platterPanel && rec.drawGroup.length) {
+        // A closed answer also retires its streaming call. Otherwise a late
+        // clear=true erases the next answer before the element-level check.
+        DDSkydiveRememberDismissal(rec.drawGroup);
+        for (DDSkydiveElementRecord *mark in gSkyElements.allValues) {
+            if (!mark.platterPanel && [mark.drawGroup isEqual:rec.drawGroup]) DDSkydiveDismissElement(mark);
+        }
+    }
+    DDSkydiveRemoveElement(rec.elementId,YES);
+}
+
 @interface DDSkydiveCloseTarget : NSObject
 @end
 @implementation DDSkydiveCloseTarget
-+ (void)clearAll:(id)sender {
++ (void)removeHovered:(id)sender {
     (void)sender;
-    DDSkydiveClearAllNow();
+    DDSkydiveElementRecord *rec = gSkyHoveredId ? gSkyElements[gSkyHoveredId] : nil;
+    if (!rec || rec.platterPanel) return;
+    DDSkydiveDismissElement(rec);
 }
 @end
 
 static void DDSkydiveEnsureWindow(NSScreen *screen, CGPoint origin) {
     if (!gSkyElements) gSkyElements = [NSMutableDictionary dictionary];
     NSRect frame = screen ? screen.frame : NSMakeRect(0, 0, 1440, 900);
+    if (gSkyWin && (!CGPointEqualToPoint(gSkyScreenOrigin,origin) || !NSEqualSizes(frame.size,gSkyWin.frame.size))) {
+        // Local coordinates from the old display have no meaning on this one.
+        DDSkydiveClearAllNow();
+    }
     gSkyScreenOrigin = origin;
     if (!gSkyWin) {
         NSWindow *w = [[NSWindow alloc] initWithContentRect:frame
@@ -630,7 +725,7 @@ static void DDSkydiveEnsureWindow(NSScreen *screen, CGPoint origin) {
                              | NSWindowCollectionBehaviorIgnoresCycle;
         DDSkydiveCanvasView *v = [[DDSkydiveCanvasView alloc] initWithFrame:NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame))];
         w.contentView = v;
-        [w orderFrontRegardless];
+        DD_PRESENT_MARKER_WINDOW(w);
         gSkyWin = w;
         gSkyView = v;
     } else if (!NSEqualRects(gSkyWin.frame, frame)) {
@@ -656,15 +751,15 @@ static void DDSkydiveEnsureWindow(NSScreen *screen, CGPoint origin) {
         pill.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
         NSButton *btn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 28, 28)];
         btn.bordered = NO;
-        NSImage *img = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"清除屏幕标注"];
+        NSImage *img = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"移除此处标注"];
         NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightSemibold];
         btn.image = [img imageWithSymbolConfiguration:cfg] ?: img;
         btn.imagePosition = NSImageOnly;
         btn.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.94];
-        btn.toolTip = @"清除屏幕标注";
-        [btn setAccessibilityLabel:@"清除屏幕标注"];
+        btn.toolTip = @"移除此处标注";
+        [btn setAccessibilityLabel:@"移除此处标注"];
         btn.target = DDSkydiveCloseTarget.class;
-        btn.action = @selector(clearAll:);
+        btn.action = @selector(removeHovered:);
         pill.contentView = DDSkydiveMakeLiquidGlass(NSMakeRect(0, 0, 28, 28), 14.0, YES, btn, YES);
         pill.btn = btn;
         pill.alphaValue = 0.0;
@@ -684,7 +779,7 @@ static void DDSkydiveSetWindowBoundVisible(BOOL visible) {
         }
         if (rec.labelView) rec.labelView.alphaValue = alpha;
         if (rec.platterPanel) {
-            if (visible) [rec.platterPanel orderFrontRegardless];
+            if (visible) DD_PRESENT_MARKER_WINDOW(rec.platterPanel);
             else [rec.platterPanel orderOut:nil];
         }
     }
@@ -699,16 +794,32 @@ static void DDSkydivePollWindowTracking(void) {
         return;
     }
     NSMutableArray<NSString *> *deadIds = nil;
+    NSMutableDictionary<NSNumber *,NSValue *> *queried=[NSMutableDictionary dictionary];
     for (DDSkydiveElementRecord *rec in gSkyElements.allValues) {
         if (rec.attachedWindowId == 0 || CGRectIsEmpty(rec.initialWindowRect)) continue;
-        CGRect cur = CGRectZero;
-        if (!DDSkydiveQueryWindowRect(rec.attachedWindowId, &cur)) {
+        NSNumber *wid=@(rec.attachedWindowId);
+        if (!queried[wid]) {
+            CGRect rect=CGRectZero;
+            if (!DDSkydiveQueryWindowRect(rec.attachedWindowId,&rect)) rect=CGRectNull;
+            queried[wid]=[NSValue valueWithRect:rect];
+        }
+        CGRect cur=queried[wid].rectValue;
+        BOOL resized=fabs(cur.size.width-rec.initialWindowRect.size.width)>2 ||
+                     fabs(cur.size.height-rec.initialWindowRect.size.height)>2;
+        if (CGRectIsNull(cur) || (resized && !rec.platterPanel)) {
             if (!deadIds) deadIds = [NSMutableArray array];
             [deadIds addObject:rec.elementId];
             continue;
         }
         CGFloat dx = cur.origin.x - rec.initialWindowRect.origin.x;
         CGFloat dy = cur.origin.y - rec.initialWindowRect.origin.y;
+        if (!rec.platterPanel && CGPointEqualToPoint(rec.windowOffset,CGPointMake(dx,dy))) continue;
+        rec.windowOffset=CGPointMake(dx,dy);
+        if (!rec.platterPanel && !CGRectIntersectsRect(gSkyView.bounds,CGRectOffset(rec.screenBoundsLocal,dx,dy))) {
+            if (!deadIds) deadIds=[NSMutableArray array];
+            [deadIds addObject:rec.elementId];
+            continue;
+        }
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         CATransform3D xf = CATransform3DMakeTranslation(dx, dy, 0);
@@ -738,6 +849,38 @@ static void DDSkydivePollWindowTracking(void) {
     }
 }
 
+// Hit-test each visible mark, not the bounding rectangle of the whole batch.
+// The narrowest matching mark wins. A one-shot pointer has no floating button.
+static DDSkydiveElementRecord *DDSkydiveHoveredMark(CGPoint point) {
+    DDSkydiveElementRecord *hit=nil;
+    CGFloat best=CGFLOAT_MAX;
+    for (DDSkydiveElementRecord *rec in gSkyElements.allValues) {
+        if (rec.platterPanel || rec.transientMark || CGRectIsEmpty(rec.screenBoundsLocal)) continue;
+        CGRect rect=CGRectOffset(rec.screenBoundsLocal,rec.windowOffset.x,rec.windowOffset.y);
+        if (!CGRectContainsPoint(CGRectInset(rect,-14,-14),point)) continue;
+        CGPoint local = CGPointMake(point.x - rec.windowOffset.x, point.y - rec.windowOffset.y);
+        if (rec.hoverPath && !CGPathContainsPoint(rec.hoverPath, NULL, local, false)) continue;
+        CGFloat area=rect.size.width*rect.size.height;
+        if (area<best) { best=area;hit=rec; }
+    }
+    return hit;
+}
+
+static void DDSkydiveUserMovedOn(BOOL scrolled) {
+    if (gSkyHiddenByAppSwitch) return;
+    for (DDSkydiveElementRecord *rec in gSkyElements.allValues) {
+        if (!rec.platterPanel && (rec.transientMark || (scrolled && rec.attachedWindowId)))
+            DDSkydiveDismissElement(rec);
+    }
+}
+
+void DDSkydiveRetireSpatialMarks(void) {
+    gSkySpatialFloor = atomic_load(&gSkyReceiptSeq);
+    for (DDSkydiveElementRecord *rec in gSkyElements.allValues) {
+        if (!rec.platterPanel) DDSkydiveDismissElement(rec);
+    }
+}
+
 static void DDSkydiveEnsureTracking(void) {
     if (!gSkyElements.count) return;
     if (!gSkyTrackTimer) {
@@ -757,6 +900,8 @@ static void DDSkydiveEnsureTracking(void) {
             NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
             NSString *bid = app.bundleIdentifier ?: @"";
             if (!bid.length || [bid isEqualToString:NSBundle.mainBundle.bundleIdentifier]) return;
+            // A one-shot direction has no meaning in the next application.
+            DDSkydiveUserMovedOn(NO);
             BOOL hasBound = NO, matchesAny = NO;
             for (DDSkydiveElementRecord *rec in gSkyElements.allValues) {
                 if (rec.attachedWindowId != 0 && rec.attachedBundleId.length) {
@@ -786,28 +931,18 @@ static void DDSkydiveEnsureTracking(void) {
                 mouseAppKit.x - gSkyScreenOrigin.x,
                 (primaryTop - mouseAppKit.y) - gSkyScreenOrigin.y
             );
-            CGRect bareUnion = CGRectNull;
-            BOOL hoveringBare = NO;
-            for (DDSkydiveElementRecord *rec in gSkyElements.allValues) {
-                if (rec.platterPanel) continue;
-                if (!CGRectIsEmpty(rec.screenBoundsLocal)) {
-                    bareUnion = CGRectUnion(bareUnion, rec.screenBoundsLocal);
-                    if (CGRectContainsPoint(CGRectInset(rec.screenBoundsLocal, -28, -28), mouseLocal)) {
-                        hoveringBare = YES;
-                    }
-                }
-            }
-            if (gSkyClosePill.visible && NSPointInRect(mouseAppKit, NSInsetRect(gSkyClosePill.frame, -16, -16))) {
-                hoveringBare = YES;
-            }
-            if (hoveringBare && !CGRectIsNull(bareUnion)) {
-                CGFloat px = gSkyScreenOrigin.x + MIN(NSWidth(gSkyView.bounds) - 36.0, MAX(12.0, CGRectGetMaxX(bareUnion) + 4.0));
-                CGFloat py = gSkyScreenOrigin.y + MAX(44.0, CGRectGetMinY(bareUnion) - 10.0);
+            if (gSkyClosePill.visible && NSPointInRect(mouseAppKit,NSInsetRect(gSkyClosePill.frame,-12,-12))) return;
+            DDSkydiveElementRecord *hovered=DDSkydiveHoveredMark(mouseLocal);
+            gSkyHoveredId=hovered.elementId;
+            if (hovered) {
+                CGRect hoveredRect=CGRectOffset(hovered.screenBoundsLocal,hovered.windowOffset.x,hovered.windowOffset.y);
+                CGFloat px = gSkyScreenOrigin.x + MIN(NSWidth(gSkyView.bounds) - 36.0, MAX(12.0, CGRectGetMaxX(hoveredRect) + 4.0));
+                CGFloat py = gSkyScreenOrigin.y + MAX(44.0, CGRectGetMinY(hoveredRect) - 10.0);
                 NSRect pillRect = DDSkydiveToAppKitRect(px, py, 28.0, 28.0);
                 [gSkyClosePill setFrameOrigin:pillRect.origin];
                 if (!gSkyClosePill.visible) {
                     gSkyClosePill.alphaValue = 0.0;
-                    [gSkyClosePill orderFrontRegardless];
+                    DD_PRESENT_MARKER_WINDOW(gSkyClosePill);
                     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
                         ctx.duration = 0.14;
                         gSkyClosePill.animator.alphaValue = 1.0;
@@ -822,18 +957,13 @@ static void DDSkydiveEnsureTracking(void) {
         // When the user scrolls the bound webpage/document, gracefully dismiss stale
         // coordinate-locked spatial vectors/badges so boxes never float out-of-sync over
         // scrolled cards (while preserving draggable summary platters!).
-        gSkyScrollMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
-                                                                   handler:^(NSEvent *ev) {
-            if (!gSkyElements.count || gSkyHiddenByAppSwitch) return;
-            if (fabs(ev.scrollingDeltaY) < 2.5 && fabs(ev.scrollingDeltaX) < 2.5) return;
-            NSArray<NSString *> *keys = [gSkyElements.allKeys copy];
-            for (NSString *k in keys) {
-                DDSkydiveElementRecord *rec = gSkyElements[k];
-                if (rec && rec.platterPanel == nil && rec.attachedWindowId != 0) {
-                    DDSkydiveRemoveElement(k, YES);
-                }
-            }
-        }];
+        gSkyScrollMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:
+            NSEventMaskScrollWheel|NSEventMaskLeftMouseDown|NSEventMaskRightMouseDown|NSEventMaskKeyDown
+            handler:^(NSEvent *ev) {
+                BOOL scroll=ev.type==NSEventTypeScrollWheel;
+                if (scroll && ev.scrollingDeltaX==0 && ev.scrollingDeltaY==0) return;
+                DDSkydiveUserMovedOn(scroll);
+            }];
     }
 }
 
@@ -875,13 +1005,6 @@ static void DDSkydiveApplyStrokeDrawIn(CAShapeLayer *layer, CFTimeInterval delay
     [layer addAnimation:draw forKey:@"skydiveStrokeIn"];
 }
 
-static void DDSkydiveAppendArrowhead(CGMutablePathRef path, CGPoint tip, double backAngle, CGFloat headLen) {
-    CGPathMoveToPoint(path, NULL, tip.x, tip.y);
-    CGPathAddLineToPoint(path, NULL, tip.x + cos(backAngle + 0.50) * headLen, tip.y + sin(backAngle + 0.50) * headLen);
-    CGPathMoveToPoint(path, NULL, tip.x, tip.y);
-    CGPathAddLineToPoint(path, NULL, tip.x + cos(backAngle - 0.50) * headLen, tip.y + sin(backAngle - 0.50) * headLen);
-}
-
 // Returns the real rendered display-local (top-left origin) rect of a platter or label element.
 static CGRect DDSkydiveElementLocalRect(DDSkydiveElementRecord *rec) {
     if (!rec) return CGRectZero;
@@ -912,6 +1035,18 @@ static CGPoint DDSkydiveRectEdgeToward(CGRect r, CGPoint target) {
     return CGPointMake(cx + dx / (2.0 * scale), cy + dy / (2.0 * scale));
 }
 
+// Hit-test the actual stroke with a generous tolerance. A large empty
+// frame should leave its contents alone. Compute this once, off the hover loop.
+static void DDSkydiveRecordStroke(DDSkydiveElementRecord *rec, CGPathRef path,
+                                  CGFloat width, BOOL filled) {
+    CGFloat padding = MAX(3.0, 0.5 * width);
+    rec.screenBoundsLocal = CGRectInset(CGPathGetPathBoundingBox(path), -padding, -padding);
+    if (rec.transientMark || filled) return;
+    if (rec.hoverPath) CGPathRelease(rec.hoverPath);
+    rec.hoverPath = CGPathCreateCopyByStrokingPath(path, NULL, 24 + 2 * padding,
+                                                  kCGLineCapRound, kCGLineJoinRound, 0);
+}
+
 static void DDSkydiveAddStrokePair(DDSkydiveElementRecord *rec,
                                    CGPathRef path,
                                    NSColor *strokeColor,
@@ -919,15 +1054,13 @@ static void DDSkydiveAddStrokePair(DDSkydiveElementRecord *rec,
                                    CGFloat width,
                                    BOOL animateDraw,
                                    CFTimeInterval delay) {
-    // Refined single-layer Apple HIG / Skydive vector stroke — zero cheap double white-halo
-    // sticker outline. On dark surfaces, adds a soft colored ambient glow; on bright pages,
-    // stays razor-clean and translucent so underlying text remains effortlessly legible.
+    // Lines and explicit fills share the canvas stroke path.
     CAShapeLayer *main = [CAShapeLayer layer];
     main.frame = gSkyView.bounds;
     main.path = path;
     main.fillColor = fillColor ? fillColor.CGColor : NSColor.clearColor.CGColor;
     main.strokeColor = strokeColor.CGColor;
-    main.lineWidth = MIN(width, gSkyDarkBackdrop ? 2.6 : 2.2);
+    main.lineWidth = MIN(width, 12.0);
     main.lineCap = kCALineCapRound;
     main.lineJoin = kCALineJoinRound;
     if (gSkyDarkBackdrop) {
@@ -949,7 +1082,21 @@ static void DDSkydiveAddStrokePair(DDSkydiveElementRecord *rec,
     }
     [gSkyView.strokeRoot addSublayer:main];
     [rec.layers addObject:main];
-    rec.screenBoundsLocal = CGRectUnion(rec.screenBoundsLocal, CGPathGetPathBoundingBox(path));
+    DDSkydiveRecordStroke(rec, path, main.lineWidth, fillColor != nil);
+}
+
+static void DDSkydiveAddMark(DDSkydiveElementRecord *rec, CGPathRef path, NSColor *color,
+                              CGFloat width, CFTimeInterval delay) {
+    for (CALayer *layer in DDMarkerLayers(gSkyView.bounds,path,color,MIN(12,width),delay)) {
+        [gSkyView.strokeRoot addSublayer:layer];
+        [rec.layers addObject:layer];
+    }
+    DDSkydiveRecordStroke(rec, path, MIN(12, width), NO);
+}
+
+static CGRect DDSkydiveLocalBox(NSArray *a) {
+    CGFloat x=[a[0] doubleValue]-gSkyScreenOrigin.x,y=[a[1] doubleValue]-gSkyScreenOrigin.y;
+    return CGRectMake(x,y,[a[2] doubleValue]-[a[0] doubleValue],[a[3] doubleValue]-[a[1] doubleValue]);
 }
 
 static NSString *DDSkydiveStripTrailingDot(NSString *raw) {
@@ -960,9 +1107,23 @@ static NSString *DDSkydiveStripTrailingDot(NSString *raw) {
     return s;
 }
 
-// Composes a restrained, big-tech 8pt-grid header + body pair for a Liquid Glass platter.
-// Semantic tint expresses status ONLY via a refined SF Symbol badge beside the neutral-ink title —
-// never washing the glass slab in opaque mud or painting whole headings bright red/blue.
+// Decorative checkmarks must not turn a qualification into a success.
+static BOOL DDCardNeedsNeutralMark(NSString *text) {
+    if (!text.length) return NO;
+    static NSRegularExpression *qualification;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        qualification = [NSRegularExpression regularExpressionWithPattern:
+            @"待确认|待审核|待定|未完成|未核|未开始|未保存|未通过|尚未|暂未|失败|错误|已取消|已停止|已拦截|"
+             "待办|进行中|待处理|未执行|未验证|不支持|超时|阻断|未测|未知|无法|未能|需确认|权限不足|"
+             "待授权|未获授权|未授权|不确定|未确定|未检查|未实测|待核|未获批准|"
+             "pending|failed|unknown|cancelled|canceled|error|blocked|denied|unverified|untested|"
+             "not (started|done|verified|saved|tested|confirmed|authorized)"
+            options:NSRegularExpressionCaseInsensitive error:nil];
+    });
+    return !qualification || [qualification firstMatchInString:text options:0 range:NSMakeRange(0,text.length)] != nil;
+}
+
 static void DDSkydiveComposePlatterDocs(NSDictionary *el,
                                         BOOL darkBg,
                                         BOOL streaming,
@@ -981,7 +1142,7 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
         ? [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.98]
         : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:0.95];
     NSColor *bodyInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.96 green:0.97 blue:0.99 alpha:0.94]
+        ? [NSColor colorWithSRGBRed:0.96 green:0.97 blue:0.99 alpha:0.92]
         : [NSColor colorWithSRGBRed:0.13 green:0.15 blue:0.20 alpha:0.90];
     NSColor *secondaryInk = darkBg
         ? [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.80]
@@ -999,7 +1160,8 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
             || [title containsString:@"⚠️"] || [title containsString:@"ℹ️"];
         NSString *decoratedTitle = title;
         if (!titleHasInlineIcon && tintStr.length) {
-            if ([tintStr isEqualToString:@"green"] || [tintStr isEqualToString:@"emerald"]) {
+            if (([tintStr isEqualToString:@"green"] || [tintStr isEqualToString:@"emerald"])
+                && !DDCardNeedsNeutralMark(title)) {
                 decoratedTitle = [NSString stringWithFormat:@"[[sf:checkmark.circle.fill:%@]]  %@", darkBg ? @"#34D399" : @"#16A34A", title];
             } else if ([tintStr isEqualToString:@"red"] || [tintStr isEqualToString:@"crimson"]) {
                 decoratedTitle = [NSString stringWithFormat:@"[[sf:xmark.circle.fill:%@]]  %@", darkBg ? @"#F87171" : @"#DC2626", title];
@@ -1010,10 +1172,7 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
             }
         }
         NSFont *tf = DDSkydiveFont(titleStyle, 0, YES);
-        // Compact, refined heading scale (16.5pt) so corner platters stay crisp and unobtrusive.
-        if (tf.pointSize > 16.5) {
-            tf = [NSFont systemFontOfSize:16.5 weight:NSFontWeightSemibold];
-        }
+        if (tf.pointSize > 15.0) tf = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
         [headerDoc appendAttributedString:DDSkydiveRichText(decoratedTitle, tf, primaryInk, NSTextAlignmentLeft, 2.5, NO, darkBg)];
         [copyLines addObject:title];
     }
@@ -1039,9 +1198,20 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
         [copyLines addObject:body];
     }
     if (items.count) {
-        NSFont *itf = DDSkydiveFont(@"body", 13.5, NO);
-        NSString *checkGreen = darkBg ? @"#34D399" : @"#16A34A";
-        NSString *pendingGray = darkBg ? @"#94A3B8" : @"#94A3B8";
+        NSFont *itf = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+        NSString *checkGreen = darkBg ? @"#2ED39F" : @"#16A34A";
+        // In descriptive lists these are bullets, never task receipts. A
+        // pending, failed or interactive row keeps its own state indicator.
+        BOOL catalog = items.count > 1 && !DDCardNeedsNeutralMark(title)
+            && !DDCardNeedsNeutralMark(subtitle) && !DDCardNeedsNeutralMark(body);
+        for (id raw in items) {
+            if (!catalog || ![raw isKindOfClass:NSString.class] || ![raw containsString:@"·"]
+                || DDCardNeedsNeutralMark(raw)) {
+                catalog = NO;
+                break;
+            }
+        }
+        NSString *pendingGray = @"#94A3B8";
         NSUInteger idx = 0;
         for (id rawItem in items) {
             NSString *line = [rawItem isKindOfClass:NSString.class] ? DDSkydiveStripTrailingDot(rawItem) : @"";
@@ -1051,7 +1221,9 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
             BOOL hasOwnLead = NO;
             if ([line hasPrefix:@"[x] "] || [line hasPrefix:@"[X] "] || [line hasPrefix:@"[✓] "]) {
                 NSString *rest = [[line substringFromIndex:4] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-                prefixed = [NSString stringWithFormat:@"[[sf:checkmark.circle.fill:%@]]  %@", checkGreen, rest];
+                prefixed = DDCardNeedsNeutralMark(rest)
+                    ? [NSString stringWithFormat:@"[[sf:circle:%@]]  %@", pendingGray, rest]
+                    : [NSString stringWithFormat:@"[[sf:checkmark.circle.fill:%@]]  %@", checkGreen, rest];
                 hasOwnLead = YES;
             } else if ([line hasPrefix:@"[ ] "]) {
                 NSString *rest = [[line substringFromIndex:4] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
@@ -1061,13 +1233,19 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
                 hasOwnLead = [line hasPrefix:@"[[sf:"] || [line hasPrefix:@"•"] || [line hasPrefix:@"✅"]
                     || [line hasPrefix:@"❌"] || [line hasPrefix:@"⚠️"] || [line hasPrefix:@"🖼️"]
                     || [line hasPrefix:@"🎬"] || [line hasPrefix:@"🎙️"] || [line hasPrefix:@"📄"];
-                prefixed = hasOwnLead ? line : [NSString stringWithFormat:@"•  %@", line];
+                if (catalog && !hasOwnLead) {
+                    prefixed = [NSString stringWithFormat:@"[[sf:checkmark.circle.fill:%@]]\t%@",checkGreen,line];
+                    hasOwnLead = YES;
+                } else {
+                    prefixed = hasOwnLead ? line : [NSString stringWithFormat:@"•  %@", line];
+                }
             }
             NSMutableAttributedString *li = [DDSkydiveRichText(prefixed, itf, bodyInk, NSTextAlignmentLeft, 4.5, NO, darkBg) mutableCopy];
             NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-            p.paragraphSpacingBefore = (idx == 0 && body.length) ? 6.0 : (idx == 0 ? 0.0 : 5.5);
-            p.headIndent = hasOwnLead ? 18.0 : 13.0;
-            p.lineSpacing = 4.5;
+            p.paragraphSpacingBefore = idx || body.length ? 5 : 0;
+            p.headIndent = hasOwnLead ? 20 : 13;
+            p.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:20 options:@{}]];
+            p.lineSpacing = 3;
             [li addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, li.length)];
             [bodyDoc appendAttributedString:li];
             [copyLines addObject:line];
@@ -1080,100 +1258,80 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
     if (outCopyText) *outCopyText = [copyLines componentsJoinedByString:@"\n"];
 }
 
+static CGFloat DDPlatterTextHeight(NSTextField *field, NSAttributedString *text, CGFloat width) {
+    field.usesSingleLineMode = NO;
+    field.lineBreakMode = NSLineBreakByWordWrapping;
+    field.attributedStringValue = text;
+    if (!text.length) return 0;
+    NSSize s = [field.cell cellSizeForBounds:NSMakeRect(0,0,MAX(30,width),CGFLOAT_MAX)];
+    return ceil(s.height) + 2;
+}
+
 static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *el, BOOL streaming) {
-    NSAttributedString *headerDoc = nil;
-    NSAttributedString *bodyDoc = nil;
-    NSString *copyText = nil;
-    DDSkydiveComposePlatterDocs(el, panel.darkBg, streaming, &headerDoc, &bodyDoc, &copyText);
-    panel.copyableText = copyText ?: @"";
-
-    CGFloat padX = 18.0;
-    CGFloat padY = 14.0;
-    CGFloat maxW = MAX(220.0, panel.cardWidth);
-    CGFloat maxInnerW = maxW - padX * 2.0;
-
-    CGFloat headerH = 0.0, headerW = 0.0;
-    if (headerDoc.length) {
-        NSRect hb = [headerDoc boundingRectWithSize:NSMakeSize(maxInnerW - 24.0, 200.0)
-                                            options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-        headerH = ceil(NSHeight(hb)) + 2.0;
-        headerW = ceil(NSWidth(hb)) + 24.0;
-    }
-    CGFloat bodyH = 0.0, bodyW = 0.0;
-    if (bodyDoc.length) {
-        NSRect bb = [bodyDoc boundingRectWithSize:NSMakeSize(maxInnerW, 380.0)
-                                          options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-        bodyH = ceil(NSHeight(bb)) + 4.0;
-        bodyW = ceil(NSWidth(bb)) + 6.0;
-    }
-
-    // Shrink compact platters tightly around their real CoreText width (never 360px half-empty bars!).
-    CGFloat naturalW = MAX(headerW, bodyW) + padX * 2.0 + 10.0;
-    CGFloat w = MAX(148.0, MIN(maxW, ceil(naturalW)));
-    CGFloat innerW = w - padX * 2.0;
-    if (w < maxW - 2.0) {
-        if (headerDoc.length) {
-            NSRect hb = [headerDoc boundingRectWithSize:NSMakeSize(MAX(80.0, innerW - 24.0), 200.0)
-                                                options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-            headerH = ceil(NSHeight(hb)) + 2.0;
-        }
-        if (bodyDoc.length) {
-            NSRect bb = [bodyDoc boundingRectWithSize:NSMakeSize(MAX(80.0, innerW), 380.0)
-                                              options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-            bodyH = ceil(NSHeight(bb)) + 4.0;
-        }
-    }
-
-    BOOL hasBoth = (headerH > 0.0 && bodyH > 0.0);
-    // 1:1 Skydive `PlatterGlassView` minimalism: clean 8pt typographic rhythm, zero hard divider clutter.
-    CGFloat sectionGap = hasBoth ? 8.0 : 0.0;
-    CGFloat effectivePadY = (!hasBoth && (headerH + bodyH) <= 28.0) ? 12.0 : padY;
-    CGFloat totalH = effectivePadY * 2.0 + headerH + sectionGap + bodyH;
-    totalH = MAX(44.0, MIN(440.0, ceil(totalH)));
-
-    // Compact single-line platters adopt a refined pill radius; multi-line cards use sleek 20pt squircle.
-    CGFloat effectiveRadius = (totalH <= 54.0 && !hasBoth) ? MIN(16.0, round(totalH * 0.5)) : panel.requestedRadius;
-    effectiveRadius = MIN(effectiveRadius, floor(totalH * 0.5));
-
-    NSScreen *screen = DDSkydiveScreenForRect(panel.logicalTopX + w * 0.5, panel.logicalTopY + totalH * 0.5, NULL);
-    NSRect appKitRect = DDSkydiveToAppKitRect(panel.logicalTopX, panel.logicalTopY, w, totalH);
+    NSAttributedString *header = nil, *body = nil;
+    NSString *plain = nil;
+    DDSkydiveComposePlatterDocs(el, YES, streaming, &header, &body, &plain);
+    panel.spec = el;
+    panel.copyableText = plain ?: @"";
+    BOOL canFold = body.length && (header.length || [body.string containsString:@"\n"] || body.length > 42);
+    if (!canFold && !streaming) panel.collapsed = NO;
+    BOOL folded = canFold && panel.collapsed;
+    const CGFloat x = 16, pad = 12, controls = canFold ? 76 : 48;
+    CGFloat maxW = MAX(220, panel.cardWidth);
+    CGFloat headerW = header.length ? ceil(header.size.width) + controls + 6 : 0;
+    CGFloat bodyW = body.length ? ceil(body.size.width) + 11 : 0;
+    CGFloat w = MIN(maxW, MAX(canFold ? 210 : 156, MAX(headerW, bodyW) + 2*x));
+    CGFloat innerW = w - 2*x;
+    CGFloat hh = MIN(140, DDPlatterTextHeight(panel.headerField, header, innerW-controls));
+    CGFloat bh = DDPlatterTextHeight(panel.bodyField, body, innerW);
+    BOOL shelf = !header.length && (canFold || bodyW > innerW-controls);
+    CGFloat y = header.length ? pad+hh+(body.length ? 4 : 0) : (shelf ? 36 : pad);
+    CGFloat h = folded ? 44 : MIN(440, MAX(44, y+bh+pad+(header.length ? 2 : 0)));
+    if (header.length && !body.length) h = MAX(44, hh+2*pad);
+    CGFloat radius = MIN(panel.requestedRadius, floor(h/2));
+    NSScreen *screen = DDSkydiveScreenForRect(panel.logicalTopX+w/2, panel.logicalTopY+h/2, NULL);
+    NSRect frame = DDSkydiveToAppKitRect(panel.logicalTopX,panel.logicalTopY,w,h);
     if (screen) {
-        NSRect safe = NSInsetRect(screen.visibleFrame, 14, 14);
-        appKitRect.origin.x = MAX(NSMinX(safe), MIN(appKitRect.origin.x, NSMaxX(safe) - w));
-        appKitRect.origin.y = MAX(NSMinY(safe), MIN(appKitRect.origin.y, NSMaxY(safe) - totalH));
+        NSRect safe = NSInsetRect(screen.visibleFrame,14,14);
+        safe.size.height = MAX(100, safe.size.height - 44);
+        frame.origin.x = MAX(NSMinX(safe), MIN(frame.origin.x, NSMaxX(safe)-w));
+        frame.origin.y = MAX(NSMinY(safe), MIN(frame.origin.y, NSMaxY(safe)-h));
     }
+    [panel setFrame:frame display:YES];
+    panel.baseOrigin = frame.origin;
+    panel.innerContent.frame = NSMakeRect(0,0,w,h);
+    panel.innerContent.radius = radius;
+    [panel.innerContent setNeedsDisplay:YES];
 
-    [panel setFrame:appKitRect display:YES];
-    panel.baseOrigin = appKitRect.origin;
-    panel.glassContainer.frame = NSMakeRect(0, 0, w, totalH);
-    DDSkydiveSetGlassCornerRadius(panel.glassContainer, effectiveRadius);
-    panel.innerContent.frame = NSMakeRect(0, 0, w, totalH);
-
-    CGFloat cursorY = effectivePadY;
-    if (headerH > 0.0) {
-        panel.headerField.hidden = NO;
-        panel.headerField.frame = NSMakeRect(padX, cursorY, innerW - 24.0, headerH + 2.0);
-        panel.headerField.attributedStringValue = headerDoc;
-        cursorY += headerH + sectionGap;
-    } else {
-        panel.headerField.hidden = YES;
-        panel.headerField.stringValue = @"";
+    if (folded && !header.length) {
+        NSString *first = [plain componentsSeparatedByString:@"\n"].firstObject;
+        header = DDSkydiveRichText(first, [NSFont systemFontOfSize:13 weight:NSFontWeightMedium],
+            NSColor.whiteColor, NSTextAlignmentLeft, 0, NO, YES);
     }
+    panel.headerField.hidden = !header.length;
+    panel.headerField.usesSingleLineMode = folded;
+    panel.headerField.lineBreakMode = folded ? NSLineBreakByTruncatingTail : NSLineBreakByWordWrapping;
+    panel.headerField.frame = NSMakeRect(x, pad, innerW-controls, folded ? 22 : hh);
+    if (folded) panel.headerField.attributedStringValue = header;
+    panel.bodyScroll.hidden = folded || !body.length;
+    CGFloat visibleH = MAX(1,h-y-pad);
+    NSPoint offset = panel.bodyScroll.contentView.bounds.origin;
+    panel.bodyScroll.frame = NSMakeRect(x, y, innerW, visibleH);
+    panel.bodyScroll.hasVerticalScroller = bh>visibleH;
+    panel.bodyField.frame = NSMakeRect(0,0,innerW,MAX(1,bh));
 
-    panel.dividerLine.hidden = YES;
+    [panel.bodyScroll.contentView scrollToPoint:NSMakePoint(0, MIN(MAX(0, bh-visibleH),offset.y))];
+    [panel.bodyScroll reflectScrolledClipView:panel.bodyScroll.contentView];
 
-    if (bodyH > 0.0) {
-        panel.bodyField.hidden = NO;
-        panel.bodyField.frame = NSMakeRect(padX, cursorY, innerW, bodyH + 2.0);
-        panel.bodyField.attributedStringValue = bodyDoc;
-    } else {
-        panel.bodyField.hidden = YES;
-        panel.bodyField.stringValue = @"";
-    }
-
-    // Flipped coordinates inside innerContent: hover-revealed top-right micro glass buttons at y = 10.
-    panel.closeButton.frame = NSMakeRect(w - 34.0, 10.0, 24.0, 24.0);
-    panel.clipButton.frame = NSMakeRect(w - 62.0, 10.0, 24.0, 24.0);
+    panel.closeButton.frame = NSMakeRect(w-33,10,24,24);
+    panel.foldButton.frame = NSMakeRect(w-61,10,24,24);
+    panel.clipButton.frame = NSMakeRect(w-(canFold?89:61),10,24,24);
+    panel.foldButton.hidden = !canFold;
+    NSString *label = folded ? @"展开" : @"收起";
+    panel.foldButton.image = [NSImage imageWithSystemSymbolName:folded ? @"chevron.down" : @"chevron.up"
+                                       accessibilityDescription:label];
+    panel.foldButton.toolTip = label;
+    [panel.foldButton setAccessibilityLabel:label];
 }
 
 static NSTextField *DDSkydiveMakePlatterLabel(void) {
@@ -1188,8 +1346,7 @@ static NSTextField *DDSkydiveMakePlatterLabel(void) {
     return tf;
 }
 
-// Builds a genuine single-layer rounded translucent Dark Obsidian Apple Liquid Glass floating
-// platter (1:1 unified across light webpages and dark workspaces for consistent >= 7:1 contrast).
+// Non-activating card. The source window keeps keyboard focus.
 static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
                                                     NSString *eid,
                                                     uint32_t attachWinId,
@@ -1200,9 +1357,8 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     double ly1 = [el[@"y1"] doubleValue];
     double lx2 = [el[@"x2"] doubleValue];
     double ly2 = [el[@"y2"] doubleValue];
-    // Unified Dark Obsidian Liquid Glass across all floating platters (never reverts to flat white).
     BOOL darkBg = YES;
-    CGFloat radius = el[@"radius"] ? MAX(14.0, MIN(26.0, [el[@"radius"] doubleValue])) : 20.0;
+    CGFloat radius = el[@"radius"] ? MAX(14.0, MIN(26.0, [el[@"radius"] doubleValue])) : 17.0;
     CGFloat w = MAX(220.0, MIN(400.0, fabs(lx2 - lx1)));
     CGFloat topX = MIN(lx1, lx2);
     CGFloat topY = MIN(ly1, ly2);
@@ -1229,9 +1385,7 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     panel.requestedRadius = radius;
     panel.backgroundColor = NSColor.clearColor;
     panel.opaque = NO;
-    // CRITICAL: disable rectangular WindowServer shadow when native NSGlassEffectView is active
-    // so there is strictly ONE crisp rounded Liquid Glass silhouette with zero double-layer rim!
-    panel.hasShadow = !DDSkydiveHasNativeGlass();
+    panel.hasShadow = YES;
     panel.movableByWindowBackground = YES;
     panel.hidesOnDeactivate = NO;
     panel.ignoresMouseEvents = gSkyPassThrough;
@@ -1247,16 +1401,14 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     panel.headerField = DDSkydiveMakePlatterLabel();
     [inner addSubview:panel.headerField];
 
-    NSView *divider = [[NSView alloc] initWithFrame:NSZeroRect];
-    divider.wantsLayer = YES;
-    divider.layer.backgroundColor = darkBg
-        ? [[NSColor whiteColor] colorWithAlphaComponent:0.14].CGColor
-        : [[NSColor blackColor] colorWithAlphaComponent:0.10].CGColor;
-    [inner addSubview:divider];
-    panel.dividerLine = divider;
-
     panel.bodyField = DDSkydiveMakePlatterLabel();
-    [inner addSubview:panel.bodyField];
+    panel.bodyScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    panel.bodyScroll.drawsBackground = NO;
+    panel.bodyScroll.borderType = NSNoBorder;
+    panel.bodyScroll.scrollerStyle = NSScrollerStyleOverlay;
+    panel.bodyScroll.autohidesScrollers = YES;
+    panel.bodyScroll.documentView = panel.bodyField;
+    [inner addSubview:panel.bodyScroll];
 
     NSButton *closeBtn = DDMakeGlassMicroButton(
         NSMakeRect(w - 34.0, 10.0, 24.0, 24.0), @"xmark", @"关闭", primaryInk, darkBg, 0.16, panel, @selector(onCloseTapped:));
@@ -1270,25 +1422,29 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     [inner addSubview:copyBtn];
     panel.clipButton = copyBtn;
 
-    NSView *glass = DDSkydiveMakeLiquidGlass(NSMakeRect(0, 0, w, 96.0), radius, YES, inner, darkBg);
-    panel.glassContainer = glass;
-    panel.contentView = glass;
+    panel.foldButton = DDMakeGlassMicroButton(NSMakeRect(w-61,10,24,24), @"chevron.up", @"收起",
+                                                 primaryInk,darkBg,0.14,panel,@selector(onFoldTapped:));
+    panel.foldButton.alphaValue = 0;
+    [inner addSubview:panel.foldButton];
+    panel.contentView = inner;
 
-    NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:glass.bounds
+    NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:inner.bounds
                                                       options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
                                                         owner:panel
                                                      userInfo:nil];
-    [glass addTrackingArea:ta];
+    [inner addTrackingArea:ta];
     panel.hoverArea = ta;
 
+    __weak DDSkydivePlatterPanel *owner = panel;
     panel.onDismiss = ^(NSString *dismissId) {
-        DDSkydiveRemoveElement(dismissId, YES);
+        DDSkydiveElementRecord *active = gSkyElements[dismissId];
+        if (active.platterPanel && active.platterPanel == owner) DDSkydiveDismissElement(active);
     };
 
     DDSkydiveLayoutPlatter(panel, el, streaming);
 
     panel.alphaValue = (DDReducedMotion() || streaming) ? 1.0 : 0.0;
-    [panel orderFrontRegardless];
+    DD_PRESENT_MARKER_WINDOW(panel);
     if (!DDReducedMotion() && !streaming) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -1325,6 +1481,18 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
     uint64_t receipt = atomic_fetch_add(&gSkyReceiptSeq, 1);
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (receipt < atomic_load(&gSkyCancelledBefore)) return;
+        NSArray *elements = [payload[@"elements"] isKindOfClass:NSArray.class] ? payload[@"elements"] : nil;
+        if (receipt < gSkySpatialFloor) {
+            // Test before applying clear/remove. A queued spatial batch must
+            // neither reappear nor replace the answer on the new desktop.
+            for (id el in elements) {
+                if (![el isKindOfClass:NSDictionary.class] || ![el[@"kind"] isKindOfClass:NSString.class] ||
+                    ![[el[@"kind"] lowercaseString] isEqual:@"platter"]) return;
+            }
+        }
+        NSString *group=[payload[@"group_id"] isKindOfClass:NSString.class]?payload[@"group_id"]:nil;
+        if (group.length && [gSkyDismissed containsObject:group]) return;
         if (payload[@"dark_bg"] != nil) {
             gSkyDarkBackdrop = [payload[@"dark_bg"] boolValue];
         }
@@ -1338,8 +1506,10 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 DDSkydiveRemoveElement(rid, YES);
             }
         }
-        NSArray *elements = [payload[@"elements"] isKindOfClass:NSArray.class] ? payload[@"elements"] : nil;
-        if (!elements.count) return;
+        if (!elements.count) {
+            if (shouldClear || removeIds.count) atomic_store(&gSkyMounted[receipt % 128],receipt);
+            return;
+        }
 
         // Single-surface mutual exclusion: when Skydive presents a new answer platter or text
         // overlay, dismiss any stale interactive/brief answerPanel from an earlier turn so two
@@ -1369,6 +1539,8 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
         NSString *attachBundle = [payload[@"attach_bundle_id"] isKindOfClass:NSString.class] ? payload[@"attach_bundle_id"] : @"";
         CGRect initWinRect = CGRectZero;
         if (attachWinId != 0 && !DDSkydiveQueryWindowRect(attachWinId, &initWinRect)) {
+            // Retired windows cannot own new coordinate-bound marks.
+            if (!hasTextOverlay) return;
             attachWinId = 0;
         }
 
@@ -1384,6 +1556,7 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 ? el[@"id"]
                 : [NSString stringWithFormat:@"sky_%lu", (unsigned long)(gSkyAutoIdSeq++)];
 
+            if (group.length && [gSkyDismissed containsObject:[group stringByAppendingFormat:@"/%@",eid]]) continue;
             // Zero-flicker in-place updates for live streaming `label` and `platter` elements!
             DDSkydiveElementRecord *existing = gSkyElements[eid];
             if (existing && [kind isEqualToString:@"label"] && existing.labelView) {
@@ -1412,6 +1585,8 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 else if (align == NSTextAlignmentRight) sx -= vw;
                 sx = MAX(14.0, MIN(sx, NSWidth(gSkyView.bounds) - vw - 14.0));
                 sy = MAX(42.0, MIN(sy, NSHeight(gSkyView.bounds) - vh - 16.0));
+                DDSkydiveSetReceipt(existing, receipt);
+                existing.drawGroup=group;
                 existing.labelView.attributed = attr;
                 existing.labelView.frame = NSMakeRect(round(sx), round(sy), vw, vh);
                 existing.labelView.baseFrame = existing.labelView.frame;
@@ -1420,7 +1595,8 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 idx++;
                 continue;
             }
-            if (existing && [kind isEqualToString:@"platter"] && existing.platterPanel) {
+            if ([kind isEqualToString:@"platter"] && existing.platterPanel &&
+                (existing.drawGroup == group || [existing.drawGroup isEqual:group])) {
                 if (!streaming && el[@"x1"] && el[@"y1"] && el[@"x2"] && el[@"y2"]) {
                     CGFloat newTopX = (CGFloat)fmin([el[@"x1"] doubleValue], [el[@"x2"] doubleValue]);
                     CGFloat newTopY = (CGFloat)fmin([el[@"y1"] doubleValue], [el[@"y2"] doubleValue]);
@@ -1430,6 +1606,8 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                         existing.platterPanel.logicalTopY = newTopY;
                     }
                 }
+                DDSkydiveSetReceipt(existing, receipt);
+                existing.drawGroup=group;
                 DDSkydiveLayoutPlatter(existing.platterPanel, el, streaming);
                 idx++;
                 continue;
@@ -1440,7 +1618,10 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
             }
 
             DDSkydiveElementRecord *rec = [[DDSkydiveElementRecord alloc] init];
+            rec.receipt = receipt;
             rec.elementId = eid;
+            rec.drawGroup=group;
+            rec.transientMark=[payload[@"transient"] boolValue];
             rec.attachedWindowId = attachWinId;
             rec.attachedBundleId = attachBundle;
             rec.initialWindowRect = initWinRect;
@@ -1496,6 +1677,25 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGMutablePathRef path = CGPathCreateMutable();
                 CGPathAddArc(path, NULL, cx, cy, r, startRad, endRad, false);
                 DDSkydiveAddStrokePair(rec, path, col, nil, width, YES, delay);
+                CGPathRelease(path);
+            } else if ([kind isEqualToString:@"arrow"] && [el[@"standalone"] boolValue]) {
+                NSArray *box=el[@"target_rect"];
+                if (![box isKindOfClass:NSArray.class] || box.count!=4) continue;
+                CGRect target=DDSkydiveLocalBox(box);
+                NSMutableArray<NSValue *> *avoid=[NSMutableArray array];
+                for (NSArray *bounds in el[@"avoid"]) {
+                    if ([bounds isKindOfClass:NSArray.class] && bounds.count==4)
+                        [avoid addObject:[NSValue valueWithRect:DDSkydiveLocalBox(bounds)]];
+                }
+                for (DDSkydiveElementRecord *other in gSkyElements.allValues) {
+                    CGRect area=DDSkydiveElementLocalRect(other);
+                    if (CGRectIsEmpty(area)) area=other.screenBoundsLocal;
+                    if (!CGRectIsEmpty(area)) [avoid addObject:[NSValue valueWithRect:area]];
+                }
+                DDMarkerLeader leader=DDMarkerPlace(gSkyView.bounds,target,avoid);
+                CGPathRef path=DDMarkerCreatePath(target,DDGuideArrow,leader);
+                CGFloat width=[el[@"width"] doubleValue];
+                DDSkydiveAddMark(rec,path,DDSkydiveColor(el[@"color"],DDAccent()),width>.5?width:3.2,delay);
                 CGPathRelease(path);
             } else if ([kind isEqualToString:@"arrow"] || [kind isEqualToString:@"line"] || [kind isEqualToString:@"arc"]) {
                 CGFloat x1 = (CGFloat)([el[@"from_x"] doubleValue] - gSkyScreenOrigin.x);
@@ -1571,9 +1771,10 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                     CGPathAddLineToPoint(path, NULL, x2, y2);
                 }
                 if (drawHead) {
-                    DDSkydiveAppendArrowhead(path, CGPointMake(x2, y2), backAngle, 14.0);
+                    DDMarkerArrowhead(path, CGPointMake(x2, y2), backAngle, 14.0);
                 }
-                DDSkydiveAddStrokePair(rec, path, col, nil, width, YES, delay);
+                if (drawHead) DDSkydiveAddMark(rec,path,col,width,delay);
+                else DDSkydiveAddStrokePair(rec, path, col, nil, width, YES, delay);
                 CGPathRelease(path);
             } else if ([kind isEqualToString:@"polyline"]) {
                 NSArray *pts = [el[@"points"] isKindOfClass:NSArray.class] ? el[@"points"] : nil;
@@ -1595,15 +1796,19 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGFloat cx = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat cy = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
                 CGFloat rawR = [el[@"radius"] doubleValue] > 0.0 ? (CGFloat)[el[@"radius"] doubleValue] : 28.0;
-                CGFloat fallbackR = MAX(14.0, MIN(56.0, rawR));
-                CGFloat rx = el[@"rx"] ? MAX(14.0, MIN(160.0, (CGFloat)[el[@"rx"] doubleValue])) : fallbackR;
-                CGFloat ry = el[@"ry"] ? MAX(14.0, MIN(80.0, (CGFloat)[el[@"ry"] doubleValue])) : fallbackR;
+                CGFloat fallbackR = MAX(6.0, MIN(56.0, rawR));
+                CGFloat rx = el[@"rx"] ? MAX(6.0, MIN(NSWidth(gSkyView.bounds), (CGFloat)[el[@"rx"] doubleValue])) : fallbackR;
+                CGFloat ry = el[@"ry"] ? MAX(6.0, MIN(NSHeight(gSkyView.bounds), (CGFloat)[el[@"ry"] doubleValue])) : fallbackR;
                 CGFloat width = [el[@"width"] doubleValue] > 0.5 ? (CGFloat)[el[@"width"] doubleValue] : 2.2;
                 NSColor *col = DDSkydiveColor(el[@"color"], DDAccent());
                 NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:0.06])
                                             : [col colorWithAlphaComponent:0.05];
-                CGPathRef path = CGPathCreateWithEllipseInRect(CGRectMake(cx - rx, cy - ry, rx * 2.0, ry * 2.0), NULL);
-                DDSkydiveAddStrokePair(rec, path, col, fill, width, YES, delay);
+                NSArray *target=el[@"target_rect"];
+                CGPathRef path = [target isKindOfClass:NSArray.class] && target.count==4
+                    ? DDMarkerCreatePath(DDSkydiveLocalBox(target),DDGuideCircle,(DDMarkerLeader){0})
+                    : CGPathCreateWithEllipseInRect(CGRectMake(cx-rx,cy-ry,rx*2,ry*2),NULL);
+                if (el[@"fill"]) DDSkydiveAddStrokePair(rec,path,col,fill,width,YES,delay);
+                else DDSkydiveAddMark(rec,path,col,width,delay);
                 CGPathRelease(path);
             } else if ([kind isEqualToString:@"rect"] || [kind isEqualToString:@"box"] || [kind isEqualToString:@"fill"]) {
                 CGFloat x1 = (CGFloat)([el[@"x1"] doubleValue] - gSkyScreenOrigin.x);
@@ -1613,11 +1818,10 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 CGFloat rw = MAX(14.0, fabs(x2 - x1));
                 CGFloat rh = MAX(14.0, fabs(y2 - y1));
                 CGRect box = CGRectMake((x1 + x2 - rw) * 0.5, (y1 + y2 - rh) * 0.5, rw, rh);
-                if ([el[@"ax_snapped"] boolValue]) {
-                    box = CGRectInset(box, -4.0, -4.0);
-                }
+                BOOL enclosesTarget = [el[@"ax_snapped"] boolValue] || [el[@"enclose"] boolValue];
+                if (enclosesTarget) box=DDMarkerOutline(box,DDGuideFrame);
                 CGFloat maxRad = floor(MIN(CGRectGetWidth(box), CGRectGetHeight(box)) * 0.5);
-                CGFloat defaultRad = [kind isEqualToString:@"box"] ? 4.0 : 10.0;
+                CGFloat defaultRad = [kind isEqualToString:@"box"] ? 4.0 : (enclosesTarget ? MIN(10,MIN(box.size.width,box.size.height)*.24) : 10.0);
                 CGFloat reqRad = el[@"radius"] ? MAX(0.0, MIN(24.0, [el[@"radius"] doubleValue])) : defaultRad;
                 CGFloat rad = MIN(reqRad, maxRad);
                 BOOL isFillOnly = [kind isEqualToString:@"fill"];
@@ -1626,7 +1830,9 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 NSColor *fill = el[@"fill"] ? DDSkydiveColor(el[@"fill"], [col colorWithAlphaComponent:isFillOnly ? 0.18 : 0.06])
                                             : [col colorWithAlphaComponent:isFillOnly ? 0.18 : 0.05];
                 CGPathRef path = CGPathCreateWithRoundedRect(box, rad, rad, NULL);
-                DDSkydiveAddStrokePair(rec, path, isFillOnly ? NSColor.clearColor : col, fill, width, !isFillOnly, delay);
+                if (isFillOnly || el[@"fill"])
+                    DDSkydiveAddStrokePair(rec,path,isFillOnly?NSColor.clearColor:col,fill,width,!isFillOnly,delay);
+                else DDSkydiveAddMark(rec,path,col,width,delay);
                 CGPathRelease(path);
             } else if ([kind isEqualToString:@"spotlight"]) {
                 CGFloat x1 = (CGFloat)([el[@"x1"] doubleValue] - gSkyScreenOrigin.x);
@@ -1660,15 +1866,38 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
             idx++;
         }
 
-        [gSkyWin orderFrontRegardless];
+        if (!idx) return;
+        DD_PRESENT_MARKER_WINDOW(gSkyWin);
         [gSkyWin displayIfNeeded];
+        if (gSkyWin.visible && gSkyWin.ignoresMouseEvents && !gSkyWin.keyWindow && idx==elements.count && gSkyView.window==gSkyWin)
+            atomic_store(&gSkyMounted[receipt % 128],receipt);
         DDSkydiveEnsureTracking();
+        if ([payload[@"transient"] boolValue] && group.length) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,DDMarkerLifetime),dispatch_get_main_queue(),^{
+                for (DDSkydiveElementRecord *rec in gSkyElements.allValues)
+                    if (rec.receipt == receipt && rec.transientMark && [rec.drawGroup isEqual:group]) DDSkydiveRemoveElement(rec.elementId,YES);
+            });
+        }
     });
 
     return receipt;
 }
 
+// The caller may be cancelled while a new answer is already visible.
+// Revoke only this group's marks, including in-flight stream fragments.
+void doudive_skydive_canvas_retract(const char *group_id) {
+    NSString *group = group_id ? [NSString stringWithUTF8String:group_id] : nil;
+    if (!group.length) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        DDSkydiveRememberDismissal(group);
+        for (DDSkydiveElementRecord *rec in gSkyElements.allValues) {
+            if ([rec.drawGroup isEqual:group]) DDSkydiveRemoveElement(rec.elementId,NO);
+        }
+    });
+}
+
 void doudive_skydive_canvas_clear(void) {
+    atomic_store(&gSkyCancelledBefore,atomic_load(&gSkyReceiptSeq));
     dispatch_async(dispatch_get_main_queue(), ^{
         DDSkydiveClearAllNow();
     });

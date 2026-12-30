@@ -6,7 +6,7 @@
 #import "doudive_text.h"
 
 bool doudive_read_text(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride,
-                       bool denseReport, DoudiveTextObserver observe, void *context) {
+                       uint8_t mode, DoudiveTextObserver observe, void *context) {
     if (!pixels || !observe || !height || !width || stride < (size_t)width * 4) return false;
     @autoreleasepool {
         CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, pixels, (size_t)height * stride, NULL);
@@ -21,18 +21,19 @@ bool doudive_read_text(const uint8_t *pixels, uint32_t width, uint32_t height, u
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
         CGImageRelease(image);
         VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
-        // Dense offline reports only. Revision 3 can spend tens of seconds
+        // Dense reports and non-interactive label hints. Revision 3 can spend tens of seconds
         // compiling ANE models on a cold launch. Leave control recognition
         // unchanged and use the system default if revision 2 is unavailable.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        if (denseReport && [[VNRecognizeTextRequest supportedRevisions]
+        if ((mode == DDTextReport || mode == DDTextMarker) && [[VNRecognizeTextRequest supportedRevisions]
                              containsIndex:VNRecognizeTextRequestRevision2]) {
             request.revision = VNRecognizeTextRequestRevision2;
         }
 #pragma clang diagnostic pop
-        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        request.recognitionLanguages = @[@"zh-Hans", @"en-US"];
+        BOOL fast = mode == DDTextLatinMarker;
+        request.recognitionLevel = fast ? VNRequestTextRecognitionLevelFast : VNRequestTextRecognitionLevelAccurate;
+        request.recognitionLanguages = fast ? @[@"en-US"] : @[@"zh-Hans", @"en-US"];
         // Labels and identifiers can be arbitrary. Never autocorrect codes.
         request.usesLanguageCorrection = NO;
         request.minimumTextHeight = MAX(0.006, 8.0 / height);

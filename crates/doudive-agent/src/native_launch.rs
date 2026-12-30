@@ -91,6 +91,21 @@ pub(crate) fn same_target(a: &str, b: &str) -> bool {
     known_bundle_id(l) == known_bundle_id(r)
 }
 
+pub(crate) struct Opened {
+    pub(crate) name: String,
+    pub(crate) bundle: String,
+}
+
+impl Opened {
+    pub(crate) fn still_open(&self, requested: &str, front: Option<&str>) -> bool {
+        front.is_some_and(|id| self.bundle.eq_ignore_ascii_case(id))
+            && (known_bundle_id(requested).is_some_and(|id| self.bundle.eq_ignore_ascii_case(id))
+                || (matches!(requested, "浏览器" | "默认浏览器")
+                    && matches!(self.name.as_str(), "浏览器" | "默认浏览器")
+                    && crate::page_read::browser(&self.bundle)))
+    }
+}
+
 async fn resolve(text: &str) -> Option<(String, &'static str)> {
     if let Some((app, id)) = request(text) {
         return Some((app.to_owned(), id));
@@ -122,17 +137,17 @@ pub(crate) async fn try_launch(
     goal: &str,
     settings: &Settings,
     preference: &str,
-    loop_id: u64,
-    inbox: &UnboundedReceiver<String>,
+    owner: Option<(u64, &UnboundedReceiver<String>)>,
 ) -> bool {
     let Some((name, bundle)) = resolve(goal).await else {
         return false;
     };
     let ledger = &exec.task_ledger;
+    let amended = || owner.is_some_and(|(_, inbox)| !inbox.is_empty());
     if !matches!(settings.operating_mode, OperatingMode::Live)
         || ledger.current_capability() != TurnCapability::ExecuteAuthorized
         || crate::safety::ask_each(preference)
-        || !inbox.is_empty()
+        || amended()
         || ledger.is_speech_frozen()
         || exec.token.load(Ordering::Acquire)
     {
@@ -142,7 +157,7 @@ pub(crate) async fn try_launch(
     let (pid, front) = foreground(exec);
     let action = AgentAction::OpenApp { app_name: name };
     let ticket = ledger.prepare_write_ticket(&action, pid, front.as_deref());
-    if ledger.current_goal() != goal || !inbox.is_empty() {
+    if ledger.current_goal() != goal || amended() {
         return false;
     }
     let already = front
@@ -186,7 +201,7 @@ pub(crate) async fn try_launch(
             .await
         };
         if ledger.current_ids().1 != ticket.intent_rev
-            || !inbox.is_empty()
+            || amended()
             || ledger.is_speech_frozen()
             || exec.token.load(Ordering::Acquire)
         {
@@ -203,18 +218,15 @@ pub(crate) async fn try_launch(
         .is_none_or(|a| !a.eq_ignore_ascii_case(bundle))
         || pid.is_none()
     {
-        if ledger.current_ids().1 == ticket.intent_rev
-            && inbox.is_empty()
-            && !ledger.is_speech_frozen()
-        {
+        if ledger.current_ids().1 == ticket.intent_rev && !amended() && !ledger.is_speech_frozen() {
             ledger.mark_paused("应用还没有切到前台，请核对窗口后继续。");
             return true;
         }
         return false;
     }
-    let mut owner = exec.agent_inbox.lock();
-    if owner.as_ref().is_none_or(|(id, _)| *id != loop_id)
-        || !inbox.is_empty()
+    let mut slot = exec.agent_inbox.lock();
+    if slot.as_ref().map(|(id, _)| *id) != owner.map(|(id, _)| id)
+        || amended()
         || ledger.current_ids().1 != ticket.intent_rev
         || ledger.takeover_epoch() != ticket.takeover_epoch
         || ledger.is_speech_frozen()
@@ -233,10 +245,10 @@ pub(crate) async fn try_launch(
     let result = ledger
         .verify_done_observation(&[], &[], None, None, actual.as_deref())
         .and_then(|()| ledger.evaluate_completion())
-        .and_then(|proof| ledger.commit_verified_done_proof(&proof, !inbox.is_empty()));
+        .and_then(|proof| ledger.commit_verified_done_proof(&proof, amended()));
     if let Ok(label) = result {
-        *owner = None;
-        drop(owner);
+        *slot = None;
+        drop(slot);
         if !already {
             exec.voice_receipt("foreground_verified");
         }
@@ -283,4 +295,23 @@ mod tests {
             assert!(request(goal).is_none(), "{goal}");
         }
     }
+}
+
+#[test]
+fn suppress_an_app_echo_only_while_the_verified_target_is_still_frontmost() {
+    let receipt = Opened {
+        name: "计算器".into(),
+        bundle: "com.apple.calculator".into(),
+    };
+    assert!(receipt.still_open("计算器", Some("com.apple.calculator")));
+    assert!(!receipt.still_open("系统设置", Some("com.apple.calculator")));
+    assert!(!receipt.still_open("计算器", Some("desktop.fixture")));
+    assert!(!receipt.still_open("计算器", None));
+    let browser = Opened {
+        name: "浏览器".into(),
+        bundle: "com.apple.Safari".into(),
+    };
+    assert!(browser.still_open("默认浏览器", Some("com.apple.Safari")));
+    assert!(!browser.still_open("浏览器", Some("com.google.Chrome")));
+    assert!(!browser.still_open("计算器", Some("com.apple.Safari")));
 }

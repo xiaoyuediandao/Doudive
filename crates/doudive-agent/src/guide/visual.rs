@@ -21,25 +21,14 @@ fn bounds(frame: &RawFrame, view: &AxSnapshot, focused: Option<[i32; 4]>) -> Opt
 
 fn printed(question: &str, frame: &RawFrame, clip: [i32; 4]) -> Option<Target> {
     let input = instruction(question);
-    let (_, word, after) = quoted(&input)?;
-    let word = word.trim();
-    if quoted(after).is_some()
-        || !(2..=40).contains(&word.chars().count())
-        || clip_label(word) != word
-    {
+    let word = crate::presentation::target::location_name(&input)?;
+    if clip_label(word) != word {
         return None;
     }
-    let lines = bridge::screen_text(frame, clip)?;
-    let mut matches = lines
-        .iter()
-        .filter(|l| l.text.trim().eq_ignore_ascii_case(word));
-    let hit = matches.next()?;
-    if matches.next().is_some() || hit.confidence < 0.83 {
-        return None;
-    }
+    let rect = crate::presentation::target::printed(frame, clip, word, None)?;
     Some(Target {
         id: None,
-        rect: hit.bounds.map(f64::from),
+        rect,
         tip: quoted_tip(question).unwrap_or_else(|| word.to_owned()),
     })
 }
@@ -260,7 +249,24 @@ fn locate_color(
     found
 }
 
-pub(super) fn mark(
+pub(super) async fn probe(
+    query: String,
+    frame: Arc<RawFrame>,
+    view: AxSnapshot,
+    clip: Option<[i32; 4]>,
+) -> Option<Target> {
+    let latin =
+        crate::presentation::target::location_name(&instruction(&query)).is_none_or(str::is_ascii);
+    tokio::time::timeout(
+        crate::presentation::target::recognition_budget(latin),
+        tokio::task::spawn_blocking(move || mark(&query, &frame, &view, clip)),
+    )
+    .await
+    .ok()?
+    .ok()?
+}
+
+fn mark(
     question: &str,
     frame: &RawFrame,
     view: &AxSnapshot,
@@ -293,6 +299,85 @@ pub(super) fn mark(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires DD_MARKER_REPLAY with local BGRA captures and cases.json"]
+    async fn replay_marker_capture_local() {
+        let root = std::path::PathBuf::from(std::env::var_os("DD_MARKER_REPLAY").unwrap());
+        let cases: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("cases.json")).unwrap()).unwrap();
+        let ax = AxSnapshot {
+            incomplete: false,
+            app_name: String::new(),
+            app_pid: 1,
+            elements: vec![],
+            web: None,
+            document: None,
+            elapsed_ms: 0.,
+        };
+        for scene in cases.as_array().unwrap() {
+            let w = scene["width"].as_u64().unwrap() as u32;
+            let h = scene["height"].as_u64().unwrap() as u32;
+            let frame = RawFrame::from_bgra(
+                1,
+                w,
+                h,
+                w * 4,
+                DisplayGeometry::default(),
+                std::fs::read(root.join(scene["bgra"].as_str().unwrap())).unwrap(),
+            );
+            let frame = Arc::new(frame);
+            for turn in scene["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["local"] == true)
+            {
+                let q = turn["goal"].as_str().unwrap();
+                let style = crate::presentation::Presentation::for_goal(q)
+                    .single_style(q)
+                    .unwrap();
+                assert!(!style.needs_caption(q));
+                let start = std::time::Instant::now();
+                let hit = probe(
+                    q.into(),
+                    frame.clone(),
+                    ax.clone(),
+                    Some([0, 0, 1000, 1000]),
+                )
+                .await
+                .unwrap();
+                if let Some(red) = turn["red"].as_bool() {
+                    let ink = crate::presentation::intent::red_arrow(q);
+                    println!(
+                        "DD_PIXEL {}",
+                        serde_json::json!({
+                            "id":turn["id"],"path":"local","red":ink,"elapsed_us":start.elapsed().as_micros(),
+                            "bounds":hit.rect,"kind":format!("{style:?}")
+                        })
+                    );
+                    assert_eq!(ink, red);
+                }
+                assert!(hit.id.is_none());
+                println!(
+                    "local {} {style:?} {:?} {:?}",
+                    turn["id"],
+                    start.elapsed(),
+                    hit.rect
+                );
+                for ((n, extent), expected) in hit
+                    .rect
+                    .into_iter()
+                    .zip([w, h, w, h])
+                    .zip(turn["bounds"].as_array().unwrap())
+                {
+                    assert!(
+                        (n * f64::from(extent) / 1000. - expected.as_f64().unwrap()).abs() < 8.
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn color_cues_require_exact_description_shape_and_count() {
         assert!(object("请用箭头指出绿色方块的位置").is_some());

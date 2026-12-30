@@ -520,6 +520,9 @@ pub enum AgentAction {
     AnnotateCallout {
         x: f64,
         y: f64,
+        /// Optional visible extent in full-display coordinates. Visual only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds: Option<[f64; 4]>,
         #[serde(default)]
         target: String,
         tip: String,
@@ -836,17 +839,21 @@ impl AgentAction {
             }
             Self::AnnotateCallout {
                 tip,
+                style,
                 step_number,
                 wait_for_user,
                 ..
             } => {
-                let prefix = match (step_number, wait_for_user) {
-                    (Some(n), true) => format!("分步领航 #{n} "),
-                    (Some(n), false) => format!("箭头标注 #{n} "),
-                    (None, true) => "分步领航 ".to_owned(),
-                    (None, false) => "箭头标注 ".to_owned(),
+                let kind = match (wait_for_user, style.as_str()) {
+                    (true, _) => "分步领航",
+                    (_, "circle") => "圆圈标注",
+                    (_, "frame") => "方框标注",
+                    (_, "check") => "对勾标注",
+                    (_, "arrow") => "箭头标注",
+                    _ => "目标标注",
                 };
-                format!("{prefix}{tip}")
+                let step = step_number.map(|n| format!(" #{n}")).unwrap_or_default();
+                format!("{kind}{step} {tip}").trim_end().to_owned()
             }
             Self::AnnotateCircle { label, .. } => format!("标注圆圈 {}", label),
             Self::AnnotateBox { label, .. } => format!("标注高亮框 {}", label),
@@ -993,6 +1000,8 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
     struct CalloutArgs {
         x: FlexF64,
         y: FlexF64,
+        #[serde(default)]
+        bounds: Option<[FlexF64; 4]>,
         #[serde(default)]
         target: String,
         #[serde(default)]
@@ -1618,23 +1627,50 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
         }
         "screen_point" => {
             let val: serde_json::Value = serde_json::from_str(args_json)?;
-            let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(500.0);
-            let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(500.0);
+            let visible = val.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
+            let coordinate = |key: &str| {
+                if !visible {
+                    return Ok(0.0);
+                }
+                val[key]
+                    .as_f64()
+                    .filter(|n| (0.0..=1000.0).contains(n))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("screen_point 需要可见目标的 {key} 坐标（0 到 1000）")
+                    })
+            };
             let angle = val
                 .get("angle")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0)
                 .clamp(-360.0, 360.0);
-            let visible = val.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
             AgentAction::PointCursor {
-                x: x.clamp(0.0, 1000.0),
-                y: y.clamp(0.0, 1000.0),
+                x: coordinate("x")?,
+                y: coordinate("y")?,
                 angle,
                 visible,
             }
         }
         "annotate_callout" => {
             let a: CalloutArgs = serde_json::from_str(args_json)?;
+            anyhow::ensure!(
+                [a.x.0, a.y.0].iter().all(|n| (0.0..=1000.0).contains(n)),
+                "指引目标不在显示器内"
+            );
+            let bounds = a.bounds.map(|b| b.map(|v| v.0));
+            if let Some([l, t, r, b]) = bounds {
+                anyhow::ensure!(
+                    l >= 0.
+                        && t >= 0.
+                        && r <= 1000.
+                        && b <= 1000.
+                        && l < r
+                        && t < b
+                        && (l..=r).contains(&a.x.0)
+                        && (t..=b).contains(&a.y.0),
+                    "指引区域无效或未包含目标中心"
+                );
+            }
             let tip = if !a.tip.trim().is_empty() {
                 a.tip.trim().to_owned()
             } else if !a.label.trim().is_empty() {
@@ -1653,6 +1689,7 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
                 Some("circle") => "circle",
                 Some("check") => "check",
                 Some("frame") => "frame",
+                Some("frame_arrow") => "frame_arrow",
                 _ => "both",
             }
             .to_owned();
@@ -1662,6 +1699,7 @@ pub fn parse_tool_call(name: &str, args_json: &str) -> anyhow::Result<AgentActio
                 .filter(|&n| (1..=9).contains(&n))
                 .map(|n| n as u8);
             AgentAction::AnnotateCallout {
+                bounds,
                 x: a.x.0,
                 y: a.y.0,
                 target: a.target,
@@ -2033,6 +2071,22 @@ mod tests {
     }
 
     #[test]
+    fn no_default_screen_center_for_a_missing_pointer_target() {
+        for args in [
+            r#"{}"#,
+            r#"{"x":20}"#,
+            r#"{"x":1001,"y":20}"#,
+            r#"{"x":20,"y":-1}"#,
+        ] {
+            assert!(parse_tool_call("screen_point", args).is_err());
+        }
+        assert!(matches!(
+            parse_tool_call("screen_point", r#"{"visible":false}"#),
+            Ok(AgentAction::PointCursor { visible: false, .. })
+        ));
+    }
+
+    #[test]
     fn parses_annotate_callout_with_defaults_and_step_options() {
         let a = parse_tool_call(
             "annotate_callout",
@@ -2042,6 +2096,7 @@ mod tests {
         assert_eq!(
             a,
             AgentAction::AnnotateCallout {
+                bounds: None,
                 x: 420.0,
                 y: 180.0,
                 target: "e12 设置".into(),

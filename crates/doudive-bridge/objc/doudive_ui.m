@@ -303,6 +303,8 @@ static NSView *makeLiquidGlassContainer(NSRect frame, CGFloat cornerRadius, BOOL
 @property (nonatomic, strong) NSTextField *confirmLabel;
 @property (nonatomic, strong) NSTimer *confirmTimer;
 @property (nonatomic, assign) int32_t confirmRemaining;
+@property (nonatomic, assign) uint64_t confirmationID;
+@property (nonatomic, assign) NSTimeInterval confirmationTime;
 @property (nonatomic, strong) NSTextField *confirmTitle;
 @property (nonatomic, strong) NSTextField *confirmTimerLabel;
 @property (nonatomic, strong) NSButton *confirmAction;
@@ -1664,17 +1666,24 @@ static NSAttributedString *DDStyledLogEntries(NSArray<NSString *> *entries, NSIn
 
 - (void)onConfirmApprove:(id)sender {
     (void)sender;
+    if (!self.confirmationID || !self.confirmPanel.visible) return;
+    NSEvent *event=NSApp.currentEvent;
+    if (event && (event.timestamp < self.confirmationTime || DDIsAgentInput(event.CGEvent))) return;
+    uint64_t identifier=self.confirmationID;
+    self.confirmationID=0;
     [self.confirmTimer invalidate]; self.confirmTimer = nil;
     [self.confirmPanel orderOut:nil];
     DoudiveCallbacks c = doudive_get_callbacks();
-    if (c.on_confirm_decision) c.on_confirm_decision(true);
+    if (c.on_confirm_decision) c.on_confirm_decision(identifier,true);
 }
 - (void)onConfirmDeny:(id)sender {
     (void)sender;
+    uint64_t identifier=self.confirmationID;
+    self.confirmationID=0;
     [self.confirmTimer invalidate]; self.confirmTimer = nil;
     [self.confirmPanel orderOut:nil];
     DoudiveCallbacks c = doudive_get_callbacks();
-    if (c.on_confirm_decision) c.on_confirm_decision(false);
+    if (c.on_confirm_decision) c.on_confirm_decision(identifier,false);
 }
 
 @end
@@ -3661,25 +3670,29 @@ void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok, bool mo
     });
 }
 
-void doudive_ui_show_confirm(const char *title, const char *detail, double risk_pct, int32_t countdown_secs) {
+void doudive_ui_show_confirm(const char *title, const char *detail, double risk_pct, int32_t countdown_secs, uint64_t request_id) {
     (void)risk_pct;
     NSString *heading = title ? [NSString stringWithUTF8String:title] : @"允许这次操作吗？";
     NSString *det = detail ? [NSString stringWithUTF8String:detail] : @"请核对当前操作。";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gUI || !gUI.confirmPanel) return;
         [gUI.confirmTimer invalidate];
+        gUI.confirmationID=request_id;
+        gUI.confirmationTime=NSProcessInfo.processInfo.systemUptime;
         if (gUI.bar.islandMode) [gUI.bar collapseIslandImmediately];
         [gUI configureConfirmation:heading detail:det remaining:countdown_secs>0?countdown_secs:3];
         [gUI repositionConfirmPanel:gUI.floatingPanel.frame];
         [gUI.confirmPanel orderFrontRegardless];
 
         gUI.confirmTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+            if (gUI.confirmationID!=request_id) { [timer invalidate]; return; }
             gUI.confirmRemaining -= 1;
             if (gUI.confirmRemaining <= 0) {
                 [timer invalidate]; gUI.confirmTimer = nil;
+                gUI.confirmationID=0;
                 [gUI.confirmPanel orderOut:nil];
                 DoudiveCallbacks c = doudive_get_callbacks();
-                if (c.on_confirm_decision) c.on_confirm_decision(false);
+                if (c.on_confirm_decision) c.on_confirm_decision(request_id,false);
             } else {
                 gUI.confirmTimerLabel.stringValue=[NSString stringWithFormat:@"%d 秒后取消",gUI.confirmRemaining];
             }
@@ -3691,6 +3704,7 @@ void doudive_ui_hide_confirm(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gUI) return;
         [gUI.confirmTimer invalidate]; gUI.confirmTimer = nil;
+        gUI.confirmationID=0;
         [gUI.confirmPanel orderOut:nil];
     });
 }

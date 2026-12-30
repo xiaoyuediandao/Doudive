@@ -3,6 +3,15 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef __OBJC__
+#import <CoreGraphics/CoreGraphics.h>
+// Keep this tag in sync with doudive_macos_sys::input::DOUDIVE_EVENT_MAGIC.
+// An action dispatched just before a prompt cannot approve the prompt.
+static inline bool DDIsAgentInput(CGEventRef event) {
+    return event && CGEventGetIntegerValueField(event, kCGEventSourceUserData) == INT64_C(0x444F554449564501);
+}
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -32,7 +41,7 @@ typedef struct {
     void (*on_clear_memory)(void);
     void (*on_clear_annotations)(void);
     void (*on_test_connection)(void);
-    void (*on_confirm_decision)(bool approved);
+    void (*on_confirm_decision)(uint64_t request_id, bool approved);
     void (*on_settings_json)(const char *json_utf8);
     void (*on_memory_json)(const char *json_utf8);
     void (*on_save_api_key)(const char *api_key_utf8);
@@ -165,7 +174,7 @@ void doudive_ui_dismiss_stale_answer_for_canvas(void);
 void doudive_ui_clear_session(uint64_t new_session_gen);
 void doudive_ui_sync_settings_json(const char *settings_json);
 void doudive_ui_set_permissions(bool screen_ok, bool ax_ok, bool mic_ok, bool monitor);
-void doudive_ui_show_confirm(const char *title, const char *detail, double risk_pct, int32_t countdown_secs);
+void doudive_ui_show_confirm(const char *title, const char *detail, double risk_pct, int32_t countdown_secs, uint64_t request_id);
 void doudive_ui_hide_confirm(void);
 
 // 120fps Transparent Click-Through Overlay Engine
@@ -181,7 +190,7 @@ bool doudive_callout_avoid_rect(double rect[4]);
 bool doudive_annotation_mounted(uint64_t receipt);
 bool doudive_brief_mounted(uint64_t session_gen, uint64_t display_rev);
 uint64_t doudive_visible_marker(void);
-void doudive_overlay_point(uint64_t epoch,double left,double top,double right,double bottom,int32_t style,const char *text,const double *rects,int32_t count);
+void doudive_overlay_point(uint64_t epoch,double left,double top,double right,double bottom,int32_t style,const char *text,const double *rects,int32_t count,bool redArrow);
 void doudive_guide_clear(void);
 void doudive_overlay_tip(const char *text);
 uint64_t doudive_overlay_add_note(double lx, double ly, const char *text);
@@ -189,6 +198,8 @@ void doudive_overlay_set_theme(const char *bg_hex, const char *text_hex, const c
 void doudive_overlay_flash_border(void);
 void doudive_overlay_clear(void);
 uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8);
+bool doudive_skydive_canvas_mounted(uint64_t receipt);
+void doudive_skydive_canvas_retract(const char *group_id);
 void doudive_skydive_canvas_clear(void);
 void doudive_skydive_canvas_clear_text_overlays(void);
 void doudive_skydive_canvas_set_passthrough(bool enabled);
@@ -204,7 +215,7 @@ void doudive_agent_cursor_move(double lx, double ly, bool visible);
 void doudive_agent_cursor_point(double lx, double ly, double angle_deg, bool visible);
 void doudive_agent_cursor_ripple(double lx, double ly);
 void doudive_agent_cursor_hide(void);
-void doudive_click_pill_show(double lx, double ly, const char *title, const char *detail, int32_t countdown_secs);
+void doudive_click_pill_show(double lx, double ly, const char *title, const char *detail, int32_t countdown_secs, uint64_t request_id);
 void doudive_click_pill_hide(void);
 
 // Internal shared access to callbacks

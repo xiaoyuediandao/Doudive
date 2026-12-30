@@ -60,6 +60,9 @@ const AUDIO_BATCH_BYTES: usize = 960;
 /// so voice never drifts seconds behind live speech on weak links.
 const MAX_QUEUED_AUDIO_FRAMES: usize = 25;
 
+/// Room for the entire 12s opening replay, even at 10ms per microphone callback.
+const MAX_QUEUED_TRANSCRIPTION_FRAMES: usize = 2048;
+
 /// Adaptive JPEG compression profile driven by measured connection RTT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptiveJpegProfile {
@@ -192,44 +195,68 @@ impl BoundedF32AudioQueue {
     }
 }
 
-/// Bounded drop-oldest audio ring so mic PCM stays prioritized over images and never accumulates
-/// multi-second lag on weak/congested TCP links.
+enum WsAudio {
+    Pcm(Vec<u8>),
+    Commit,
+}
+
+/// Manual transcription needs exact FIFO boundaries. Only the full-duplex stream
+/// can replace stale frames with fresher audio when the socket stalls.
 struct BoundedAudioQueue {
-    queue: std::sync::Mutex<VecDeque<Vec<u8>>>,
+    queue: std::sync::Mutex<VecDeque<WsAudio>>,
+    manual: bool,
     notify: tokio::sync::Notify,
 }
 
 impl BoundedAudioQueue {
-    fn new() -> Arc<Self> {
+    fn new(manual: bool) -> Arc<Self> {
         Arc::new(Self {
             queue: std::sync::Mutex::new(VecDeque::with_capacity(MAX_QUEUED_AUDIO_FRAMES)),
+            manual,
             notify: tokio::sync::Notify::new(),
         })
     }
 
-    fn push(&self, chunk: Vec<u8>) {
-        if let Ok(mut q) = self.queue.lock() {
-            while q.len() >= MAX_QUEUED_AUDIO_FRAMES {
-                q.pop_front();
-            }
-            q.push_back(chunk);
+    fn push(&self, packet: WsAudio) -> Result<()> {
+        let mut q = self
+            .queue
+            .lock()
+            .map_err(|_| anyhow::anyhow!("音频队列不可用"))?;
+        if self.manual {
+            anyhow::ensure!(
+                q.len() < MAX_QUEUED_TRANSCRIPTION_FRAMES,
+                "实时转写音频积压"
+            );
+        } else if q.len() >= MAX_QUEUED_AUDIO_FRAMES {
+            q.pop_front();
         }
+        q.push_back(packet);
+        drop(q);
         self.notify.notify_one();
+        Ok(())
     }
 
-    fn drain_available(&self, out: &mut Vec<u8>, max_bytes: usize) -> bool {
-        let Ok(mut q) = self.queue.lock() else {
-            return false;
-        };
-        let mut pulled = false;
-        while let Some(front) = q.pop_front() {
-            out.extend_from_slice(&front);
-            pulled = true;
-            if out.len() >= max_bytes {
-                break;
+    fn next_message(&self, max_bytes: usize) -> Option<Message> {
+        let mut q = self.queue.lock().ok()?;
+        let mut packet = q.pop_front()?;
+        if let WsAudio::Pcm(pcm) = &mut packet {
+            while pcm.len() < max_bytes {
+                let Some(WsAudio::Pcm(next)) = q.front() else {
+                    break;
+                };
+                pcm.extend_from_slice(next);
+                q.pop_front();
             }
         }
-        pulled
+        drop(q);
+        let payload = match packet {
+            WsAudio::Pcm(pcm) => json!({
+                "type": "input_audio_buffer.append",
+                "audio": base64::engine::general_purpose::STANDARD.encode(pcm),
+            }),
+            WsAudio::Commit => json!({ "type": "input_audio_buffer.commit" }),
+        };
+        Some(Message::Text(payload.to_string().into()))
     }
 
     async fn wait_for_audio(&self) {
@@ -287,7 +314,7 @@ impl OpenAiRealtimeTransport {
     }
 
     /// Streams raw 16 kHz mono f32 microphone audio (Opus 48 kHz over WebRTC UDP when active, or
-    /// resampled 24 kHz PCM16 LE over WebSocket). Drops oldest frames automatically if stalled.
+    /// resampled 24 kHz PCM16 LE over WebSocket). Manual transcription fails on overflow.
     pub fn send_audio_f32_16k(&self, samples: &[f32]) -> Result<()> {
         if samples.is_empty() {
             return Ok(());
@@ -300,8 +327,7 @@ impl OpenAiRealtimeTransport {
             return Ok(());
         }
         let pcm24k = resample_16k_f32_to_24k_pcm16_le(samples);
-        self.audio.push(pcm24k);
-        Ok(())
+        self.audio.push(WsAudio::Pcm(pcm24k))
     }
 
     /// Injects a typed/steered user instruction into the live session and triggers a response.
@@ -345,6 +371,10 @@ impl OpenAiRealtimeTransport {
     /// Flushes buffered audio and explicitly commits the current utterance buffer so
     /// `gpt-realtime-whisper` / `gpt-4o-transcribe` emits `completed` without artificial idle wait.
     pub fn commit_audio_buffer(&self) -> Result<()> {
+        if self.audio.manual {
+            anyhow::ensure!(!self.cmd_tx.is_closed(), "OpenAI Realtime 通道已关闭");
+            return self.audio.push(WsAudio::Commit);
+        }
         self.cmd_tx
             .send(OutboundMsg::CommitAudio)
             .map_err(|_| anyhow::anyhow!("OpenAI Realtime 通道已关闭"))
@@ -352,6 +382,11 @@ impl OpenAiRealtimeTransport {
 
     /// Cleanly closes the WebSocket connection.
     pub fn close(&self) {
+        if self.audio.manual {
+            if let Ok(mut queue) = self.audio.queue.lock() {
+                queue.clear();
+            }
+        }
         self.video.close();
         let _ = self.cmd_tx.send(OutboundMsg::Close);
     }
@@ -379,7 +414,7 @@ impl OpenAiRealtimeSession {
         Self {
             transport: OpenAiRealtimeTransport {
                 cmd_tx,
-                audio: BoundedAudioQueue::new(),
+                audio: BoundedAudioQueue::new(false),
                 webrtc_audio: Some(webrtc_audio),
                 video: LatestVideoSlot::new(),
                 rtt_ms,
@@ -753,7 +788,11 @@ async fn connect_with_payload(
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundMsg>();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<OpenAiRealtimeEvent>();
-    let audio = BoundedAudioQueue::new();
+    let manual = update_payload["session"]["type"] == "transcription"
+        && update_payload
+            .pointer("/session/audio/input/turn_detection")
+            .is_some_and(Value::is_null);
+    let audio = BoundedAudioQueue::new(manual);
     let audio_writer = audio.clone();
     let video = LatestVideoSlot::new();
     let video_writer = video.clone();
@@ -765,10 +804,8 @@ async fn connect_with_payload(
     // - Atomic single-frame desktop snapshot replacement
     let writer_ping_sent = ping_sent_ms.clone();
     tokio::spawn(async move {
-        let b64 = base64::engine::general_purpose::STANDARD;
         let frame_seq = AtomicU64::new(0);
         let mut live_frame_ids: VecDeque<String> = VecDeque::new();
-        let mut audio_buf: Vec<u8> = Vec::with_capacity(AUDIO_BATCH_BYTES * 2);
         let mut keepalive = tokio::time::interval(Duration::from_secs(12));
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -787,30 +824,13 @@ async fn connect_with_payload(
             tokio::select! {
                 biased;
                 _ = audio_writer.wait_for_audio() => {
-                    audio_buf.clear();
-                    if audio_writer.drain_available(&mut audio_buf, AUDIO_BATCH_BYTES) && !audio_buf.is_empty() {
-                        let payload = json!({
-                            "type": "input_audio_buffer.append",
-                            "audio": b64.encode(&audio_buf),
-                        });
-                        ws_msgs.push(Message::Text(payload.to_string().into()));
+                    if let Some(msg) = audio_writer.next_message(AUDIO_BATCH_BYTES) {
+                        ws_msgs.push(msg);
                     }
                 }
                 cmd = cmd_rx.recv() => {
-                    // Flush ALL queued audio before control/commit/snapshot/tool frames so
-                    // `input_audio_buffer.commit` never truncates trailing speech.
-                    loop {
-                        audio_buf.clear();
-                        if !audio_writer.drain_available(&mut audio_buf, AUDIO_BATCH_BYTES * 4)
-                            || audio_buf.is_empty()
-                        {
-                            break;
-                        }
-                        let payload = json!({
-                            "type": "input_audio_buffer.append",
-                            "audio": b64.encode(&audio_buf),
-                        });
-                        ws_msgs.push(Message::Text(payload.to_string().into()));
+                    while let Some(msg) = audio_writer.next_message(AUDIO_BATCH_BYTES * 4) {
+                        ws_msgs.push(msg);
                     }
                     match cmd {
                         Some(other) => {
@@ -923,6 +943,7 @@ async fn connect_with_payload(
     let reader_rtt = rtt_ms.clone();
     let reader_ping_sent = ping_sent_ms;
     tokio::spawn(async move {
+        let mut transcripts = manual.then(ManualTranscripts::default);
         let mut close_reason = "连接已关闭".to_string();
         while let Some(item) = stream.next().await {
             match item {
@@ -942,7 +963,7 @@ async fn connect_with_payload(
                 }
                 Ok(msg) => match ws_text(msg) {
                     Ok(Some(text)) => {
-                        for ev in parse_server_event(&text) {
+                        for ev in parse_ws_event(&text, transcripts.as_mut()) {
                             if ev_tx.send(ev).is_err() {
                                 reader_alive.store(false, Ordering::Release);
                                 video_reader_close.close();
@@ -995,15 +1016,84 @@ fn ws_text(msg: Message) -> Result<Option<String>> {
     }
 }
 
+/// Commit acknowledgements define speaking order. Transcription jobs can finish
+/// out of order, and every job, even an empty one, owns one pointing snapshot.
+#[derive(Default)]
+struct ManualTranscripts {
+    identified: bool,
+    pending: VecDeque<(String, Option<String>)>,
+    retired: VecDeque<String>,
+}
+
+impl ManualTranscripts {
+    fn committed(&mut self, id: &str) {
+        if !id.is_empty() && !self.pending.iter().any(|(known, _)| known == id) {
+            self.identified = true;
+            self.pending.push_back((id.to_owned(), None));
+        }
+    }
+
+    fn finish(&mut self, id: Option<&str>, transcript: &str) -> Vec<OpenAiRealtimeEvent> {
+        let mut out = Vec::new();
+        if let Some(id) = id.filter(|_| self.identified) {
+            let Some((_, slot)) = self
+                .pending
+                .iter_mut()
+                .find(|(known, slot)| slot.is_none() && (id.is_empty() || known == id))
+            else {
+                return out; // Late or duplicate final. Never consume the next utterance.
+            };
+            *slot = Some(transcript.to_owned());
+        } else {
+            // No acknowledgement on legacy proxies, or a rejected commit that
+            // takes the place of an acknowledgement without creating an item.
+            self.pending.push_back((
+                id.unwrap_or_default().to_owned(),
+                Some(transcript.to_owned()),
+            ));
+        }
+        while let Some(text) = self.pending.front_mut().and_then(|(_, slot)| slot.take()) {
+            if let Some((id, _)) = self.pending.pop_front().filter(|(id, _)| !id.is_empty()) {
+                self.retired.push_front(id);
+                self.retired.truncate(32);
+            }
+            out.push(OpenAiRealtimeEvent::InputTranscript {
+                text,
+                is_final: true,
+            });
+        }
+        out
+    }
+}
+
 /// Decodes a server JSON frame from the OpenAI Realtime GA API.
 pub fn parse_server_event(raw: &str) -> Vec<OpenAiRealtimeEvent> {
+    parse_ws_event(raw, None)
+}
+
+fn parse_ws_event(raw: &str, manual: Option<&mut ManualTranscripts>) -> Vec<OpenAiRealtimeEvent> {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
     };
     let etype = val.get("type").and_then(Value::as_str).unwrap_or_default();
     let mut out = Vec::new();
+    let item_id = val["item_id"].as_str().unwrap_or_default();
+    // A proxy can replay a completed item, including its acknowledgement and
+    // partial deltas, after a new turn has already begun.
+    if !item_id.is_empty()
+        && manual
+            .as_ref()
+            .is_some_and(|turns| turns.retired.iter().any(|known| known == item_id))
+    {
+        return out;
+    }
     match etype {
         "session.updated" => out.push(OpenAiRealtimeEvent::SessionReady),
+        "input_audio_buffer.committed" => {
+            if let Some(turns) = manual {
+                turns.committed(item_id);
+            }
+        }
         "input_audio_buffer.speech_started" => out.push(OpenAiRealtimeEvent::SpeechStarted),
         "input_audio_buffer.speech_stopped" => out.push(OpenAiRealtimeEvent::SpeechStopped),
         "conversation.item.input_audio_transcription.delta" => {
@@ -1018,13 +1108,17 @@ pub fn parse_server_event(raw: &str) -> Vec<OpenAiRealtimeEvent> {
                 });
             }
         }
-        "conversation.item.input_audio_transcription.completed" => {
-            if let Some(transcript) = val
-                .get("transcript")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+        "conversation.item.input_audio_transcription.completed"
+        | "conversation.item.input_audio_transcription.failed" => {
+            let transcript = if etype.ends_with(".failed") {
+                ""
+            } else {
+                val["transcript"].as_str().unwrap_or_default().trim()
+            };
+            if let Some(turns) = manual {
+                return turns.finish(Some(item_id), transcript);
+            }
+            if !transcript.is_empty() {
                 out.push(OpenAiRealtimeEvent::InputTranscript {
                     text: transcript.to_owned(),
                     is_final: true,
@@ -1085,6 +1179,11 @@ pub fn parse_server_event(raw: &str) -> Vec<OpenAiRealtimeEvent> {
                 .pointer("/error/code")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
+            if code == "input_audio_buffer_commit_empty" {
+                if let Some(turns) = manual.filter(|turns| turns.identified) {
+                    return turns.finish(None, "");
+                }
+            }
             let msg = val
                 .pointer("/error/message")
                 .and_then(Value::as_str)
@@ -1155,6 +1254,133 @@ mod tests {
         assert_eq!(pcm.len(), 6 * 2);
         let first = i16::from_le_bytes([pcm[0], pcm[1]]);
         assert_eq!(first, 0);
+    }
+
+    #[tokio::test]
+    async fn manual_transcription_replays_the_opening_and_keeps_commit_boundaries() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/v1", listener.local_addr()?);
+        let key = SecretKey::new("loopback");
+        let accept = async {
+            let mut peer = tokio_tungstenite::accept_async(listener.accept().await?.0).await?;
+            let update = peer.next().await.context("missing session.update")??;
+            assert!(update.to_text()?.contains("session.update"));
+            peer.send(Message::Text(r#"{"type":"session.updated"}"#.into()))
+                .await?;
+            Ok::<_, anyhow::Error>(peer)
+        };
+        let (mut session, mut peer) = tokio::try_join!(
+            connect_live_transcription(&key, &url, DEFAULT_OPENAI_WHISPER_TRANSCRIBE_MODEL),
+            accept
+        )?;
+
+        // No yield between the two turns. The first ends on half a WS batch.
+        let mut expected = Vec::new();
+        for (amplitude, count) in [(0.25, 1199), (-0.5, 33)] {
+            let frame = [amplitude; 160];
+            for _ in 0..count {
+                session.transport.send_audio_f32_16k(&frame)?;
+            }
+            session.transport.commit_audio_buffer()?;
+            expected.push(resample_16k_f32_to_24k_pcm16_le(&frame).repeat(count));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for pcm in expected {
+                let mut received = Vec::new();
+                loop {
+                    let frame = peer.next().await.context("missing commit")??;
+                    let Some(text) = ws_text(frame)? else { continue };
+                    let message: Value = serde_json::from_str(&text)?;
+                    if message["type"] == "input_audio_buffer.commit" {
+                        break;
+                    }
+                    assert_eq!(message["type"], "input_audio_buffer.append");
+                    received.extend(base64::engine::general_purpose::STANDARD.decode(
+                        message["audio"].as_str().context("missing audio")?,
+                    )?);
+                }
+                assert_eq!(received.len(), pcm.len());
+                assert!(received == pcm, "audio crossed commit boundary");
+            }
+
+            for frame in [
+                r#"{"type":"input_audio_buffer.committed","item_id":"a"}"#,
+                r#"{"type":"input_audio_buffer.committed","item_id":"b"}"#,
+                r#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"b","delta":"停"}"#,
+                r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"b","transcript":"第二句"}"#,
+                r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":"  "}"#,
+            ] {
+                peer.send(Message::Text(frame.into())).await?;
+            }
+            assert!(matches!(session.events.recv().await, Some(OpenAiRealtimeEvent::SessionReady)));
+            for expected in [("停", false), ("", true), ("第二句", true)] {
+                let Some(OpenAiRealtimeEvent::InputTranscript { text, is_final }) =
+                    session.events.recv().await
+                else {
+                    anyhow::bail!("missing transcript");
+                };
+                assert_eq!((text.as_str(), is_final), expected);
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await?
+    }
+
+    #[test]
+    fn rejected_and_failed_commits_consume_exactly_one_slot() {
+        let mut turns = ManualTranscripts::default();
+        let mut parse = |s| parse_ws_event(s, Some(&mut turns));
+        let ack = r#"{"type":"input_audio_buffer.committed","item_id":"a"}"#;
+        let failed =
+            r#"{"type":"conversation.item.input_audio_transcription.failed","item_id":"a"}"#;
+        assert!(parse(ack).is_empty());
+        assert!(parse(ack).is_empty());
+        assert!(
+            parse(r#"{"type":"error","error":{"code":"input_audio_buffer_commit_empty"}}"#)
+                .is_empty()
+        );
+        assert!(parse(r#"{"type":"input_audio_buffer.committed","item_id":"b"}"#).is_empty());
+        let empty = parse(failed);
+        assert_eq!(empty.len(), 2);
+        assert!(empty.iter().all(|event| matches!(event,
+            OpenAiRealtimeEvent::InputTranscript { text, is_final: true } if text.is_empty())));
+        assert!(parse(ack).is_empty());
+        assert!(parse(failed).is_empty());
+        let last = parse(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"b","transcript":"下一句"}"#,
+        );
+        assert!(matches!(last.as_slice(),
+            [OpenAiRealtimeEvent::InputTranscript { text, is_final: true }] if text == "下一句"));
+    }
+
+    #[test]
+    fn manual_proxy_without_acknowledgements_preserves_empty_finals_and_filters_replays() {
+        let mut turns = ManualTranscripts::default();
+        let mut parse = |s| parse_ws_event(s, Some(&mut turns));
+        let empty = parse(r#"{"type":"conversation.item.input_audio_transcription.completed"}"#);
+        assert!(matches!(empty.as_slice(),
+            [OpenAiRealtimeEvent::InputTranscript { text, is_final: true }] if text.is_empty()));
+        let done = r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":"打开"}"#;
+        assert_eq!(parse(done).len(), 1);
+        assert!(parse(done).is_empty());
+        let stale = r#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"a","delta":"停"}"#;
+        assert!(parse(stale).is_empty());
+    }
+
+    #[test]
+    fn manual_audio_backpressure_refuses_truncation_without_changing_duplex_policy() {
+        let manual = BoundedAudioQueue::new(true);
+        let duplex = BoundedAudioQueue::new(false);
+        for _ in 0..MAX_QUEUED_TRANSCRIPTION_FRAMES {
+            manual.push(WsAudio::Pcm(vec![1])).unwrap();
+            duplex.push(WsAudio::Pcm(vec![1])).unwrap();
+        }
+        assert!(manual.push(WsAudio::Commit).is_err());
+        assert_eq!(
+            manual.queue.lock().unwrap().len(),
+            MAX_QUEUED_TRANSCRIPTION_FRAMES
+        );
+        assert_eq!(duplex.queue.lock().unwrap().len(), MAX_QUEUED_AUDIO_FRAMES);
     }
 
     #[test]

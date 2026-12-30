@@ -121,6 +121,7 @@ impl Session {
             || trimmed.is_empty()
             || trimmed.starts_with("[对话上文")
             || live::quick_call(trimmed).is_some()
+            || crate::desktop_goal::Target::parse(trimmed).is_some()
         {
             return current_goal.to_owned();
         }
@@ -495,11 +496,36 @@ impl Execution {
         if !should_understand(&goal, engaged) {
             return Ok(Some(self.enrich_with_history(&goal)));
         }
+        // This path can transmit both a captured frame and contextual
+        // history before the main planner starts. It owns a separate read
+        // turn, with the original display grant and no write permission.
+        let (task, revision) =
+            self.task_ledger
+                .begin_execution(&goal, OperatingMode::Guide, &self.token)?;
+        let share = self.task_ledger.share_epoch();
+        let captured = self.grab_frame().await.ok().map(|(frame, _)| frame);
+        self.check()?;
+        let view = crate::openai_live_runner::ReadSurface::bind(
+            self,
+            captured.as_ref().map(|f| f.geometry),
+            share,
+        )?;
+        let validate = || -> Result<()> {
+            self.check()?;
+            let ids = self.task_ledger.current_ids();
+            ensure!(
+                (ids.0, ids.1) == (task, revision)
+                    && !self.task_ledger.is_speech_frozen()
+                    && !self.task_ledger.is_paused(),
+                "问答已被打断，未继续使用旧画面"
+            );
+            view.validate(self)
+        };
         let history = self.dialogue.lock().history();
         let width = settings.model_speed.max_image_width();
         let quality = settings.model_speed.jpeg_quality();
-        let jpeg = match self.grab_frame().await {
-            Ok((frame, _)) => {
+        let jpeg = match captured {
+            Some(frame) => {
                 let scan = settings.enable_ax_tree;
                 tokio::task::spawn_blocking(move || -> Option<Arc<Vec<u8>>> {
                     if scan {
@@ -526,11 +552,11 @@ impl Execution {
                 .ok()
                 .flatten()
             }
-            Err(_) => None,
+            None => None,
         };
-        self.check()?;
+        validate()?;
         let client = self.ark.read().clone();
-        let reply = match client
+        let result = client
             .understand_desktop(
                 &settings,
                 &history,
@@ -538,30 +564,42 @@ impl Execution {
                 jpeg.as_deref().map(Vec::as_slice),
                 spoken,
             )
-            .await
-        {
+            .await;
+        validate()?;
+        let reply = match result {
             Ok(reply) => reply,
             Err(err) => {
                 warn!("understand_desktop fallback to executor: {err}");
                 return Ok(Some(self.enrich_with_history(&goal)));
             }
         };
-        self.check()?;
+        let answer = |text: &str| -> Result<Option<String>> {
+            let proof = self
+                .task_ledger
+                .evaluate_completion()
+                .map_err(anyhow::Error::msg)?;
+            ensure!(
+                (proof.task_id, proof.intent_rev, proof.share_epoch) == (task, revision, share)
+                    && proof.takeover_epoch == self.interrupt.takeover_epoch(),
+                "问答场景已变化，未使用旧回答"
+            );
+            self.task_ledger
+                .commit_response_proof(&proof, self.token.load(Ordering::Acquire), true)
+                .map_err(anyhow::Error::msg)?;
+            self.check()?;
+            self.dialogue.lock().record_answer(&goal, text);
+            self.reply(text);
+            Ok(None)
+        };
         match reply {
-            DialogueReply::Answer { text } | DialogueReply::Clarify { text } => {
-                self.dialogue.lock().record_answer(&goal, &text);
-                self.reply(&text);
-                Ok(None)
-            }
+            DialogueReply::Answer { text } | DialogueReply::Clarify { text } => answer(&text),
             DialogueReply::Ignore => {
                 bridge::append_log("识别为环境人声或无关对话，未执行操作");
                 Ok(None)
             }
             DialogueReply::Task { .. } if advice_only(&goal) => {
                 let msg = "这次只看不操作。还需要我说明哪一部分？";
-                self.dialogue.lock().record_answer(&goal, msg);
-                self.reply(msg);
-                Ok(None)
+                answer(msg)
             }
             DialogueReply::Task { related, .. } => {
                 let next_goal = if related {
@@ -625,6 +663,8 @@ mod tests {
         // Trivial quick nav commands stay clean.
         assert_eq!(s.enrich_goal("往下滑"), "往下滑");
         assert_eq!(s.enrich_goal("刷新"), "刷新");
+        let specific = "打开计算器，计算 123 × 456，不修改文件或系统设置";
+        assert_eq!(s.enrich_goal(specific), specific);
     }
 
     #[test]

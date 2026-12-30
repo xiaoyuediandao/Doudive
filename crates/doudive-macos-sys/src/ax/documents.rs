@@ -54,7 +54,7 @@ pub fn open_documents(pid: i32) -> Result<Vec<OpenDocument>> {
     }
 }
 
-fn file_path(name: &str) -> Option<PathBuf> {
+fn local_path(name: &str) -> Option<PathBuf> {
     let path = if name.starts_with('/') {
         PathBuf::from(name)
     } else {
@@ -68,7 +68,39 @@ fn file_path(name: &str) -> Option<PathBuf> {
         }
         url.to_file_path().ok()?
     };
-    (path.is_absolute() && path.extension()?.to_str()?.eq_ignore_ascii_case("docx")).then_some(path)
+    path.is_absolute().then_some(path)
+}
+
+fn file_path(name: &str) -> Option<PathBuf> {
+    let path = local_path(name)?;
+    path.extension()?
+        .to_str()?
+        .eq_ignore_ascii_case("docx")
+        .then_some(path)
+}
+
+impl FocusWindow {
+    /// Local identity only. Do not export the user's home path or infer a
+    /// directory from a window title, selection, or visible sidebar label.
+    pub fn is_documents_directory(&self) -> Option<bool> {
+        if self.is_dialog() {
+            return None;
+        }
+        let expected = std::env::home_dir()?.join("Documents");
+        unsafe {
+            let value = copy_raw_attr(self.window.0, "AXDocument")
+                .or_else(|| copy_raw_attr(self.window.0, "AXURL"))?;
+            let raw = if CFGetTypeID(value) == CFURLGetTypeID() {
+                cfstring_to_rust(CFURLGetString(value))
+            } else {
+                cfstring_to_rust(value)
+            };
+            CFRelease(value);
+            let path = local_path(&raw?)?;
+            let focused = Self::window(self.pid)?;
+            CFEqual(focused.0, self.window.0).then_some(path == expected)
+        }
+    }
 }
 
 #[cfg(test)]

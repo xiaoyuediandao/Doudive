@@ -4,7 +4,7 @@
 
 **小月点刀（@xiaoyuediandao）** · [原始仓库](https://github.com/xiaoyuediandao/Doudive) · [MIT 许可](LICENSE)
 
-[下载最新版 v2.0.32](https://github.com/xiaoyuediandao/Doudive/releases/latest) · [核心能力](#核心能力) · [界面预览](#运行截图与界面展示) · [多引擎与模型](#多引擎与模型支持) · [安装与上手](#安装与快速上手) · [架构与安全](#技术栈与系统架构) · [CLI 与 MCP](#cli-与-mcp-服务) · [构建与验证](#构建与验证)
+[下载最新版](https://github.com/xiaoyuediandao/Doudive/releases/latest) · [核心能力](#核心能力) · [界面预览](#运行截图与界面展示) · [多引擎与模型](#多引擎与模型支持) · [安装与上手](#安装与快速上手) · [架构与安全](#技术栈与系统架构) · [CLI 与 MCP](#cli-与-mcp-服务) · [构建与验证](#构建与验证)
 
 原生 **macOS 14+** 实时桌面操控与视觉陪看助手。基于 **Rust + Objective-C / AppKit / ScreenCaptureKit / Accessibility** 构建，采用 **原声语音 + 实时画面单跳直连** 架构，原生支持 **火山方舟（Doubao-Seed）**、**OpenAI（GPT-6.3 Astra / Eco 接力 / Realtime）** 与 **Gemini Live** 三大引擎。
 
@@ -28,6 +28,7 @@
 - **视频运动热图与中央焦点避让**：基于 `160×100` 亮度签名与时间运动能量图，自动避开正在播放的视频区域与正文视觉中心，将浮板轻巧停靠在周边留白或角落，陪看视频、读论文不挡视线。默认关闭语音播报，按需可在设置中开启并行朗读。
 
 ### 3. 神经 VAD、随时打断与零费用盯屏值守
+- **边听边做**。使用 macOS 26 或更新版本的 SDK 构建时，配有简体中文语音资源的 Apple 芯片 Mac 可在 macOS 26 或更新系统上边收音边识别豆包和 OpenAI 原声指令。说「先打开计算器，然后帮我打开系统设置」时，第一步可以在说第二步时开始。复杂请求保留完整原声，本机提前执行仅用于明确的应用启动指令。[适用条件与回放测试](scripts/check/native-voice.md)
 - **抗噪神经语音端点检测**：集成 `earshot` 神经 VAD、房间底噪跟踪与 380 ms 预录保护，既不吞句首字，又过滤键盘敲击、鼠标声与背景杂音。
 - **随时开口打断与执行中改口**：执行长操作（连按、滚动、等待、播放游戏等）期间只要开口说话即刻冻结/软中止旧动作，接住完整新指令后就地重规划；一秒内连按两次 **Esc**（未开输入监听时为 `⌃⌥⌘.`）全局硬停并关麦。
 - **零费用事件驱动盯屏（`gui_watch_screen`）**：说出「帮我盯着对方回复，收到验证码/消息后自动接着办」即进入本机零 Token 监听，自动忽略菜单栏时钟和输入光标闪烁，画面出现有效变化后立刻唤醒模型接续执行。
@@ -158,11 +159,11 @@
 
 ### 下载与安装
 1. 打开苹果菜单「关于本机」确认芯片型号，前往 [GitHub Releases](https://github.com/xiaoyuediandao/Doudive/releases/latest) 下载对应 DMG：
-   - **Apple 芯片（M 系列）**：`Doudive-2.0.32-arm64.dmg`
-   - **Intel 芯片**：`Doudive-2.0.32-x86_64.dmg`
+   - **Apple 芯片（M 系列）** 选择文件名以 `-arm64.dmg` 结尾的安装包。
+   - **Intel 芯片** 选择文件名以 `-x86_64.dmg` 结尾的安装包。
    - 系统要求：**macOS 14.0 及以上**。
 2. 退出旧版后打开 DMG，将 **Doudive** 拖入右侧「应用程序」并从「应用程序」启动。
-3. **签名与校验说明**：当前测试发布包使用临时签名并附 Sparkle Ed25519 签名与 `SHA256SUMS`，尚未接入 Apple Developer ID 公证；如系统提示无法验证开发者，请在核对校验值后按 [Apple 官方说明](https://support.apple.com/zh-cn/102445) 放行，详见 [发行与签名说明](docs/release.md)。
+3. **签名与校验说明** 请核对发布页的开发者签名、公证状态及对应安装包的 `SHA256SUMS`。Sparkle 更新签名和 Apple 公证用途不同，详见[发行与签名说明](docs/release.md)。
 4. **在线更新**：内置 Sparkle 2.11，默认每 6 小时自动检查更新并校验 Ed25519 签名，退出时自动完成替换；也可在菜单栏手动点击「检查更新…」。
 
 ### 权限配置
@@ -221,6 +222,8 @@
 ---
 
 ## 技术栈与系统架构
+
+[交互架构设计](ARCHITECTURE.md)说明语音、桌面、视频和模型如何共用任务状态，以及如何验证每一次动作。
 
 ### 技术栈总览
 
@@ -319,7 +322,7 @@ python3 -B -m unittest discover -s scripts/check -p 'test_*.py'
 ```
 
 ### 延伸文档
-- [安装、分发签名与自动更新说明](docs/release.md) · [历史版本更新记录](docs/releases/) · [系统架构设计](docs/architecture.md)
+- [安装、分发签名与自动更新说明](docs/release.md) · [历史版本更新记录](docs/releases/) · [交互架构设计](ARCHITECTURE.md) · [桌面离线回归](scripts/check/desktop.md) · [本机语音回放](scripts/check/native-voice.md)
 
 ---
 

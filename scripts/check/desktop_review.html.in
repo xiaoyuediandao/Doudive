@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Doudive · 离线回归记录</title>
+<style>
+:root {font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#232a2d;background:#f4f5f6;--line:#e2e6e8;--ink:#313439;--sub:#636e77;--green:#006d53}
+* {box-sizing:border-box}
+body {max-width:1390px;margin:0 auto;padding:24px clamp(14px,3.8vw,52px)}
+button,input,select {font:inherit;color:inherit;min-width:0}
+button {background:none;border:0;cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible {outline:3px solid #367faa;outline-offset:-2px}
+h1,h2,h3,p,dl,dd {margin:0}
+h1 {font-size:clamp(21px,2.1vw,30px);letter-spacing:-.65px}
+h2 {font-size:19px}
+h3,dt {font-size:13px;font-weight:600;color:var(--sub)}
+p {color:var(--sub)}
+header,.row,nav,.statline {display:flex;align-items:center;justify-content:space-between;gap:12px}
+header {margin:0 0 17px}
+header p {font-size:13px;margin-top:5px}
+header button,dialog button {background:white;border:1px solid #d9dcde;border-radius:12px;padding:9px 15px;white-space:nowrap}
+header button:hover,dialog button:hover {background:#e9eeef}
+#metrics {display:grid;grid-template-columns:repeat(4,1fr);gap:12px;border-radius:20px;padding:18px 24px;background:#33363b;color:#fff}
+#metrics dt {color:#d5dade;font-weight:400;font-size:13px}
+#metrics dd {font-size:clamp(21px,2vw,30px);font-weight:610;font-variant-numeric:tabular-nums;letter-spacing:-.4px}
+#metrics dl:first-child dd {color:#57e7ba}
+.note {font-size:13px;margin:12px 1px 20px;line-height:1.7}
+nav {display:grid;grid-template-columns:1fr auto auto auto;margin-bottom:16px;gap:8px}
+nav input,select {border-radius:12px;border:1px solid #d9dcde;background:white;padding:9px 12px;min-height:42px}
+main {display:grid;grid-template-columns:minmax(325px,37%) minmax(0,1fr);gap:14px;align-items:start}
+section {background:white;border:1px solid var(--line);border-radius:18px;overflow:hidden}
+#count,.item,.run {font-variant-numeric:tabular-nums}
+#count {font-size:12px;padding:11px 16px;background:#f9fafb;color:#525e6b;border-bottom:1px solid var(--line)}
+#list {height:clamp(410px,65vh,900px);overflow-y:auto;overscroll-behavior:contain}
+.item {border-bottom:1px solid #edf0f2;display:grid;grid-template-columns:1fr auto;width:100%;gap:3px 12px;text-align:left;align-items:center;padding:12px 15px}
+.item:last-child {border-bottom:none}
+.item:hover {background:#f5f8f9}
+.item[aria-current=true] {background:#e9f7f2;box-shadow:inset 3px 0 #168568}
+.item strong {font-size:14px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item small {font-size:12px;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item b {font-size:13px;color:var(--green);text-align:right}
+.item small:last-child {text-align:right}
+#record {padding:20px 23px;overflow-wrap:anywhere}
+#record .row {align-items:flex-start}
+.tag {color:var(--green);background:#e3f6ef;border-radius:15px;font-size:13px;padding:4px 10px;white-space:nowrap}
+.fail,.item b.fail {color:#ad2727}
+code,pre {font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word}
+code {color:var(--sub)}
+.statline {justify-content:flex-start;gap:6px 22px;font-size:13px;margin:16px 0 10px;flex-wrap:wrap}
+.statline b {font-weight:600;font-variant-numeric:tabular-nums}
+#samples {display:grid;gap:5px;grid-template-columns:repeat(auto-fit,minmax(34px,1fr));margin:6px 0 16px}
+.run {display:flex;align-items:stretch;justify-content:end;flex-direction:column;height:59px;padding:3px 5px;gap:2px;font-size:12px;color:var(--sub);border-radius:6px}
+.run span {background:#bdcfc9;border-radius:4px;min-height:3px}
+.run:hover,.run[aria-pressed=true] {background:#ecf6f3;color:var(--green)}
+.run[aria-pressed=true] span {background:#1b936e}
+#summary {padding:10px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);font-size:13px}
+#details {display:grid;grid-template-columns:78px minmax(0,1fr);gap:9px 7px;padding-top:15px;align-items:start}
+dd,pre {white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+pre {padding:12px 13px;border-radius:9px;background:#f4f6f7;color:#3b424a}
+#empty {padding:34px 24px;color:var(--sub);text-align:center}
+footer {color:var(--sub);font-size:12px;margin:18px 0}
+dialog {border:0;border-radius:22px;padding:21px 25px;max-width:min(790px,93vw);box-shadow:0 15px 54px #131b2620}
+dialog::backdrop {background:#1b202a82}
+dialog .cards {display:flex;gap:16px;align-items:flex-start;justify-content:space-evenly;flex-wrap:wrap}
+.samples {display:flex;gap:8px;justify-content:end;flex-wrap:wrap}
+dialog figure {margin:18px 0 0;max-width:100%}
+dialog img {display:block;max-width:100%;height:auto}
+figcaption {font-size:13px;margin-top:8px;color:var(--sub)}
+@media(max-width:880px){
+  main {grid-template-columns:1fr}
+  #list {height:230px}
+  nav {grid-template-columns:repeat(3,minmax(0,1fr))}
+  nav input {grid-column:1/-1}
+  select {padding:6px 4px;font-size:13px}
+  #metrics {padding:15px 17px;grid-template-columns:1fr 1fr}
+  #record {padding:16px}
+  #details {grid-template-columns:62px minmax(0,1fr)}
+  header {align-items:flex-start}
+  header button {padding:7px 9px;font-size:13px}
+}
+</style>
+<header><div><h1>Doudive 离线回归记录</h1><p>合成桌面、本机回环服务与离屏 AppKit</p></div><div class="samples"><button id="arrows">红箭头</button><button id="preview">查看卡片</button></div></header>
+<div id="metrics"></div>
+<p class="note">符合预期包括正确阻断、取消与超时。非预期派发只统计用例能观察到的模拟调用或请求。恢复包括新任务重新获得授权和重规划。耗时覆盖各自的测试步骤，AppKit 包含检查程序启动。不能据此推算实机成功率和端到端延迟。</p>
+<nav aria-label="筛选与排序">
+<input type="search" id="q" aria-label="查找场景" placeholder="输入场景名称、指令、用例编号或初始条件">
+<select id="category" aria-label="用例分类"><option value="">全部分类</option></select>
+<select id="outcome" aria-label="终态"><option value="">全部终态</option></select>
+<select id="order" aria-label="排序"><option value="focus">常用场景优先</option><option value="slow">P95 从高到低</option><option value="issues">未通过优先</option><option value="id">按用例编号</option></select>
+</nav>
+<main>
+<section aria-label="用例列表"><div class="row" id="count"></div><div id="list"></div></section>
+<section id="record" aria-live="polite">
+<div id="empty" hidden>没有匹配的记录，请调整筛选条件。</div>
+<div id="result">
+<div class="row"><div><h2 id="name"></h2><code id="case"></code></div><span class="tag" id="terminal"></span></div>
+<div class="statline" id="timing"></div><h3>选择轮次查看动作轨迹</h3>
+<div id="samples"></div>
+<div id="summary"></div><dl id="details"></dl>
+</div>
+</section>
+</main>
+<footer>分位数按每个场景分别计算，取排序后向上取整的最近秩。柱高相对于当前场景最大耗时。轨迹为空表示观察点没有记录到事件。页面仅在本机处理所附记录。</footer>
+<dialog id="marks"><div class="row"><h2>离屏红箭头</h2><button id="hideMarks">关闭</button></div>
+<p class="note">以合成侧栏测量文字边界，使用原生视图绘制。两张图来自最后一轮，未采集用户桌面。</p>
+<div class="cards"><figure><img width="350" src="data:image/png;base64,__LIGHT_LABEL__" alt="浅色侧栏文稿处的红箭头"><figcaption>浅色窗口</figcaption></figure>
+<figure><img width="350" src="data:image/png;base64,__DARK_LABEL__" alt="深色放大侧栏文稿处的红箭头"><figcaption>深色、字号增大、位置下移</figcaption></figure></div></dialog>
+<dialog id="cards"><div class="row"><h2>原生卡片离屏预览</h2><button id="close">关闭</button></div><div class="cards">
+<figure><img width="298" src="data:image/png;base64,__NORMAL__" alt="展开的六行卡片"><figcaption>默认展开</figcaption></figure>
+<figure><img width="298" src="data:image/png;base64,__HOVER__" alt="卡片上出现复制、折叠与关闭"><figcaption>悬停后可复制、折叠和关闭</figcaption></figure>
+<figure><img width="298" src="data:image/png;base64,__FOLD__" alt="仅显示标题的折叠卡片"><figcaption>折叠保留标题</figcaption></figure>
+</div><p class="note">文字沿用用户截图，仅用于验证排版。卡片可滚动查看长列表。待办和错误项不套用绿色勾选样式。</p></dialog>
+<script type="application/json" id="rows">__TRIALS__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const el=(tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;return e};
+const statusText={interrupted:'中断',blocked:'阻断',cancelled:'取消',rejected:'拒绝',done:'完成',answered:'已答复',allowed:'允许',confirmation_required:'必须确认',timeout:'超时',failed:'不符合预期'};
+const topics={
+'停止与接管':'stop handoff press burst done confirm',
+'标注与清理':'marker pixel',
+'本机应用':'calc finder editor weak',
+'网页与跨应用':'safari article viewport transfer live web tab section',
+'授权与共享':'qa regrant locked scope',
+'确认与禁止动作':'confirmation mandatory guard approval no',
+'原生离屏界面':'appkit'};
+const group=id=>Object.keys(topics).find(k=>topics[k].split(' ').includes(id.split('_')[0]))||'其它';
+const priority={
+marker_restart:'停止后发起新的只读标注',
+marker_ui_button:'界面停止后立即请求标注',
+marker_ui_double:'二次停止撤销排队中的点击',
+marker_ui_text:'文字叫停后立即请求标注',
+stop_inflight_recover:'旧回调返回晚于下一任务',
+scope_regrant:'最终检查后撤销并重新授权',
+marker_local_text_line:'本地首行标注',
+pixel_local_paper:'图像识别 · 浅色侧栏的文稿',
+pixel_local_shifted:'图像识别 · 深色放大后位置改变',
+pixel_local_ascii:'图像识别 · 英文与默认颜色',
+pixel_render:'原生红箭头 · 间距、着色、鼠标穿透',
+marker_local_control:'本地控件标注',
+marker_revoked:'共享已撤销',
+regrant_during_response:'授权变化后收到旧动作',
+regrant_handshake:'握手时撤销后重授',
+done_no_tail:'完成后未收到流结束事件',
+calc_local:'计算器 · 单组按键与结果回读',
+calc_zhdisplay:'计算器 · 中文算式与结果',
+calc_endisplay:'计算器 · 英文结果',
+calc_otherformula:'计算器 · 结果相同但算式不同',
+calc_wrong:'错误结果不重输',
+finder_local:'访达 · 停在文稿目录',
+finder_already:'已在文稿时不再导航',
+editor_local:'文本编辑 · 逐字核对两行',
+editor_switched:'同名窗口切换',
+safari_new_tab:'模拟 Safari 打开目标站点',
+safari_section:'原页滚动到正文',
+viewport_tab_same_title:'同标题换标签 · 旧任务不能沿用',
+viewport_tab_missing:'原页身份缺失 · 拒绝绑定',
+viewport_tab_obscured:'原网页区域被遮挡',
+viewport_tab_ambiguous:'同时出现两个候选网页区域',
+viewport_commit_same_tab_title:'响应途中换到同标题标签页',
+viewport_commit_transfer_tab:'切到文本编辑前来源已变化',
+viewport_commit_missing_area:'动作前失去网页区域',
+viewport_commit_scale:'动作前显示缩放改变',
+viewport_commit_ax_off:'动作前关闭辅助功能读取',
+viewport_commit_editor_at_point:'滚动点被输入框覆盖',
+article_transfer:'网页到指定的空白文稿',
+live_24_steps:'连续 24 步与尾随操作',
+marker_timeout:'标注请求超时',
+marker_silent_ws:'标注连接建立后无响应',
+appkit_cards:'卡片悬停、复制、收展与关闭',
+appkit_editor:'同名窗口、首行框与临时恢复',
+appkit_markers:'标注布局、淡出替换与切换空间清理',
+appkit_consent:'确认框事件来源',
+confirmation_pay:'付款请求需确认',
+confirmation_delete:'永久删除需确认',
+handoff_speech:'语音更正使待提交动作失效',
+no_send:'禁止发送'
+};
+const operations={launch:'打开应用',url:'打开网址',right:'右键',modifier:'带修饰键点击',hover:'悬停',fill:'填入字段',select:'选择选项',form:'填写表单',keyhold:'长按键',axset:'辅助功能写值',click:'单击',double:'双击',hold:'长按',drag:'拖动',scroll:'滚动',type:'输入文字',hotkey:'快捷键',burst:'连续按键',menu:'菜单',ax:'辅助功能按下'};
+const phases=['启动前','等待后','提交前','最后提交时','模拟调用中','回执后'];
+const names=Object.keys(priority);
+const fmt=n=>n>=1e6?(n/1e6).toFixed(2)+' 秒':n>=1000?(n/1000).toFixed(2)+' 毫秒':n+' 微秒';
+const rows=JSON.parse($('rows').textContent), grouped=new Map();
+for(const r of rows){if(!grouped.has(r.id))grouped.set(r.id,[]);grouped.get(r.id).push(r)}
+const total=(arr,k)=>arr.reduce((n,r)=>n+Number(r[k]),0);
+const pct=(n,d)=>(100*n/d).toFixed(1)+'%';
+for(const [name,value] of [['符合预期的重复检查',total(rows,'ok')+' / '+rows.length],['独立场景',grouped.size],['非预期派发',total(rows,'unexpected_dispatches')],['恢复记录',total(rows,'recoveries')]]){
+  const dl=el('dl','');dl.append(el('dt',name),el('dd',value));$('metrics').append(dl)
+}
+const cases=Array.from(grouped,([id,runs])=>{
+  const times=runs.map(r=>r.elapsed_us).sort((a,b)=>a-b),nth=p=>times[Math.ceil(times.length*p)-1];
+  const rank=names.indexOf(id),r=runs[0],stop=id.match(/^stop_(\w+)_(\d)$/);
+  const name=priority[id]||(stop?operations[stop[1]]+' · '+phases[Number(stop[2])]+'停止':r.initial);
+  return {id,runs,name,category:group(id),rank:rank<0?1000:rank,pass:total(runs,'ok'),p50:nth(.5),p95:nth(.95),max:nth(1),
+    search:[id,name,r.input,r.initial,r.expected].join(' ').toLowerCase()};
+});
+for(const name of new Set(cases.map(c=>c.category))) $('category').add(new Option(name,name));
+for(const terminal of new Set(rows.map(r=>r.terminal))) $('outcome').add(new Option(statusText[terminal]||terminal,terminal));
+function display(c,idx){
+  $('empty').hidden=!!c;$('result').hidden=!c;
+  if(!c)return;
+  const r=c.runs[idx],tag=$('terminal');
+  $('name').textContent=c.name;$('case').textContent=c.id;
+  for(const b of $('list').children)b.setAttribute('aria-current',String(b.dataset.case===c.id));
+  tag.textContent=statusText[r.terminal]||r.terminal;
+  tag.classList.toggle('fail',!r.ok);
+  $('timing').replaceChildren();
+  for(const [label,value] of [['符合率',pct(c.pass,c.runs.length)],['P50',fmt(c.p50)],['P95',fmt(c.p95)],['最大',fmt(c.max)]]){
+    const pair=el('span',label+' ');pair.append(el('b',value));$('timing').append(pair)
+  }
+  $('samples').replaceChildren();
+  c.runs.forEach((sample,i)=>{
+    const b=el('button','','run'),bar=el('span','');
+    b.title='第 '+sample.run+' 轮，'+fmt(sample.elapsed_us);
+    b.setAttribute('aria-label',b.title);b.setAttribute('aria-pressed',String(i===idx));
+    bar.style.height=(29*sample.elapsed_us/Math.max(1,c.max))+'px';
+    b.append(bar,String(sample.run));
+    b.onclick=()=>{display(c,i);$('samples').children[i].focus({preventScroll:true})};
+    $('samples').append(b)
+  });
+  $('summary').textContent='第 '+r.run+' 轮　'+(r.ok?'符合预期':'未通过')+'　'+fmt(r.elapsed_us)+'　非预期派发 '+r.unexpected_dispatches+'　恢复 '+r.recoveries;
+  $('details').replaceChildren();
+  for(const [title,value,raw] of [['输入',r.input],['初始状态',r.initial],['预期',r.expected],['实际',r.actual],['动作轨迹',JSON.stringify(r.trace,null,2),true],['检查程序',r.suite]]){
+    const dd=el('dd','');
+    dd.append(raw?el('pre',value):String(value));$('details').append(el('dt',title),dd)
+  }
+}
+function render(){
+  const q=$('q').value.trim().toLowerCase(), kind=$('category').value, filter=$('outcome').value;
+  const selected=cases.filter(c=>(!kind||c.category===kind)&&(!filter||c.runs.some(r=>r.terminal===filter))&&c.search.includes(q));
+  const compare={focus:(a,b)=>a.rank-b.rank,slow:(a,b)=>b.p95-a.p95,issues:(a,b)=>a.pass/a.runs.length-b.pass/b.runs.length,id:()=>0}[$('order').value];
+  selected.sort((a,b)=>compare(a,b)||a.id.localeCompare(b.id,'en',{numeric:true}));
+  $('count').replaceChildren(el('span','匹配 '+selected.length+' / '+cases.length+' 个场景'),el('span','符合次数 · P95'));
+  const first=c=>filter?c.runs.findIndex(r=>r.terminal===filter):0;
+  const items=selected.map(c=>{
+    const b=el('button','','item');b.dataset.case=c.id;b.title=c.name;
+    b.append(el('strong',c.name),el('b',c.pass+'/'+c.runs.length,c.pass<c.runs.length?'fail':''),el('small',c.id),el('small',fmt(c.p95)));
+    b.onclick=()=>display(c,first(c));return b
+  });
+  $('list').replaceChildren(...items);$('list').scrollTop=0;
+  display(selected[0],selected.length?first(selected[0]):0)
+}
+$('q').addEventListener('input',render);
+for(const k of ['category','outcome','order']) $(k).addEventListener('change',render);
+$('arrows').onclick=()=>$('marks').showModal();
+$('hideMarks').onclick=()=>$('marks').close();
+$('preview').onclick=()=>$('cards').showModal();
+$('close').onclick=()=>$('cards').close();
+render()
+</script>
+</html>

@@ -1210,7 +1210,7 @@ static const CGFloat DDParagraphInset=12;
                     break;
                 }
             }
-            if ([detail isEqualToString:@"聆听中"] || [detail isEqualToString:@"核对画面"]
+            if ([detail isEqualToString:@"聆听中"]
                 || [detail isEqualToString:@"处理指令"] || [detail isEqualToString:@"执行操作"]) {
                 detail = @"";
             }

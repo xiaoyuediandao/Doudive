@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_PAIRED_RECEIPTS: usize = 16;
@@ -164,63 +165,16 @@ pub enum FocusedInputKind {
 
 /// Maps any raw hint or `AgentAction` onto a closed, leak-free Pill Bar status string.
 pub fn sanitized_pill_label_for_hint(code: i32, raw_hint: &str) -> &'static str {
-    match code {
-        0 => "待命",
-        1 => "Listening · 聆听中",
-        4 => SanitizedStage::Guiding.pill_label(),
-        5 => "Paused · 需要确认",
-        2 => {
-            if raw_hint.contains("附件") || raw_hint.contains("微信") {
-                SanitizedStage::LocatingAttachment.pill_label()
-            } else if raw_hint.contains("原文")
-                || raw_hint.contains("读取")
-                || raw_hint.contains("文档")
-            {
-                SanitizedStage::InspectingDoc.pill_label()
-            } else if raw_hint.contains("格式") || raw_hint.contains("样式") {
-                SanitizedStage::VerifyingFormat.pill_label()
-            } else if raw_hint.contains("盯屏") || raw_hint.contains("守候") {
-                SanitizedStage::Watching.pill_label()
-            } else if raw_hint.contains("放大")
-                || raw_hint.contains("等待")
-                || raw_hint.contains("观察")
-            {
-                SanitizedStage::Observing.pill_label()
-            } else {
-                SanitizedStage::Planning.pill_label()
-            }
-        }
-        3 => {
-            if raw_hint.starts_with("Done · 已保存") || raw_hint.contains("已保存修订稿")
-            {
-                "Done · 已保存修订稿"
-            } else if raw_hint.starts_with("Done · 已回答") {
-                "Done · 已回答"
-            } else if raw_hint.starts_with("Done ·") {
-                "Done · 已核验完成"
-            } else if raw_hint.contains("打开应用") {
-                SanitizedStage::OpeningApp.pill_label()
-            } else if raw_hint.contains("附件") {
-                SanitizedStage::LocatingAttachment.pill_label()
-            } else if raw_hint.contains("读取文档") {
-                SanitizedStage::InspectingDoc.pill_label()
-            } else if raw_hint.contains("修改正文") || raw_hint.contains("修订") {
-                SanitizedStage::EditingBody.pill_label()
-            } else if raw_hint.contains("核对格式") || raw_hint.contains("加粗") {
-                SanitizedStage::VerifyingFormat.pill_label()
-            } else if raw_hint.contains("保存修订稿") || raw_hint.contains("保存") {
-                SanitizedStage::SavingRevision.pill_label()
-            } else if raw_hint.contains("滚动")
-                || raw_hint.contains("翻页")
-                || raw_hint.contains("导航")
-            {
-                SanitizedStage::Navigating.pill_label()
-            } else {
-                SanitizedStage::Executing.pill_label()
-            }
-        }
-        _ => "待命",
-    }
+    use doudive_bridge::PillStatusCode::*;
+    let stage = match code {
+        1 => Listening,
+        2 => Thinking,
+        3 => Executing,
+        4 => Guiding,
+        5 => Confirming,
+        _ => Idle,
+    };
+    doudive_bridge::sanitize_pill_status_text(stage, raw_hint)
 }
 
 pub fn classify_action_stage(
@@ -636,6 +590,7 @@ pub struct FreezeLease {
     pub token: u64,
     pub anchor: Option<UtteranceAnchor>,
     pub acquired_at: Instant,
+    owner: Option<std::sync::Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -753,8 +708,15 @@ pub struct WriteTicket {
     pub intent_rev: u64,
     pub scene_rev: u64,
     pub takeover_epoch: u64,
+    // Remains connected to the ledger after FinalCommit. Never rearm a
+    // retired controller even if a new task has the same goal or display.
+    pub(crate) input_revoked: Arc<AtomicBool>,
+    // A new grant must not revive an already prepared action.
+    share_epoch: u64,
     // Bind permissions to the parsed action, never to a model-supplied tool name.
     required_capability: Option<TurnCapability>,
+    blocked_by_goal: Option<&'static str>,
+    safari_navigation: bool,
     pub expected_pid: Option<i32>,
     pub expected_window_id: Option<u32>,
     pub allow_app_switch: bool,
@@ -800,6 +762,9 @@ pub struct PublishedDocReceipt {
 
 #[derive(Debug, Clone, Default)]
 pub struct TaskRequirements {
+    desktop: Option<crate::desktop_goal::Target>,
+    safari_only: bool,
+    safari_dispatched: bool,
     pub needs_word_rewrite: bool,
     pub needs_word_bold: bool,
     pub word_rewrite_verified: bool,
@@ -836,6 +801,7 @@ pub struct ResumedTaskSnapshot {
 }
 
 struct LedgerInner {
+    input_revoked: Arc<AtomicBool>,
     session_gen: u64,
     display_rev: u64,
     next_brief_seq: u64,
@@ -909,6 +875,26 @@ struct LedgerInner {
     started_at: Option<Instant>,
 }
 
+impl LedgerInner {
+    // Hardware takeover and speech have their own flags. A change of grant
+    // or task must independently stop the next input in a committed sequence.
+    fn retire_input(&mut self) {
+        if Arc::strong_count(&self.input_revoked) > 1 {
+            std::mem::take(&mut self.input_revoked).store(true, Ordering::Release);
+        }
+    }
+
+    fn advance_intent(&mut self) {
+        self.retire_input();
+        self.intent_rev = self.intent_rev.saturating_add(1);
+    }
+
+    fn leave_working(&mut self, phase: TaskPhase) {
+        self.retire_input();
+        self.phase = Some(phase);
+    }
+}
+
 impl Default for LedgerInner {
     fn default() -> Self {
         Self {
@@ -922,6 +908,7 @@ impl Default for LedgerInner {
             takeover_epoch: 0,
             speech_freeze_seq: 0,
             speech_freeze_leases: BTreeMap::new(),
+            input_revoked: Arc::default(),
             hard_stopped: false,
             reopened_live_epoch: None,
             original_goal: String::new(),
@@ -1035,8 +1022,24 @@ impl TaskLedger {
     }
 
     pub fn begin_task_with_mode(&self, goal: &str, mode: OperatingMode) -> (u64, u64) {
-        let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
+        self.reset_task(&mut self.inner.lock(), goal, mode)
+    }
+
+    /// A cancelled first poll cannot resurrect a stopped task or replace the
+    /// next owner. Stop revokes the token before taking this same ledger lock.
+    pub(crate) fn begin_execution(
+        &self,
+        goal: &str,
+        mode: OperatingMode,
+        token: &AtomicBool,
+    ) -> Result<(u64, u64)> {
         let mut g = self.inner.lock();
+        ensure!(!token.load(Ordering::Acquire), "INTERRUPTED_BY_USER");
+        Ok(self.reset_task(&mut g, goal, mode))
+    }
+
+    fn reset_task(&self, g: &mut LedgerInner, goal: &str, mode: OperatingMode) -> (u64, u64) {
+        let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
         let session_gen = g.session_gen;
         let display_rev = g.display_rev;
         let next_brief_seq = g.next_brief_seq;
@@ -1058,6 +1061,17 @@ impl TaskLedger {
         let started_with_native_audio =
             trimmed_goal.starts_with("原声语音指令") || trimmed_goal.starts_with("原声回复");
         let prohibitions = extract_prohibitions(&trimmed_goal);
+        // A correction can start between spawning the executor and its
+        // first poll. Only keep speech belonging to that same execution.
+        // InterruptController::reset permanently revokes the old token.
+        let mut speech_freeze_leases = std::mem::take(&mut g.speech_freeze_leases);
+        speech_freeze_leases.retain(|_, lease| {
+            lease
+                .owner
+                .as_ref()
+                .is_some_and(|v| !v.load(Ordering::Acquire))
+        });
+        g.retire_input();
         *g = LedgerInner {
             session_gen,
             display_rev,
@@ -1068,7 +1082,8 @@ impl TaskLedger {
             scene_rev: 1,
             takeover_epoch,
             speech_freeze_seq: g.speech_freeze_seq.saturating_add(1),
-            speech_freeze_leases: BTreeMap::new(),
+            speech_freeze_leases,
+            input_revoked: Arc::default(),
             hard_stopped: false,
             reopened_live_epoch: None,
             original_goal: trimmed_goal.clone(),
@@ -1214,7 +1229,7 @@ impl TaskLedger {
     }
 
     fn apply_amend_locked(g: &mut LedgerInner, merged_goal: &str, latest_utterance: &str) -> bool {
-        g.intent_rev = g.intent_rev.saturating_add(1);
+        g.advance_intent();
         g.goal = merged_goal.trim().to_owned();
         if !latest_utterance.trim().is_empty() {
             g.user_utterances.push(latest_utterance.trim().to_owned());
@@ -1420,8 +1435,71 @@ impl TaskLedger {
         (g.task_id, g.intent_rev, g.scene_rev)
     }
 
+    pub(crate) fn check_control_title(&self, label: &str) -> Result<()> {
+        if let Some(reason) =
+            crate::desktop_goal::blocked_control(&self.inner.lock().prohibitions, label)
+        {
+            bail!("GOAL_GUARD: {reason}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn desktop_target(&self) -> Option<crate::desktop_goal::Target> {
+        self.inner.lock().requirements.desktop.clone()
+    }
+
+    /// Commit a single readback, never cache it for a later done call.
+    pub(crate) fn finish_desktop(
+        &self,
+        proof: crate::desktop_goal::Readback,
+        token: &AtomicBool,
+    ) -> bool {
+        let mut g = self.inner.lock();
+        if token.load(Ordering::Acquire)
+            || !g.share_scope.active
+            || g.focus_ambiguous
+            || !proof.matches(
+                g.requirements.desktop.as_ref(),
+                crate::desktop_goal::Window {
+                    pid: g.front_pid,
+                    id: g.front_window_id,
+                },
+                g.front_bundle.as_deref(),
+                (g.task_id, g.intent_rev, g.scene_rev),
+                g.share_scope.share_epoch,
+                g.takeover_epoch,
+            )
+        {
+            return false;
+        }
+        let Ok(label) = Self::check_completion(&g, Some(&proof)) else {
+            return false;
+        };
+        g.verified_completed = true;
+        g.leave_working(TaskPhase::Done { label });
+        self.execution_changed.send_replace(());
+        true
+    }
+
     pub fn current_goal(&self) -> String {
         self.inner.lock().goal.clone()
+    }
+
+    /// Read the exact completed launch and its foreground receipt under
+    /// one lock. A text answer alone can never acknowledge an activation.
+    pub(crate) fn verified_launch_bundle(&self, goal: &str, after: u64) -> Option<String> {
+        let g = self.inner.lock();
+        if g.task_id > after
+            && g.intent_rev == 1
+            && g.goal == goal
+            && g.verified_completed
+            && !g.hard_stopped
+            && matches!(g.phase, Some(TaskPhase::Done { .. }))
+            && g.front_pid.is_some()
+        {
+            return g.front_bundle.clone();
+        }
+        None
     }
 
     pub fn current_capability(&self) -> TurnCapability {
@@ -1442,6 +1520,20 @@ impl TaskLedger {
         }
     }
 
+    pub(crate) fn acknowledge_canvas(
+        &self,
+        ids: (u64, u64, u64),
+        marks: &[crate::presentation::MarkerStyle],
+    ) {
+        let mut g = self.inner.lock();
+        if (g.task_id, g.intent_rev, g.scene_rev) == ids
+            && matches!(g.phase, Some(TaskPhase::Working(_)))
+            && g.speech_freeze_leases.is_empty()
+        {
+            g.presentation.mounted_canvas(marks);
+        }
+    }
+
     pub(crate) fn point_request(&self) -> Option<(u64, Option<crate::pointing::ClickKind>)> {
         let g = self.inner.lock();
         let latest = g.user_utterances.last()?;
@@ -1456,15 +1548,23 @@ impl TaskLedger {
             && !g.capability.allows_os_mutation()
             && g.presentation.single_point(&g.goal)
         {
-            g.phase = Some(TaskPhase::Cancelled);
+            g.leave_working(TaskPhase::Cancelled);
             g.send_grant = None;
             self.execution_changed.send_replace(());
         }
     }
 
-    pub(crate) fn finish_native_point(&self, ids: (u64, u64, u64)) -> bool {
+    pub(crate) fn finish_native_point(
+        &self,
+        ids: (u64, u64, u64),
+        share_epoch: u64,
+        token: &AtomicBool,
+    ) -> bool {
         let mut g = self.inner.lock();
-        if (g.task_id, g.intent_rev, g.scene_rev) != ids
+        if token.load(Ordering::Acquire)
+            || !g.share_scope.active
+            || g.share_scope.share_epoch != share_epoch
+            || (g.task_id, g.intent_rev, g.scene_rev) != ids
             || !g.presentation.single_point(&g.goal)
             || g.capability.allows_os_mutation()
             || !g.speech_freeze_leases.is_empty()
@@ -1477,7 +1577,7 @@ impl TaskLedger {
             g.presentation = original;
             return false;
         }
-        g.phase = Some(TaskPhase::Answered {
+        g.leave_working(TaskPhase::Answered {
             label: "Done · 已标注",
         });
         true
@@ -1580,6 +1680,40 @@ impl TaskLedger {
             .is_some_and(|sg| !sg.consumed)
     }
 
+    fn veto_send(g: &mut LedgerInner) {
+        g.send_hold_vetoed = true;
+        g.send_grant = None;
+        g.requirements.needs_send_delivery = false;
+    }
+
+    /// A preview can revoke a send for its own in-flight task. It can
+    /// never grant permission, change the goal or submit any part of it.
+    pub(crate) fn veto_spoken_send(&self, freeze: u64) {
+        let mut g = self.inner.lock();
+        if g.speech_freeze_leases.contains_key(&freeze) {
+            Self::veto_send(&mut g);
+        }
+    }
+
+    /// Publish a spoken correction and invalidate stale tickets before
+    /// releasing its speech lease. A closed receiver changes no authority.
+    pub(crate) fn publish_audio<E>(
+        &self,
+        hold: bool,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut g = self.inner.lock();
+        publish()?;
+        if g.task_id != 0 {
+            g.advance_intent();
+            g.send_grant = None;
+            if hold {
+                Self::veto_send(&mut g);
+            }
+        }
+        Ok(())
+    }
+
     /// Configures outbound send authorization for native-audio turns (`gpt-6.3-astra` /
     /// `doubao-seed`) where no local text transcript exists and `goal` is a placeholder like
     /// `"原声语音指令（2500ms）"`.
@@ -1589,13 +1723,17 @@ impl TaskLedger {
     ///   commands immediately instead of deadlocking in `SEND_BLOCKED`.
     /// - When `require_extra_safety == true`, keeps outbound sends gated until explicitly confirmed.
     pub fn apply_native_audio_send_policy(&self, require_extra_safety: bool) {
+        self.apply_audio_policy(require_extra_safety, false);
+    }
+
+    pub(crate) fn apply_audio_policy(&self, require_extra_safety: bool, hold: bool) {
         let mut g = self.inner.lock();
         if g.task_id == 0 || g.capability != TurnCapability::ExecuteAuthorized {
             return;
         }
         g.started_with_native_audio = true;
-        if contains_send_hold(&g.goal) {
-            g.send_hold_vetoed = true;
+        if hold || contains_send_hold(&g.goal) {
+            Self::veto_send(&mut g);
         }
         if require_extra_safety || g.send_hold_vetoed {
             if g.send_grant
@@ -1638,9 +1776,7 @@ impl TaskLedger {
             return;
         }
         if contains_send_hold(trimmed) {
-            g.send_hold_vetoed = true;
-            g.send_grant = None;
-            g.requirements.needs_send_delivery = false;
+            Self::veto_send(&mut g);
             return;
         }
         // Never allow a model-generated summary to clear a user veto or grant send on typed tasks.
@@ -1683,7 +1819,7 @@ impl TaskLedger {
         g.takeover_epoch = next;
         g.verified_completed = false;
         if g.task_id != 0 && !g.hard_stopped && matches!(g.phase, Some(TaskPhase::Working(_))) {
-            g.phase = Some(TaskPhase::Paused {
+            g.leave_working(TaskPhase::Paused {
                 reason: "用户已接管键鼠输入，已暂停旧操作等待继续".into(),
             });
         }
@@ -1697,7 +1833,7 @@ impl TaskLedger {
         let mut g = self.inner.lock();
         g.send_grant = None;
         g.requirements.needs_send_delivery = false;
-        g.intent_rev = g.intent_rev.saturating_add(1);
+        g.advance_intent();
         g.verified_completed = false;
     }
 
@@ -1758,6 +1894,14 @@ impl TaskLedger {
     /// Overlapping utterances each hold their own lease; releasing an older lease NEVER unfreezes
     /// a newer speech onset!
     pub fn acquire_speech_freeze(&self, anchor: Option<UtteranceAnchor>) -> u64 {
+        self.freeze_input(anchor, None)
+    }
+
+    pub(crate) fn freeze_input(
+        &self,
+        anchor: Option<UtteranceAnchor>,
+        owner: Option<std::sync::Arc<AtomicBool>>,
+    ) -> u64 {
         let mut g = self.inner.lock();
         g.speech_freeze_seq = g.speech_freeze_seq.saturating_add(1);
         let tok = g.speech_freeze_seq;
@@ -1767,6 +1911,7 @@ impl TaskLedger {
                 token: tok,
                 anchor,
                 acquired_at: Instant::now(),
+                owner,
             },
         );
         self.execution_changed.send_replace(());
@@ -1852,7 +1997,7 @@ impl TaskLedger {
 
     fn pause_unclear_speech(g: &mut LedgerInner) {
         if !g.hard_stopped && matches!(g.phase, Some(TaskPhase::Working(_))) {
-            g.phase = Some(TaskPhase::Paused {
+            g.leave_working(TaskPhase::Paused {
                 reason: "没听清，已暂停。请重说指令，或说「继续」。".into(),
             });
             // The interrupted clause could have been a veto.
@@ -2012,19 +2157,24 @@ impl TaskLedger {
 
     pub fn grant_screen_share(&self, mode: ShareScopeMode) -> u64 {
         let mut g = self.inner.lock();
+        g.retire_input();
+        g.send_grant = None;
         g.share_scope.share_epoch = g.share_scope.share_epoch.saturating_add(1);
         g.share_scope.active = mode != ShareScopeMode::None;
         g.share_scope.mode = mode;
         g.share_scope.granted_at = Some(Instant::now());
+        g.inspect_cache.clear();
         g.share_scope.share_epoch
     }
 
     pub fn revoke_screen_share(&self) -> u64 {
         let mut g = self.inner.lock();
+        g.retire_input();
         g.share_scope.share_epoch = g.share_scope.share_epoch.saturating_add(1);
         g.share_scope.active = false;
         g.share_scope.mode = ShareScopeMode::None;
         g.inspect_cache.clear();
+        g.send_grant = None;
         g.share_scope.share_epoch
     }
 
@@ -2118,8 +2268,13 @@ impl TaskLedger {
             }
             ShareScopeMode::BoundWindow { pid, window_id } => {
                 ensure!(
-                    kind != EgressKind::LiveVideoFrame,
-                    "EGRESS_BLOCKED: 窗口授权不能外发全屏视频"
+                    !matches!(
+                        kind,
+                        EgressKind::LiveVideoFrame
+                            | EgressKind::TerraKeyframe
+                            | EgressKind::ZoomCrop
+                    ),
+                    "EGRESS_BLOCKED: 单窗口授权不能外发整屏画面或未经窗口范围核验的裁剪"
                 );
                 ensure!(
                     surface.front_pid == Some(pid)
@@ -2275,6 +2430,12 @@ impl TaskLedger {
     pub fn trigger_hard_stop(&self) {
         let mut g = self.inner.lock();
         self.execution_changed.send_replace(());
+        // A new task may use an existing grant, but queued data captured
+        // before Stop must fail even *after* that task starts.
+        if !g.hard_stopped || g.reopened_live_epoch.is_some() {
+            g.share_scope.share_epoch = g.share_scope.share_epoch.saturating_add(1);
+        }
+        g.inspect_cache.clear();
         g.hard_stopped = true;
         g.reopened_live_epoch = None;
         g.speech_freeze_leases.clear();
@@ -2282,7 +2443,19 @@ impl TaskLedger {
         g.verified_completed = false;
         g.pending_question = None;
         if g.task_id != 0 {
-            g.phase = Some(TaskPhase::Cancelled);
+            g.leave_working(TaskPhase::Cancelled);
+        }
+    }
+
+    /// A failed executor must never leave a live write phase behind.
+    /// An explicitly paused/awaiting task still owns its resume checkpoint.
+    pub(crate) fn cancel_unfinished(&self) {
+        let mut g = self.inner.lock();
+        if matches!(g.phase, Some(TaskPhase::Working(_))) {
+            g.leave_working(TaskPhase::Cancelled);
+            g.send_grant = None;
+            g.verified_completed = false;
+            self.execution_changed.send_replace(());
         }
     }
 
@@ -2454,7 +2627,7 @@ impl TaskLedger {
         }
         g.verified_completed = false;
         self.execution_changed.send_replace(());
-        g.phase = Some(TaskPhase::Paused {
+        g.leave_working(TaskPhase::Paused {
             reason: reason.into(),
         });
         true
@@ -2501,7 +2674,7 @@ impl TaskLedger {
             return None;
         }
         // Resuming does not revive a pre-pause confirmation or completion proof.
-        g.intent_rev = g.intent_rev.saturating_add(1);
+        g.advance_intent();
         g.phase = Some(TaskPhase::Working(SanitizedStage::Planning));
         let summary_checkpoint = format_checkpoint_locked(&g);
         Some(ResumedTaskSnapshot {
@@ -2519,6 +2692,7 @@ impl TaskLedger {
         let mut g = self.inner.lock();
         self.execution_changed.send_replace(());
         let next_session = g.session_gen.saturating_add(1);
+        g.retire_input();
         *g = LedgerInner {
             session_gen: next_session,
             speech_freeze_seq: g.speech_freeze_seq,
@@ -2729,7 +2903,7 @@ impl TaskLedger {
         };
         g.pending_question = Some(pq.clone());
         g.verified_completed = false;
-        g.phase = Some(TaskPhase::AwaitingAnswer {
+        g.leave_working(TaskPhase::AwaitingAnswer {
             question_id: qid,
             prompt: question,
         });
@@ -2785,7 +2959,7 @@ impl TaskLedger {
     pub fn clear_pending_question_for_audio(&self) -> Option<String> {
         let mut g = self.inner.lock();
         let pq = g.pending_question.take()?;
-        g.intent_rev = g.intent_rev.saturating_add(1);
+        g.advance_intent();
         g.phase = Some(TaskPhase::Working(SanitizedStage::Planning));
         g.display_rev = g.display_rev.saturating_add(1);
         let next_drev = g.display_rev;
@@ -3230,7 +3404,7 @@ impl TaskLedger {
         g.cancelled_bold_paragraphs.clear();
         g.cancelled_all_bold = false;
         g.capability = TurnCapability::ExecuteAuthorized;
-        g.intent_rev = g.intent_rev.saturating_add(1);
+        g.advance_intent();
         g.verified_completed = false;
         g.phase = Some(TaskPhase::Working(SanitizedStage::Planning));
         g.requirements.needs_word_rewrite = needs_rewrite;
@@ -3549,11 +3723,30 @@ impl TaskLedger {
             _ => None,
         };
         let require_known_target = !allow_app_switch && action.is_mutating_os_action();
+        let safari_navigation =
+            g.requirements.safari_only && crate::desktop_goal::safari_action(&g.goal, action);
         WriteTicket {
             task_id: g.task_id,
             intent_rev: g.intent_rev,
             scene_rev: g.scene_rev,
             takeover_epoch: g.takeover_epoch,
+            share_epoch: g.share_scope.share_epoch,
+            input_revoked: Arc::clone(&g.input_revoked),
+            safari_navigation,
+            blocked_by_goal: crate::desktop_goal::blocked_action(
+                &g.prohibitions,
+                action,
+                effective_bundle,
+            )
+            .or_else(|| {
+                (g.requirements.safari_only && !safari_navigation && action.is_mutating_os_action())
+                    .then_some("只允许用 Safari 打开指定网址")
+            })
+            .or_else(|| {
+                g.requirements.desktop.as_ref().and_then(|target| {
+                    (!target.permits(action, effective_bundle)).then_some(target.guidance())
+                })
+            }),
             required_capability: action.is_mutating_os_action().then_some(match action {
                 AgentAction::OpenApp { .. }
                 | AgentAction::Click { .. }
@@ -3635,6 +3828,23 @@ impl TaskLedger {
             matches!(g.phase, Some(TaskPhase::Working(_))),
             "TASK_NOT_RUNNING: 当前任务已暂停、等待答复或已结束，旧操作已失效"
         );
+        ensure!(
+            ticket.share_epoch == g.share_scope.share_epoch && g.share_scope.active,
+            "EGRESS_BLOCKED: 共享已撤销或授权已变化，原操作已失效"
+        );
+        ensure!(
+            !ticket.input_revoked.load(Ordering::Acquire),
+            "INTERRUPTED_BY_USER"
+        );
+        if let Some(reason) = ticket.blocked_by_goal {
+            bail!("GOAL_GUARD: {reason}");
+        }
+        if ticket.safari_navigation {
+            ensure!(
+                g.intent_rev == 1 && !g.requirements.safari_dispatched,
+                "GOAL_GUARD: 已请求打开指定网页或指令已变更，不能再次打开"
+            );
+        }
         if let Some(required) = ticket.required_capability {
             ensure!(
                 g.capability == TurnCapability::ExecuteAuthorized || g.capability == required,
@@ -3782,18 +3992,44 @@ impl TaskLedger {
         current_window_id: Option<u32>,
         abort_token: &AtomicBool,
     ) -> Result<InflightSyscallToken> {
-        let _ = self.authorize_write_full(
+        let decision = self.authorize_write_full(
             ticket,
             CheckStage::FinalCommit,
             current_front_pid,
             current_window_id,
             abort_token,
         )?;
-        let scene_rev = self.inner.lock().scene_rev;
+        ensure!(
+            matches!(decision, WriteDecision::Proceed),
+            "已核对过此操作，禁止再次派发"
+        );
+        let g = self.inner.lock();
+        ensure!(
+            !abort_token.load(Ordering::Acquire)
+                && !ticket.input_revoked.load(Ordering::Acquire)
+                && Self::accepts_receipt(&g, ticket)
+                && g.speech_freeze_leases.is_empty()
+                && matches!(g.phase, Some(TaskPhase::Working(_))),
+            "INTERRUPTED_BY_USER"
+        );
+        let scene_rev = g.scene_rev;
         Ok(InflightSyscallToken {
             ticket: ticket.clone(),
             scene_rev,
         })
+    }
+
+    fn accepts_receipt(g: &LedgerInner, ticket: &WriteTicket) -> bool {
+        !g.hard_stopped
+            && g.share_scope.active
+            && ticket.share_epoch == g.share_scope.share_epoch
+            && !matches!(
+                g.phase,
+                Some(TaskPhase::Cancelled | TaskPhase::Done { .. } | TaskPhase::Answered { .. })
+            )
+            && g.task_id == ticket.task_id
+            && g.intent_rev == ticket.intent_rev
+            && g.takeover_epoch == ticket.takeover_epoch
     }
 
     pub fn finish_inflight_syscall(
@@ -3808,7 +4044,7 @@ impl TaskLedger {
             }
             SyscallOutcome::DispatchedUncertain(reason) => {
                 let mut g = self.inner.lock();
-                if g.task_id != token.ticket.task_id || g.intent_rev != token.ticket.intent_rev {
+                if !Self::accepts_receipt(&g, &token.ticket) {
                     return;
                 }
                 g.effects.insert(
@@ -3870,7 +4106,7 @@ impl TaskLedger {
         result: Result<&str, &str>,
     ) {
         let mut g = self.inner.lock();
-        if g.task_id != ticket.task_id || g.intent_rev != ticket.intent_rev {
+        if !Self::accepts_receipt(&g, ticket) {
             return;
         }
         match result {
@@ -3894,6 +4130,9 @@ impl TaskLedger {
                         &format!("DISPATCHED_UNVERIFIED: {receipt}"),
                     );
                     return;
+                }
+                if ticket.safari_navigation && ticket.blocked_by_goal.is_none() {
+                    g.requirements.safari_dispatched = true;
                 }
                 g.failed_targets.remove(&ticket.target_family);
                 // Exploratory menu bar attempts (`menu:{pid}:*`, e.g. trying a non-existent app
@@ -4272,8 +4511,35 @@ impl TaskLedger {
         if let Some(site) = &g.requirements.expected_site {
             let matches = ax_snap
                 .filter(|ax| g.front_pid.is_none_or(|pid| pid == ax.app_pid))
-                .and_then(|ax| ax.web.as_ref())
-                .is_some_and(|web| site_matches_origin(site, &web.origin, &web.title));
+                .is_some_and(|ax| {
+                    let Some(web) = ax.web.as_ref() else {
+                        return false;
+                    };
+                    if web.in_dialog || !site_matches_origin(site, &web.origin, &web.title) {
+                        return false;
+                    }
+                    let requested = crate::desktop_goal::tab_destination(&g.goal);
+                    if g.requirements.safari_only
+                        && (!g.requirements.safari_dispatched
+                            || ax.incomplete
+                            || g.focus_ambiguous
+                            || g.front_pid != Some(ax.app_pid)
+                            || g.front_window_id.is_none_or(|id| id == 0)
+                            || !effective_bundle
+                                .as_deref()
+                                .is_some_and(|b| b.eq_ignore_ascii_case("com.apple.Safari"))
+                            || !requested.as_ref().is_some_and(|url| {
+                                url::Url::parse(&web.origin)
+                                    .is_ok_and(|u| u.origin() == url.origin())
+                            }))
+                    {
+                        return false;
+                    }
+                    match (&ax.document, requested) {
+                        (Some(doc), Some(requested)) => doc.reached_url(&requested),
+                        _ => true,
+                    }
+                });
             g.requirements.site_verified = matches;
             g.requirements.done_observation_verified = matches;
         }
@@ -4392,11 +4658,21 @@ impl TaskLedger {
     }
 
     fn check_done_evidence_locked(g: &LedgerInner) -> Result<&'static str, String> {
+        Self::check_completion(g, None)
+    }
+
+    fn check_completion(
+        g: &LedgerInner,
+        readback: Option<&crate::desktop_goal::Readback>,
+    ) -> Result<&'static str, String> {
         if g.hard_stopped {
             return Err("任务已被用户停止，不能标记完成。".into());
         }
         if !matches!(g.phase, Some(TaskPhase::Working(_))) || !g.speech_freeze_leases.is_empty() {
             return Err("任务未在运行或仍在等待语音，不能提交完成。".into());
+        }
+        if g.requirements.desktop.is_some() && readback.is_none() {
+            return Err("仍需在原窗口回读最终结果，打开应用或看到同名文字不足以确认完成。".into());
         }
         if let Some(missing) = g.presentation.request() {
             return Err(missing.to_owned());
@@ -4445,7 +4721,7 @@ impl TaskLedger {
                     .into(),
             );
         }
-        if let Some(brief) = &g.brief {
+        if let Some(brief) = g.brief.as_ref().filter(|b| b.task_id == g.task_id) {
             let unverified: Vec<String> = brief
                 .checklist
                 .iter()
@@ -4476,7 +4752,8 @@ impl TaskLedger {
         if g.capability == TurnCapability::ExecuteAuthorized
             && g.requirements.requires_execution_evidence
         {
-            let has_evidence = g.requirements.verified_actions_at_rev > 0
+            let has_evidence = readback.is_some()
+                || g.requirements.verified_actions_at_rev > 0
                 || g.requirements.done_observation_verified
                 || g.requirements.open_app_verified
                 || g.requirements.word_revision_path.is_some()
@@ -4491,6 +4768,12 @@ impl TaskLedger {
         }
         if g.requirements.word_revision_path.is_some() {
             Ok("Done · 已保存修订稿")
+        } else if g.requirements.site_verified
+            && crate::desktop_goal::tab_destination(&g.goal).is_some()
+        {
+            // The domain has evidence. The browser's tab policy has no
+            // independent receipt and must not be reported as verified.
+            Ok(crate::desktop_goal::SITE_CHECKED)
         } else {
             Ok("Done · 已核验完成")
         }
@@ -4544,11 +4827,11 @@ impl TaskLedger {
         let label = Self::check_done_evidence_locked(&g)?;
         if answer_only {
             let label = "Done · 已回答";
-            g.phase = Some(TaskPhase::Answered { label });
+            g.leave_working(TaskPhase::Answered { label });
             return Ok(label);
         }
         g.verified_completed = true;
-        g.phase = Some(TaskPhase::Done { label });
+        g.leave_working(TaskPhase::Done { label });
         Ok(label)
     }
 
@@ -4561,7 +4844,7 @@ impl TaskLedger {
         }
         let label = Self::check_done_evidence_locked(&g)?;
         g.verified_completed = true;
-        g.phase = Some(TaskPhase::Done { label });
+        g.leave_working(TaskPhase::Done { label });
         Ok(label)
     }
 
@@ -4578,7 +4861,7 @@ impl TaskLedger {
         // Only allow Answered when no pending selected write requirements remain unverified!
         Self::check_done_evidence_locked(&g)?;
         let label = "Done · 已回答";
-        g.phase = Some(TaskPhase::Answered { label });
+        g.leave_working(TaskPhase::Answered { label });
         Ok(label)
     }
 
@@ -4655,7 +4938,7 @@ fn build_local_status_note(g: &LedgerInner) -> String {
         g.intent_rev,
         if send_ok { "已授权" } else { "禁止发送" }
     )];
-    if let Some(brief) = &g.brief {
+    if let Some(brief) = g.brief.as_ref().filter(|b| b.task_id == g.task_id) {
         if !brief.checklist.is_empty() {
             let items: Vec<String> = brief
                 .checklist
@@ -4746,7 +5029,7 @@ fn format_checkpoint_locked(g: &LedgerInner) -> String {
             }
         }
     }
-    if let Some(brief) = &g.brief {
+    if let Some(brief) = g.brief.as_ref().filter(|b| b.task_id == g.task_id) {
         if !brief.checklist.is_empty() {
             out.push_str(&format!("- 屏上清单 (list_rev={}):\n", brief.list_rev));
             for it in &brief.checklist {
@@ -4929,15 +5212,27 @@ fn polite_launch_request(clause: &str) -> bool {
     })
 }
 
+// “已打开的空白文稿” describes state. It cannot by itself authorize
+// launching an application or create a fictitious launch postcondition.
+fn open_target_clause(clause: &str) -> Option<&str> {
+    clause.match_indices("打开").find_map(|(i, word)| {
+        let prefix = clause[..i].trim_end();
+        let rest = clause[i + word.len()..].trim_start();
+        (!prefix.ends_with('已') && !prefix.ends_with("已经") && !rest.starts_with('的'))
+            .then_some(rest)
+    })
+}
+
 fn clause_has_affirmative_open(clause: &str) -> bool {
     if clause_negates_open(clause) || (clause_is_question(clause) && !polite_launch_request(clause))
     {
         return false;
     }
     let lower = clause.to_ascii_lowercase();
-    ["打开", "启动", "切换到", "切回", "open ", "launch "]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    (open_target_clause(clause).is_some()
+        || ["启动", "切换到", "切回", "open ", "launch "]
+            .iter()
+            .any(|kw| lower.contains(kw)))
         && !lower.contains("打开刚才的回答")
         && !lower.contains("重新打开简报")
 }
@@ -5770,9 +6065,12 @@ fn extract_expected_open_app(goal: &str) -> Option<String> {
             continue;
         }
         // Extract the target app right after "打开"/"启动"/"切换到"/"open "/"launch "
-        let after = ["打开", "启动", "切换到", "切回"]
-            .iter()
-            .find_map(|p| clause.split_once(p).map(|(_, rest)| rest.trim()))
+        let after = open_target_clause(clause)
+            .or_else(|| {
+                ["启动", "切换到", "切回"]
+                    .iter()
+                    .find_map(|p| clause.split_once(p).map(|(_, rest)| rest.trim()))
+            })
             .or_else(|| {
                 let lower = clause.to_ascii_lowercase();
                 if let Some(idx) = lower.find("open ") {
@@ -5943,6 +6241,8 @@ fn derive_requirements(goal: &str) -> TaskRequirements {
         || needs_send_delivery
         || is_operational_task(goal);
     TaskRequirements {
+        desktop: crate::desktop_goal::Target::parse(goal),
+        safari_only: expected_site.is_some() && crate::desktop_goal::safari_order(goal),
         needs_word_rewrite: needs_rewrite,
         needs_word_bold: needs_bold,
         target_paragraphs,
@@ -6077,8 +6377,16 @@ fn extract_prohibitions(text: &str) -> Vec<String> {
     {
         out.push("不要加粗".into());
     }
-    if text.contains("别存") || text.contains("不要保存") || text.contains("先别保存") {
-        out.push("禁止保存/写入磁盘".into());
+    crate::desktop_goal::browser_limits(text, &mut out);
+    if crate::desktop_goal::no_save(text) {
+        out.push(
+            if text.contains("手动保存") {
+                "禁止手动保存"
+            } else {
+                "禁止保存/写入磁盘"
+            }
+            .into(),
+        );
     }
     if text.contains("不要改原件") || text.contains("保留原件") {
         out.push("原件只读保留".into());
@@ -7143,5 +7451,26 @@ mod tests {
             .check_done_evidence()
             .expect_err("unrelated scroll must not clear failed menu command");
         assert!(err.contains("menu:88:"), "got: {err}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn existing_document_is_not_a_launch_command() {
+    for input in [
+        "已打开的空白 TextEdit 文稿",
+        "刚才已经打开的页面",
+        "请看看已打开的 Safari",
+    ] {
+        assert!(!clause_has_affirmative_open(input), "{input}");
+        assert_eq!(extract_expected_open_app(input), None, "{input}");
+    }
+    for input in ["打开计算器", "已经打开访达，然后打开计算器", "切换到计算器"]
+    {
+        assert_eq!(
+            extract_expected_open_app(input).as_deref(),
+            Some("计算器"),
+            "{input}"
+        );
     }
 }
