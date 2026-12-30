@@ -36,6 +36,8 @@ grep -- '-x86_64[.]dmg$' SHA256SUMS | shasum -a 256 -c -
 
 需要 macOS、完整的 Xcode、Rust 与 rustup、Python 3.12。以下命令在仓库根目录运行。构建脚本只读指定文件，输出写入 `target/distribution` 和 `dist`。
 
+发布 Apple 芯片版需要 macOS 26 或更新的 SDK。若 GitHub 构建机的默认 SDK 过旧，发布脚本会仅为当前构建选择 Xcode 26.3，并检查 arm64 可执行文件是否链接了本机增量语音识别接口。SDK 或接口缺失时会在打包前停止。使用较旧 SDK 的本机开发构建和 Intel 版保留整句原声路径。
+
 ```bash
 scripts/release/prepare.sh
 scripts/release/build.sh
