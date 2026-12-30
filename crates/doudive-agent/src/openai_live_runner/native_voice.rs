@@ -591,22 +591,39 @@ async fn saturated_mic_discards_the_fragment_and_rearms_after_a_real_pause() {
         .unwrap();
     };
     drain().await;
-    for level in [0.06, 0.04] {
-        for _ in 0..35 {
+    let utterance = |levels: [f32; 35]| {
+        for level in levels {
             mic.push(vec![level; FRAME]);
         }
         for _ in 0..42 {
             mic.push(vec![0.; FRAME]);
         }
-        drain().await;
-        if level == 0.06 {
-            assert!(rx.is_empty());
-        }
-    }
+    };
+    utterance([0.06; 35]);
+    drain().await;
+    assert!(rx.is_empty());
+
+    // A constant 0.04 sits on the stationary-noise cutoff and rounds
+    // differently in scalar and NEON RMS. Vary the second turn's envelope
+    // so we can also check the order and completeness of the recovered PCM.
+    let levels = std::array::from_fn(|i| if i % 2 == 0 { 0.03 } else { 0.05 });
+    utterance(levels);
+    drain().await;
     let packet = rx
         .try_recv()
         .expect("the next complete utterance must survive");
     assert!(packet.wav.starts_with(b"RIFF") && rx.is_empty());
+    let mut pcm = packet.wav[44..]
+        .chunks_exact(2)
+        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+        .skip_while(|&s| s == 0);
+    for level in levels {
+        let expected = (level * 32767.) as i16;
+        for _ in 0..FRAME {
+            assert_eq!(pcm.next(), Some(expected));
+        }
+    }
+    assert!(pcm.all(|s| s == 0));
     assert!(!rt.user_speaking.load(Ordering::Acquire));
     alive.store(false, Ordering::Release);
 }
