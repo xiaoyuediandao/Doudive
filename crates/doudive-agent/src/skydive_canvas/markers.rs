@@ -306,6 +306,8 @@ pub(super) async fn prepare_for_turn(
         return Ok(raw);
     }
     let mut pending = Vec::new();
+    let is_single = choice.is_some_and(|(_, scope)| scope == MarkerScope::Single)
+        || (choice.is_none() && raw["purpose"].as_str() == Some("locate"));
     let literal = choice
         .filter(|(_, scope)| *scope == MarkerScope::Single)
         .and_then(|_| target::location_name(goal));
@@ -343,7 +345,12 @@ pub(super) async fn prepare_for_turn(
                 pending
                     .into_iter()
                     .map(|(idx, name, hint)| {
-                        (idx, target::printed_line(&frame, &lines, &name, hint))
+                        let hit = if is_single {
+                            target::printed_line(&frame, &lines, &name, hint)
+                        } else {
+                            target::printed_line_multi(&frame, &lines, &name, hint)
+                        };
+                        (idx, hit)
                     })
                     .collect::<Vec<_>>(),
             )
@@ -355,6 +362,7 @@ pub(super) async fn prepare_for_turn(
                 let rect = match hit {
                     target::TextMatch::Unique(rect) => rect,
                     target::TextMatch::Missing => continue,
+                    target::TextMatch::Ambiguous if !is_single => continue,
                     target::TextMatch::Ambiguous => {
                         anyhow::bail!("有多个同名目标，请确认要标出的那一处")
                     }

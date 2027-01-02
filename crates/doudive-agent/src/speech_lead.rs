@@ -224,6 +224,49 @@ pub(crate) fn clear_end(text: &str) -> bool {
         )
 }
 
+/// Mandarin dictation often omits the comma between an app and the next
+/// imperative. Keep both the verb and the *whole* app name constrained.
+/// "搜索" on its own could be part of "搜索引擎的网址".
+fn app_followup(text: &str) -> Option<(&str, &str)> {
+    for verb in [
+        "算一下",
+        "计算一下",
+        "搜索一下",
+        "搜一下",
+        "查一下",
+        "搜一搜",
+    ] {
+        let Some((prefix, rest)) = text.split_once(verb) else {
+            continue;
+        };
+        if !rest.trim_start().starts_with(char::is_alphanumeric) {
+            continue;
+        }
+        let head = prefix.trim_end();
+        let head = head
+            .strip_suffix("帮我")
+            .or_else(|| head.strip_suffix("给我"))
+            .unwrap_or(head)
+            .trim_end_matches(['，', ',', ' ']);
+        let Some(name) = native_launch::target(head) else {
+            continue;
+        };
+        let id = doudive_macos_sys::input::known_bundle_id(name);
+        let appropriate = if matches!(verb, "算一下" | "计算一下") {
+            id == Some("com.apple.calculator")
+        } else {
+            matches!(name, "浏览器" | "默认浏览器") || id.is_some_and(crate::page_read::browser)
+        };
+        if appropriate {
+            return Some((
+                head,
+                text[head.len()..].trim_start_matches(['，', ',', ' ']),
+            ));
+        }
+    }
+    None
+}
+
 /// Split only an explicit, sequential utterance. Do not act on a naked
 /// "open X" prefix: X can still turn into "X's website" or a question.
 fn ordered(text: &str) -> Option<(&str, &str)> {
@@ -271,7 +314,9 @@ fn ordered(text: &str) -> Option<(&str, &str)> {
         .iter()
         .any(|prefix| verb.starts_with(prefix))
     });
-    let (head, tail) = spoken.or(explicit)?;
+    let (head, tail) = spoken
+        .or(explicit)
+        .or_else(|| app_followup(text.trim_start()))?;
     let head = head.trim().trim_end_matches(SEPARATORS).trim();
     if head.ends_with(['?', '？', '吗', '呢']) {
         return None;
@@ -412,6 +457,7 @@ impl Lead {
         let (head, tail) = ordered(&candidate.text)?;
         if tail.chars().filter(|c| c.is_alphanumeric()).take(2).count() < 2
             || tail.starts_with(['不', '没'])
+            || head.starts_with("可以")
             || candidate.text.contains(['?', '？', '吗', '呢'])
             || [
                 "别",
@@ -434,6 +480,10 @@ impl Lead {
                 "换成",
                 "假如",
                 "假设",
+                "暂缓",
+                "先等等",
+                "先确认",
+                "先不",
                 "怎么",
                 "能否",
                 "可不可以",
@@ -726,9 +776,12 @@ impl Lead {
             .preview
             .as_ref()
             .filter(|old| {
-                ordered(&old.text)
-                    .zip(ordered(&text))
-                    .is_some_and(|(a, b)| a.0 == b.0)
+                ordered(&text).is_some_and(|(head, _)| {
+                    ordered(&old.text).map_or_else(
+                        || old.text.trim_end_matches(['，', ',', ' ']) == head,
+                        |(old_head, _)| old_head == head,
+                    )
+                })
             })
             .map_or(now, |old| old.head_since);
         let since = self
@@ -1003,6 +1056,50 @@ fn only_a_verified_launch_can_be_removed_from_the_command() {
     assert_eq!(head.suffix("先打开计算器，然后别动"), Some("别动"));
     assert_eq!(head.suffix("打开日历然后做记录"), None);
     assert_eq!(head.suffix("不要打开计算器"), None);
+}
+
+#[test]
+fn continuous_mandarin_requires_a_named_app_and_an_independent_followup() {
+    for (phrase, head, tail) in [
+        (
+            "打开计算器帮我算一下321乘323",
+            "打开计算器",
+            "帮我算一下321乘323",
+        ),
+        (
+            "先打开计算器，帮我算一下三加五",
+            "先打开计算器",
+            "帮我算一下三加五",
+        ),
+        (
+            "打开谷歌浏览器搜索一下天气",
+            "打开谷歌浏览器",
+            "搜索一下天气",
+        ),
+        (
+            "帮我打开Safari给我查一下今天的天气",
+            "帮我打开Safari",
+            "给我查一下今天的天气",
+        ),
+    ] {
+        assert_eq!(ordered(phrase), Some((head, tail)));
+        let started = Started {
+            head: head.into(),
+            before: 0,
+        };
+        assert_eq!(started.suffix(phrase), Some(tail));
+    }
+    for phrase in [
+        "不要打开计算器帮我算一下123",
+        "打开计算器的网址帮我算一下123",
+        "打开浏览器搜索引擎的网址",
+        "打开计算器帮我算一下",
+        "打开备忘录帮我算一下三加五",
+        "打开浏览器的设置搜一下天气",
+        "能告诉我怎么打开计算器帮我算一下123",
+    ] {
+        assert!(ordered(phrase).is_none(), "{phrase}");
+    }
 }
 
 #[test]

@@ -1680,6 +1680,34 @@ impl TaskLedger {
             .is_some_and(|sg| !sg.consumed)
     }
 
+    /// A completed browser navigation correction can borrow the current
+    /// execution loop, never a typed task, an unresolved write or a question.
+    /// This predicate does not grant input. The normal ticket is still needed.
+    pub(crate) fn accepts_voice_navigation(&self) -> bool {
+        let g = self.inner.lock();
+        g.mode == OperatingMode::Live
+            && g.started_with_native_audio
+            && g.original_goal.starts_with("原声语音指令（")
+            && g.capability == TurnCapability::ExecuteAuthorized
+            && matches!(g.phase, Some(TaskPhase::Working(
+                SanitizedStage::Planning | SanitizedStage::Observing | SanitizedStage::Navigating
+            )))
+            && !g.hard_stopped
+            && !g.focus_ambiguous
+            && !g.web_messaging
+            && !g.send_hold_vetoed
+            && g.prohibitions.is_empty()
+            && g.pending_question.is_none()
+            // begin_execution reserves generation one for the untouched task.
+            && g.dirty_gen == 1
+            && g.frozen_typing_target.is_none()
+            && g.uncertain_posted_type_state.is_empty()
+            && g.requirements.desktop.is_none()
+            && !g.requirements.needs_send_delivery
+            && !crate::page_read::fixed_view(&g.goal)
+            && !crate::safety::ask_each(&g.goal)
+    }
+
     fn veto_send(g: &mut LedgerInner) {
         g.send_hold_vetoed = true;
         g.send_grant = None;

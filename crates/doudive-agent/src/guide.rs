@@ -3,6 +3,7 @@
 //! or ambiguous, ask the visual model about the current frame, without
 //! exposing an input or navigation tool.
 use super::*;
+use crate::openai_live_runner::SceneDrift;
 use crate::presentation::target::same_region;
 use doudive_macos_sys::{AxSnapshot, ReadableElement};
 use serde::Deserialize;
@@ -290,7 +291,7 @@ impl DoudiveRuntime {
                 let Ok(_guard) = tokio::time::timeout_at(deadline, me.inspection.lock()).await
                 else {
                     if me.stamp() == stamp && me.current_guide_epoch() == id {
-                        me.tip("标注等待超时，请稍后重试");
+                        me.record_tip_quietly("标注等待超时，请稍后重试");
                     }
                     return;
                 };
@@ -307,7 +308,7 @@ impl DoudiveRuntime {
                     if let Err(err) = result {
                         if me.stamp() == stamp && me.current_guide_epoch() == id {
                             me.clear_mark_if_current(id);
-                            me.tip(&format!("未能标注 · {err}"));
+                            me.record_tip_quietly(&format!("未能标注 · {err}"));
                         }
                     }
                     if stamp.paused {
@@ -414,10 +415,7 @@ impl DoudiveRuntime {
             .map(|ax| (ax.app_pid, ax.app_name.clone()))
             .or_else(bridge::frontmost_app_info)
             .context("请将要看的窗口放在前面")?;
-        ensure!(
-            surface.front_pid() == Some(pid),
-            "目标窗口已变化，未继续定位"
-        );
+        ensure!(surface.front_pid() == Some(pid), SceneDrift::App);
         #[cfg(feature = "desktop-check")]
         if let Some(test) = *self.fixture_pid.lock() {
             ensure!(test == pid, "测试窗口失去焦点");
@@ -603,7 +601,7 @@ impl DoudiveRuntime {
                         .is_none_or(|old| fresh.web.as_ref().is_some_and(|new| old.origin
                             == new.origin
                             && old.in_dialog == new.in_dialog)),
-                "页面已切换，未标记"
+                SceneDrift::Page
             );
             if let Some(id) = &target.id {
                 let original = view
@@ -626,7 +624,7 @@ impl DoudiveRuntime {
                             && e.value != "[secure]"
                             && identity.matches(&ax, e)
                     })
-                    .context("原控件已变化，请重新指明目标")?;
+                    .context(SceneDrift::Target)?;
                 target.rect = box_for(current);
                 target.id = Some(current.id.clone());
             } else if let Some(named) = named(&question, &fresh) {
@@ -639,12 +637,15 @@ impl DoudiveRuntime {
             view = fresh;
         }
         let latest = self.frames.latest().context("屏幕不可用")?;
+        ensure!(latest.geometry == geom, SceneDrift::Display);
         ensure!(
-            latest.geometry == geom
-                && (target.id.is_some() || same_region(&frame, &latest, target.rect))
-                && (simulated || bridge::frontmost_app_info().is_some_and(|a| a.0 == pid))
+            simulated || bridge::frontmost_app_info().is_some_and(|a| a.0 == pid),
+            SceneDrift::App
+        );
+        ensure!(
+            (target.id.is_some() || same_region(&frame, &latest, target.rect))
                 && doudive_vision::luma_diff_ratio(&frame.luma_sig, &latest.luma_sig) < 0.12,
-            "窗口已变化，请重新指明目标"
+            SceneDrift::Target
         );
         let checked = window.clone();
         if !simulated
@@ -653,12 +654,12 @@ impl DoudiveRuntime {
             })
             .await?
         {
-            anyhow::bail!("窗口已变化，请重新指明目标");
+            anyhow::bail!(SceneDrift::Window);
         }
         if let Some(doc) = view.document.clone() {
             ensure!(
                 tokio::task::spawn_blocking(move || doc.is_current()).await?,
-                "页面已切换，未标记"
+                SceneDrift::Page
             );
         }
         if self.guide_epoch.load(Ordering::Acquire) != epoch {

@@ -20,9 +20,7 @@ pub(crate) use turn::CanvasTurn;
 
 use anyhow::{Context, Result};
 use doudive_bridge as bridge;
-#[cfg(test)]
-use doudive_vision::DisplayGeometry;
-use doudive_vision::{find_open_space_with_motion, FrameHub};
+use doudive_vision::{find_open_space_with_motion, DisplayGeometry, FrameHub};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -338,7 +336,7 @@ impl ScreenDrawStreamPreview {
             .and_then(Value::as_bool)
             .unwrap_or_else(|| raw["remove_ids"].as_array().is_none_or(Vec::is_empty));
 
-        let mut used_norm: Vec<[f64; 4]> = self.anchors.values().map(|a| a.rect_norm).collect();
+        let mut used_norm = Vec::new();
         let mut resolved_elements: Vec<Value> = Vec::new();
         let mut sig = String::new();
 
@@ -346,6 +344,11 @@ impl ScreenDrawStreamPreview {
         let consolidated = consolidate_platters(arr, has_spatial_pointer);
         let arr = consolidated.as_slice();
         let sibling_target = first_pointer_target(arr);
+        let layout = PlatterPlacement {
+            luma_sig,
+            motion: motion_map.as_deref(),
+            sibling_target,
+        };
         // Skip known target regions while the summary is still streaming.
         used_norm.extend(arr.iter().filter_map(|el| {
             let kind = el.get("kind")?.as_str()?.trim().to_ascii_lowercase();
@@ -384,30 +387,15 @@ impl ScreenDrawStreamPreview {
                     }
                     if should_promote_label_to_platter(text, has_spatial_pointer) {
                         let (title, body, items) = text_to_platter_fields(text);
-                        let anchor = self.anchors.entry(idx).or_insert_with(|| {
-                            let (est_w, est_h) = (220.0_f64, 125.0_f64);
-                            let near = el
-                                .get("near_x")
-                                .and_then(Value::as_f64)
-                                .zip(el.get("near_y").and_then(Value::as_f64))
-                                .or(sibling_target);
-                            let open = find_open_space_with_motion(
-                                luma_sig,
-                                motion_map.as_deref(),
-                                est_w,
-                                est_h,
-                                near,
-                                &used_norm,
-                            );
-                            let rect_norm = open.as_array();
-                            used_norm.push(rect_norm);
-                            LockedStreamAnchor {
-                                element_id: stable_id.clone(),
-                                rect_norm,
-                                dark_bg: true,
-                                max_width: 340.0,
-                            }
-                        });
+                        let size = estimate_platter_norm_size(&title, "", &body, &items, geom);
+                        let anchor = layout.preview(
+                            &mut self.anchors,
+                            idx,
+                            &stable_id,
+                            el,
+                            size,
+                            &mut used_norm,
+                        );
                         let (lx1, ly1) =
                             geom.norm_to_logical(anchor.rect_norm[0], anchor.rect_norm[1]);
                         let (lx2, ly2) =
@@ -443,7 +431,7 @@ impl ScreenDrawStreamPreview {
                     let align = el.get("align").and_then(Value::as_str).unwrap_or("left");
 
                     let anchor = self.anchors.entry(idx).or_insert_with(|| {
-                        let (est_w, est_h) = estimate_badge_norm_size(text, geom);
+                        let (est_w, est_h) = estimate_badge_norm_size(text, geom, badge_width(el));
                         let rect_norm = match (
                             el.get("x").and_then(Value::as_f64),
                             el.get("y").and_then(Value::as_f64),
@@ -473,14 +461,14 @@ impl ScreenDrawStreamPreview {
                                 open.as_array()
                             }
                         };
-                        used_norm.push(rect_norm);
                         LockedStreamAnchor {
                             element_id: stable_id.clone(),
                             rect_norm,
                             dark_bg: true,
-                            max_width: 280.0,
+                            max_width: badge_width(el),
                         }
                     });
+                    used_norm.push(anchor.rect_norm);
                     let (lx, ly) = geom.norm_to_logical(anchor.rect_norm[0], anchor.rect_norm[1]);
                     let mut obj = json!({
                         "id": anchor.element_id,
@@ -548,42 +536,15 @@ impl ScreenDrawStreamPreview {
                         .get("title_style")
                         .and_then(Value::as_str)
                         .unwrap_or("title1");
-                    let anchor = self.anchors.entry(idx).or_insert_with(|| {
-                        let (est_w, est_h) = (220.0_f64, 125.0_f64);
-                        let rect_norm = match (
-                            el.get("x1").and_then(Value::as_f64),
-                            el.get("y1").and_then(Value::as_f64),
-                            el.get("x2").and_then(Value::as_f64),
-                            el.get("y2").and_then(Value::as_f64),
-                        ) {
-                            (Some(x1), Some(y1), Some(x2), Some(y2)) => {
-                                [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)]
-                            }
-                            _ => {
-                                let near = el
-                                    .get("near_x")
-                                    .and_then(Value::as_f64)
-                                    .zip(el.get("near_y").and_then(Value::as_f64))
-                                    .or(sibling_target);
-                                let open = find_open_space_with_motion(
-                                    luma_sig,
-                                    motion_map.as_deref(),
-                                    est_w,
-                                    est_h,
-                                    near,
-                                    &used_norm,
-                                );
-                                open.as_array()
-                            }
-                        };
-                        used_norm.push(rect_norm);
-                        LockedStreamAnchor {
-                            element_id: stable_id.clone(),
-                            rect_norm,
-                            dark_bg: true,
-                            max_width: 340.0,
-                        }
-                    });
+                    let size = estimate_platter_norm_size(title, subtitle, body, &items, geom);
+                    let anchor = layout.preview(
+                        &mut self.anchors,
+                        idx,
+                        &stable_id,
+                        el,
+                        size,
+                        &mut used_norm,
+                    );
                     let (lx1, ly1) = geom.norm_to_logical(anchor.rect_norm[0], anchor.rect_norm[1]);
                     let (lx2, ly2) = geom.norm_to_logical(anchor.rect_norm[2], anchor.rect_norm[3]);
                     let mut obj = json!({
@@ -706,16 +667,33 @@ fn rect_overlap_area_norm(a: [f64; 4], b: [f64; 4]) -> f64 {
     w * h
 }
 
-/// Compact normalized `[0..1000]` footprint of a 12.5pt Dark Obsidian spatial tag badge.
-fn estimate_badge_norm_size(text: &str, geom: doudive_vision::DisplayGeometry) -> (f64, f64) {
-    let chars = text.chars().count().clamp(2, 22) as f64;
-    let px_w = (chars * 13.5 + 34.0).clamp(64.0, 280.0);
-    let px_h = 30.0_f64;
-    let ref_w = geom.logical_width.max(800.0);
-    let ref_h = geom.logical_height.max(600.0);
+// Estimate in logical points, just like AppKit. A Retina backing scale
+// must not change the space reserved for a card or its target.
+fn line_points(text: &str, pt: f64) -> f64 {
+    text.chars()
+        .map(|c| match c {
+            ' ' => 0.32,
+            'A'..='Z' => 0.72,
+            _ if c.is_ascii() => 0.57,
+            _ => 1.0,
+        })
+        .sum::<f64>()
+        * pt
+}
+
+fn badge_width(el: &Value) -> f64 {
+    el.get("max_width")
+        .and_then(Value::as_f64)
+        .map(|w| w.clamp(120.0, 360.0))
+        .unwrap_or(320.0)
+}
+
+fn estimate_badge_norm_size(text: &str, geom: DisplayGeometry, width: f64) -> (f64, f64) {
+    let content = line_points(text, 16.5);
+    let rows = (content / (width - 40.)).ceil().max(1.);
     (
-        (px_w / ref_w * 1000.0).clamp(48.0, 240.0),
-        (px_h / ref_h * 1000.0).clamp(24.0, 44.0),
+        (content + 40.).clamp(64., width) * 1000. / geom.logical_width.max(1.),
+        (24. + rows * 25.) * 1000. / geom.logical_height.max(1.),
     )
 }
 
@@ -1040,55 +1018,111 @@ fn text_to_platter_fields(raw: &str) -> (String, String, Vec<String>) {
     }
 }
 
-#[cfg(test)]
+// The same footprint is used during streaming and on settlement. Keep
+// the anchor while it fits, but never lock in a two-character placeholder.
+struct PlatterPlacement<'a> {
+    luma_sig: &'a [u8],
+    motion: Option<&'a [u8]>,
+    sibling_target: Option<(f64, f64)>,
+}
+
+impl PlatterPlacement<'_> {
+    fn place(
+        &self,
+        el: &Value,
+        locked: Option<&LockedStreamAnchor>,
+        (width, height): (f64, f64),
+        occupied: &[[f64; 4]],
+    ) -> [f64; 4] {
+        let proposed = locked.map(|a| a.rect_norm).or_else(|| {
+            markers::kind(el)
+                .eq_ignore_ascii_case("platter")
+                .then(|| rectangles::explicit_bounds(el))?
+        });
+        if let Some([x, y, right, bottom]) = proposed {
+            let w = (right - x).max(width);
+            let h = (bottom - y).max(height);
+            let left = x.min(988.0 - w).max(0.0);
+            let top = y.min(950.0 - h).max(0.0);
+            let rect = [left, top, left + w, top + h];
+            if !occupied.iter().any(|&r| rects_overlap_norm(rect, r)) {
+                return rect;
+            }
+        }
+        let near = el["near_x"]
+            .as_f64()
+            .zip(el["near_y"].as_f64())
+            .or(self.sibling_target);
+        find_open_space_with_motion(self.luma_sig, self.motion, width, height, near, occupied)
+            .as_array()
+    }
+
+    fn preview<'a>(
+        &self,
+        anchors: &'a mut HashMap<usize, LockedStreamAnchor>,
+        idx: usize,
+        id: &str,
+        el: &Value,
+        size: (f64, f64),
+        occupied: &mut Vec<[f64; 4]>,
+    ) -> &'a LockedStreamAnchor {
+        let rect_norm = self.place(el, anchors.get(&idx), size, occupied);
+        occupied.push(rect_norm);
+        let anchor = anchors.entry(idx).or_insert_with(|| LockedStreamAnchor {
+            element_id: id.to_owned(),
+            rect_norm,
+            dark_bg: true,
+            max_width: 340.,
+        });
+        anchor.rect_norm = rect_norm;
+        anchor
+    }
+}
+
+/// Layout upper bounds for DDPlatterWidth and DDSkydiveLayoutPlatter.
+/// Leave a separate line for controls only if a title is absent. The
+/// subtitle and answer can use the full width below the header.
 fn estimate_platter_norm_size(
     title: &str,
     subtitle: &str,
     body: &str,
     items: &[String],
+    geom: DisplayGeometry,
 ) -> (f64, f64) {
-    estimate_platter_norm_size_for_height(title, subtitle, body, items, 900.0)
-}
-
-fn estimate_platter_norm_size_for_height(
-    title: &str,
-    subtitle: &str,
-    body: &str,
-    items: &[String],
-    logical_height: f64,
-) -> (f64, f64) {
-    let mut chars = title.chars().count().max(subtitle.chars().count());
-    for it in items {
-        chars = chars.max(it.chars().count());
-    }
-    if !body.is_empty() {
-        chars = chars.max(body.chars().count().min(30));
-    }
-    let max_w = if items.len() >= 4 { 265.0 } else { 235.0 };
-    let w_norm = (145.0 + (chars.min(28) as f64) * 3.4).clamp(180.0, max_w);
-    let mut h_px = 30.0;
-    if !title.is_empty() {
-        h_px += 28.0;
-    }
-    if !subtitle.is_empty() {
-        h_px += 18.0;
-    }
-    if !body.is_empty() {
-        let blines = ((body.chars().count() as f64) / 18.0)
-            .ceil()
-            .clamp(1.0, 8.0);
-        h_px += blines * 20.0 + 10.0;
-    }
-    for it in items {
-        if h_px >= 440.0 {
+    let max_line = |s: &str, pt| s.lines().map(|l| line_points(l, pt)).fold(0., f64::max);
+    let width = (max_line(title, 22.) + 142.)
+        .max(max_line(subtitle, 17.) + 50.)
+        .max(max_line(body, 18.) + 50.)
+        .max(
+            items
+                .iter()
+                .map(|s| max_line(s, 18.) + 78.)
+                .fold(0., f64::max),
+        )
+        .clamp(220., 600.)
+        .min(geom.logical_width * 0.62);
+    let lines = |s: &str, pt, inset: f64| {
+        let available = (width - inset).max(30.);
+        s.lines()
+            .map(|line| (line_points(line, pt) / available).ceil().max(1.))
+            .sum::<f64>()
+    };
+    let header = if title.is_empty() {
+        46.
+    } else {
+        26. + lines(title, 22., 142.) * 32.
+    };
+    let mut height = header + 20. + lines(subtitle, 17., 50.) * 33. + lines(body, 18., 50.) * 34.;
+    for item in items {
+        if height >= 440. {
             break;
         }
-        let ilines = ((it.chars().count() as f64) / 18.0).ceil().clamp(1.0, 3.0);
-        h_px += ilines * 19.0 + 6.0;
+        height += lines(item, 18., 78.) * 35.;
     }
-    let ref_h = logical_height.max(600.0);
-    let h_norm = (h_px.min(440.0) / ref_h * 1000.0).clamp(56.0, 740.0);
-    (w_norm, h_norm)
+    (
+        width * 1000. / geom.logical_width.max(1.),
+        (height.min(440.) * 1000. / geom.logical_height.max(1.)).min(560.),
+    )
 }
 
 /// Computes the point on a `[x1, y1, x2, y2]` box edge closest to `(tx, ty)`.
@@ -1312,53 +1346,12 @@ fn resolve_prepared(
             ]);
         }
         used_norm.extend(target_avoids.iter().copied());
-        let anchor_clear = |anchor: &LockedStreamAnchor| {
-            !target_avoids
-                .iter()
-                .any(|av| rects_overlap_norm(anchor.rect_norm, *av))
-        };
         let mut badge_occupied: Vec<[f64; 4]> = Vec::new();
 
-        // A preview reserves a small placeholder. Recheck the full answer's
-        // footprint, including the upward shift AppKit applies above the Dock.
-        let place_platter = |el: &Value,
-                             locked: Option<&LockedStreamAnchor>,
-                             est_w: f64,
-                             est_h: f64,
-                             occupied: &[[f64; 4]]| {
-            let proposed = locked.map(|a| a.rect_norm).or_else(|| {
-                el["kind"]
-                    .as_str()?
-                    .trim()
-                    .eq_ignore_ascii_case("platter")
-                    .then(|| rectangles::explicit_bounds(el))?
-            });
-            let min_w = 220_000.0 / geom.logical_width.max(600.0);
-            if let Some([x, y, right, bottom]) = proposed {
-                let w = (right - x).max(min_w);
-                let h = (bottom - y).max(est_h);
-                let left = x.min(988.0 - w).max(0.0);
-                let top = y.min(950.0 - h).max(0.0);
-                // The card can shrink to its text. Reserve both the requested
-                // position and its clamped position, but do not move it needlessly.
-                let footprint = [left, top, (x + w).min(1000.0), (y + h).min(1000.0)];
-                if !occupied.iter().any(|&r| rects_overlap_norm(footprint, r)) {
-                    return [x, y, right, bottom];
-                }
-            }
-            let near = el["near_x"]
-                .as_f64()
-                .zip(el["near_y"].as_f64())
-                .or(sibling_target);
-            find_open_space_with_motion(
-                luma_sig,
-                motion_map.as_deref(),
-                est_w.max(min_w),
-                est_h,
-                near,
-                occupied,
-            )
-            .as_array()
+        let layout = PlatterPlacement {
+            luma_sig,
+            motion: motion_map.as_deref(),
+            sibling_target,
         };
 
         // Pass 1: resolve all `label` and `platter` cards FIRST so arrows/arcs always have a
@@ -1396,14 +1389,9 @@ fn resolve_prepared(
                     }
                     if should_promote_label_to_platter(text, has_spatial_pointer) {
                         let (title, body, items) = text_to_platter_fields(text);
-                        let (est_w, est_h) = estimate_platter_norm_size_for_height(
-                            &title,
-                            "",
-                            &body,
-                            &items,
-                            geom.logical_height,
-                        );
-                        let r = place_platter(el, locked, est_w, est_h, &used_norm);
+                        let (est_w, est_h) =
+                            estimate_platter_norm_size(&title, "", &body, &items, geom);
+                        let r = layout.place(el, locked, (est_w, est_h), &used_norm);
                         used_norm.push(r);
                         badge_occupied.push(r);
                         placed_cards.push((card_id.clone(), r));
@@ -1435,15 +1423,18 @@ fn resolve_prepared(
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let align = el.get("align").and_then(Value::as_str).unwrap_or("left");
-                    let (est_w, est_h) = estimate_badge_norm_size(text, geom);
+                    let (est_w, est_h) = estimate_badge_norm_size(text, geom, badge_width(el));
 
-                    let rect_norm = if let Some(anchor) = locked.filter(|a| {
-                        anchor_clear(a)
-                            && !badge_occupied
-                                .iter()
-                                .any(|ob| rects_overlap_norm(a.rect_norm, *ob))
+                    let expanded = locked.map(|a| {
+                        let [x, y, _, _] = a.rect_norm;
+                        [x, y, x + est_w, y + est_h]
+                    });
+                    let rect_norm = if let Some(rect) = expanded.filter(|r| {
+                        r[2] <= 988.
+                            && r[3] <= 960.
+                            && !used_norm.iter().any(|&ob| rects_overlap_norm(*r, ob))
                     }) {
-                        anchor.rect_norm
+                        rect
                     } else {
                         match (
                             el.get("x").and_then(Value::as_f64),
@@ -1487,11 +1478,7 @@ fn resolve_prepared(
                     badge_occupied.push(rect_norm);
                     placed_cards.push((card_id.clone(), rect_norm));
                     let (lx, ly) = geom.norm_to_logical(nx, ny);
-                    let max_width = el
-                        .get("max_width")
-                        .and_then(Value::as_f64)
-                        .map(|w| w.clamp(120.0, 320.0))
-                        .unwrap_or(280.0);
+                    let max_width = badge_width(el);
                     let mut obj = json!({
                         "id": card_id,
                         "kind": "label",
@@ -1554,14 +1541,9 @@ fn resolve_prepared(
                         (raw_body.to_owned(), raw_items)
                     };
 
-                    let (est_w, est_h) = estimate_platter_norm_size_for_height(
-                        title,
-                        subtitle,
-                        &body,
-                        &items,
-                        geom.logical_height,
-                    );
-                    let r = place_platter(el, locked, est_w, est_h, &used_norm);
+                    let (est_w, est_h) =
+                        estimate_platter_norm_size(title, subtitle, &body, &items, geom);
+                    let r = layout.place(el, locked, (est_w, est_h), &used_norm);
                     used_norm.push(r);
                     badge_occupied.push(r);
                     placed_cards.push((card_id.clone(), r));
@@ -2542,8 +2524,13 @@ mod tests {
             "platter must tuck into a peripheral corner instead of dead-center ({cx:.0},{cy:.0})"
         );
 
-        let (ew, eh) =
-            estimate_platter_norm_size("现在在干嘛", "Gmail 演示中", "邮件正文自动续写", &[]);
+        let (ew, eh) = estimate_platter_norm_size(
+            "现在在干嘛",
+            "Gmail 演示中",
+            "邮件正文自动续写",
+            &[],
+            DisplayGeometry::default(),
+        );
         assert!(
             ew <= 235.0 && eh <= 220.0,
             "compact estimate expected, got ({ew},{eh})"
@@ -2987,6 +2974,85 @@ mod tests {
             Some(&ax_snap),
         );
         assert!((px1 - 100.0).abs() < 0.1 && (px2 - 600.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn streaming_card_grows_with_content_before_settlement() {
+        let frames = FrameHub::new();
+        let mut preview = ScreenDrawStreamPreview::new("growing".into(), None, None);
+        preview
+            .buf
+            .push_str(r#"{"elements":[{"kind":"platter","title":"提示","body":"第一行"#);
+        assert!(preview.flush(&frames));
+        let first = preview.anchors[&0].clone();
+        preview
+            .buf
+            .push_str(r#"，接下来这段较长的合成文本需要扩展排版空间并避免提前截断。"}]}"#);
+        assert!(preview.flush(&frames));
+        let grown = &preview.anchors[&0];
+        assert_eq!(first.element_id, grown.element_id);
+        assert!(
+            grown.rect_norm[2] - grown.rect_norm[0]
+                > first.rect_norm[2] - first.rect_norm[0] + 100.
+        );
+        assert!(grown.rect_norm[0] >= 0. && grown.rect_norm[2] <= 1000.);
+    }
+
+    #[test]
+    fn card_and_tag_footprints_follow_logical_points_and_protect_late_targets() {
+        for (width, height, scale) in [(1440., 900., 1.), (1440., 900., 2.), (1024., 768., 2.)] {
+            let geom = DisplayGeometry {
+                logical_width: width,
+                logical_height: height,
+                scale_factor: scale,
+                ..Default::default()
+            };
+            let frames = FrameHub::new();
+            frames.push_bgra(32, 32, 128, geom, vec![245; 4096]);
+            let input = json!({"elements":[
+                {"id":"api", "kind":"platter", "title":"合成示例的接入方式", "subtitle":"端点 https://api.example.invalid/path/endpoint/with/long-name",
+                    "body":"第一行\n第二行\n第三行"},
+                {"kind":"rect","x1":355,"y1":250,"x2":460,"y2":360}
+            ]});
+            // The early, small preview was clear. The final answer's new
+            // right edge would intersect the highlighted rectangle.
+            let anchors = HashMap::from([(
+                0,
+                LockedStreamAnchor {
+                    element_id: "api".into(),
+                    rect_norm: [70., 130., 290., 255.],
+                    dark_bg: true,
+                    max_width: 340.,
+                },
+            )]);
+            let (payload, _, _, _) = resolve_screen_draw_payload(
+                &frames,
+                &input.to_string(),
+                None,
+                None,
+                None,
+                true,
+                Some(&anchors),
+            )
+            .unwrap();
+            let card = &payload["elements"][0];
+            let bounds = ["x1", "y1", "x2", "y2"].map(|k| card[k].as_f64().unwrap());
+            assert!(
+                bounds[2] - bounds[0] >= 530. && bounds[3] - bounds[1] >= 190.,
+                "{bounds:?}"
+            );
+            assert!(
+                !rects_overlap_norm(
+                    bounds,
+                    [width * 0.355, height * 0.25, width * 0.46, height * 0.36]
+                ),
+                "{bounds:?}"
+            );
+            let (bw, bh) = estimate_badge_norm_size("点击合成按钮", geom, 320.);
+            assert!(bw * width / 1000. >= 138. && bh * height / 1000. >= 48.);
+            let (_, wrapped) = estimate_badge_norm_size("点击合成按钮", geom, 120.);
+            assert!(wrapped > bh);
+        }
     }
 
     #[test]

@@ -261,7 +261,9 @@ impl ReadSurface {
             .verify_egress(EgressKind::AxContext, surface, Some(self.share_epoch))
     }
 
-    pub(crate) fn validate(&self, rt: &DoudiveRuntime) -> Result<()> {
+    // A changed foreground is retryable only for a new planner observation.
+    // Permission and egress errors must never enter the retry path.
+    fn drift(&self, rt: &DoudiveRuntime) -> Result<Option<SceneDrift>> {
         self.check(rt, &self.initial)?;
         if self.geometry.is_some() {
             #[cfg(test)]
@@ -276,16 +278,179 @@ impl ReadSurface {
         }
         let surface = Self::sample(rt, self.initial.display_id);
         self.check(rt, &surface)?;
-        anyhow::ensure!(
-            surface.front_pid == self.initial.front_pid
-                && surface.front_bundle == self.initial.front_bundle
-                && surface.window_id == self.initial.window_id
-                && self
-                    .geometry
-                    .is_none_or(|g| rt.frames.latest().is_some_and(|f| f.geometry == g)),
-            "窗口或显示器已变化，已停止使用旧画面"
-        );
+        if self
+            .geometry
+            .is_some_and(|g| rt.frames.latest().is_none_or(|f| f.geometry != g))
+        {
+            return Ok(Some(SceneDrift::Display));
+        }
+        if surface.front_pid != self.initial.front_pid
+            || surface.front_bundle != self.initial.front_bundle
+        {
+            return Ok(Some(SceneDrift::App));
+        }
+        Ok((surface.window_id != self.initial.window_id).then_some(SceneDrift::Window))
+    }
+
+    pub(crate) fn validate(&self, rt: &DoudiveRuntime) -> Result<()> {
+        // A pending answer/marker belongs to the original page. Unlike a
+        // planner step, it cannot be transferred to a different surface.
+        if let Some(reason) = self.drift(rt)? {
+            return Err(anyhow::Error::msg(reason));
+        }
         Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SceneDrift {
+    App,
+    Window,
+    Display,
+    Target,
+    Page,
+}
+
+impl std::fmt::Display for SceneDrift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Display => "显示范围已变化",
+            Self::App => "前台应用已变化",
+            Self::Window => "窗口标识已变化",
+            Self::Target => "目标位置已变化",
+            Self::Page => "页面已切换，未标记",
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SceneRefresh {
+    attempts: u8,
+    // Keep the identity observed BEFORE waiting for pixels through the next AX read.
+    pending: Option<(ReadSurface, u64)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Observation {
+    Ready,
+    Recapture,
+    End,
+}
+
+impl SceneRefresh {
+    pub(super) fn begin(&mut self, exec: &Execution, epoch: u64) -> Result<Option<ReadSurface>> {
+        if let Some((view, takeover)) = self.pending.take() {
+            anyhow::ensure!(
+                epoch == view.share_epoch,
+                "EGRESS_BLOCKED: 屏幕共享授权已变更"
+            );
+            anyhow::ensure!(
+                exec.interrupt.takeover_epoch() == takeover,
+                "HUMAN_TAKEOVER"
+            );
+            return Ok(Some(view));
+        }
+        Ok(exec
+            .frames
+            .latest()
+            .map(|frame| ReadSurface::capture(exec, Some(frame.geometry), epoch)))
+    }
+
+    /// Never retry a tool or reuse any pixels here. The caller drops the entire
+    /// unsent observation and starts the same step with a new frame and AX tree.
+    pub(super) async fn check(
+        &mut self,
+        exec: &Execution,
+        view: &ReadSurface,
+        task: u64,
+        takeover: u64,
+        pinned: bool,
+        stage: &str,
+    ) -> Result<Observation> {
+        let Some(reason) = view.drift(exec)? else {
+            return Ok(Observation::Ready);
+        };
+        let active = || {
+            !exec.token.load(Ordering::Acquire)
+                && exec.task_ledger.current_ids().0 == task
+                && !exec.task_ledger.is_hard_stopped()
+        };
+        let pause = |message: &str| {
+            if active() {
+                exec.task_ledger.mark_paused(message);
+            }
+            Ok(Observation::End)
+        };
+        if !active() {
+            return Ok(Observation::End);
+        }
+        bridge::append_log(&format!(
+            "[SCENE] task={task} stage={stage} drift={reason:?} retries={}",
+            self.attempts
+        ));
+        const TARGET: &str = "暂时无法核对目标，请停在要操作的页面后说「继续」";
+        const SHARING: &str = "没有收到新画面，请检查屏幕共享后说「继续」";
+        const TAKEOVER: &str = "已暂停操作，需要我接着做时请说「继续」";
+        let Some(geometry) = view.geometry else {
+            return pause(TARGET);
+        };
+        if pinned || reason == SceneDrift::Display || self.attempts >= 2 {
+            return pause(TARGET);
+        }
+        let interrupted =
+            || takeover != exec.interrupt.takeover_epoch() || exec.interrupt.is_interrupted();
+        if interrupted() {
+            return pause(TAKEOVER);
+        }
+        let next = ReadSurface::bind(exec, Some(geometry), view.share_epoch)?;
+        let Some((mut seq, pixels)) = exec.frames.latest().map(|f| (f.seq, f.pixel_seq)) else {
+            return pause(SHARING);
+        };
+        // Idle notifications advance seq but still reference the rejected
+        // pixel buffer. Only an actual capture can supply a fresh observation.
+        let mut changes = exec.task_ledger.watch_execution();
+        let wait = async {
+            loop {
+                tokio::select! {
+                    _ = changes.changed() => {
+                        if !active() || exec.task_ledger.is_paused() || interrupted() {
+                            break None;
+                        }
+                    }
+                    frame = exec.frames.newer_than(seq) => {
+                        let frame = frame?;
+                        if frame.pixel_seq > pixels {
+                            break Some(frame.geometry);
+                        }
+                        seq = frame.seq;
+                    }
+                }
+            }
+        };
+        let newer = tokio::time::timeout(Duration::from_millis(450), wait)
+            .await
+            .ok()
+            .flatten();
+        if !active() || exec.task_ledger.is_paused() {
+            return Ok(Observation::End);
+        }
+        // The foreground can still differ from the rejected observation.
+        // Re-check security policies before restarting the planner step.
+        if next.drift(exec)? == Some(SceneDrift::Display) {
+            return pause(TARGET);
+        }
+        if interrupted() {
+            return pause(TAKEOVER);
+        }
+        let Some(newer) = newer else {
+            return pause(SHARING);
+        };
+        if geometry != newer {
+            return pause(TARGET);
+        }
+        self.attempts += 1;
+        self.pending = Some((next, takeover));
+        Ok(Observation::Recapture)
     }
 }
 
@@ -657,4 +822,192 @@ pub(crate) fn apply_ask_user_json(
         "Paused task and awaiting user answer (question_id={}, kind={}).",
         pq.question_id, pq.kind
     )
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use crate::orchestrator::TestSceneOverride;
+    use crate::task_ledger::ShareScopeMode;
+
+    fn pixels(rt: &DoudiveRuntime) {
+        rt.frames
+            .push_bgra(32, 32, 128, Default::default(), vec![72; 32 * 128]);
+    }
+
+    fn setup() -> (Execution, u64) {
+        let rt = DoudiveRuntime::for_isolated_test(
+            tokio::runtime::Handle::current(),
+            "http://127.0.0.1:1/v1",
+            Default::default(),
+        );
+        *rt.test_scene_override.lock() = Some(TestSceneOverride {
+            front_pid: Some(13),
+            window_id: Some(1),
+            front_bundle: Some("test.browser".into()),
+            ..Default::default()
+        });
+        pixels(&rt);
+        let (task, _) = rt.task_ledger.begin_task("打开合成页面");
+        (Execution::for_isolated_test(rt), task)
+    }
+
+    fn switch(rt: &DoudiveRuntime) -> ReadSurface {
+        let view = ReadSurface::capture(rt, Some(Default::default()), rt.task_ledger.share_epoch());
+        let mut scene = rt.test_scene_override.lock();
+        let window = &mut scene.as_mut().unwrap().window_id;
+        *window = window.map(|n| n + 1);
+        view
+    }
+
+    #[tokio::test]
+    async fn handoff_drift_needs_new_pixels_and_has_a_retry_bound() {
+        let (exec, task) = setup();
+        let mut retry = SceneRefresh::default();
+        for count in 1..=3 {
+            let view = switch(&exec);
+            assert!(
+                view.validate(&exec).is_err(),
+                "fixed read cannot switch its subject"
+            );
+            let check = retry.check(
+                &exec,
+                &view,
+                task,
+                exec.interrupt.takeover_epoch(),
+                false,
+                "handoff",
+            );
+            let (out, _) = tokio::join!(biased; check, async {
+                tokio::task::yield_now().await;
+                pixels(&exec);
+            });
+            if count < 3 {
+                assert_eq!(out.unwrap(), Observation::Recapture);
+                assert!(!exec.task_ledger.is_paused());
+            } else {
+                assert_eq!(out.unwrap(), Observation::End);
+                assert!(exec.task_ledger.is_paused());
+            }
+        }
+        assert_eq!(retry.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_the_pre_frame_identity_and_original_grant() {
+        for fault in ["window", "share", "takeover"] {
+            let (exec, task) = setup();
+            let mut retry = SceneRefresh::default();
+            let view = switch(&exec);
+            let check = retry.check(
+                &exec,
+                &view,
+                task,
+                exec.interrupt.takeover_epoch(),
+                false,
+                "capture",
+            );
+            let (result, _) = tokio::join!(biased; check, async { pixels(&exec); });
+            assert_eq!(result.unwrap(), Observation::Recapture);
+            match fault {
+                "window" => {
+                    switch(&exec);
+                }
+                "share" => {
+                    exec.task_ledger.revoke_screen_share();
+                    exec.task_ledger
+                        .grant_screen_share(ShareScopeMode::FullDisplay(0));
+                }
+                _ => exec.interrupt.invalidate_input(),
+            }
+            let next = retry.begin(&exec, exec.task_ledger.share_epoch());
+            match fault {
+                "window" => assert_eq!(
+                    next.unwrap().unwrap().drift(&exec).unwrap(),
+                    Some(SceneDrift::Window)
+                ),
+                "share" => assert!(next.err().unwrap().to_string().contains("EGRESS_BLOCKED")),
+                _ => assert!(next.err().unwrap().to_string().contains("HUMAN_TAKEOVER")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_notices_never_refresh_rejected_pixels() {
+        let (exec, task) = setup();
+        let mut retry = SceneRefresh::default();
+        let view = switch(&exec);
+        let check = retry.check(
+            &exec,
+            &view,
+            task,
+            exec.interrupt.takeover_epoch(),
+            false,
+            "capture",
+        );
+        let (out, _) = tokio::join!(biased; check, async { exec.frames.confirm_unchanged(); });
+        assert_eq!(out.unwrap(), Observation::End);
+        assert!(exec.task_ledger.is_paused());
+        assert_eq!(retry.attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn drift_cannot_hide_permission_failures_or_override_a_stop_or_handoff() {
+        for fault in [
+            "regrant",
+            "sensitive",
+            "permission",
+            "unknown",
+            "bound",
+            "stop",
+            "keyboard",
+            "pinned",
+            "successor",
+        ] {
+            let (exec, task) = setup();
+            let mut retry = SceneRefresh::default();
+            let view = switch(&exec);
+            let check = retry.check(
+                &exec,
+                &view,
+                task,
+                exec.interrupt.takeover_epoch(),
+                fault == "pinned",
+                "handoff",
+            );
+            let (out, _) = tokio::join!(biased; check, async {
+                match fault {
+                    "stop" => exec.task_ledger.trigger_hard_stop(),
+                    "successor" => {exec.task_ledger.begin_task("独立任务");}
+                    "regrant" => {
+                        exec.task_ledger.revoke_screen_share();
+                        exec.task_ledger.grant_screen_share(ShareScopeMode::FullDisplay(0));
+                    }
+                    "sensitive" => exec.test_scene_override.lock().as_mut().unwrap().screen_has_sensitive_window=true,
+                    "permission" => exec.test_scene_override.lock().as_mut().unwrap().screen_permission_denied=true,
+                    "unknown" => exec.test_scene_override.lock().as_mut().unwrap().focus_ambiguous=true,
+                    "bound" => {exec.task_ledger.grant_screen_share(ShareScopeMode::BoundWindow {pid:13,window_id:1});}
+                    "keyboard" => exec.interrupt.record_human_takeover(doudive_macos_sys::InterruptReason::HumanKeyPress),
+                    "pinned" => {}
+                    _=> unreachable!()
+                }
+                pixels(&exec);
+            });
+            match fault {
+                "stop" | "successor" => {
+                    assert_eq!(out.unwrap(), Observation::End);
+                    assert!(!exec.task_ledger.is_paused());
+                }
+                "keyboard" | "pinned" => {
+                    assert_eq!(out.unwrap(), Observation::End);
+                    assert!(exec.task_ledger.is_paused());
+                }
+                _ => assert!(
+                    out.unwrap_err().to_string().contains("EGRESS_BLOCKED"),
+                    "{fault}"
+                ),
+            }
+            assert_eq!(retry.attempts, 0, "{fault}");
+        }
+    }
 }

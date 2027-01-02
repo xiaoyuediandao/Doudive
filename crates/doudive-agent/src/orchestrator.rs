@@ -1696,6 +1696,20 @@ impl DoudiveRuntime {
         }
     }
 
+    /// Records the message into `last_tip` and `runtime.log` without popping an
+    /// intrusive floating white error banner over the user's screen.
+    fn record_tip_quietly(&self, msg: &str) {
+        *self.last_tip.lock() = Some(msg.chars().take(4096).collect());
+        #[cfg(feature = "desktop-check")]
+        if self.fixture_pid.lock().is_some() {
+            eprintln!("tip {msg}");
+        }
+        let short = brief_tip(msg);
+        if !short.is_empty() {
+            bridge::append_log(&msg.trim().chars().take(4096).collect::<String>());
+        }
+    }
+
     fn idle(&self) {
         if self.voice_mode.lock().is_some() {
             let text = if let Some(oai) = self.openai_live.lock().as_ref() {
@@ -3470,7 +3484,7 @@ impl DoudiveRuntime {
                             .map(|s| format!("\n{s}"))
                             .unwrap_or_default()
                     };
-                    me.tip(&format!("{problem}{progress}"));
+                    me.record_tip_quietly(&format!("{problem}{progress}"));
                     return;
                 }
             }
@@ -3494,7 +3508,7 @@ impl DoudiveRuntime {
                 if let Some(crate::task_ledger::TaskPhase::Paused { reason }) =
                     me.task_ledger.current_phase()
                 {
-                    me.tip(&reason);
+                    me.record_tip_quietly(&reason);
                 }
                 *me.last_outer_status.lock() = Some("Paused · 需要确认".into());
                 return;
@@ -3553,7 +3567,19 @@ impl DoudiveRuntime {
                 me.nack_context.lock().take();
                 me.conversation.lock().take();
                 if !stopped {
-                    me.tip(&format!("已停止 · {err}{incomplete}"));
+                    if let Some(reason) =
+                        err.downcast_ref::<crate::openai_live_runner::SceneDrift>()
+                    {
+                        bridge::append_log(&format!("[SCENE] fixed_read drift={reason:?}"));
+                        let outcome = if locating {
+                            "未能标注"
+                        } else {
+                            "未能核对原页面"
+                        };
+                        me.record_tip_quietly(&format!("{outcome}，请在目标页面重试{incomplete}"));
+                    } else {
+                        me.record_tip_quietly(&format!("已停止 · {err}{incomplete}"));
+                    }
                 }
                 me.idle();
             } else if let Some(done_label) = verified_label {

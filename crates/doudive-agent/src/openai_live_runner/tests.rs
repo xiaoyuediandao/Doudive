@@ -2040,10 +2040,9 @@ fn ark_sliding_compaction_oscillation_cooldown_and_zombie_type_lock_recovery() {
         .expect_err("word_edit:* lock must survive audio pivot");
     assert!(err_msg.contains("word_edit:doc1"), "got: {err_msg}");
 
-    // 6) Volcengine Ark single-image grounding always encodes crisp 2560p/q88 (matching
-    //    macOS GPU capture with 0ms scale and zero server upscaling): `detail="high"` on
-    //    normal turns (including Step 2+ continuations) and `detail="xhigh"` on zero-AX /
-    //    mirror / zoom / oscillation recovery turns.
+    // 6) Volcengine Ark single-image grounding encodes crisp 2560p/q88 on Step 1, zero-AX,
+    //    zoom, and oscillation recovery, and steps down to 1:1 logical 1440p/q82 (detail="high")
+    //    on routine AX-backed Step 2+ continuations to cut TTFT and KV vision token bloat.
     let (p_s1, d_s1) = volcengine_vision_profile_and_detail(
         ModelSpeed::Fastest,
         1,
@@ -2067,7 +2066,7 @@ fn ark_sliding_compaction_oscillation_cooldown_and_zombie_type_lock_recovery() {
     );
     assert_eq!(
         (p_click.max_width, p_click.quality, d_click),
-        (2560, 88, "high")
+        (1440, 82, "high")
     );
     let (p_cont, d_cont) = volcengine_vision_profile_and_detail(
         ModelSpeed::Fastest,
@@ -2081,8 +2080,19 @@ fn ark_sliding_compaction_oscillation_cooldown_and_zombie_type_lock_recovery() {
     );
     assert_eq!(
         (p_cont.max_width, p_cont.quality, d_cont),
-        (2560, 88, "high")
+        (1440, 82, "high")
     );
+    let (p_osc, d_osc) = volcengine_vision_profile_and_detail(
+        ModelSpeed::Fastest,
+        2,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+    );
+    assert_eq!((p_osc.max_width, p_osc.quality, d_osc), (2560, 88, "xhigh"));
     let (p_mirror, d_mirror) = volcengine_vision_profile_and_detail(
         ModelSpeed::Fastest,
         2,
@@ -2961,8 +2971,13 @@ fn voice_packet(n: u8) -> NativeAudioPacket {
     NativeAudioPacket {
         wav: vec![n],
         duration_ms: 600,
+        onset: Instant::now(),
+        steering: None,
+        prepared: None,
         speech_end: Instant::now(),
         hold: false,
+        urgent_interrupt: false,
+        transcript: None,
     }
 }
 
@@ -2977,10 +2992,10 @@ async fn audio_fifo_is_owned_before_startup_and_released_without_a_timer() {
     let source = AtomicBool::new(true);
     // No yield: the worker has not polled once. All five continuations
     // must already belong to it, even before the model can start.
-    rt.deliver_native_audio(&source, voice_packet(0), None, None, None);
+    rt.deliver_native_audio(&source, voice_packet(0), None, None);
     let (id, tx) = rt.agent_audio_inbox.lock().clone().unwrap();
     for n in 1..=5 {
-        rt.deliver_native_audio(&source, voice_packet(n), None, None, None);
+        rt.deliver_native_audio(&source, voice_packet(n), None, None);
         assert_eq!(rt.agent_audio_inbox.lock().as_ref().unwrap().0, id);
     }
     let (replacement, _) = register_inbox(&rt.agent_audio_inbox, next_loop_id());
@@ -3310,4 +3325,239 @@ fn whisper_opening_replay_preserves_pcm_and_turns_across_callback_sizes() {
         assert_eq!(turns.len(), 2);
         assert!(turns[0] == first && turns[1] == second);
     }
+}
+
+#[test]
+fn slow_handoff_plan_extraction_and_ui_stripping_work_for_multiline_and_piped_notes() {
+    let multiline = "已切换到筛选面板。\nRemaining: 选最低价并导出\nSubgoal: 打开价格排序\nNext: 点击排序下拉\nFinish only when: 列表按价格升序且导出成功";
+    let plan = extract_slow_handoff_plan(multiline).expect("should extract 4-line checklist");
+    assert!(plan.contains("Remaining: 选最低价并导出"));
+    assert!(plan.contains("Finish only when: 列表按价格升序且导出成功"));
+    assert_eq!(strip_eco_intent_lines(multiline), "已切换到筛选面板。");
+
+    let piped = "Remaining: 填写第2页 | Subgoal: 切到下一页 | Next: 点击下一页 | Finish only when: 第2页保存";
+    let plan2 = extract_slow_handoff_plan(piped).expect("should extract piped checklist");
+    assert!(plan2.contains("Subgoal: 切到下一页"));
+
+    // Plain narrative or single matching line must not be misclassified as a structured handoff plan.
+    assert!(extract_slow_handoff_plan("已经点击了返回按钮").is_none());
+    assert!(extract_slow_handoff_plan("Next: 点击确认").is_none());
+}
+
+#[test]
+fn step_max_output_tokens_keeps_fast_lean_and_bumps_escalation_or_truncation() {
+    assert_eq!(
+        step_max_output_tokens(ModelSpeed::Fastest, false, None, false),
+        1536
+    );
+    assert_eq!(
+        step_max_output_tokens(ModelSpeed::Default, false, Some("low"), false),
+        1536
+    );
+    assert_eq!(
+        step_max_output_tokens(ModelSpeed::Default, true, None, false),
+        3072
+    );
+    assert_eq!(
+        step_max_output_tokens(ModelSpeed::Default, false, Some("medium"), false),
+        3072
+    );
+    assert_eq!(
+        step_max_output_tokens(ModelSpeed::Deep, false, None, false),
+        3072
+    );
+    assert_eq!(
+        step_max_output_tokens(ModelSpeed::Fastest, false, None, true),
+        4096
+    );
+}
+
+#[test]
+fn prior_frame_attaches_only_on_broken_chain_visual_transitions_within_same_share_epoch() {
+    let prev_jpg = b"frame_a";
+    let curr_jpg = b"frame_b";
+    let prev_luma = [10u8; 16];
+    let curr_luma = [20u8; 16];
+
+    // Broken-chain rebase on step > 1 with same share epoch and actual visual change -> attach.
+    assert!(should_attach_prior_frame(
+        true, 2, false, false, 7, 7, &prev_luma, &curr_luma, prev_jpg, curr_jpg
+    ));
+    // Hot unbroken chain -> never attach (preserve single-image KV cache).
+    assert!(!should_attach_prior_frame(
+        false, 2, false, false, 7, 7, &prev_luma, &curr_luma, prev_jpg, curr_jpg
+    ));
+    // Step 1, document-only, manual zoom, or share epoch changed -> never attach.
+    assert!(!should_attach_prior_frame(
+        true, 1, false, false, 7, 7, &prev_luma, &curr_luma, prev_jpg, curr_jpg
+    ));
+    assert!(!should_attach_prior_frame(
+        true, 2, true, false, 7, 7, &prev_luma, &curr_luma, prev_jpg, curr_jpg
+    ));
+    assert!(!should_attach_prior_frame(
+        true, 2, false, true, 7, 7, &prev_luma, &curr_luma, prev_jpg, curr_jpg
+    ));
+    assert!(!should_attach_prior_frame(
+        true, 2, false, false, 7, 8, &prev_luma, &curr_luma, prev_jpg, curr_jpg
+    ));
+    // Identical screen -> skip duplicate image tokens.
+    assert!(!should_attach_prior_frame(
+        true, 2, false, false, 7, 7, &prev_luma, &prev_luma, prev_jpg, curr_jpg
+    ));
+    assert!(!should_attach_prior_frame(
+        true, 2, false, false, 7, 7, &prev_luma, &curr_luma, prev_jpg, prev_jpg
+    ));
+}
+
+#[test]
+fn narrow_zero_ax_finish_verification_never_slows_normal_desktop_or_smooth_tasks() {
+    let ark = doudive_config::DEFAULT_ARK_BASE_URL;
+    // Struggling multi-step zero-AX task on fast Volcengine model -> verify once.
+    assert!(should_verify_zero_ax_finish(
+        true,
+        true,
+        false,
+        3,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        "doubao-seed-2-2-turbo-261215",
+        ark
+    ));
+    // Struggling multi-step zero-AX task on Eco 6.2-sol -> verify once.
+    assert!(should_verify_zero_ax_finish(
+        true,
+        true,
+        false,
+        4,
+        true,
+        true,
+        false,
+        false,
+        false,
+        true,
+        true,
+        ECO_FOLLOWUP_MODEL,
+        doudive_config::DEFAULT_OPENAI_BASE_URL
+    ));
+    // Normal AX-backed Mac desktop app -> NEVER trigger extra turn.
+    assert!(!should_verify_zero_ax_finish(
+        true,
+        false,
+        false,
+        5,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        "doubao-seed-2-2-turbo-261215",
+        ark
+    ));
+    // Smooth task with zero prior failures/escalations -> NEVER trigger extra turn.
+    assert!(!should_verify_zero_ax_finish(
+        true,
+        true,
+        false,
+        5,
+        false,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        "doubao-seed-2-2-turbo-261215",
+        ark
+    ));
+    // Already verified once, already on strong Evolving model, or custom/mock URL -> NEVER trigger.
+    assert!(!should_verify_zero_ax_finish(
+        true,
+        true,
+        true,
+        5,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        "doubao-seed-2-2-turbo-261215",
+        ark
+    ));
+    assert!(!should_verify_zero_ax_finish(
+        true,
+        true,
+        false,
+        5,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        doudive_config::RECOVERY_MODEL,
+        ark
+    ));
+    assert!(!should_verify_zero_ax_finish(
+        true,
+        true,
+        false,
+        5,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        "doubao-seed-2-2-turbo-261215",
+        "http://127.0.0.1:9999/v1"
+    ));
+}
+
+#[test]
+fn screen_draw_duplicate_guard_and_followup_helpers_behave_cleanly() {
+    assert!(is_clear_canvas_payload(r#"{"action":"clear"}"#));
+    assert!(is_clear_canvas_payload(r#"{"clear":true,"elements":[]}"#));
+    assert!(!is_clear_canvas_payload(
+        r#"{"clear":true,"elements":[{"kind":"circle","x":200,"y":300}]}"#
+    ));
+    assert!(!is_clear_canvas_payload(
+        r#"{"elements":[{"kind":"rect","x":200,"y":300}]}"#
+    ));
+
+    assert!(!goal_requests_os_followup(
+        "把页面上有模型上新的模型都圈出来",
+        ""
+    ));
+    assert!(goal_requests_os_followup(
+        "把页面上有模型上新的模型都圈出来，再往下翻页看看",
+        ""
+    ));
+    assert!(goal_requests_os_followup(
+        "原声语音指令（1800ms）",
+        "圈出模型上新并点击第一个打开"
+    ));
+
+    let view_a = (Some(100), Some(200), Some("ark|模型广场".to_owned()));
+    let view_b = (Some(100), Some(201), Some("ark|模型广场".to_owned()));
+    let sig_a = vec![100u8; 1600];
+    let sig_changed = vec![220u8; 1600];
+    let drawn = LastScreenDrawView {
+        view_identity: view_a.clone(),
+        luma_sig: sig_a.clone(),
+        rendered_count: 3,
+    };
+    assert!(drawn.matches(&view_a, &sig_a));
+    assert!(!drawn.matches(&view_b, &sig_a));
+    assert!(!drawn.matches(&view_a, &sig_changed));
 }

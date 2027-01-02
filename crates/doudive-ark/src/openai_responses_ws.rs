@@ -633,6 +633,10 @@ impl OpenAiResponsesWs {
             ModelSpeed::Deep => Duration::from_secs(75),
         };
         let body = build_turn_body(&self.base_url, req, options, true)?;
+        let requested_max_tokens = body
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
         let t0 = Instant::now();
         self.send_ws_msg(Message::Text(body.to_string().into()))
             .context("发送 OpenAI Responses WS response.create 失败")?;
@@ -872,6 +876,13 @@ impl OpenAiResponsesWs {
                             });
                         }
                         continue;
+                    }
+                    if reason == "max_output_tokens" {
+                        return Err(crate::responses::TruncatedOutput {
+                            transport: "OpenAI Responses WS",
+                            requested_max_tokens,
+                        }
+                        .into());
                     }
                     let code: String = if !reason.is_empty() {
                         reason
@@ -1582,6 +1593,59 @@ mod tests {
                 ("resp_2".to_owned(), "resp_3".to_owned(), Some(2)),
             ]
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_incomplete_max_output_tokens_returns_typed_truncated_output() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _req: Value =
+                serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
+            for ev in [
+                json!({"type": "response.created", "response": {"id": "resp_trunc"}}),
+                json!({
+                    "type": "response.incomplete",
+                    "response": {"id": "resp_trunc", "incomplete_details": {"reason": "max_output_tokens"}}
+                }),
+            ] {
+                socket
+                    .send(Message::Text(ev.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut ws = OpenAiResponsesWs::connect(&SecretKey::new("fixture"), &url)
+            .await
+            .unwrap();
+        let req = ResponsesTurnRequest {
+            model: "gpt-6.2-sol".into(),
+            mode: OperatingMode::Live,
+            speed: ModelSpeed::Default,
+            custom_instructions: String::new(),
+            context_tools: vec![],
+            read_only: false,
+            revision_only: false,
+            review_viewport: false,
+            allow_zoom: false,
+            previous_response_id: None,
+            enable_session_cache: true,
+            tool_outputs: vec![],
+            parts: vec![MultimodalPart::Text("act".into())],
+            max_output_tokens: Some(1536),
+        };
+        let err = ws
+            .stream_turn(req, None, InferenceOptions::default())
+            .await
+            .unwrap_err();
+        let trunc = err
+            .downcast_ref::<crate::responses::TruncatedOutput>()
+            .expect("expected typed TruncatedOutput error");
+        assert_eq!(trunc.requested_max_tokens, Some(1536));
         server.await.unwrap();
     }
 }

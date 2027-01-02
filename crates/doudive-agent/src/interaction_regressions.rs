@@ -2330,10 +2330,14 @@ async fn device_speech_freezes_and_vetoes_an_active_send() {
         NativeAudioPacket {
             wav: doudive_audio::encode_wav_16k_mono(&[0; 3200]),
             duration_ms: 200,
+            onset: Instant::now(),
+            steering: None,
+            prepared: None,
             speech_end: Instant::now(),
             hold: false,
+            urgent_interrupt: false,
+            transcript: None,
         },
-        None,
         None,
         None,
     );
@@ -2380,15 +2384,19 @@ async fn native_voice_handoff_carries_each_clip_once_and_skips_only_the_verified
             NativeAudioPacket {
                 wav: doudive_audio::encode_wav_16k_mono(&[n; 3200]),
                 duration_ms: 200,
+                onset: Instant::now(),
+                steering: None,
+                prepared: None,
                 speech_end: Instant::now(),
                 hold: n == 3,
+                urgent_interrupt: n == 3,
+                transcript: None,
             },
             None,
             (n == 1).then(|| crate::native_launch::Opened {
                 name: "谷歌浏览器".into(),
                 bundle: "com.google.Chrome".into(),
             }),
-            None,
         );
     }
     let mut ws = accept(&li).await;
@@ -2415,3 +2423,6 @@ async fn native_voice_handoff_carries_each_clip_once_and_skips_only_the_verified
 
 #[path = "desktop_regressions/mod.rs"]
 mod desktop_regressions;
+
+#[path = "desktop_regressions/voice_and_press.rs"]
+mod voice_and_press;

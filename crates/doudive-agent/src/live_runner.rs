@@ -58,6 +58,8 @@ pub(crate) struct WriteDispatchContext {
     pub(crate) cursor_mode: doudive_config::CursorMode,
 }
 
+pub(crate) type PressGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Local step-by-step confirmation policy enforced at the shared Live/Realtime
 /// execution boundary (`dispatch_live_action_raw`).
 #[derive(Clone, Default)]
@@ -70,6 +72,9 @@ pub(crate) struct LiveConfirmGate {
     pub(crate) final_commit: Option<FinalCommitGateFn>,
     pub(crate) dispatch_ctx: Option<WriteDispatchContext>,
     pub(crate) barge_abort: Option<Arc<AtomicBool>>,
+    /// Present only when the runner already bound the exact point used for
+    /// risk checks, user confirmation and the final hit test.
+    pub(crate) press_guard: Option<PressGuard>,
 }
 
 impl LiveConfirmGate {
@@ -134,6 +139,7 @@ impl LiveConfirmGate {
             final_commit: None,
             dispatch_ctx: None,
             barge_abort: None,
+            press_guard: None,
         }
     }
 
@@ -171,6 +177,7 @@ impl LiveConfirmGate {
             final_commit: None,
             dispatch_ctx: None,
             barge_abort: None,
+            press_guard: None,
         }
     }
 
@@ -190,6 +197,7 @@ impl LiveConfirmGate {
             final_commit: None,
             dispatch_ctx: None,
             barge_abort: None,
+            press_guard: None,
         }
     }
 }
@@ -957,6 +965,16 @@ fn prepare_snapped_pointer(
     bundle: Option<&str>,
 ) -> PreparedPointer {
     let (sx, sy) = snap_to_ax_center(x, y, target, snap_ref);
+    prepare_pointer_at(sx, sy, geom, snap_ref, bundle)
+}
+
+fn prepare_pointer_at(
+    sx: f64,
+    sy: f64,
+    geom: doudive_vision::DisplayGeometry,
+    snap_ref: Option<&doudive_macos_sys::AxSnapshot>,
+    bundle: Option<&str>,
+) -> PreparedPointer {
     let (lx, ly) = geom.norm_to_logical(sx, sy);
     let pass = prepare_pointer_pass_through(lx, ly);
     let hit = bridge::activate_window_at(lx, ly);
@@ -1357,6 +1375,7 @@ pub(crate) async fn dispatch_live_action_raw(
         _ => {}
     }
 
+    let press_guard = confirm.press_guard.clone();
     let pre_submit_commit = confirm.final_commit.clone();
     let dispatch_ctx = confirm.dispatch_ctx.clone();
     let barge_abort = confirm.barge_abort.clone();
@@ -1397,31 +1416,42 @@ pub(crate) async fn dispatch_live_action_raw(
             )
         };
         let snap_ref = ax_snap.as_deref();
+        let still_valid = || press_guard.as_ref().is_none_or(|check| check());
+        let press_point = |x, y, target: &str, app: Option<&str>| -> Result<PreparedPointer> {
+            if !still_valid() {
+                return Err(doudive_macos_sys::input::StaleClick.into());
+            }
+            if press_guard.is_some() {
+                Ok(prepare_pointer_at(x, y, geom, snap_ref, app))
+            } else {
+                Ok(prepare_snapped_pointer(x, y, target, geom, snap_ref, app))
+            }
+        };
         let exec_res: Result<String> = (|| match action {
             AgentAction::Click { x, y, target } => {
-                let p = prepare_snapped_pointer(x, y, &target, geom, snap_ref, bundle.as_deref());
+                let p = press_point(x, y, &target, bundle.as_deref())?;
                 if p.is_canvas {
-                    ctl.click_canvas(p.lx, p.ly, speed)?;
+                    ctl.guarded_canvas_click(p.lx, p.ly, speed, still_valid)?;
                 } else {
-                    ctl.click(p.lx, p.ly, speed)?;
+                    ctl.guarded_click(p.lx, p.ly, speed, still_valid)?;
                 }
                 bridge::overlay_click_ripple(p.lx, p.ly);
                 Ok(format!("Clicked {target} at ({:.0},{:.0})", p.sx, p.sy))
             }
             AgentAction::DoubleClick { x, y, target } => {
-                let p = prepare_snapped_pointer(x, y, &target, geom, snap_ref, bundle.as_deref());
-                ctl.double_click(p.lx, p.ly, speed)?;
+                let p = press_point(x, y, &target, bundle.as_deref())?;
+                ctl.guarded_double_click(p.lx, p.ly, speed, still_valid)?;
                 bridge::overlay_click_ripple(p.lx, p.ly);
                 Ok(format!("Double-clicked {target}"))
             }
             AgentAction::RightClick { x, y, target } => {
-                let p = prepare_snapped_pointer(x, y, &target, geom, snap_ref, bundle.as_deref());
+                let p = press_point(x, y, &target, bundle.as_deref())?;
                 let eff_speed = if p.is_canvas {
                     doudive_config::ActionSpeed::Deliberate
                 } else {
                     speed
                 };
-                ctl.right_click(p.lx, p.ly, eff_speed)?;
+                ctl.guarded_right_click(p.lx, p.ly, eff_speed, still_valid)?;
                 bridge::overlay_click_ripple(p.lx, p.ly);
                 Ok(format!("Right-clicked {target}"))
             }
@@ -2072,6 +2102,7 @@ pub(crate) async fn dispatch_live_action_raw(
         if let Err(err) = &exec_res {
             if let Some((ledger, inflight)) = inflight_opt {
                 if err.is::<doudive_macos_sys::input::PostedText>()
+                    || err.is::<doudive_macos_sys::input::PartialDoubleClick>()
                     || err.is::<doudive_macos_sys::input::UnconfirmedLaunch>()
                 {
                     ledger.finish_inflight_syscall(
@@ -2380,6 +2411,7 @@ mod tests {
             final_commit: None,
             dispatch_ctx: None,
             barge_abort: None,
+            press_guard: None,
         };
         assert!(enforce_live_action_guard_with(
             &click,

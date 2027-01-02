@@ -21,11 +21,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod steering;
+pub(crate) use steering::{NavigationReceipt, Steering, SteeringCapture};
+
 fn key(goal: &str) -> Option<&'static str> {
     direct_key(goal).filter(|k| {
         matches!(
             *k,
-            "cmd [" | "cmd ]" | "cmd t" | "cmd =" | "cmd -" | "cmd up" | "cmd down"
+            "cmd [" | "cmd ]" | "cmd r" | "cmd t" | "cmd =" | "cmd -" | "cmd up" | "cmd down"
         )
     })
 }
@@ -55,6 +58,13 @@ fn safe_label(label: &str) -> bool {
             | "更多"
             | "偏好设置"
             | "前进"
+            | "主页"
+            | "概览"
+            | "概述"
+            | "帮助中心"
+            | "更多信息"
+            | "返回顶部"
+            | "回到顶部"
             | "上一条"
             | "下一条"
     )
@@ -150,6 +160,11 @@ fn permitted(settings: &Settings, pref: &str) -> bool {
 /// Bind the final transcript to the exact action in the original observation.
 /// A later request cannot use the same scene to choose a different control.
 pub(crate) fn bind_navigation(rt: &DoudiveRuntime, text: &str) -> Option<Arc<Scene>> {
+    let display = navigation_display(rt, text)?;
+    bind_scene(rt, text, display, &mut rt.speech_scene.lock())
+}
+
+fn navigation_display(rt: &DoudiveRuntime, text: &str) -> Option<Option<u32>> {
     let prefs = rt.settings.read();
     if !permitted(&prefs, &rt.effective_custom_instructions(&prefs))
         || !rt.task_ledger.is_screen_share_active()
@@ -161,9 +176,15 @@ pub(crate) fn bind_navigation(rt: &DoudiveRuntime, text: &str) -> Option<Arc<Sce
     {
         return None;
     }
-    let display = prefs.locked_display_id;
-    drop(prefs);
-    let mut slot = rt.speech_scene.lock();
+    Some(prefs.locked_display_id)
+}
+
+fn bind_scene(
+    rt: &DoudiveRuntime,
+    text: &str,
+    display: Option<u32>,
+    slot: &mut Option<Scene>,
+) -> Option<Arc<Scene>> {
     let scene = slot.as_mut()?;
     if scene.at.elapsed() >= Duration::from_secs(4)
         || scene.observation != rt.interrupt.observation_epoch()
@@ -504,6 +525,50 @@ impl Scene {
     }
 }
 
+fn navigation_ticket(
+    exec: &Execution,
+    scene: &Scene,
+    action: &AgentAction,
+    goal: &str,
+) -> Option<WriteTicket> {
+    let ledger = &exec.task_ledger;
+    if crate::safety::check_observed_commit(action, Some(&scene.ax), Some(ledger)).is_err() {
+        return None;
+    }
+    let pid = Some(scene.ax.app_pid);
+    let window = Some(scene.window);
+    let bundle = Some(scene.bundle.as_str());
+    let view = Some(scene.ax.as_ref());
+    ledger.observe_scene_identity(&SceneIdentity {
+        front_pid: pid,
+        front_bundle: Some(scene.bundle.clone()),
+        window_id: window,
+        window_sig: runner::compute_base_window_signature(pid, bundle),
+        ax_struct_sig: runner::compute_ax_struct_signature(view),
+        recipient_sig: runner::extract_recipient_sig(view),
+        web_messaging: runner::detect_web_messaging(view),
+        ..Default::default()
+    });
+    let ticket = ledger.prepare_write_ticket_with_context(
+        action,
+        pid,
+        bundle,
+        runner::classify_focused_input(view),
+    );
+    if ticket.is_send_action
+        || !matches!(
+            ledger.authorize_write_full(&ticket, CheckStage::BeforeStart, pid, window, &exec.token),
+            Ok(WriteDecision::Proceed)
+        )
+    {
+        return None;
+    }
+    let stage = crate::task_ledger::classify_action_stage(action, bundle, goal);
+    ledger.set_working_stage(stage);
+    bridge::set_status(bridge::PillStatusCode::Executing, stage.pill_label());
+    Some(ticket)
+}
+
 /// Consume a single finalized command. Never retarget, even after an
 /// uncertain delivery, and never promote an ordinary typed turn.
 pub(crate) async fn try_action(
@@ -536,37 +601,9 @@ pub(crate) async fn try_action(
     {
         return false;
     }
-    let pid = Some(scene.ax.app_pid);
-    let window = Some(scene.window);
-    let bundle = Some(scene.bundle.as_str());
-    let view = Some(scene.ax.as_ref());
-    ledger.observe_scene_identity(&SceneIdentity {
-        front_pid: pid,
-        front_bundle: Some(scene.bundle.clone()),
-        window_id: window,
-        window_sig: runner::compute_base_window_signature(pid, bundle),
-        ax_struct_sig: runner::compute_ax_struct_signature(view),
-        recipient_sig: runner::extract_recipient_sig(view),
-        web_messaging: runner::detect_web_messaging(view),
-        ..Default::default()
-    });
-    let ticket = ledger.prepare_write_ticket_with_context(
-        &action,
-        pid,
-        bundle,
-        runner::classify_focused_input(view),
-    );
-    if ticket.is_send_action
-        || !matches!(
-            ledger.authorize_write_full(&ticket, CheckStage::BeforeStart, pid, window, &exec.token),
-            Ok(WriteDecision::Proceed)
-        )
-    {
+    let Some(ticket) = navigation_ticket(exec, &scene, &action, goal) else {
         return false;
-    }
-    let stage = crate::task_ledger::classify_action_stage(&action, bundle, goal);
-    ledger.set_working_stage(stage);
-    bridge::set_status(bridge::PillStatusCode::Executing, stage.pill_label());
+    };
     let rt = exec.runtime_arc();
     let token = exec.token.clone();
     let expected = (ticket.task_id, ticket.intent_rev, ticket.scene_rev);

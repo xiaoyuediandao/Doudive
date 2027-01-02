@@ -16,7 +16,7 @@ fn labels_agree(label: &str, title: &str) -> bool {
     l.is_empty() || t.is_empty() || l.contains(&t) || t.contains(&l)
 }
 
-fn strip_target_noise(raw: &str) -> String {
+pub(crate) fn strip_target_noise(raw: &str) -> String {
     let mut s = raw
         .trim()
         .trim_matches(|c: char| {
@@ -99,7 +99,7 @@ fn is_blank_area_target(label: &str) -> bool {
         || low.contains("outside")
 }
 
-fn is_clickable_control_role(role: &str) -> bool {
+pub(crate) fn is_clickable_control_role(role: &str) -> bool {
     matches!(
         role,
         "AXButton"
@@ -149,6 +149,11 @@ fn dist_to_rect(x: f64, y: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
     };
     dx.hypot(dy)
 }
+
+// Drawing a hint and pressing a button have different error costs. A
+// plausible nearby control is useful for a pointer, never enough for a press.
+mod press;
+pub(crate) use press::{resolve_press, Press};
 
 /// Resolves a model-proposed normalized `[0..1000]` point + target label to the exact verified
 /// AX element `[x1, y1, x2, y2]` bounds across 4 precision tiers:
@@ -702,8 +707,6 @@ pub(crate) fn snap_to_ax_center(
     let Some((x1, y1, x2, y2)) = resolve_ax_bounds(x, y, target, ax_snap) else {
         return (x, y);
     };
-    let w = (x2 - x1).abs();
-    let h = (y2 - y1).abs();
     let matched_el = ax_snap.and_then(|snap| {
         snap.elements.iter().find(|el| {
             (el.x1 as f64 - x1).abs() < 1.0
@@ -712,6 +715,17 @@ pub(crate) fn snap_to_ax_center(
                 && (el.y2 as f64 - y2).abs() < 1.0
         })
     });
+    point_in_bounds(x, y, (x1, y1, x2, y2), matched_el)
+}
+
+fn point_in_bounds(
+    x: f64,
+    y: f64,
+    (x1, y1, x2, y2): (f64, f64, f64, f64),
+    matched_el: Option<&doudive_macos_sys::ReadableElement>,
+) -> (f64, f64) {
+    let w = (x2 - x1).abs();
+    let h = (y2 - y1).abs();
     if let Some(el) = matched_el {
         if matches!(
             el.role.as_str(),

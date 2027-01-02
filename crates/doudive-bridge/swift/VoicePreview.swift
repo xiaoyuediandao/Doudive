@@ -70,7 +70,9 @@ private final class VoicePreview: @unchecked Sendable {
             let hints = AnalysisContext()
             hints.contextualStrings[.general] = [
                 "点击", "点一下", "打开", "设置", "帮助", "目录", "返回", "首页", "搜索", "查找", "详情",
-                "偏好设置", "上一页", "下一页", "计算器", "浏览器", "备忘录", "日历", "暂停", "停止", "箭头"
+                "偏好设置", "上一页", "下一页", "计算器", "浏览器", "备忘录", "日历", "暂停", "停止", "箭头",
+                "往下翻一页", "往上翻一页", "向下滚动", "向上滚动", "往下滑", "往上滑", "返回上一页",
+                "算一下", "搜索一下", "不要", "先别发送", "先别点"
             ]
             try? await analyzer.setContext(hints)
             try await analyzer.prepareToAnalyze(in: format)

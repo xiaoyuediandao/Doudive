@@ -418,7 +418,49 @@ fn extract_eco_handoff_intent(full_text: &str) -> Option<String> {
     None
 }
 
-/// Removes internal `[意图] ...` handoff lines before displaying or speaking model text.
+/// Removes internal `[意图] ...` and 4-line Slow->Fast handoff checklist lines before displaying
+/// or speaking model text.
+fn is_slow_plan_line(trimmed: &str) -> bool {
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("remaining:")
+        || low.starts_with("subgoal:")
+        || low.starts_with("next:")
+        || low.starts_with("finish only when:")
+        || trimmed.starts_with("剩余：")
+        || trimmed.starts_with("剩余:")
+        || trimmed.starts_with("子目标：")
+        || trimmed.starts_with("子目标:")
+        || trimmed.starts_with("下一步：")
+        || trimmed.starts_with("下一步:")
+        || trimmed.starts_with("验收依据：")
+        || trimmed.starts_with("验收依据:")
+}
+
+/// Extracts a bounded 4-line tactical plan (`Remaining / Subgoal / Next / Finish only when`)
+/// emitted by a slow/strong recovery model either as newline-separated lines or `|`-joined segments.
+fn extract_slow_handoff_plan(text: &str) -> Option<String> {
+    let mut matched = Vec::new();
+    for line in text.lines() {
+        for seg in line.split('|') {
+            let trimmed = seg.trim().trim_start_matches(['-', '*', '•', ' ']).trim();
+            if !trimmed.is_empty() && is_slow_plan_line(trimmed) {
+                matched.push(trimmed.to_owned());
+            }
+        }
+    }
+    if matched.len() < 2 {
+        return None;
+    }
+    let joined = matched.join(" | ");
+    if joined.chars().count() <= 260 {
+        Some(joined)
+    } else {
+        let mut clipped: String = joined.chars().take(260).collect();
+        clipped.push('…');
+        Some(clipped)
+    }
+}
+
 fn strip_eco_intent_lines(text: &str) -> String {
     text.lines()
         .filter(|line| {
@@ -426,12 +468,100 @@ fn strip_eco_intent_lines(text: &str) -> String {
             !(t.starts_with("[意图]")
                 || t.starts_with("【意图】")
                 || t.starts_with("意图：")
-                || t.starts_with("意图:"))
+                || t.starts_with("意图:")
+                || is_slow_plan_line(t))
         })
         .collect::<Vec<_>>()
         .join("\n")
         .trim()
         .to_owned()
+}
+
+/// Computes per-step `max_output_tokens`: keeps routine fast steps crisp at 1536, gives Deep /
+/// escalation / medium-effort reasoning turns 3072 headroom, and bumps to 4096 on a single-shot
+/// truncation retry.
+#[inline]
+fn step_max_output_tokens(
+    speed: ModelSpeed,
+    escalated_or_verify: bool,
+    adaptive_effort: Option<&str>,
+    truncation_retry: bool,
+) -> u32 {
+    if truncation_retry {
+        4096
+    } else if speed == ModelSpeed::Deep
+        || escalated_or_verify
+        || matches!(adaptive_effort, Some("medium" | "high"))
+    {
+        3072
+    } else {
+        1536
+    }
+}
+
+/// Decides whether a broken-chain rebase turn should prepend one `detail="low"` prior screenshot
+/// for visual before/after comparison. Never fires on hot unbroken chains, article/document-only
+/// reads, zoom turns, share-epoch transitions, or pixel-identical unchanged frames.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn should_attach_prior_frame(
+    prev_response_id_is_none: bool,
+    step: usize,
+    document_only: bool,
+    has_manual_zoom: bool,
+    saved_epoch: u64,
+    current_epoch: u64,
+    prev_luma: &[u8],
+    curr_luma: &[u8],
+    prev_jpeg: &[u8],
+    curr_jpeg: &[u8],
+) -> bool {
+    prev_response_id_is_none
+        && step > 1
+        && !document_only
+        && !has_manual_zoom
+        && saved_epoch == current_epoch
+        && !prev_jpeg.is_empty()
+        && prev_jpeg != curr_jpeg
+        && (prev_luma.is_empty() || curr_luma.is_empty() || prev_luma != curr_luma)
+}
+
+/// Narrow visual finish gate: intercepts a fast/eco model's `done()` ONLY on pure-visual zero-AX
+/// screens (e.g. iPhone Mirroring / Canvas) after a multi-step struggling run, at most once per
+/// task, so normal AX-backed desktop tasks keep zero-extra-turn latency.
+#[allow(clippy::too_many_arguments)]
+fn should_verify_zero_ax_finish(
+    adaptive_recovery: bool,
+    is_zero_ax_visual: bool,
+    finish_verified_once: bool,
+    total_actions: usize,
+    struggled: bool,
+    is_execute_authorized: bool,
+    has_export_or_walkthrough: bool,
+    step_has_native_audio: bool,
+    is_volcengine: bool,
+    eco_mode: bool,
+    eco_has_handoff_goal: bool,
+    step_model: &str,
+    base_url: &str,
+) -> bool {
+    if !adaptive_recovery
+        || !is_zero_ax_visual
+        || finish_verified_once
+        || total_actions < 3
+        || !struggled
+        || !is_execute_authorized
+        || has_export_or_walkthrough
+        || step_has_native_audio
+    {
+        return false;
+    }
+    if is_volcengine {
+        !step_model.contains("evolving")
+            && base_url.trim_end_matches('/') == doudive_config::DEFAULT_ARK_BASE_URL
+    } else {
+        eco_mode && eco_has_handoff_goal && step_model == ECO_FOLLOWUP_MODEL
+    }
 }
 
 /// Context token budget before rebasing a `previous_response_id` chain (with single-image
@@ -646,6 +776,7 @@ fn build_flagship_inference_options(
         single_marker: false,
         read_article: false,
         skydive_compact_tools: settings.use_unified_native_audio(),
+        allow_truncation_bump: false,
     }
 }
 
@@ -4206,6 +4337,7 @@ pub(crate) async fn run_live_video_session_for_test(
 }
 
 mod native_voice;
+use native_voice::VoiceClock;
 pub(crate) use native_voice::VoiceFrame;
 #[cfg(test)]
 use native_voice::{AstraGateEvent, AstraUtteranceGate};
@@ -4910,6 +5042,102 @@ pub(crate) fn run_openai_flagship_loop_with_audio<'a>(
     ))
 }
 
+struct PrefetchedSnapshot {
+    egress_epoch: u64,
+    front_pid: Option<i32>,
+    front_wid: Option<u32>,
+    max_width: u32,
+    handle: Option<tokio::task::JoinHandle<Option<LiveSnapshot>>>,
+}
+
+impl PrefetchedSnapshot {
+    async fn take_result(mut self) -> Option<LiveSnapshot> {
+        self.handle.take()?.await.ok().flatten()
+    }
+}
+
+impl Drop for PrefetchedSnapshot {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LastScreenDrawView {
+    view_identity: (Option<i32>, Option<u32>, Option<String>),
+    luma_sig: Vec<u8>,
+    rendered_count: usize,
+}
+
+impl LastScreenDrawView {
+    fn matches(&self, identity: &(Option<i32>, Option<u32>, Option<String>), luma: &[u8]) -> bool {
+        if &self.view_identity != identity {
+            return false;
+        }
+        if self.luma_sig.is_empty() || luma.is_empty() {
+            return true;
+        }
+        let (g, t) = luma_change_metrics(&self.luma_sig, luma);
+        !is_significant_change(g, t)
+    }
+}
+
+pub(crate) fn is_clear_canvas_payload(payload_json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return false;
+    };
+    let action_clear = v
+        .get("action")
+        .and_then(|a| a.as_str())
+        .is_some_and(|a| a.eq_ignore_ascii_case("clear"));
+    let has_elements = v
+        .get("elements")
+        .and_then(|e| e.as_array())
+        .is_some_and(|arr| !arr.is_empty());
+    let has_platter = v.get("platter").is_some_and(|p| !p.is_null());
+    action_clear
+        || (v.get("clear").and_then(|c| c.as_bool()) == Some(true) && !has_elements && !has_platter)
+}
+
+pub(crate) fn goal_requests_os_followup(goal: &str, primary_objective: &str) -> bool {
+    let combined = format!("{goal} {primary_objective}").to_ascii_lowercase();
+    [
+        "翻页",
+        "下一页",
+        "往下",
+        "向下",
+        "往上",
+        "向上",
+        "滚动",
+        "点击",
+        "点一下",
+        "点开",
+        "打开",
+        "输入",
+        "打字",
+        "发送",
+        "发给",
+        "提交",
+        "导出",
+        "保存",
+        "下载",
+        "然后",
+        "接着",
+        "再把",
+        "再点",
+        "scroll",
+        "click",
+        "open",
+        "type",
+        "send",
+        "next page",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+}
+
 async fn flagship_steps(
     exec: &Execution,
     goal: &str,
@@ -5061,6 +5289,14 @@ async fn flagship_steps(
         voice_context.push(wav);
     }
     let mut pending_audio_update: Option<NativeAudioPacket> = None;
+    let mut deferred_audio_updates: VecDeque<NativeAudioPacket> = VecDeque::new();
+    let mut prefetched_snap: Option<PrefetchedSnapshot> = None;
+    let mut voice_clock = exec
+        .voice_context
+        .as_ref()
+        .zip(exec.spoken_end())
+        .map(|(ctx, end)| VoiceClock::new(exec.task_ledger.current_ids().1, ctx.onset, end));
+    let mut navigation_receipt: Option<crate::native_action::NavigationReceipt> = None;
 
     exec.task_ledger
         .set_working_stage(crate::task_ledger::SanitizedStage::Planning);
@@ -5145,6 +5381,9 @@ async fn flagship_steps(
     let mut action_history: Vec<String> = Vec::new();
     let mut recent_osc_keys: VecDeque<String> = VecDeque::with_capacity(10);
     let mut click_history = ClickHistory::default();
+    let mut press_retries = PressRetries::default();
+    let mut last_screen_draw_view: Option<LastScreenDrawView> = None;
+    let mut same_view_redraw_blocks: usize = 0;
     let mut folders = FolderHistory::default();
     let mut last_volc_escalate_step: Option<usize> = None;
     let mut volc_escalate_count: usize = 0;
@@ -5154,6 +5393,9 @@ async fn flagship_steps(
     let mut pending_zoom_crop: Option<(Vec<u8>, String, u64)> = None;
     let mut empty_text_nudges: usize = 0;
     let mut retries: usize = 0;
+    let mut truncation_retried_this_step = false;
+    let mut pending_finish_verification = false;
+    let mut finish_verified_once = false;
     let mut user_updates: Vec<String> = Vec::new();
     let mut require_confirmation =
         crate::safety::ask_each(&current_goal) || crate::safety::ask_each(&effective_pref);
@@ -5264,9 +5506,12 @@ async fn flagship_steps(
 
     let task_id = exec.task_ledger.current_ids().0;
     let mut desktop = crate::desktop_goal::Progress::default();
+    let mut refresh = SceneRefresh::default();
+    let mut retry_audio_ms = None;
     let mut changes = exec.task_ledger.watch_execution();
     let mut prev_step_ax_snap: Option<Arc<doudive_macos_sys::AxSnapshot>> = None;
     let mut prev_step_luma_sig: Vec<u8> = Vec::new();
+    let mut prev_step_jpeg: Option<(Arc<Vec<u8>>, u64)> = None;
     let mut step: usize = 0;
     let mut effective_steps: usize = 0;
     let mut watch_cycles: usize = 0;
@@ -5276,6 +5521,7 @@ async fn flagship_steps(
     while effective_steps < max_steps {
         step += 1;
         effective_steps += 1;
+        working_memory.prune_slow_plan(step);
         if !exec
             .task_ledger
             .wait_for_execution(task_id, &mut changes)
@@ -5299,6 +5545,55 @@ async fn flagship_steps(
             let _ = exec.interrupt.input_block(false);
             exec.task_ledger
                 .sync_takeover_epoch(exec.interrupt.takeover_epoch());
+        }
+        // Promote any additive mid-task speech queued concurrently during the
+        // previous step without aborting that step's safe execution.
+        if pending_audio_update.is_none() {
+            if let Some(mut next_pkt) = deferred_audio_updates.pop_front() {
+                while let Some(newer_pkt) = deferred_audio_updates.pop_front() {
+                    voice_context.push(next_pkt.wav);
+                    next_pkt = newer_pkt;
+                }
+                pending_audio_update = Some(next_pkt.interrupt(exec, settings));
+                recent_osc_keys.clear();
+                click_history.record(None);
+                if eco_mode {
+                    eco_handoff_goal = None;
+                    eco_sol_tried_medium = false;
+                }
+            }
+        }
+        // A closed, locally understood correction may run before the next
+        // model request, but only after the old response and input have
+        // stopped. The next observation must be made AFTER this action.
+        if let Some(clip) = pending_audio_update.as_mut() {
+            voice_clock = Some(VoiceClock::new(
+                exec.task_ledger.current_ids().1,
+                clip.onset,
+                clip.speech_end,
+            ));
+            navigation_receipt = None;
+            if let Some(nav) = clip.steering.take().filter(|_| {
+                is_voice_turn
+                    && !trusted_resume
+                    && !require_confirmation
+                    && total_actions < max_steps
+                    && !newer_input(&inbox, &audio_inbox, &user_updates)
+            }) {
+                let began = Instant::now();
+                let receipt = nav.dispatch(exec, loop_id).await;
+                if let Some(receipt) = receipt {
+                    VoiceClock::returned(&mut voice_clock, exec, step, began, "local_navigation");
+                    total_actions += 1;
+                    navigation_receipt = Some(receipt);
+                } else if !newer_input(&inbox, &audio_inbox, &user_updates)
+                    && !exec.token.load(Ordering::Acquire)
+                {
+                    exec.task_ledger
+                        .mark_paused("未能核对刚才的导航操作，请确认当前页面");
+                    return Ok(());
+                }
+            }
         }
         // R9: Token-budgeted, share-epoch-bounded, and audio-free KV cache chain retention.
         // On Volcengine Ark, implicit prefix caching truncates at `input_audio`; once `record_intent`
@@ -5334,6 +5629,7 @@ async fn flagship_steps(
             chain_share_epoch = share_epoch_now;
             if share_changed {
                 pending_zoom_crop = None;
+                prev_step_jpeg = None;
             }
         }
         // R5: Drain any late inter-turn WS events (late steer ack / close) before reusing socket!
@@ -5363,10 +5659,8 @@ async fn flagship_steps(
         // source before either starts. A revoke + new grant while waiting
         // cannot retroactively make this frame eligible for transmission.
         let egress_epoch_now = exec.task_ledger.share_epoch();
-        let staged_view = exec
-            .frames
-            .latest()
-            .map(|frame| ReadSurface::capture(exec, Some(frame.geometry), egress_epoch_now));
+        let observation_takeover = exec.interrupt.takeover_epoch();
+        let staged_view = refresh.begin(exec, egress_epoch_now)?;
         // A voice-warmed, revalidated document needs no desktop JPEG,
         // cursor crop or duplicate AX walk. It cannot supply input to any
         // other route, including a changed goal during the connection.
@@ -5386,12 +5680,21 @@ async fn flagship_steps(
         let document_only = article_snap.is_some();
         // Drop any unfinished or superseded preparation on the first
         // attempt, so a long task cannot retain an unused screen or AX tree.
-        let prepared = exec
-            .voice_context
-            .as_ref()
-            .and_then(|c| c.frame.lock().take());
+        let prepared = if let Some(packet) = pending_audio_update.as_mut() {
+            packet
+                .prepared
+                .take()
+                .filter(|_| navigation_receipt.is_none())
+        } else {
+            exec.voice_context
+                .as_ref()
+                .and_then(|c| c.frame.lock().take())
+                .filter(|_| step == 1 && initial_voice)
+        };
         let ready = article_snap.or_else(|| {
-            if step != 1 || !initial_voice || !audio_inbox.is_empty() {
+            if newer_input(&inbox, &audio_inbox, &user_updates)
+                || exec.task_ledger.is_speech_frozen()
+            {
                 return None;
             }
             prepared?.take(exec)
@@ -5571,8 +5874,9 @@ async fn flagship_steps(
                         | crate::task_ledger::TurnCapability::InspectOnly
                         | crate::task_ledger::TurnCapability::GuideOnly
                 );
-                let is_osc_now =
-                    is_action_oscillating(&recent_osc_keys) || click_history.revisited();
+                let is_osc_now = is_action_oscillating(&recent_osc_keys)
+                    || click_history.revisited()
+                    || press_retries.pending(exec.task_ledger.current_ids().1);
                 let (profile, _) = volcengine_vision_profile_and_detail(
                     settings.model_speed,
                     step,
@@ -5588,6 +5892,11 @@ async fn flagship_steps(
                 } else {
                     bridge::frontmost_app_info().map(|(pid, _)| pid)
                 };
+                let front_wid_pre = if cfg!(test) {
+                    None
+                } else {
+                    bridge::frontmost_window_id()
+                };
                 let include_static_meta = prev_response_id.is_none()
                     || is_osc_now
                     || front_pid_pre.is_none()
@@ -5595,31 +5904,105 @@ async fn flagship_steps(
                 if include_static_meta {
                     last_static_meta_pid = front_pid_pre;
                 }
-                capture_live_desktop_snapshot_with_opts(
-                    &exec.frames,
-                    &exec.live_ax,
-                    profile,
-                    settings.enable_ax_tree,
-                    false,
-                    batch_candidate,
-                    include_static_meta,
-                )
-                .await
+                let reused_prefetch = if let Some(pf) = prefetched_snap.take() {
+                    if pf.egress_epoch == egress_epoch_now
+                        && pf.front_pid == front_pid_pre
+                        && pf.front_wid == front_wid_pre
+                        && pf.max_width == profile.max_width
+                        && !include_static_meta
+                        && !is_osc_now
+                        && pending_zoom_crop.is_none()
+                        && navigation_receipt.is_none()
+                        && pending_audio_update.is_none()
+                    {
+                        pf.take_result().await.filter(|s| {
+                            exec.frames.latest().is_none_or(|latest| {
+                                latest.seq == s.seq || {
+                                    let (g, t) = luma_change_metrics(&s.luma_sig, &latest.luma_sig);
+                                    !is_significant_change(g, t)
+                                }
+                            })
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(s) = reused_prefetch {
+                    bridge::append_log(&format!(
+                        "[PERF] prefetched_snap_hit=1 snapshot_ms={}",
+                        t0.elapsed().as_millis()
+                    ));
+                    Some(s)
+                } else {
+                    capture_live_desktop_snapshot_with_opts(
+                        &exec.frames,
+                        &exec.live_ax,
+                        profile,
+                        settings.enable_ax_tree,
+                        false,
+                        batch_candidate,
+                        include_static_meta,
+                    )
+                    .await
+                }
             } else if !is_volcengine {
-                // Single-image `1440p/q82` (`include_focus_crop=false`; zero-AX / iPhone
-                // Mirroring auto-upgrades to `1600p/q82`) for OpenAI `6.3-astra` & `6.2-sol`.
-                capture_live_desktop_snapshot_with_profile(
-                    &exec.frames,
-                    &exec.live_ax,
-                    AdaptiveJpegProfile {
-                        max_width: 1440,
-                        quality: 82,
-                    },
-                    settings.enable_ax_tree,
-                    false,
-                    batch_candidate,
-                )
-                .await
+                let front_pid_pre = if cfg!(test) {
+                    None
+                } else {
+                    bridge::frontmost_app_info().map(|(pid, _)| pid)
+                };
+                let front_wid_pre = if cfg!(test) {
+                    None
+                } else {
+                    bridge::frontmost_window_id()
+                };
+                let reused_prefetch = if let Some(pf) = prefetched_snap.take() {
+                    if pf.egress_epoch == egress_epoch_now
+                        && pf.front_pid == front_pid_pre
+                        && pf.front_wid == front_wid_pre
+                        && pf.max_width == 1440
+                        && pending_zoom_crop.is_none()
+                        && navigation_receipt.is_none()
+                        && pending_audio_update.is_none()
+                    {
+                        pf.take_result().await.filter(|s| {
+                            exec.frames.latest().is_none_or(|latest| {
+                                latest.seq == s.seq || {
+                                    let (g, t) = luma_change_metrics(&s.luma_sig, &latest.luma_sig);
+                                    !is_significant_change(g, t)
+                                }
+                            })
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(s) = reused_prefetch {
+                    bridge::append_log(&format!(
+                        "[PERF] prefetched_snap_hit=1 snapshot_ms={}",
+                        t0.elapsed().as_millis()
+                    ));
+                    Some(s)
+                } else {
+                    // Single-image `1440p/q82` (`include_focus_crop=false`; zero-AX / iPhone
+                    // Mirroring auto-upgrades to `1600p/q82`) for OpenAI `6.3-astra` & `6.2-sol`.
+                    capture_live_desktop_snapshot_with_profile(
+                        &exec.frames,
+                        &exec.live_ax,
+                        AdaptiveJpegProfile {
+                            max_width: 1440,
+                            quality: 82,
+                        },
+                        settings.enable_ax_tree,
+                        false,
+                        batch_candidate,
+                    )
+                    .await
+                }
             } else {
                 capture_live_desktop_snapshot(
                     &exec.frames,
@@ -5750,23 +6133,6 @@ async fn flagship_steps(
             }
         };
 
-        exec.task_ledger
-            .observe_scene_identity(&crate::task_ledger::SceneIdentity {
-                front_pid: front_pid_now,
-                front_bundle: front_bundle_now.clone(),
-                window_id: front_wid_now,
-                window_sig: base_win_sig,
-                ax_struct_sig,
-                recipient_sig: recipient_sig_now,
-                web_messaging: web_messaging_now,
-                focus_ambiguous: focus_ambiguous_now,
-                focused_editable_value: focused_editable_now.clone(),
-            });
-        // R2: Partial streaming-typing freeze clears ONLY when AX editable readback succeeds!
-        let _ = exec
-            .task_ledger
-            .clear_partial_typing_freeze_with_readback(focused_editable_now.as_deref());
-
         // R7: Unified privacy & egress gate BEFORE assembling ANY image, zoom crop, or AX text!
         let captured_geometry = snap.as_ref().map(|frame| frame.geometry);
         let egress_surface = build_egress_surface(
@@ -5799,7 +6165,47 @@ async fn flagship_steps(
         }
         let staged_view = staged_view
             .unwrap_or_else(|| ReadSurface::capture(exec, captured_geometry, egress_epoch_now));
-        staged_view.validate(exec)?;
+        let pinned = document_only || source_shown || batch_candidate || exec.voice_scene.is_some();
+        match refresh
+            .check(
+                exec,
+                &staged_view,
+                task_id,
+                observation_takeover,
+                pinned,
+                "capture",
+            )
+            .await?
+        {
+            Observation::Ready => {}
+            Observation::Recapture => {
+                pending_zoom_crop = None;
+                step -= 1;
+                effective_steps -= 1;
+                continue;
+            }
+            Observation::End => {
+                remember_actions(exec, &action_history);
+                return Ok(());
+            }
+        }
+
+        exec.task_ledger
+            .observe_scene_identity(&crate::task_ledger::SceneIdentity {
+                front_pid: front_pid_now,
+                front_bundle: front_bundle_now.clone(),
+                window_id: front_wid_now,
+                window_sig: base_win_sig,
+                ax_struct_sig,
+                recipient_sig: recipient_sig_now,
+                web_messaging: web_messaging_now,
+                focus_ambiguous: focus_ambiguous_now,
+                focused_editable_value: focused_editable_now.clone(),
+            });
+        // R2: Partial streaming-typing freeze clears ONLY when AX editable readback succeeds!
+        let _ = exec
+            .task_ledger
+            .clear_partial_typing_freeze_with_readback(focused_editable_now.as_deref());
 
         let target = exec.task_ledger.desktop_target();
         let observed_geometry = staged_view.geometry;
@@ -5874,6 +6280,7 @@ async fn flagship_steps(
         let mut parts: Vec<MultimodalPart> = Vec::with_capacity(5);
         let oscillating = is_action_oscillating(&recent_osc_keys)
             || click_history.revisited()
+            || press_retries.pending(exec.task_ledger.current_ids().1)
             || invalid_call_streak >= 2;
         let has_manual_zoom = pending_zoom_crop
             .as_ref()
@@ -5895,6 +6302,9 @@ async fn flagship_steps(
         let view_identity_changed = prev_view_identity
             .as_ref()
             .is_none_or(|prev| prev != &cur_view_identity);
+        if view_identity_changed {
+            press_retries.clear();
+        }
         let prev_step_changed_view = last_step_navigated_view || view_identity_changed;
         let cap_for_detail = exec.task_ledger.current_capability();
         let is_read_only_or_article = matches!(
@@ -5981,10 +6391,10 @@ async fn flagship_steps(
         ) {
             Ok(st) => st,
             Err(pause_err) => {
-                remember_actions(exec, &action_history);
-                return Err(
-                    crate::orchestrator::continuity::Attention(pause_err.to_string()).into(),
-                );
+                bridge::append_log(&format!(
+                    "[WARN] {pause_err}，保持 Review 状态引导模型换用搜索/翻页或结束"
+                ));
+                crate::orchestrator::desktop::scroll::State::Review
             }
         };
 
@@ -5996,34 +6406,62 @@ async fn flagship_steps(
         // - OpenAI Eco mode: steps carrying raw audio run on `gpt-6.3-astra` Standard (no Fast, effort=low);
         //   once Step 1 extracts intent via `record_intent` (or on pure typed goals), Steps 2..N hand off
         //   to `gpt-6.2-sol` Standard ($2/$10).
-        let incoming_audio = pending_audio_update.is_some() || initial_voice;
-        if incoming_audio {
+        let incoming_audio =
+            pending_audio_update.is_some() || initial_voice || retry_audio_ms.is_some();
+        let has_pending_user_followup = !inbox.is_empty() || !user_updates.is_empty();
+        if incoming_audio || has_pending_user_followup {
             volc_evolving_sticky = false;
+            pending_finish_verification = false;
+            last_screen_draw_view = None;
+            same_view_redraw_blocks = 0;
         }
-        let volc_escalate_evolving = (is_volcengine && volc_evolving_sticky)
-            || should_volc_escalate_evolving(
+        if let Some(ref drawn) = last_screen_draw_view {
+            let cur_luma = snap.as_ref().map(|s| s.luma_sig.as_slice()).unwrap_or(&[]);
+            if !drawn.matches(&cur_view_identity, cur_luma) {
+                last_screen_draw_view = None;
+                same_view_redraw_blocks = 0;
+            }
+        }
+        let verify_finish_this_step =
+            pending_finish_verification && !incoming_audio && !has_pending_user_followup;
+        let volc_escalate_evolving = !verify_finish_this_step
+            && ((is_volcengine && volc_evolving_sticky)
+                || should_volc_escalate_evolving(
+                    is_volcengine,
+                    settings.adaptive_recovery,
+                    oscillating,
+                    step,
+                    &primary_model,
+                    &settings.base_url,
+                    last_volc_escalate_step,
+                    volc_escalate_count,
+                ));
+        let eco_rescue_astra = !verify_finish_this_step
+            && should_eco_rescue_astra(
                 is_volcengine,
+                eco_mode,
                 settings.adaptive_recovery,
+                incoming_audio,
+                eco_handoff_goal.is_some(),
                 oscillating,
+                eco_sol_tried_medium,
                 step,
-                &primary_model,
-                &settings.base_url,
-                last_volc_escalate_step,
-                volc_escalate_count,
+                last_eco_rescue_step,
+                eco_rescue_count,
             );
-        let eco_rescue_astra = should_eco_rescue_astra(
-            is_volcengine,
-            eco_mode,
-            settings.adaptive_recovery,
-            incoming_audio,
-            eco_handoff_goal.is_some(),
-            oscillating,
-            eco_sol_tried_medium,
-            step,
-            last_eco_rescue_step,
-            eco_rescue_count,
-        );
-        let step_model: String = if volc_escalate_evolving {
+        let slow_handoff_turn =
+            (volc_escalate_evolving || eco_rescue_astra) && !verify_finish_this_step;
+        let step_model: String = if verify_finish_this_step {
+            let verifier = if is_volcengine {
+                doudive_config::RECOVERY_MODEL.to_owned()
+            } else {
+                primary_model.clone()
+            };
+            bridge::append_log(&format!(
+                "[VERIFY] 第 {step} 步使用 {verifier} 对零 AX 任务做单次终态视觉复核"
+            ));
+            verifier
+        } else if volc_escalate_evolving {
             bridge::append_log(&format!(
                 "[RECOVERY] 检测到第 {step} 步无进展震荡，本步单次升档 {} 破局（第 {}/{VOLC_ESCALATE_MAX_PER_TASK} 次，随后冷却回切极速档）",
                 doudive_config::RECOVERY_MODEL,
@@ -6041,8 +6479,10 @@ async fn flagship_steps(
         } else {
             primary_model.clone()
         };
-        let step_fast_tier =
-            is_volcengine && settings.effective_ark_fast_tier() && !volc_escalate_evolving;
+        let step_fast_tier = is_volcengine
+            && settings.effective_ark_fast_tier()
+            && !volc_escalate_evolving
+            && !verify_finish_this_step;
         let step_supports_audio = if is_volcengine {
             settings.use_volcengine_native_audio()
         } else {
@@ -6071,9 +6511,56 @@ async fn flagship_steps(
             chain_memory_tool = None;
         }
 
+        // On broken-chain rebases / model handoffs, prepend one `detail="low"` prior frame when the
+        // screen visibly changed so the incoming model sees the before->after transition without
+        // bloating hot unbroken chains.
+        if let (Some((prev_bytes, prev_epoch)), Some(curr_snap)) =
+            (prev_step_jpeg.as_ref(), snap.as_ref())
+        {
+            if should_attach_prior_frame(
+                prev_response_id.is_none(),
+                step,
+                document_only,
+                has_manual_zoom,
+                *prev_epoch,
+                egress_epoch_now,
+                &prev_step_luma_sig,
+                &curr_snap.luma_sig,
+                prev_bytes.as_slice(),
+                curr_snap.jpeg.as_slice(),
+            ) && exec
+                .task_ledger
+                .verify_egress(
+                    crate::task_ledger::EgressKind::TerraKeyframe,
+                    &egress_surface,
+                    Some(*prev_epoch),
+                )
+                .is_ok()
+            {
+                parts.insert(
+                    0,
+                    MultimodalPart::ImageJpeg {
+                        bytes: (**prev_bytes).clone(),
+                        detail: "low".into(),
+                    },
+                );
+                parts.insert(
+                    0,
+                    MultimodalPart::Text(
+                        "[上一步操作前参考画面（仅作前后变化对照，所有坐标与控件请严格以最后一张当前画面为准）]"
+                            .into(),
+                    ),
+                );
+                bridge::append_log(&format!(
+                    "[VISION] 断链续接附带 1 帧 low 前序画面对照（step={step}）"
+                ));
+            }
+        }
+
         // On a warm chain send only new speech. A restart needs the sequence:
         // the object, requested columns and scope may be separate utterances.
-        let mut step_audio_interrupt_ms = None;
+        let was_initial_voice = initial_voice;
+        let mut step_audio_interrupt_ms = retry_audio_ms.take();
         let mut step_has_native_audio = false;
         if step_supports_audio {
             if let Some(packet) = pending_audio_update.take() {
@@ -6084,6 +6571,11 @@ async fn flagship_steps(
                 export_session.interrupt();
             } else if std::mem::take(&mut initial_voice) {
                 while let Ok(extra) = audio_inbox.try_recv() {
+                    voice_clock = Some(VoiceClock::new(
+                        exec.task_ledger.current_ids().1,
+                        extra.onset,
+                        extra.speech_end,
+                    ));
                     exec.task_ledger
                         .apply_audio_policy(settings.enable_system_one_probe, extra.hold);
                     voice_context.push(extra.wav);
@@ -6125,6 +6617,12 @@ async fn flagship_steps(
                 ));
             }
         }
+        if let Some(description) = navigation_receipt
+            .as_ref()
+            .and_then(|r| r.description(exec.task_ledger.current_ids().1))
+        {
+            prompt.push_str(&format!("[本机导航回执] 最新一段语音中的导航已派发一次（{description}）。用当前画面核对结果，不要重复。若无其他待办，核对后结束。\n"));
+        }
         if let Some(dur_ms) = step_audio_interrupt_ms {
             prompt.push_str(&format!(
                 "[用户刚刚主动说出新的语音指令（{dur_ms}ms），多段语音按时间顺序排列，最后一段是本次新指令。保留与新指令相容的对象、范围和列名，优先回应/执行最新要求：若用户在提问、打招呼、叫停或改变指令，请直接用 screen_draw 回应（单点问路只画箭头，明示形状优先）、执行新动作或调用 done(summary=\"\") 停止，切勿忽略用户语音机械重复上一步（尤其是 gui_watch_screen）；仅当音频明确不含任何人类说话、纯属咳嗽或背景杂音时才继续原任务。]\n"
@@ -6154,7 +6652,7 @@ async fn flagship_steps(
                     "[近期对话与操作记忆，供理解指代与上下文]\n{memory}\n"
                 ));
             }
-            if let Some(resumed_txt) = resume_banner.take() {
+            if let Some(resumed_txt) = resume_banner.as_deref() {
                 prompt.push_str(&format!("{resumed_txt}\n"));
             } else if step_has_native_audio && step_audio_interrupt_ms.is_none() {
                 if step > 1 {
@@ -6191,7 +6689,7 @@ async fn flagship_steps(
                 prompt.push_str(&format!("[本任务最近已执行步骤] {}\n", recent.join(" → ")));
             }
         } else if step == 1 && step_audio_interrupt_ms.is_none() {
-            if let Some(resumed_txt) = resume_banner.take() {
+            if let Some(resumed_txt) = resume_banner.as_deref() {
                 prompt.push_str(&format!("{resumed_txt}\n"));
             } else if step_has_native_audio {
                 prompt.push_str(
@@ -6201,9 +6699,16 @@ async fn flagship_steps(
                 prompt.push_str(&format!("[新一轮用户指令] {current_goal}\n"));
             }
         } else if step_audio_interrupt_ms.is_none() {
-            prompt.push_str(&format!(
-                "[第 {step} 步最新画面] 请依据最新画面和控件继续完成用户目标；未完全达成前勿调用 done。\n"
-            ));
+            if let Some(ref drawn) = last_screen_draw_view {
+                prompt.push_str(&format!(
+                    "[第 {step} 步最新画面] 上一步的 {} 项屏幕标注已生效并持续显示在用户屏幕上（截图中隐藏悬浮层属正常现象）。严禁在当前未翻页画面上再次调用 screen_draw 重画；若本页目标已完成请直接调用 done(summary=\"\")，如需查看下方/别处内容请先 gui_scroll 翻页或切换目标。\n",
+                    drawn.rendered_count
+                ));
+            } else {
+                prompt.push_str(&format!(
+                    "[第 {step} 步最新画面] 请依据最新画面和控件继续完成用户目标；未完全达成前勿调用 done。\n"
+                ));
+            }
         }
         if step > 1
             && !document_only
@@ -6305,6 +6810,8 @@ async fn flagship_steps(
             );
         } else if had_native_audio_goal
             && step > 1
+            && step_audio_interrupt_ms.is_none()
+            && navigation_receipt.is_none()
             && working_memory.primary_objective.is_empty()
             && settings.use_unified_native_audio()
         {
@@ -6312,10 +6819,31 @@ async fn flagship_steps(
                 "[目标锁定提示] 本任务由原声语音发起且尚未记录目标，请与本步操作并行调用一次 `record_intent(intent=\"完整还原用户原声的多阶段目标、交付物与否定约束\")`，防止多步切换应用后遗忘主线。\n",
             );
         }
-        if oscillating {
+        if verify_finish_this_step {
+            prompt.push_str(
+                "[终态视觉复核] 快路径模型在无辅助功能控件界面提出了完成声明。请严格对照当前最新画面逐项核验用户的全部要求与约束是否确实达成：确认无误再调用 done(summary=...) 结束；若仍有未完成项、错位或未生效，请直接执行纠正动作。\n",
+            );
+        } else if press_retries.pending(exec.task_ledger.current_ids().1) {
+            prompt.push_str("[重新定位] 上次未按下鼠标。只依据当前画面，逐项核对目标名称、当前编号和坐标。同名控件须核对所属区域。无法确定时放大或询问，禁止试点邻近按钮。\n");
+        } else if oscillating {
             prompt.push_str(
                 "[自检提醒] 最近几步出现重复或往返操作。请先仔细对照当前画面、输入框内容及 `[应用菜单与快捷键]`，改用原生菜单快捷键或换路径破局，必要时用 `gui_zoom` 放大核实坐标，切勿原地重复无效点击。\n",
             );
+        }
+        if slow_handoff_turn {
+            let can_use_record_intent = settings.use_unified_native_audio()
+                || (eco_mode
+                    && eco_handoff_goal.is_none()
+                    && doudive_config::is_openai_native_audio_model(&step_model));
+            if can_use_record_intent {
+                prompt.push_str(
+                    "[破局交接计划] 执行破局动作的同时，请并行调用 `record_intent(notes=\"Remaining: 剩余未完成要求 | Subgoal: 当前子目标 | Next: 下一步具体动作 | Finish only when: 全部要求可见的验收依据\")`（总计≤140字），供回切极速档后按此路线连续推进。\n",
+                );
+            } else {
+                prompt.push_str(
+                    "[破局交接计划] 执行破局动作的同时，请在正文末尾附 4 行短清单（每行≤24字），供后续极速档沿路线推进：\nRemaining: 剩余未完成要求\nSubgoal: 当前子目标\nNext: 下一步具体动作\nFinish only when: 可见验收依据\n",
+                );
+            }
         }
         // The user's hand can move before the final transcript or first model
         // request. Never reinterpret “this” as the current mouse location.
@@ -6671,6 +7199,7 @@ async fn flagship_steps(
             last_full_medium_step,
         );
         let mut opts = build_flagship_inference_options(settings, turn_capability, adaptive_effort);
+        opts.allow_truncation_bump = truncation_retried_this_step;
         if is_volcengine {
             opts.fast_tier = step_fast_tier;
         }
@@ -6776,6 +7305,55 @@ async fn flagship_steps(
             chain_word_tool,
             chain_memory_tool,
         );
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<StreamEvent>();
+        let (steer_tx, steer_rx) =
+            mpsc::unbounded_channel::<doudive_ark::openai_responses_ws::SteerRequest>();
+        // R5: When `enable_openai_steer == false` (or `steer_unsupported`), steer_tx_opt is None -> 0 steer frames!
+        let mut steer_tx_opt =
+            (settings.enable_openai_steer && !steer_unsupported && ws_conn.is_some())
+                .then_some(steer_tx);
+        // Dropping this step on stop or link loss also cancels the network request.
+        let mut streams = tokio::task::JoinSet::new();
+        // Context assembly can await document reads. Verify the original
+        // grant and foreground again at the transport handoff.
+        if desktop_proposal.is_none() && local_export.is_none() {
+            anyhow::ensure!(
+                !exec.token.load(Ordering::Acquire) && exec.task_ledger.current_ids().0 == task_id,
+                "INTERRUPTED_BY_USER"
+            );
+            match refresh
+                .check(
+                    exec,
+                    &staged_view,
+                    task_id,
+                    observation_takeover,
+                    pinned || article.is_some(),
+                    "handoff",
+                )
+                .await?
+            {
+                Observation::Ready => {}
+                Observation::Recapture => {
+                    // No request or action has been sent. Keep pending tool outputs,
+                    // speech and amendments without applying any instruction twice.
+                    initial_voice = was_initial_voice;
+                    retry_audio_ms = step_audio_interrupt_ms;
+                    user_updates.extend(prompt_injected_updates.into_iter().map(|line| {
+                        format!("{}{line}", crate::orchestrator::AMENDED_INBOX_PREFIX)
+                    }));
+                    pending_zoom_crop = None;
+                    step -= 1;
+                    effective_steps -= 1;
+                    continue;
+                }
+                Observation::End => {
+                    remember_actions(exec, &action_history);
+                    return Ok(());
+                }
+            }
+        }
+        refresh = SceneRefresh::default();
+        resume_banner = None;
         let req = ResponsesTurnRequest {
             model: step_model.clone(),
             mode: settings.operating_mode,
@@ -6799,27 +7377,14 @@ async fn flagship_steps(
             enable_session_cache: settings.enable_session_cache,
             tool_outputs: std::mem::take(&mut pending_outputs),
             parts,
-            max_output_tokens: Some(1536),
+            max_output_tokens: Some(step_max_output_tokens(
+                effective_speed,
+                volc_escalate_evolving || eco_rescue_astra || verify_finish_this_step,
+                adaptive_effort,
+                truncation_retried_this_step,
+            )),
         };
 
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<StreamEvent>();
-        let (steer_tx, steer_rx) =
-            mpsc::unbounded_channel::<doudive_ark::openai_responses_ws::SteerRequest>();
-        // R5: When `enable_openai_steer == false` (or `steer_unsupported`), steer_tx_opt is None -> 0 steer frames!
-        let mut steer_tx_opt =
-            (settings.enable_openai_steer && !steer_unsupported && ws_conn.is_some())
-                .then_some(steer_tx);
-        // Dropping this step on stop or link loss also cancels the network request.
-        let mut streams = tokio::task::JoinSet::new();
-        // Context assembly can await document reads. Verify the original
-        // grant and foreground again at the transport handoff.
-        if desktop_proposal.is_none() && local_export.is_none() {
-            anyhow::ensure!(
-                !exec.token.load(Ordering::Acquire) && exec.task_ledger.current_ids().0 == task_id,
-                "INTERRUPTED_BY_USER"
-            );
-            staged_view.validate(exec)?;
-        }
         let stream_task = if let Some(invocation) = desktop_proposal.or(local_export) {
             drop(steer_rx);
             steer_tx_opt = None;
@@ -6980,11 +7545,15 @@ async fn flagship_steps(
                     stream_task.abort();
                     break;
                 }
-                // Route A mid-task native audio interruption: immediately cancel stale stream
-                // and re-plan with the new raw WAV + fresh screen on the next step.
+                // Route A mid-task native audio handling (Scheme A concurrent listen+act):
+                // - Urgent brake / hold / local navigation packets abort the stale stream immediately.
+                // - Additive non-brake follow-ups do NOT abort safe in-flight inference; they queue
+                //   into `deferred_audio_updates` (and send live WS steer if available) so the current
+                //   step finishes smoothly and the next step incorporates the follow-up seamlessly.
                 a = audio_inbox.recv(), if audio_inbox_open && !watch_interrupted_this_step => {
                     match a {
-                        Some(packet) => {
+                        Some(packet) if packet.is_urgent() => {
+                            prefetched_snap = None;
                             active_screen_draw_preview = None;
                             if let Some((typer, st_ticket)) = active_stream_typer.take() {
                                 if typer.abort_without_return().await {
@@ -7009,6 +7578,32 @@ async fn flagship_steps(
                             abandon_stream = true;
                             stream_task.abort();
                             break;
+                        }
+                        Some(packet) => {
+                            bridge::append_log(&format!(
+                                "[VOICE] 并发收到追加原声（{}ms），当前步继续执行不中断，完成后自动合并",
+                                packet.duration_ms
+                            ));
+                            if executed == 0
+                                && article.is_none()
+                                && bound_point.is_none()
+                                && !steer_unsupported
+                            {
+                                if let (Some(stx), Some(txt)) = (
+                                    steer_tx_opt.as_ref(),
+                                    packet.transcript.as_deref().filter(|t| !t.trim().is_empty()),
+                                ) {
+                                    let steer_msg = format!(
+                                        "[用户并发补充语音指令，请在不中断安全进展的前提下融入后续步骤] {txt}"
+                                    );
+                                    let _ = stx.send(
+                                        doudive_ark::openai_responses_ws::SteerRequest::text(
+                                            steer_msg,
+                                        ),
+                                    );
+                                }
+                            }
+                            deferred_audio_updates.push_back(packet);
                         }
                         None => audio_inbox_open = false,
                     }
@@ -7104,7 +7699,6 @@ async fn flagship_steps(
                     }
                     if !wait_announced {
                         wait_announced=true;
-                        bridge::set_status(PillStatusCode::Thinking, "Working · 等待模型响应");
                         bridge::append_log(&format!(
                             "[PERF] task={task_id} step={step} wait_ms={} ws={} snapshot_ms={snapshot_ms} connect_ms={connect_ms}",
                             waiting.elapsed().as_millis(),last_used_ws as u8));
@@ -7118,9 +7712,6 @@ async fn flagship_steps(
             wait_started = None;
             if wait_announced {
                 wait_announced = false;
-                if !exec.task_ledger.is_paused() && !exec.task_ledger.is_speech_frozen() {
-                    bridge::set_status(PillStatusCode::Thinking, "Working · 处理指令");
-                }
             }
             let Some(ev) = ev else {
                 break;
@@ -7456,6 +8047,13 @@ async fn flagship_steps(
             {
                 skip_reason = "superseded";
                 step_outputs.push((inv.call_id, stale_tool_message(interrupted_prefix).into()));
+                continue;
+            }
+            if navigation_receipt
+                .as_ref()
+                .is_some_and(|r| r.echoes(active_response_intent_rev, &inv.action))
+            {
+                step_outputs.push((inv.call_id, "Already dispatched locally for this utterance. Verify the current viewport. Do not repeat.".into()));
                 continue;
             }
             // The complete WAV intentionally includes the first clause. A
@@ -7844,17 +8442,34 @@ async fn flagship_steps(
                     feedback.push("Goal recorded".to_owned());
                 }
                 if !cleaned_notes.is_empty() {
-                    working_memory.record_observation_note(cleaned_notes);
-                    remember(exec, format!("页面观察笔记：{}", clip(cleaned_notes, 160)));
-                    bridge::append_log(&format!(
-                        "[MEMORY] 跨页学习笔记（第 {} 条）：{}",
-                        working_memory.observation_notes.len(),
-                        clip(cleaned_notes, 100)
-                    ));
-                    feedback.push(format!(
-                        "Note saved ({} total)",
-                        working_memory.observation_notes.len()
-                    ));
+                    if let Some(plan) = extract_slow_handoff_plan(cleaned_notes) {
+                        working_memory.record_slow_plan(&plan, step);
+                        bridge::append_log(&format!(
+                            "[PLAN] 记录强模型破局交接计划（step={step}）：{}",
+                            clip(&plan, 120)
+                        ));
+                        feedback.push("Tactical handoff plan saved".to_owned());
+                    } else if slow_handoff_turn {
+                        working_memory.record_slow_plan(cleaned_notes, step);
+                        working_memory.record_observation_note(cleaned_notes);
+                        bridge::append_log(&format!(
+                            "[PLAN] 记录强模型破局交接备忘（step={step}）：{}",
+                            clip(cleaned_notes, 120)
+                        ));
+                        feedback.push("Recovery plan and note saved".to_owned());
+                    } else {
+                        working_memory.record_observation_note(cleaned_notes);
+                        remember(exec, format!("页面观察笔记：{}", clip(cleaned_notes, 160)));
+                        bridge::append_log(&format!(
+                            "[MEMORY] 跨页学习笔记（第 {} 条）：{}",
+                            working_memory.observation_notes.len(),
+                            clip(cleaned_notes, 100)
+                        ));
+                        feedback.push(format!(
+                            "Note saved ({} total)",
+                            working_memory.observation_notes.len()
+                        ));
+                    }
                 }
                 let out_msg = if feedback.is_empty() {
                     "Recorded.".to_owned()
@@ -7905,6 +8520,43 @@ async fn flagship_steps(
             }
             if let AgentAction::ScreenDraw { payload_json } = &inv.action {
                 skip_reason = "screen_draw";
+                let draw_luma_now = snap.as_ref().map(|s| s.luma_sig.as_slice()).unwrap_or(&[]);
+                let is_duplicate_same_view = !is_clear_canvas_payload(payload_json)
+                    && executed == 0
+                    && step_audio_interrupt_ms.is_none()
+                    && user_updates.is_empty()
+                    && inbox.is_empty()
+                    && pending_audio_update.is_none()
+                    && last_screen_draw_view
+                        .as_ref()
+                        .is_some_and(|d| d.matches(&cur_view_identity, draw_luma_now));
+                if is_duplicate_same_view {
+                    active_screen_draw_preview = None;
+                    same_view_redraw_blocks += 1;
+                    step_osc_candidates.push(("screen_draw:same_view".to_owned(), false));
+                    bridge::append_log(&format!(
+                        "[DRAW] 拦截同视口第 {same_view_redraw_blocks} 次重复 screen_draw（已有生效标注，禁止重画）"
+                    ));
+                    if same_view_redraw_blocks >= 2 && presented_brief_in_turn {
+                        if finished_proof.is_none() {
+                            finished_proof = exec
+                                .task_ledger
+                                .evaluate_completion()
+                                .ok()
+                                .map(|p| (String::new(), p));
+                        }
+                        step_outputs.push((
+                            inv.call_id,
+                            "SKIPPED_DUPLICATE_DRAW: Annotations are ALREADY visible on this unchanged viewport. Task completed.".into(),
+                        ));
+                    } else {
+                        step_outputs.push((
+                            inv.call_id,
+                            "SKIPPED_DUPLICATE_DRAW: Your previous screen_draw annotations are ALREADY visible on this exact unchanged viewport (screenshots omit overlays by design). Do NOT call screen_draw again here. Either call gui_scroll to inspect more content, or call done(summary=\"\") immediately.".into(),
+                        ));
+                    }
+                    continue;
+                }
                 let preview = active_screen_draw_preview
                     .take()
                     .filter(|p| p.call_id() == inv.call_id);
@@ -7934,7 +8586,16 @@ async fn flagship_steps(
                         exec.voice_receipt("screen_drawn");
                         if out.rendered_count > 0 {
                             presented_brief_in_turn = true;
+                            last_screen_draw_view = Some(LastScreenDrawView {
+                                view_identity: cur_view_identity.clone(),
+                                luma_sig: draw_luma_now.to_vec(),
+                                rendered_count: out.rendered_count,
+                            });
+                            same_view_redraw_blocks = 0;
                             bridge::set_status(PillStatusCode::Guiding, "Guiding · 标注页面要点");
+                        } else if is_clear_canvas_payload(payload_json) {
+                            last_screen_draw_view = None;
+                            same_view_redraw_blocks = 0;
                         }
                         if let Some(spoken_txt) = &out.spoken {
                             exec.speak_reply_if_enabled(spoken_txt);
@@ -7952,13 +8613,18 @@ async fn flagship_steps(
                             out.rendered_count,
                             clip(&out.memory_summary, 80)
                         ));
-                        step_outputs.push((
-                            inv.call_id,
+                        let receipt_msg = if out.rendered_count > 0 {
+                            format!(
+                                "Screen visual rendered ({} elements, receipt {}). [IMPORTANT] These overlay annotations are ALREADY VISIBLE on the user's screen (screenshots intentionally exclude the overlay window). Do NOT call screen_draw again on this same unchanged viewport to redraw or restyle them; call done(summary=\"\") if this page is done, or gui_scroll to check further content.",
+                                out.rendered_count, out.receipt
+                            )
+                        } else {
                             format!(
                                 "Screen visual rendered ({} elements, receipt {}).",
                                 out.rendered_count, out.receipt
-                            ),
-                        ));
+                            )
+                        };
+                        step_outputs.push((inv.call_id, receipt_msg));
                     }
                     Err(err) => {
                         bridge::append_log(&format!("[WARN] screen_draw 渲染失败: {err}"));
@@ -8219,6 +8885,37 @@ async fn flagship_steps(
                 );
                 match obs_res.and_then(|()| exec.task_ledger.evaluate_completion()) {
                     Ok(proof) => {
+                        let struggled = !working_memory.failed_actions.is_empty()
+                            || volc_escalate_count > 0
+                            || eco_rescue_count > 0;
+                        if should_verify_zero_ax_finish(
+                            settings.adaptive_recovery,
+                            is_zero_ax_visual,
+                            finish_verified_once,
+                            total_actions,
+                            struggled,
+                            turn_capability
+                                == crate::task_ledger::TurnCapability::ExecuteAuthorized,
+                            export_scope.is_some() || walkthrough_gate.is_some(),
+                            step_has_native_audio,
+                            is_volcengine,
+                            eco_mode,
+                            eco_handoff_goal.is_some(),
+                            &step_model,
+                            &settings.base_url,
+                        ) {
+                            pending_finish_verification = true;
+                            finish_verified_once = true;
+                            finished_proof = None;
+                            bridge::append_log(
+                                "[VERIFY] 零 AX 长任务曾遇阻，拦截快模型 done 并转强模型单次视觉复核",
+                            );
+                            step_outputs.push((
+                                inv.call_id,
+                                "Finish proposal queued for visual verification.".into(),
+                            ));
+                            continue;
+                        }
                         finished_proof = Some((
                             export_session
                                 .receipt()
@@ -8883,6 +9580,54 @@ async fn flagship_steps(
                 continue;
             }
 
+            if matches!(
+                inv.action,
+                AgentAction::Click { .. }
+                    | AgentAction::DoubleClick { .. }
+                    | AgentAction::RightClick { .. }
+            ) {
+                crate::safety::check_observed_commit(
+                    &inv.action,
+                    ax_snap_for_step.as_deref(),
+                    Some(&exec.task_ledger),
+                )?;
+            }
+            let press_guard = match bind_press(exec, &mut inv.action, snap.as_ref(), front_wid_now)
+            {
+                Ok(guard) => guard,
+                Err(reason) => {
+                    bridge::append_log(&format!(
+                        "[PERF] press=blocked reason={reason} step={step}"
+                    ));
+                    if !press_retries.retry(active_response_intent_rev) {
+                        stream_task.abort();
+                        exec.task_ledger
+                            .mark_paused("未能核对目标，已暂停。请指明要点的控件");
+                        return Ok(());
+                    }
+                    bridge::set_status(PillStatusCode::Thinking, "正在重新定位控件");
+                    skip_reason = "press_target";
+                    truncate_batch_after_wait = true;
+                    step_outputs.push((inv.call_id, format!("NOT CLICKED ({reason}). Inspect the fresh screen. Use the exact current AX id, name and center, or zoom. Ask if ambiguous.")));
+                    continue;
+                }
+            };
+            if press_guard.is_some() {
+                // An id-only echo can first resolve to the just-clicked
+                // control here, even when the model's raw point drifted.
+                if navigation_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.echoes(active_response_intent_rev, &inv.action))
+                {
+                    step_outputs.push((inv.call_id, "Already dispatched locally for this utterance. Verify the current viewport. Do not repeat.".into()));
+                    continue;
+                }
+                crate::safety::check_observed_commit(
+                    &inv.action,
+                    ax_snap_for_step.as_deref(),
+                    Some(&exec.task_ledger),
+                )?;
+            }
             let pre_bundle = host_front_bundle().or_else(|| front_bundle_now.clone());
             let pre_pid = host_front_pid().or(turn_front_pid);
             let pre_focused_input = host_focused_input(ax_snap_for_step.as_deref());
@@ -9042,6 +9787,7 @@ async fn flagship_steps(
                     final_commit: None,
                     dispatch_ctx: None,
                     barge_abort: None,
+                    press_guard: None,
                 }
             } else {
                 let mut g = LiveConfirmGate::for_execution(
@@ -9053,6 +9799,7 @@ async fn flagship_steps(
                 g.repeated_click = repeated_click;
                 g
             };
+            confirm_gate.press_guard = press_guard;
             // Carry the original WriteTicket PAST user confirmation right up to final OS dispatch,
             // re-sampling scene identity (including window_id & recipient_sig) AND attaching
             // unified WriteDispatchContext (input_flag_for_epoch + cursor_sync + TextLedger)!
@@ -9076,7 +9823,7 @@ async fn flagship_steps(
                 let commit_point = bound_point.clone();
                 let destination = if let Some(rev) = direct_click_rev {
                     use crate::pointing::ClickKind;
-                    let (kind, x, y, target) = match &inv.action {
+                    let (kind, x, y, _) = match &inv.action {
                         AgentAction::Click { x, y, target } => (ClickKind::Single, x, y, target),
                         AgentAction::DoubleClick { x, y, target } => {
                             (ClickKind::Double, x, y, target)
@@ -9103,13 +9850,7 @@ async fn flagship_steps(
                         ));
                         continue;
                     }
-                    let (x, y) = crate::live_runner::snap_to_ax_center(
-                        *x,
-                        *y,
-                        target,
-                        ax_snap_for_step.as_deref(),
-                    );
-                    Some(exec.display_geom().norm_to_logical(x, y))
+                    Some(exec.display_geom().norm_to_logical(*x, *y))
                 } else {
                     None
                 };
@@ -9216,6 +9957,31 @@ async fn flagship_steps(
             );
             let is_type_submit_bargeable =
                 matches!(inv.action, AgentAction::TypeText { submit: true, .. });
+            // High-risk outbound send guard under concurrent listen+act: if the user is
+            // currently mid-sentence, wait briefly for speech to finish before committing
+            // any outbound send so "先别发" / hold always beats the send action.
+            let is_sensitive_send =
+                is_type_submit_bargeable || write_ticket.as_ref().is_some_and(|t| t.is_send_action);
+            if is_sensitive_send && exec.user_speaking.load(Ordering::Acquire) {
+                let wait_until = tokio::time::Instant::now() + Duration::from_secs(3);
+                while exec.user_speaking.load(Ordering::Acquire)
+                    && tokio::time::Instant::now() < wait_until
+                    && !exec.token.load(Ordering::Acquire)
+                    && !exec.task_ledger.is_speech_frozen()
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                if exec.task_ledger.is_speech_frozen()
+                    || !audio_inbox.is_empty()
+                    || !deferred_audio_updates.is_empty()
+                {
+                    step_outputs.push((inv.call_id, SKIP_USER_SPOKE.into()));
+                    continue;
+                }
+            }
+            if inv.action.is_mutating_os_action() {
+                prefetched_snap = None;
+            }
             let action_barge_abort =
                 (is_speech_interruptible || is_type_submit_bargeable).then(|| {
                     let flag = Arc::new(AtomicBool::new(false));
@@ -9248,6 +10014,7 @@ async fn flagship_steps(
 
             let intercept_fn = exec.test_action_intercept.lock().clone();
             let mut mid_action_voice_barge = false;
+            let dispatch_started = Instant::now();
             let res = if let Some(mock_dispatch) = intercept_fn {
                 match crate::live_runner::enforce_live_action_guard_with(
                     &inv.action,
@@ -9259,6 +10026,14 @@ async fn flagship_steps(
                 )
                 .await
                 {
+                    Ok(())
+                        if confirm_gate
+                            .press_guard
+                            .as_ref()
+                            .is_some_and(|check| !check()) =>
+                    {
+                        Err(doudive_macos_sys::input::StaleClick.into())
+                    }
                     Ok(()) => {
                         let act_clone = inv.action.clone();
                         tokio::task::spawn_blocking(move || mock_dispatch(&act_clone))
@@ -9312,11 +10087,18 @@ async fn flagship_steps(
                         biased;
                         a = audio_inbox.recv(), if audio_inbox_open && captured_audio.is_none() => {
                             match a {
-                                Some(pkt) => {
+                                Some(pkt) if pkt.is_urgent() => {
                                     if let Some(flag) = &action_barge_abort {
                                         flag.store(true, Ordering::Release);
                                     }
                                     captured_audio = Some(pkt);
+                                }
+                                Some(pkt) => {
+                                    bridge::append_log(&format!(
+                                        "[VOICE] 动作执行中并发收到追加原声（{}ms），不中断安全动作，完成后自动合并",
+                                        pkt.duration_ms
+                                    ));
+                                    deferred_audio_updates.push_back(pkt);
                                 }
                                 None => audio_inbox_open = false,
                             }
@@ -9354,6 +10136,16 @@ async fn flagship_steps(
                     exec.task_ledger
                         .record_write_outcome(ticket, &desc, Ok(receipt));
                     working_memory.record_finding(receipt);
+                }
+            }
+            if let Err(err) = &res {
+                if err.is::<doudive_macos_sys::input::PartialDoubleClick>()
+                    && !mid_action_voice_barge
+                    && exec.task_ledger.current_ids().1 == active_response_intent_rev
+                {
+                    stream_task.abort();
+                    exec.task_ledger.mark_paused(err.to_string());
+                    return Ok(());
                 }
             }
             if mid_action_voice_barge {
@@ -9461,10 +10253,106 @@ async fn flagship_steps(
                 continue;
             }
             if res.is_ok() && inv.action.is_mutating_os_action() {
+                VoiceClock::returned(&mut voice_clock, exec, step, dispatch_started, "executor");
+                // Any successful OS mutation (scroll, click, hotkey, typing) advances the UI,
+                // so stale press-retry state and prior same-view draw guards must reset.
+                press_retries.clear();
+                last_screen_draw_view = None;
+                same_view_redraw_blocks = 0;
                 exec.voice_receipt("dispatch_returned");
+                // Overlap post-action settle + next-step perception capture with the trailing
+                // SSE/WS `response.completed` wait so Step N+1 starts with ~0ms capture overhead.
+                if !cfg!(test)
+                    && finished_proof.is_none()
+                    && !abandon_stream
+                    && !paused_for_ask_user
+                    && !document_only
+                    && article.is_none()
+                {
+                    let frames_bg = exec.frames.clone();
+                    let live_ax_bg = exec.live_ax.clone();
+                    let before_sig_bg = before_sig.clone();
+                    let enable_ax_bg = settings.enable_ax_tree;
+                    let is_mirror_bg = bridge::frontmost_bundle_id().as_deref()
+                        == Some("com.apple.ScreenContinuity");
+                    let is_canvas_bg = is_mirror_bg
+                        || ax_snap_for_step
+                            .as_ref()
+                            .is_none_or(|s| s.elements.len() <= 2);
+                    let had_nav_bg = matches!(
+                        inv.action,
+                        AgentAction::OpenApp { .. }
+                            | AgentAction::OpenUrl { .. }
+                            | AgentAction::Scroll { .. }
+                            | AgentAction::KeyHold { .. }
+                    );
+                    let had_click_bg = matches!(
+                        inv.action,
+                        AgentAction::Click { .. }
+                            | AgentAction::DoubleClick { .. }
+                            | AgentAction::RightClick { .. }
+                            | AgentAction::AxPress { .. }
+                            | AgentAction::TypeText { submit: true, .. }
+                    );
+                    let (min_ms, quiet_ms, max_ms) = settle_profile_for_step(
+                        is_mirror_bg,
+                        is_canvas_bg,
+                        had_nav_bg,
+                        had_click_bg,
+                    );
+                    let pf_pid = bridge::frontmost_app_info().map(|(pid, _)| pid);
+                    let pf_wid = bridge::frontmost_window_id();
+                    let pf_profile = AdaptiveJpegProfile {
+                        max_width: 1440,
+                        quality: 82,
+                    };
+                    let handle = tokio::spawn(async move {
+                        if !before_sig_bg.is_empty() {
+                            let _ = frames_bg
+                                .wait_for_settle(&before_sig_bg, min_ms, quiet_ms, max_ms)
+                                .await;
+                        }
+                        capture_live_desktop_snapshot_with_opts(
+                            &frames_bg,
+                            &live_ax_bg,
+                            pf_profile,
+                            enable_ax_bg,
+                            false,
+                            false,
+                            false,
+                        )
+                        .await
+                    });
+                    prefetched_snap = Some(PrefetchedSnapshot {
+                        egress_epoch: egress_epoch_now,
+                        front_pid: pf_pid,
+                        front_wid: pf_wid,
+                        max_width: pf_profile.max_width,
+                        handle: Some(handle),
+                    });
+                }
             }
             if let Err(err) = &res {
                 let err_str = err.to_string();
+                if matches!(
+                    inv.action,
+                    AgentAction::Click { .. }
+                        | AgentAction::DoubleClick { .. }
+                        | AgentAction::RightClick { .. }
+                ) && err.is::<doudive_macos_sys::input::StaleClick>()
+                {
+                    bridge::append_log("[PERF] press=blocked reason=hover_changed");
+                    if bound_point.is_some() || !press_retries.retry(active_response_intent_rev) {
+                        stream_task.abort();
+                        exec.task_ledger
+                            .mark_paused("控件已变化，未点击。请重新指明目标");
+                        return Ok(());
+                    }
+                    skip_reason = "press_changed";
+                    truncate_batch_after_wait = true;
+                    step_outputs.push((inv.call_id, "NOT CLICKED. Hover changed the target. Inspect the fresh screen and re-check the control before acting.".into()));
+                    continue;
+                }
                 if err_str.starts_with("POINT_CHANGED:") {
                     exec.task_ledger
                         .mark_paused("指向的控件已变化，未执行点击。请重新指明目标");
@@ -9969,6 +10857,9 @@ async fn flagship_steps(
                 exec.task_ledger.mark_all_sent_corrections_fallback();
                 // Commit escalation cooldown & reset oscillation only when the recovery model
                 // actually completed a turn (never consume quota when aborted by voice interrupt).
+                if verify_finish_this_step {
+                    pending_finish_verification = false;
+                }
                 if volc_escalate_evolving {
                     let only_observe = executed == 0
                         && !comp.tool_calls.is_empty()
@@ -10015,6 +10906,29 @@ async fn flagship_steps(
                     Ok((Ok(_), _)) => unreachable!(),
                 };
                 exec.task_ledger.mark_all_sent_corrections_fallback();
+                if err.is::<doudive_ark::TruncatedOutput>()
+                    && !truncation_retried_this_step
+                    && executed == 0
+                {
+                    truncation_retried_this_step = true;
+                    initial_voice = was_initial_voice;
+                    retry_audio_ms = step_audio_interrupt_ms;
+                    if verify_finish_this_step {
+                        pending_finish_verification = true;
+                    }
+                    bridge::append_log(
+                        "[WARN] 模型输出触及 max_output_tokens 截断，本步单次提额至 4096 重试（不消耗升档/重试配额）",
+                    );
+                    prev_response_id = None;
+                    pending_outputs.clear();
+                    cumulative_chain_input_tokens = 0;
+                    chain_contains_raw_audio = false;
+                    chain_word_tool = None;
+                    chain_memory_tool = None;
+                    step = step.saturating_sub(1);
+                    effective_steps = effective_steps.saturating_sub(1);
+                    continue;
+                }
                 retries += 1;
                 if retries > FLAGSHIP_STREAM_RETRIES {
                     remember_actions(exec, &action_history);
@@ -10046,6 +10960,23 @@ async fn flagship_steps(
             }
         };
         retries = 0;
+        truncation_retried_this_step = false;
+        // Capture a 4-line Slow->Fast tactical plan emitted in prose when a recovery model did
+        // not already store one via `record_intent(notes=...)` on this step.
+        if slow_handoff_turn
+            && working_memory
+                .active_slow_plan
+                .as_ref()
+                .is_none_or(|p| p.set_at_step != step)
+        {
+            if let Some(plan) = extract_slow_handoff_plan(&comp.full_text) {
+                working_memory.record_slow_plan(&plan, step);
+                bridge::append_log(&format!(
+                    "[PLAN] 从强模型正文提取破局交接计划（step={step}）：{}",
+                    clip(&plan, 120)
+                ));
+            }
+        }
         // An aborted Ark request may roll back to an earlier response ID.
         // Mark audio delivered only after the corresponding turn completed.
         if step_has_native_audio {
@@ -10322,12 +11253,19 @@ async fn flagship_steps(
         // a verified batch but never ask for a redundant done() or caption.
         if finished_proof.is_none()
             && ((only_marks
-                && !turn_capability.allows_os_mutation()
+                && (!turn_capability.allows_os_mutation()
+                    || (presented_brief_in_turn
+                        && executed == 0
+                        && !goal_requests_os_followup(
+                            &current_goal,
+                            &working_memory.primary_objective,
+                        )))
                 && !exec.task_ledger.presentation().point)
                 || (article.is_some() && presented_brief_in_turn && executed == 0))
             && exec.task_ledger.current_ids() == response_ids
             && user_updates.is_empty()
             && inbox.is_empty()
+            && deferred_audio_updates.is_empty()
         {
             finished_proof = exec
                 .task_ledger
@@ -10365,6 +11303,7 @@ async fn flagship_steps(
                             && inbox.is_empty()
                             && audio_inbox.is_empty()
                             && pending_audio_update.is_none()
+                            && deferred_audio_updates.is_empty()
                             && !exec.task_ledger.is_speech_frozen()
                             && !exec.task_ledger.has_any_unapplied_correction() =>
                     {
@@ -10406,6 +11345,7 @@ async fn flagship_steps(
             if user_updates.is_empty()
                 && inbox.is_empty()
                 && pending_audio_update.is_none()
+                && deferred_audio_updates.is_empty()
                 && !exec.task_ledger.is_speech_frozen()
                 && !exec.task_ledger.has_any_unapplied_correction()
             {
@@ -10572,6 +11512,7 @@ async fn flagship_steps(
                 && inbox.is_empty()
                 && user_updates.is_empty()
                 && pending_audio_update.is_none()
+                && deferred_audio_updates.is_empty()
                 && !exec.task_ledger.is_speech_frozen()
                 && !exec.task_ledger.has_any_unapplied_correction()
             {
@@ -10701,7 +11642,12 @@ async fn flagship_steps(
             cumulative_chain_input_tokens = 0;
         }
 
-        if executed > 0 && !before_sig.is_empty() {
+        let prefetch_covers_settle = prefetched_snap.is_some()
+            && pending_audio_update.is_none()
+            && deferred_audio_updates.is_empty()
+            && user_updates.is_empty()
+            && inbox.is_empty();
+        if executed > 0 && !before_sig.is_empty() && !prefetch_covers_settle {
             let settle_start = Instant::now();
             let is_mirror_front =
                 bridge::frontmost_bundle_id().as_deref() == Some("com.apple.ScreenContinuity");
@@ -10725,6 +11671,8 @@ async fn flagship_steps(
                     .await;
             }
             previous_settle_ms = settle_start.elapsed().as_millis() as i64;
+        } else if prefetch_covers_settle {
+            previous_settle_ms = 0;
         }
         if step_had_watch && executed == 0 {
             effective_steps = effective_steps.saturating_sub(1);
@@ -10734,6 +11682,13 @@ async fn flagship_steps(
             .take()
             .or_else(|| snap.as_ref().map(|s| s.luma_sig.clone()))
             .unwrap_or_default();
+        prev_step_jpeg = if !document_only && article.is_none() {
+            snap.as_ref()
+                .filter(|s| !s.jpeg.is_empty())
+                .map(|s| (Arc::clone(&s.jpeg), egress_epoch_now))
+        } else {
+            None
+        };
         if !step_osc_candidates.is_empty() {
             let window_progressed =
                 host_front_pid() != front_pid_now || host_front_window_id() != front_wid_now;
@@ -10758,7 +11713,9 @@ async fn flagship_steps(
                 }
             }
         }
-        bridge::set_status(PillStatusCode::Thinking, "Working · 核对画面");
+        if let Some(micro) = live_micro_intent.as_deref() {
+            bridge::set_status(PillStatusCode::Thinking, &format!("Working · {micro}"));
+        }
     }
 
     bridge::append_log(&format!(

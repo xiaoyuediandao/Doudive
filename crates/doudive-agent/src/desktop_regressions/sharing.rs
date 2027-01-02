@@ -1,6 +1,79 @@
 use super::*;
 
 #[tokio::test]
+async fn transient_window_change_discards_staged_pixels_and_resumes_once() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (rt, li, dir, log) = fixture("reobserve").await;
+    let text = "点击设置并停在那里";
+    let run = Trial::new(
+        "reobserve_window",
+        text,
+        "全屏共享，连接期间前台窗口切换，随后到达新帧",
+        "旧画面不外发，基于新帧只点一次，同一任务完成",
+    );
+    push_scene(&rt, 0, 1., 21);
+    let jpeg = || STANDARD.encode(&*rt.frames.latest().unwrap().jpeg(1440, 82).unwrap());
+    let old = jpeg();
+    rt.submit_turn(UserInputTurn::Text(text.into()));
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(3), li.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    let task = rt.task_ledger.current_ids();
+    rt.test_scene_override.lock().as_mut().unwrap().window_id = Some(302);
+    let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    push_scene(&rt, 0, 1., 219);
+    let new = jpeg();
+    assert_ne!(old, new);
+    let req = tokio::select! {
+        _ = wait_for_outer_turn(&rt, Duration::from_secs(3)) => None,
+        msg = ws.next() => msg.and_then(Result::ok).and_then(|m| m.into_text().ok())
+    };
+    let Some(req) = req else {
+        panic!("task ended before fresh observation: {:?}", rt.last_error());
+    };
+    assert!(
+        !req.contains(&old) && req.contains(&new),
+        "only the fresh frame may leave"
+    );
+    assert!(log.lock().is_empty());
+    send_ws_turn(
+        &mut ws,
+        "r1",
+        vec![fn_call_item(
+            "a",
+            "gui_click",
+            json!({"x":650,"y":350,"target":"设置"}),
+        )],
+        None,
+    )
+    .await;
+    let _ = request(&mut ws).await;
+    send_ws_turn(&mut ws, "r2", vec![done("d", "已点击设置。")], None).await;
+    wait_for_outer_turn(&rt, Duration::from_secs(3)).await;
+    let trace = log.lock().clone();
+    let phase = rt.task_ledger.current_phase();
+    let ok = task.0 == rt.task_ledger.current_ids().0
+        && !rt
+            .last_tip()
+            .is_some_and(|tip| tip.contains("已停止") || tip.contains("已变化"))
+        && matches!(phase, Some(TaskPhase::Done { .. }))
+        && trace.len() == 1
+        && rt.last_error().is_none();
+    run.finish(
+        json!(["window 301", "window 302", "new pixels", trace]),
+        phase,
+        "done",
+        trace.len().saturating_sub(1),
+        1,
+        ok,
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn revoked_share_blocks_read_only_desktop_qa_too() {
     const Q: &str = "这个页面上有哪些栏目";
     for fault in ["revoked", "sensitive", "after_stop", "during"] {

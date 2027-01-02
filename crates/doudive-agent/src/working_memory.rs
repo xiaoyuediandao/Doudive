@@ -16,6 +16,8 @@ const MAX_CONSTRAINTS: usize = 8;
 const MAX_LOCATIONS: usize = 12;
 const MAX_FINDINGS: usize = 16;
 const MAX_FINDING_CHARS: usize = 260;
+const MAX_SLOW_PLAN_CHARS: usize = 260;
+const SLOW_PLAN_TTL_STEPS: usize = 5;
 const MAX_FAILURES: usize = 8;
 const MAX_VISITED_TARGETS: usize = 12;
 const MAX_RECENT_STEPS: usize = 12;
@@ -64,6 +66,12 @@ fn extract_constraint_clauses(text: &str) -> Vec<String> {
     found
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlowPlan {
+    pub text: String,
+    pub set_at_step: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TaskWorkingMemory {
     pub primary_objective: String,
@@ -75,6 +83,10 @@ pub(crate) struct TaskWorkingMemory {
     /// Model-authored cross-page / cross-app observation notes (clearly labeled as notes, not
     /// system-verified completion proof).
     pub observation_notes: Vec<String>,
+    /// Latest bounded tactical handoff emitted by a slow/strong recovery model for subsequent fast
+    /// steps (`Remaining / Subgoal / Next / Finish only when`). Expires automatically after TTL
+    /// steps or on any user amendment.
+    pub active_slow_plan: Option<SlowPlan>,
     /// `(action_summary, count)` for failed or no-effect operations.
     pub failed_actions: Vec<(String, u32)>,
     /// `(normalized_target, visit_count)` for clicked cards/controls so chain compactions never
@@ -131,6 +143,33 @@ impl TaskWorkingMemory {
         for c in extract_constraint_clauses(&clean) {
             self.record_constraint(&c);
         }
+        // Any mid-task user amendment supersedes an earlier slow tactical plan.
+        self.clear_slow_plan();
+    }
+
+    pub(crate) fn record_slow_plan(&mut self, plan: &str, step: usize) {
+        let clean = clip_chars(plan, MAX_SLOW_PLAN_CHARS);
+        if clean.is_empty() {
+            return;
+        }
+        self.active_slow_plan = Some(SlowPlan {
+            text: clean,
+            set_at_step: step,
+        });
+    }
+
+    pub(crate) fn prune_slow_plan(&mut self, current_step: usize) {
+        if self
+            .active_slow_plan
+            .as_ref()
+            .is_some_and(|p| current_step.saturating_sub(p.set_at_step) > SLOW_PLAN_TTL_STEPS)
+        {
+            self.active_slow_plan = None;
+        }
+    }
+
+    pub(crate) fn clear_slow_plan(&mut self) {
+        self.active_slow_plan = None;
     }
 
     pub(crate) fn record_constraint(&mut self, constraint: &str) {
@@ -261,6 +300,12 @@ impl TaskWorkingMemory {
                 self.constraints.join("；")
             ));
         }
+        if let Some(plan) = &self.active_slow_plan {
+            lines.push(format!(
+                "- 强模型破局交接计划（请沿此战术连续推进，达到验收依据再结束）：{}",
+                plan.text
+            ));
+        }
         if !self.visited_locations.is_empty() {
             lines.push(format!(
                 "- 已探索的应用/页面：{}",
@@ -277,6 +322,12 @@ impl TaskWorkingMemory {
             lines.push(format!(
                 "- 已核实工具回执：{}",
                 self.verified_findings.join("；")
+            ));
+        }
+        if let Some(plan) = &self.active_slow_plan {
+            lines.push(format!(
+                "- 强模型破局交接计划（请沿此战术推进，达到验收依据再结束）：{}",
+                plan.text
             ));
         }
         format!(
@@ -339,6 +390,12 @@ impl TaskWorkingMemory {
             lines.push(format!(
                 "- 必须遵守的约束/禁忌：{}",
                 self.constraints.join("；")
+            ));
+        }
+        if let Some(plan) = &self.active_slow_plan {
+            lines.push(format!(
+                "- 强模型破局交接计划（请沿此战术连续推进，达到验收依据再结束）：{}",
+                plan.text
             ));
         }
         if !self.visited_locations.is_empty() {
@@ -503,5 +560,33 @@ mod tests {
         let rebased = mem.render_for_prompt(true);
         assert!(rebased.contains("已点开/查看过的目标"));
         assert!(rebased.contains("Doubao-Seed-Realtime-1.0 ×2"));
+    }
+
+    #[test]
+    fn slow_plan_survives_rebase_expires_after_ttl_and_clears_on_amendment() {
+        let mut mem = TaskWorkingMemory::new("整理商品列表并导出");
+        mem.record_slow_plan(
+            "Remaining: 打开筛选并导出 | Subgoal: 点击筛选菜单 | Next: 点击右上角筛选 | Finish only when: 表格文件生成",
+            3,
+        );
+        // Hot unbroken chain stays lean (does not repeat full tactical plan every turn).
+        assert!(!mem.render_for_prompt(false).contains("强模型破局交接计划"));
+        // Broken-chain rebase right after escalation carries the tactical plan.
+        let rebased = mem.render_for_prompt(true);
+        assert!(rebased.contains("强模型破局交接计划"));
+        assert!(rebased.contains("Finish only when: 表格文件生成"));
+
+        // Still valid within TTL (step 8 - step 3 == 5).
+        mem.prune_slow_plan(8);
+        assert!(mem.active_slow_plan.is_some());
+        // Expires once past TTL (step 9 - step 3 == 6 > 5).
+        mem.prune_slow_plan(9);
+        assert!(mem.active_slow_plan.is_none());
+
+        // Mid-task user amendment immediately clears any stale slow plan.
+        mem.record_slow_plan("Remaining: 导出第二页", 9);
+        assert!(mem.active_slow_plan.is_some());
+        mem.record_amendment("算了先别导出，直接告诉我最低价");
+        assert!(mem.active_slow_plan.is_none());
     }
 }

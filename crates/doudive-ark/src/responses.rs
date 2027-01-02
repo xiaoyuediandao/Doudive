@@ -67,6 +67,29 @@ fn should_send_explicit_cache(enable_session_cache: bool, explicit_requested: bo
 
 /// Upper bound for action turns in `ModelSpeed::Fastest` so zero-thinking responses stay crisp.
 const FASTEST_MAX_ACTION_TOKENS: u32 = 1536;
+/// Upper bound when retrying a turn whose previous response hit `incomplete(max_output_tokens)`.
+const TRUNCATION_RETRY_MAX_TOKENS: u32 = 4096;
+
+/// Returned when a Responses stream stops early with `incomplete_details.reason == "max_output_tokens"`.
+/// Callers can recognize this typed error and perform a single bounded budget bump when no OS action
+/// has been dispatched yet.
+#[derive(Debug, Clone)]
+pub struct TruncatedOutput {
+    pub transport: &'static str,
+    pub requested_max_tokens: Option<u32>,
+}
+
+impl std::fmt::Display for TruncatedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} 未完成请求 response.incomplete (max_output_tokens)",
+            self.transport
+        )
+    }
+}
+
+impl std::error::Error for TruncatedOutput {}
 
 fn effective_max_output_tokens(speed: ModelSpeed, requested: Option<u32>) -> Option<u32> {
     match (speed, requested) {
@@ -75,6 +98,17 @@ fn effective_max_output_tokens(speed: ModelSpeed, requested: Option<u32>) -> Opt
         (_, Some(n)) => Some(n),
         (_, None) => None,
     }
+}
+
+fn effective_max_output_tokens_with_options(
+    speed: ModelSpeed,
+    requested: Option<u32>,
+    allow_truncation_bump: bool,
+) -> Option<u32> {
+    if allow_truncation_bump {
+        return requested.map(|n| n.min(TRUNCATION_RETRY_MAX_TOKENS));
+    }
+    effective_max_output_tokens(speed, requested)
 }
 
 /// An isolated voice verification. Do not infer the format from input bytes.
@@ -246,6 +280,9 @@ pub struct InferenceOptions {
     /// and prunes 15 redundant/overlapping legacy annotation & alias tools to slash prefix tokens
     /// (~75% smaller) and eliminate model tool-selection confusion.
     pub skydive_compact_tools: bool,
+    /// Single-shot opt-in set only when retrying after `TruncatedOutput` so even `Fastest` turns
+    /// can temporarily exceed `FASTEST_MAX_ACTION_TOKENS` (up to 4096) without relaxing normal runs.
+    pub allow_truncation_bump: bool,
 }
 
 impl InferenceOptions {
@@ -1092,7 +1129,11 @@ impl ResponsesClient {
         if let Some(prev) = prev_id {
             body["previous_response_id"] = Value::String(prev);
         }
-        if let Some(max_tok) = effective_max_output_tokens(req.speed, req.max_output_tokens) {
+        if let Some(max_tok) = effective_max_output_tokens_with_options(
+            req.speed,
+            req.max_output_tokens,
+            options.allow_truncation_bump,
+        ) {
             body["max_output_tokens"] = Value::from(max_tok);
         }
 
@@ -1141,6 +1182,10 @@ impl ResponsesClient {
         enable_session_cache: bool,
         tx: Option<mpsc::UnboundedSender<StreamEvent>>,
     ) -> Result<TurnCompletion> {
+        let requested_max_tokens = body
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
         let url = format!("{}/responses", self.base_url);
         if !openai_mode
             && body.get("service_tier") == Some(&json!("fast"))
@@ -1306,11 +1351,18 @@ impl ResponsesClient {
                         break 'receive;
                     }
                     "error" | "response.failed" | "response.incomplete" => {
-                        let mut code = error_code(ev.get("response").unwrap_or(&ev));
-                        if let Some(reason) = ev
+                        let reason = ev
                             .pointer("/response/incomplete_details/reason")
-                            .and_then(Value::as_str)
-                        {
+                            .and_then(Value::as_str);
+                        if etype == "response.incomplete" && reason == Some("max_output_tokens") {
+                            return Err(TruncatedOutput {
+                                transport: if openai_mode { "OpenAI" } else { "方舟" },
+                                requested_max_tokens,
+                            }
+                            .into());
+                        }
+                        let mut code = error_code(ev.get("response").unwrap_or(&ev));
+                        if let Some(reason) = reason {
                             code = reason
                                 .chars()
                                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -1609,7 +1661,11 @@ pub(crate) fn build_turn_body(
     if let Some(prev) = &req.previous_response_id {
         body["previous_response_id"] = Value::String(prev.clone());
     }
-    if let Some(max_tok) = effective_max_output_tokens(req.speed, req.max_output_tokens) {
+    if let Some(max_tok) = effective_max_output_tokens_with_options(
+        req.speed,
+        req.max_output_tokens,
+        options.allow_truncation_bump,
+    ) {
         body["max_output_tokens"] = Value::from(max_tok);
     }
     Ok(body)
@@ -2172,6 +2228,18 @@ mod tests {
         assert_eq!(
             effective_max_output_tokens(ModelSpeed::Deep, Some(6144)),
             Some(6144)
+        );
+        assert_eq!(
+            effective_max_output_tokens_with_options(ModelSpeed::Fastest, Some(4096), false),
+            Some(FASTEST_MAX_ACTION_TOKENS)
+        );
+        assert_eq!(
+            effective_max_output_tokens_with_options(ModelSpeed::Fastest, Some(4096), true),
+            Some(4096)
+        );
+        assert_eq!(
+            effective_max_output_tokens_with_options(ModelSpeed::Fastest, Some(8192), true),
+            Some(TRUNCATION_RETRY_MAX_TOKENS)
         );
         assert_eq!(
             extract_output_text(&json!({"output":[

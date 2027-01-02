@@ -253,6 +253,13 @@ async fn marker_reply_fault(fault: &str, reason: &str) {
         rt.stop_active_task();
     }
     let cleared = rt.test_visible_marker.load(Ordering::Acquire) == 0;
+    if matches!(fault, "switch_window" | "move_display" | "scroll" | "zoom") {
+        let tip = rt.last_tip().unwrap_or_default();
+        assert!(
+            tip.contains("未能标注") && tip.contains("目标页面重试") && !tip.contains("已停止"),
+            "{tip}"
+        );
+    }
     let ok = !rt.is_task_running()
         && visible == ok_reply
         && cleared

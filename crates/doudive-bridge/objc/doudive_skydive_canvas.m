@@ -298,7 +298,7 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
     // Render every spatial tag inside a sleek Dark Obsidian badge pill with 0.5pt specular edge
     // so tags NEVER print raw unboxed black ink on top of webpage text!
     NSRect pillRect = NSInsetRect(self.bounds, 6.0, 6.0);
-    CGFloat radius = MIN(9.5, floor(NSHeight(pillRect) * 0.5));
+    CGFloat radius = MIN(12.0, floor(NSHeight(pillRect) * 0.5));
     NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:radius yRadius:radius];
     [NSGraphicsContext saveGraphicsState];
     NSShadow *sh = [[NSShadow alloc] init];
@@ -313,7 +313,7 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
     pill.lineWidth = 0.75;
     [pill stroke];
 
-    NSRect textRect = NSInsetRect(pillRect, 10.0, 4.0);
+    NSRect textRect = NSInsetRect(pillRect, 13.0, 6.0);
     [self.attributed drawWithRect:textRect
                           options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
 }
@@ -351,7 +351,7 @@ static BOOL DDSkydiveQueryWindowRect(uint32_t windowId, CGRect *outRect) {
 - (void)drawRect:(NSRect)dirtyRect {
     NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.25,.25)
                                                        xRadius:self.radius yRadius:self.radius];
-    [DDSkydiveColor(@"#34363B",NSColor.darkGrayColor) setFill];
+    [DDSkydiveColor(@"#2B2E34",NSColor.darkGrayColor) setFill];
     [shape fill];
     [[NSColor.whiteColor colorWithAlphaComponent:.26] setStroke];
     shape.lineWidth=.5;
@@ -371,7 +371,6 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
 @property (nonatomic, assign) BOOL darkBg;
 @property (nonatomic, assign) CGFloat logicalTopX;
 @property (nonatomic, assign) CGFloat logicalTopY;
-@property (nonatomic, assign) CGFloat cardWidth;
 @property (nonatomic, assign) CGFloat requestedRadius;
 @property (nonatomic, copy) NSString *copyableText;
 @property (nonatomic, assign) NSUInteger copyFeedbackRevision;
@@ -1107,6 +1106,34 @@ static NSString *DDSkydiveStripTrailingDot(NSString *raw) {
     return s;
 }
 
+// Parse only paired inline delimiters. Literal code never becomes a symbol
+// or a bold span. The separate copy source retains the original characters.
+static NSMutableAttributedString *DDCardText(NSString *text, NSFont *font, NSColor *ink, BOOL dark) {
+    NSMutableAttributedString *result = [NSMutableAttributedString new];
+    static NSRegularExpression *code;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        code = [NSRegularExpression regularExpressionWithPattern:@"(?<!`)`([^`\r\n]+)`(?!`)" options:0 error:nil];
+    });
+    NSUInteger at = 0;
+    for (NSTextCheckingResult *token in [code matchesInString:text options:0 range:NSMakeRange(0,text.length)]) {
+        NSRange before = NSMakeRange(at, token.range.location - at);
+        if (before.length) [result appendAttributedString:DDSkydiveRichText(
+            [text substringWithRange:before], font, ink, NSTextAlignmentLeft, 4, NO, dark)];
+        NSString *value = [text substringWithRange:[token rangeAtIndex:1]];
+        NSFont *face = [value containsString:@"://"]
+            ? [NSFont systemFontOfSize:font.pointSize weight:NSFontWeightMedium]
+            : [NSFont monospacedSystemFontOfSize:font.pointSize - 1 weight:NSFontWeightMedium];
+        [result appendAttributedString:[[NSAttributedString alloc] initWithString:value attributes:@{
+            NSFontAttributeName:face, NSForegroundColorAttributeName:DDSkydiveColor(dark ? @"#9DE4D0" : @"#006653",ink)
+        }]];
+        at = NSMaxRange(token.range);
+    }
+    if (at < text.length) [result appendAttributedString:DDSkydiveRichText(
+        [text substringFromIndex:at], font, ink, NSTextAlignmentLeft, 4, NO, dark)];
+    return result;
+}
+
 // Decorative checkmarks must not turn a qualification into a success.
 static BOOL DDCardNeedsNeutralMark(NSString *text) {
     if (!text.length) return NO;
@@ -1145,7 +1172,7 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
         ? [NSColor colorWithSRGBRed:0.96 green:0.97 blue:0.99 alpha:0.92]
         : [NSColor colorWithSRGBRed:0.13 green:0.15 blue:0.20 alpha:0.90];
     NSColor *secondaryInk = darkBg
-        ? [NSColor colorWithSRGBRed:0.80 green:0.84 blue:0.90 alpha:0.80]
+        ? [NSColor colorWithSRGBRed:0.80 green:0.85 blue:0.91 alpha:0.98]
         : [NSColor colorWithSRGBRed:0.32 green:0.36 blue:0.44 alpha:0.80];
 
     NSMutableAttributedString *headerDoc = [[NSMutableAttributedString alloc] init];
@@ -1172,33 +1199,38 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
             }
         }
         NSFont *tf = DDSkydiveFont(titleStyle, 0, YES);
-        if (tf.pointSize > 15.0) tf = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
-        [headerDoc appendAttributedString:DDSkydiveRichText(decoratedTitle, tf, primaryInk, NSTextAlignmentLeft, 2.5, NO, darkBg)];
+        tf = [NSFont systemFontOfSize:MIN(22, MAX(20, tf.pointSize)) weight:NSFontWeightSemibold];
+        [headerDoc appendAttributedString:DDCardText(decoratedTitle, tf, primaryInk, darkBg)];
         [copyLines addObject:title];
     }
+    // The subtitle can use the full card width below the title and scroll
+    // with the answer. Long endpoints no longer compete with hover buttons.
     if (subtitle.length) {
-        if (headerDoc.length) [headerDoc appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-        NSFont *sf = DDSkydiveFont(@"subheadline", 12.0, NO);
-        NSMutableAttributedString *sub = [DDSkydiveRichText(subtitle, sf, secondaryInk, NSTextAlignmentLeft, 2.5, NO, darkBg) mutableCopy];
-        NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-        p.paragraphSpacingBefore = 2.5;
-        p.lineSpacing = 2.5;
+        NSFont *sf = [NSFont systemFontOfSize:17 weight:NSFontWeightMedium];
+        NSMutableAttributedString *sub = DDCardText(subtitle, sf, secondaryInk, darkBg);
+        NSMutableParagraphStyle *p = [NSMutableParagraphStyle new];
+        p.lineSpacing = 4;
+        p.paragraphSpacing = 10;
         [sub addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, sub.length)];
-        [headerDoc appendAttributedString:sub];
+        [bodyDoc appendAttributedString:sub];
         [copyLines addObject:subtitle];
     }
     if (body.length) {
-        NSFont *bf = DDSkydiveFont(@"body", 13.5, NO);
-        NSMutableAttributedString *bd = [DDSkydiveRichText(body, bf, bodyInk, NSTextAlignmentLeft, 4.5, NO, darkBg) mutableCopy];
-        NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-        p.lineSpacing = 4.5;
-        p.paragraphSpacing = 4.5;
-        [bd addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, bd.length)];
-        [bodyDoc appendAttributedString:bd];
+        NSFont *bf = [NSFont systemFontOfSize:18 weight:NSFontWeightRegular];
+        for (NSString *line in [body componentsSeparatedByString:@"\n"]) {
+            if (bodyDoc.length) [bodyDoc appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+            NSMutableAttributedString *bd = DDCardText(line, bf, bodyInk, darkBg);
+            NSMutableParagraphStyle *p = [NSMutableParagraphStyle new];
+            p.lineSpacing = 4;
+            p.paragraphSpacing = 8;
+            if ([line hasPrefix:@"• "]) p.headIndent = [@"• " sizeWithAttributes:@{NSFontAttributeName:bf}].width;
+            [bd addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, bd.length)];
+            [bodyDoc appendAttributedString:bd];
+        }
         [copyLines addObject:body];
     }
     if (items.count) {
-        NSFont *itf = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+        NSFont *itf = [NSFont systemFontOfSize:18 weight:NSFontWeightRegular];
         NSString *checkGreen = darkBg ? @"#2ED39F" : @"#16A34A";
         // In descriptive lists these are bullets, never task receipts. A
         // pending, failed or interactive row keeps its own state indicator.
@@ -1240,12 +1272,12 @@ static void DDSkydiveComposePlatterDocs(NSDictionary *el,
                     prefixed = hasOwnLead ? line : [NSString stringWithFormat:@"•  %@", line];
                 }
             }
-            NSMutableAttributedString *li = [DDSkydiveRichText(prefixed, itf, bodyInk, NSTextAlignmentLeft, 4.5, NO, darkBg) mutableCopy];
+            NSMutableAttributedString *li = DDCardText(prefixed, itf, bodyInk, darkBg);
             NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
-            p.paragraphSpacingBefore = idx || body.length ? 5 : 0;
-            p.headIndent = hasOwnLead ? 20 : 13;
-            p.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:20 options:@{}]];
-            p.lineSpacing = 3;
+            p.paragraphSpacingBefore = idx ? 8 : 0;
+            p.headIndent = hasOwnLead ? 28 : 18;
+            p.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:28 options:@{}]];
+            p.lineSpacing = 4;
             [li addAttribute:NSParagraphStyleAttributeName value:p range:NSMakeRange(0, li.length)];
             [bodyDoc appendAttributedString:li];
             [copyLines addObject:line];
@@ -1267,6 +1299,11 @@ static CGFloat DDPlatterTextHeight(NSTextField *field, NSAttributedString *text,
     return ceil(s.height) + 2;
 }
 
+// The final layout can have wider bounds than its streaming placeholder.
+static CGFloat DDPlatterWidth(NSDictionary *el) {
+    return MAX(220, MIN(600, fabs([el[@"x2"] doubleValue] - [el[@"x1"] doubleValue])));
+}
+
 static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *el, BOOL streaming) {
     NSAttributedString *header = nil, *body = nil;
     NSString *plain = nil;
@@ -1276,24 +1313,39 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
     BOOL canFold = body.length && (header.length || [body.string containsString:@"\n"] || body.length > 42);
     if (!canFold && !streaming) panel.collapsed = NO;
     BOOL folded = canFold && panel.collapsed;
-    const CGFloat x = 16, pad = 12, controls = canFold ? 76 : 48;
-    CGFloat maxW = MAX(220, panel.cardWidth);
+    const CGFloat x = 20, pad = 16, controls = canFold ? 96 : 62;
+    NSScreen *screen = DDSkydiveScreenForRect(panel.logicalTopX + 1, panel.logicalTopY + 1, NULL);
+    NSRect safe = screen ? NSInsetRect(screen.visibleFrame,14,14) : NSZeroRect;
+    safe.size.height = MAX(100, safe.size.height - 44);
+    CGFloat maxW = DDPlatterWidth(el);
+    if (screen) maxW = MIN(maxW, NSWidth(safe));
+    CGFloat maxH = screen ? MIN(440, MIN(NSHeight(safe), floor(NSHeight(screen.frame)*.56))) : 440;
     CGFloat headerW = header.length ? ceil(header.size.width) + controls + 6 : 0;
-    CGFloat bodyW = body.length ? ceil(body.size.width) + 11 : 0;
-    CGFloat w = MIN(maxW, MAX(canFold ? 210 : 156, MAX(headerW, bodyW) + 2*x));
+    CGFloat bodyW = body.length ? ceil(body.size.width) + 10 : 0;
+    CGFloat desired = MAX(headerW, bodyW + (!header.length && !canFold ? controls : 0));
+    CGFloat w = MIN(maxW, MAX(canFold ? 220 : 170, desired + 2*x));
     CGFloat innerW = w - 2*x;
-    CGFloat hh = MIN(140, DDPlatterTextHeight(panel.headerField, header, innerW-controls));
-    CGFloat bh = DDPlatterTextHeight(panel.bodyField, body, innerW);
+    CGFloat hh = DDPlatterTextHeight(panel.headerField, header, innerW-controls);
+    // A long heading must remain reachable even in a narrow display.
+    if (!folded && hh > MIN(78, maxH * .45)) {
+        NSMutableAttributedString *scrolling = [header mutableCopy];
+        if (body.length) {
+            [scrolling appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+            [scrolling appendAttributedString:body];
+        }
+        header = nil;
+        body = scrolling;
+        bodyW = CGFLOAT_MAX;
+        hh = 0;
+    }
     BOOL shelf = !header.length && (canFold || bodyW > innerW-controls);
-    CGFloat y = header.length ? pad+hh+(body.length ? 4 : 0) : (shelf ? 36 : pad);
-    CGFloat h = folded ? 44 : MIN(440, MAX(44, y+bh+pad+(header.length ? 2 : 0)));
-    if (header.length && !body.length) h = MAX(44, hh+2*pad);
+    CGFloat bw = !header.length && !shelf ? innerW-controls : innerW;
+    CGFloat bh = DDPlatterTextHeight(panel.bodyField, body, bw);
+    CGFloat y = header.length ? pad+hh+(body.length ? 8 : 0) : (shelf ? 46 : pad);
+    CGFloat h = folded ? 52 : MIN(maxH, MAX(52, y+bh+pad));
     CGFloat radius = MIN(panel.requestedRadius, floor(h/2));
-    NSScreen *screen = DDSkydiveScreenForRect(panel.logicalTopX+w/2, panel.logicalTopY+h/2, NULL);
     NSRect frame = DDSkydiveToAppKitRect(panel.logicalTopX,panel.logicalTopY,w,h);
     if (screen) {
-        NSRect safe = NSInsetRect(screen.visibleFrame,14,14);
-        safe.size.height = MAX(100, safe.size.height - 44);
         frame.origin.x = MAX(NSMinX(safe), MIN(frame.origin.x, NSMaxX(safe)-w));
         frame.origin.y = MAX(NSMinY(safe), MIN(frame.origin.y, NSMaxY(safe)-h));
     }
@@ -1303,29 +1355,28 @@ static void DDSkydiveLayoutPlatter(DDSkydivePlatterPanel *panel, NSDictionary *e
     panel.innerContent.radius = radius;
     [panel.innerContent setNeedsDisplay:YES];
 
-    if (folded && !header.length) {
+    if (folded) {
         NSString *first = [plain componentsSeparatedByString:@"\n"].firstObject;
-        header = DDSkydiveRichText(first, [NSFont systemFontOfSize:13 weight:NSFontWeightMedium],
-            NSColor.whiteColor, NSTextAlignmentLeft, 0, NO, YES);
+        header = DDCardText(first, [NSFont systemFontOfSize:18 weight:NSFontWeightSemibold], NSColor.whiteColor, YES);
     }
     panel.headerField.hidden = !header.length;
     panel.headerField.usesSingleLineMode = folded;
     panel.headerField.lineBreakMode = folded ? NSLineBreakByTruncatingTail : NSLineBreakByWordWrapping;
-    panel.headerField.frame = NSMakeRect(x, pad, innerW-controls, folded ? 22 : hh);
+    panel.headerField.frame = NSMakeRect(x, folded ? 13 : pad, innerW-controls, folded ? 26 : hh);
     if (folded) panel.headerField.attributedStringValue = header;
     panel.bodyScroll.hidden = folded || !body.length;
     CGFloat visibleH = MAX(1,h-y-pad);
     NSPoint offset = panel.bodyScroll.contentView.bounds.origin;
-    panel.bodyScroll.frame = NSMakeRect(x, y, innerW, visibleH);
+    panel.bodyScroll.frame = NSMakeRect(x, y, bw, visibleH);
     panel.bodyScroll.hasVerticalScroller = bh>visibleH;
-    panel.bodyField.frame = NSMakeRect(0,0,innerW,MAX(1,bh));
+    panel.bodyField.frame = NSMakeRect(0,0,bw,MAX(1,bh));
 
     [panel.bodyScroll.contentView scrollToPoint:NSMakePoint(0, MIN(MAX(0, bh-visibleH),offset.y))];
     [panel.bodyScroll reflectScrolledClipView:panel.bodyScroll.contentView];
 
-    panel.closeButton.frame = NSMakeRect(w-33,10,24,24);
-    panel.foldButton.frame = NSMakeRect(w-61,10,24,24);
-    panel.clipButton.frame = NSMakeRect(w-(canFold?89:61),10,24,24);
+    panel.closeButton.frame = NSMakeRect(w-40,12,28,28);
+    panel.foldButton.frame = NSMakeRect(w-74,12,28,28);
+    panel.clipButton.frame = NSMakeRect(w-(canFold?108:74),12,28,28);
     panel.foldButton.hidden = !canFold;
     NSString *label = folded ? @"展开" : @"收起";
     panel.foldButton.image = [NSImage imageWithSystemSymbolName:folded ? @"chevron.down" : @"chevron.up"
@@ -1359,7 +1410,7 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     double ly2 = [el[@"y2"] doubleValue];
     BOOL darkBg = YES;
     CGFloat radius = el[@"radius"] ? MAX(14.0, MIN(26.0, [el[@"radius"] doubleValue])) : 17.0;
-    CGFloat w = MAX(220.0, MIN(400.0, fabs(lx2 - lx1)));
+    CGFloat w = DDPlatterWidth(el);
     CGFloat topX = MIN(lx1, lx2);
     CGFloat topY = MIN(ly1, ly2);
 
@@ -1381,7 +1432,6 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     panel.darkBg = darkBg;
     panel.logicalTopX = topX;
     panel.logicalTopY = topY;
-    panel.cardWidth = w;
     panel.requestedRadius = radius;
     panel.backgroundColor = NSColor.clearColor;
     panel.opaque = NO;
@@ -1411,20 +1461,23 @@ static DDSkydivePlatterPanel *DDSkydiveBuildPlatter(NSDictionary *el,
     [inner addSubview:panel.bodyScroll];
 
     NSButton *closeBtn = DDMakeGlassMicroButton(
-        NSMakeRect(w - 34.0, 10.0, 24.0, 24.0), @"xmark", @"关闭", primaryInk, darkBg, 0.16, panel, @selector(onCloseTapped:));
+        NSMakeRect(0,0,28,28), @"xmark", @"关闭", primaryInk, darkBg, 0.16, panel, @selector(onCloseTapped:));
     closeBtn.alphaValue = 0.0;
     [inner addSubview:closeBtn];
     panel.closeButton = closeBtn;
 
     NSButton *copyBtn = DDMakeGlassMicroButton(
-        NSMakeRect(w - 62.0, 10.0, 24.0, 24.0), @"doc.on.doc", @"复制", secondaryInk, darkBg, 0.14, panel, @selector(onCopyTapped:));
+        NSMakeRect(0,0,28,28), @"doc.on.doc", @"复制", secondaryInk, darkBg, 0.14, panel, @selector(onCopyTapped:));
     copyBtn.alphaValue = 0.0;
     [inner addSubview:copyBtn];
     panel.clipButton = copyBtn;
 
-    panel.foldButton = DDMakeGlassMicroButton(NSMakeRect(w-61,10,24,24), @"chevron.up", @"收起",
+    panel.foldButton = DDMakeGlassMicroButton(NSMakeRect(0,0,28,28), @"chevron.up", @"收起",
                                                  primaryInk,darkBg,0.14,panel,@selector(onFoldTapped:));
     panel.foldButton.alphaValue = 0;
+    for (NSButton *button in @[closeBtn, copyBtn, panel.foldButton]) {
+        button.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium];
+    }
     [inner addSubview:panel.foldButton];
     panel.contentView = inner;
 
@@ -1464,13 +1517,19 @@ static NSAttributedString *DDSkydiveBuildLabelAttributed(NSDictionary *el,
     NSString *alignStr = [el[@"align"] isKindOfClass:NSString.class] ? [el[@"align"] lowercaseString] : @"left";
     NSTextAlignment align = [alignStr isEqualToString:@"center"] ? NSTextAlignmentCenter
         : ([alignStr isEqualToString:@"right"] ? NSTextAlignmentRight : NSTextAlignmentLeft);
-    // Compact, high-contrast 12.5pt Semibold white copy inside Dark Obsidian badge pill.
-    NSFont *font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    NSFont *font = [NSFont systemFontOfSize:16.5 weight:NSFontWeightSemibold];
     NSColor *ink = [NSColor colorWithSRGBRed:0.99 green:0.99 blue:1.00 alpha:0.98];
     NSMutableAttributedString *attr = [DDSkydiveRichText(text, font, ink, align, 3.0, NO, YES) mutableCopy];
     if (outFont) *outFont = font;
     if (outAlign) *outAlign = align;
     return attr;
+}
+
+static NSSize DDSkydiveLabelSize(NSDictionary *el, NSAttributedString *attr) {
+    CGFloat maxW = [el[@"max_width"] doubleValue] > 60 ? MIN(360, [el[@"max_width"] doubleValue]) : 320;
+    NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW-40, CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+    return NSMakeSize(MIN(maxW, ceil(NSWidth(measured))+40), MAX(44, ceil(NSHeight(measured))+24));
 }
 
 uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
@@ -1565,11 +1624,8 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 NSFont *font = nil;
                 NSTextAlignment align = NSTextAlignmentLeft;
                 NSAttributedString *attr = DDSkydiveBuildLabelAttributed(el, &font, &align);
-                CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? MIN(320.0, (CGFloat)[el[@"max_width"] doubleValue]) : 280.0;
-                NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 32.0, 200.0)
-                                                     options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 34.0);
-                CGFloat vh = MAX(32.0, ceil(NSHeight(measured)) + 20.0);
+                NSSize size = DDSkydiveLabelSize(el, attr);
+                CGFloat vw = size.width, vh = size.height;
                 if (!streaming && el[@"x"] && el[@"y"]) {
                     CGFloat newX = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
                     CGFloat newY = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
@@ -1637,11 +1693,8 @@ uint64_t doudive_skydive_canvas_apply_json(const char *json_utf8) {
                 NSTextAlignment align = NSTextAlignmentLeft;
                 NSAttributedString *attr = DDSkydiveBuildLabelAttributed(el, &font, &align);
 
-                CGFloat maxW = [el[@"max_width"] doubleValue] > 60.0 ? MIN(320.0, (CGFloat)[el[@"max_width"] doubleValue]) : 280.0;
-                NSRect measured = [attr boundingRectWithSize:NSMakeSize(maxW - 32.0, 200.0)
-                                                     options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
-                CGFloat vw = MIN(maxW, ceil(NSWidth(measured)) + 34.0);
-                CGFloat vh = MAX(32.0, ceil(NSHeight(measured)) + 20.0);
+                NSSize size = DDSkydiveLabelSize(el, attr);
+                CGFloat vw = size.width, vh = size.height;
                 CGFloat rawX = (CGFloat)([el[@"x"] doubleValue] - gSkyScreenOrigin.x);
                 CGFloat rawY = (CGFloat)([el[@"y"] doubleValue] - gSkyScreenOrigin.y);
                 CGFloat sx = rawX;

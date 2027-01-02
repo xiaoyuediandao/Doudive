@@ -802,8 +802,21 @@ impl InputController {
     /// streams (iPhone Mirroring / ScreenContinuity), Metal games, and non-AX canvases never
     /// swallow a sub-frame 14-18ms synthetic mouse pulse.
     pub fn click_canvas(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
+        self.guarded_canvas_click(x, y, speed, || true)
+    }
+
+    pub fn guarded_canvas_click(
+        &self,
+        x: f64,
+        y: f64,
+        speed: ActionSpeed,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
         self.pointer_preflight(self.move_smooth(x, y, speed))?;
         thread::sleep(Duration::from_millis(35));
+        if !still_valid() {
+            return Err(StaleClick.into());
+        }
         self.pointer_preflight(Ok(()))?;
         self.pointer_press(x, y, false, 1, 55)
     }
@@ -927,14 +940,64 @@ impl InputController {
     }
 
     pub fn double_click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
+        self.guarded_double_click(x, y, speed, || true)
+    }
+
+    pub fn guarded_double_click(
+        &self,
+        x: f64,
+        y: f64,
+        speed: ActionSpeed,
+        still_valid: impl Fn() -> bool,
+    ) -> Result<()> {
         self.pointer_preflight(self.move_smooth(x, y, speed))?;
-        self.pointer_press(x, y, false, 1, 20)?;
-        self.sleep_interruptible(45)?;
-        self.pointer_press(x, y, false, 2, 20)
+        self.double_press(still_valid, |count| {
+            self.pointer_press(x, y, false, count, 20)
+        })
+    }
+
+    fn double_press(
+        &self,
+        still_valid: impl Fn() -> bool,
+        mut press: impl FnMut(i64) -> Result<()>,
+    ) -> Result<()> {
+        if !still_valid() {
+            return Err(StaleClick.into());
+        }
+        self.pointer_preflight(Ok(()))?;
+        press(1).map_err(|e| {
+            if self.posted.load(Ordering::Acquire) {
+                e.context(PartialDoubleClick)
+            } else {
+                e
+            }
+        })?;
+        self.sleep_interruptible(45)
+            .map_err(|e| e.context(PartialDoubleClick))?;
+        if !still_valid() {
+            return Err(PartialDoubleClick.into());
+        }
+        self.pointer_preflight(Ok(()))
+            .and_then(|_| press(2))
+            .map_err(|e| e.context(PartialDoubleClick))
     }
 
     pub fn right_click(&self, x: f64, y: f64, speed: ActionSpeed) -> Result<()> {
+        self.guarded_right_click(x, y, speed, || true)
+    }
+
+    pub fn guarded_right_click(
+        &self,
+        x: f64,
+        y: f64,
+        speed: ActionSpeed,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Result<()> {
         self.pointer_preflight(self.move_smooth(x, y, speed))?;
+        if !still_valid() {
+            return Err(StaleClick.into());
+        }
+        self.pointer_preflight(Ok(()))?;
         self.pointer_press(
             x,
             y,
@@ -3919,6 +3982,16 @@ impl std::fmt::Display for StaleClick {
 }
 impl std::error::Error for StaleClick {}
 
+/// After a mouse-down, replaying the pair could open or confirm a new target.
+#[derive(Debug)]
+pub struct PartialDoubleClick;
+impl std::fmt::Display for PartialDoubleClick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("双击已中断，第一次点击可能已生效。请核对当前界面")
+    }
+}
+impl std::error::Error for PartialDoubleClick {}
+
 /// Input has already been delivered. The original popup reports the
 /// requested value, but another surface covers it. Never replay or
 /// follow with a conditional click from this view.
@@ -3961,6 +4034,41 @@ mod motion_tests {
 #[cfg(test)]
 mod interrupted_gesture {
     use super::*;
+
+    #[test]
+    fn a_second_press_never_follows_a_changed_hit_or_revocation() {
+        for scenario in ["before", "after", "aborted", "stable"] {
+            let token = Arc::new(AtomicBool::new(false));
+            let ctl = InputController::new(token.clone(), None);
+            let posted = std::cell::Cell::new(0);
+            let result = ctl.double_press(
+                || scenario != "before" && !(scenario == "after" && posted.get() == 1),
+                |count| {
+                    posted.set(count);
+                    if scenario == "aborted" {
+                        token.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                },
+            );
+            match scenario {
+                "before" => {
+                    assert_eq!(posted.get(), 0);
+                    assert!(result.unwrap_err().is::<StaleClick>());
+                }
+                "stable" => {
+                    assert_eq!(posted.get(), 2);
+                    result.unwrap();
+                }
+                _ => {
+                    assert_eq!(posted.get(), 1);
+                    let err = result.unwrap_err();
+                    assert!(err.is::<PartialDoubleClick>() && !err.is::<StaleClick>());
+                    assert_eq!(err.is::<PermitRevoked>(), scenario == "aborted");
+                }
+            }
+        }
+    }
 
     #[test]
     fn an_editor_can_reobserve_only_before_the_first_input_event() {

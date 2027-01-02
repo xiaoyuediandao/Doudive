@@ -57,16 +57,20 @@ static BOOL cardStream(NSDictionary *spec) {
     NSMutableDictionary *element=[spec mutableCopy];
     element[@"id"]=@"answer";
     element[@"streaming"]=@YES;
+    element[@"x2"]=@390;
     NSDictionary *batch=@{@"group_id":@"test-card-stream",@"elements":@[element]};
     submitMarks(batch);
     DDSkydivePlatterPanel *panel=gSkyElements[@"answer"].platterPanel;
     require(panel && !panel.visible,@"expected one hidden JSON result");
+    CGFloat initialWidth=NSWidth(panel.frame);
     cardHover(panel,YES);
     cardPress(panel,panel.foldButton,@selector(onFoldTapped:));
     element[@"items"]=[spec[@"items"] arrayByAddingObject:@"补充 · 回放"];
     submitMarks(batch);
     element[@"streaming"]=@NO;
+    element[@"x2"]=spec[@"x2"];
     submitMarks(batch);
+    require(NSWidth(panel.frame)>initialWidth+90,@"settled content must not inherit the narrow preview width");
     require(gSkyElements[@"answer"].platterPanel==panel && panel.collapsed && panel.bodyScroll.hidden
             && [panel.copyableText hasSuffix:@"补充 · 回放"],@"stream settlement replaced or reopened a collapsed card");
     cardPress(panel,panel.closeButton,@selector(onCloseTapped:));
@@ -88,9 +92,64 @@ static BOOL cardStream(NSDictionary *spec) {
     return owned && kept;
 }
 
+static CGFloat cardFont(NSAttributedString *text, NSString *token) {
+    NSRange r=[text.string rangeOfString:token];
+    require(r.location!=NSNotFound,@"missing card content");
+    NSFont *face=[text attribute:NSFontAttributeName atIndex:r.location effectiveRange:nil];
+    return face.pointSize;
+}
+
+static void readableCardChecks(void) {
+    NSDictionary *api = @{
+        @"kind": @"platter", @"x1": @160, @"y1": @100, @"x2": @740, @"y2": @425,
+        @"title": @"Kimi-K3.2-Flash API 接入方式",
+        @"subtitle": @"端点 `https://ark.cn-beijing.volces.com/api/v3/chat/completions`",
+        @"body": @"• Model ID： `kimi-k3-2-flash-261221`\n• 走火山方舟 Chat Completions 接口\n• 控制台先创建 API Key，再带 Bearer 鉴权调用"
+    };
+    DDSkydivePlatterPanel *example = DDSkydiveBuildPlatter(api, @"example", 0, @"", 0, YES);
+    [example.contentView layoutSubtreeIfNeeded];
+    savePNG(capture(example.contentView,2),@"card-api");
+    savePNG(capture(example.contentView,1),@"card-api-1x");
+    NSAttributedString *text=example.bodyField.attributedStringValue;
+    require(cardFont(example.headerField.attributedStringValue,@"接入方式")>=21 &&
+            cardFont(text,@"端点")>=17 && cardFont(text,@"Model ID")>=18 && cardFont(text,@"kimi-k3")>=17,
+            @"default title, subtitle, body and inline code must remain readable");
+    require([text.string containsString:@"https://ark.cn-beijing.volces.com/api/v3/chat/completions"] &&
+            ![text.string containsString:@"`"] &&
+            [example.copyableText isEqual:[@[api[@"title"],api[@"subtitle"],api[@"body"]] componentsJoinedByString:@"\n"]],
+            @"inline code styling should not replace literals or change copied source");
+    require(!example.bodyScroll.hasVerticalScroller && NSHeight(example.bodyField.frame)<140 &&
+            NSWidth(example.frame)>500 && NSWidth(example.frame)<=600, @"endpoint and three bullets should fit on four lines");
+    require(NSMaxY(example.headerField.frame)<NSMinY(example.bodyScroll.frame) &&
+            NSMaxX(example.headerField.frame)<NSMinX(example.clipButton.frame) &&
+            NSWidth(example.closeButton.frame)>=28,@"text and the three buttons need separate space");
+    NSAttributedString *literal=DDCardText(@"`**a** [[sf:star]]` / `unclosed",
+        [NSFont systemFontOfSize:18], NSColor.whiteColor, YES);
+    require([literal.string isEqual:@"**a** [[sf:star]] / `unclosed"],@"code and incomplete streaming syntax remain literal");
+    NSMutableDictionary *narrow=[api mutableCopy];
+    narrow[@"x2"]=@392;
+    DDSkydiveLayoutPlatter(example,narrow,NO);
+    require(NSWidth(example.frame)<=232 && NSHeight(example.frame)<=440 &&
+            NSHeight(example.bodyField.frame)>145,@"narrow cards reflow at the same type size");
+    savePNG(capture(example.contentView,2),@"card-narrow");
+    narrow[@"title"]=[@"长标题测试" stringByPaddingToLength:180 withString:@"合成标题" startingAtIndex:0];
+    DDSkydiveLayoutPlatter(example,narrow,NO);
+    require(example.bodyScroll.hasVerticalScroller && [example.bodyField.stringValue hasPrefix:narrow[@"title"]] &&
+            [example.bodyField.stringValue hasSuffix:@"鉴权调用"],@"oversized headings must scroll with the full content");
+    NSAttributedString *attr=DDSkydiveBuildLabelAttributed(@{@"text":@"在这里查看详情"},NULL,NULL);
+    NSSize size=DDSkydiveLabelSize(@{},attr);
+    require(cardFont(attr,@"详情")>=16 && size.height>=44,@"spatial tags should not shrink");
+    DDSkydiveLabelView *tag=[[DDSkydiveLabelView alloc] initWithFrame:NSMakeRect(0,0,size.width,size.height)];
+    tag.attributed=attr;
+    [example.contentView addSubview:tag];
+    savePNG(capture(tag,2),@"card-tag");
+    [example orderOut:nil];
+}
+
 static void cardChecks(void) {
+    readableCardChecks();
     NSDictionary *spec = @{
-        @"kind": @"platter", @"x1": @160, @"y1": @100, @"x2": @510, @"y2": @325,
+        @"kind": @"platter", @"x1": @160, @"y1": @100, @"x2": @636, @"y2": @425,
         @"title": @"模型广场最新模型",
         @"items": @[@"Doubao-Seedance-2.6 · 视频生成", @"Doubao-Seed-Evolving · Coding&Agent",
                     @"Doubao-Seedream-5.5 · 图像生成", @"Doubao-Seed-2.2-turbo · 通用模型",
@@ -101,6 +160,7 @@ static void cardChecks(void) {
     NSBitmapImageRep *image=capture(panel.contentView,2);
     savePNG(image, @"card-list");
     require(renderedChecks(image)==6,@"last row and all six checkmarks must render");
+    require(cardFont(panel.bodyField.attributedStringValue,@"企业增强")>=18,@"catalog rows must not shrink");
     require(!panel.bodyScroll.hasVerticalScroller,@"six short descriptions fit");
     require(!panel.foldButton.hidden && !panel.foldButton.alphaValue && !panel.clipButton.alphaValue && !panel.closeButton.alphaValue,@"quiet at rest");
     require(NSMaxX(panel.headerField.frame)<=NSMinX(panel.clipButton.frame),@"hover controls cannot overlap header");
@@ -108,7 +168,7 @@ static void cardChecks(void) {
     cardHover(panel,YES);
     savePNG(capture(panel.contentView,2),@"card-hover");
     cardPress(panel,panel.foldButton,@selector(onFoldTapped:));
-    require(panel.collapsed && panel.bodyScroll.hidden && NSHeight(panel.frame)==44 && NSMaxY(panel.frame)==NSMaxY(expanded),@"fold keeps anchor");
+    require(panel.collapsed && panel.bodyScroll.hidden && NSHeight(panel.frame)==52 && NSMaxY(panel.frame)==NSMaxY(expanded),@"fold keeps anchor");
     savePNG(capture(panel.contentView,2),@"card-fold");
     cardHover(panel,NO);
     NSMutableDictionary *update=[spec mutableCopy];

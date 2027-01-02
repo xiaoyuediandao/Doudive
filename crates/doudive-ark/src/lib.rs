@@ -23,7 +23,9 @@ pub use openai_realtime::{
     DEFAULT_OPENAI_WHISPER_TRANSCRIBE_MODEL,
 };
 pub use openai_responses_ws::OpenAiResponsesWs;
-pub use responses::{DialogueReply, MultimodalPart, ResponsesClient, ResponsesTurnRequest};
+pub use responses::{
+    DialogueReply, MultimodalPart, ResponsesClient, ResponsesTurnRequest, TruncatedOutput,
+};
 pub use system_one::{SafetyModeProbe, SystemOneClient};
 pub use tools::{build_system_prompt, skydive_tools_schema, DOUDIVE_IDENTITY_RULE};
 pub use types::{

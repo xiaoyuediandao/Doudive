@@ -4,6 +4,7 @@ use super::*;
 use crate::openai_live_runner::{next_loop_id, register_inbox, RegisteredInbox, VoiceFrame};
 
 pub(crate) struct AudioContext {
+    pub(crate) onset: Instant,
     pub(crate) frame: Mutex<Option<VoiceFrame>>,
     pub(crate) answer: Option<String>,
     pub(crate) opened: Option<crate::native_launch::Opened>,
@@ -11,20 +12,122 @@ pub(crate) struct AudioContext {
     pub(crate) inbox: Mutex<Option<RegisteredInbox<NativeAudioPacket>>>,
 }
 
-#[derive(Debug)]
 pub(crate) struct NativeAudioPacket {
     pub(crate) wav: Vec<u8>,
     pub(crate) duration_ms: u64,
+    pub(crate) onset: Instant,
     pub(crate) speech_end: Instant,
     pub(crate) hold: bool,
+    pub(crate) urgent_interrupt: bool,
+    pub(crate) transcript: Option<String>,
+    pub(crate) steering: Option<crate::native_action::Steering>,
+    pub(crate) prepared: Option<VoiceFrame>,
+}
+
+impl std::fmt::Debug for NativeAudioPacket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeAudioPacket")
+            .field("duration_ms", &self.duration_ms)
+            .field("hold", &self.hold)
+            .field("urgent_interrupt", &self.urgent_interrupt)
+            .field("navigation", &self.steering.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Returns `true` when spoken text expresses an explicit brake, stop, negation,
+/// pause, or immediate redirection. Under concurrent listen+act execution, only
+/// brake/pivot utterances freeze safe in-flight work; additive follow-ups stream
+/// concurrently and merge into the next step without aborting current progress.
+pub(crate) fn is_brake_or_pivot_utterance(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if is_streaming_stop(t)
+        || crate::task_ledger::contains_send_hold(t)
+        || matches!(
+            focus::session_control(t, false),
+            Some(focus::SessionControl::Mute | focus::SessionControl::Pause)
+        )
+    {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    [
+        "停",
+        "停下",
+        "停止",
+        "别",
+        "不要",
+        "先别",
+        "等等",
+        "等一下",
+        "等会",
+        "暂停",
+        "取消",
+        "算了",
+        "不对",
+        "不是",
+        "换一个",
+        "换个",
+        "重来",
+        "关麦",
+        "stop",
+        "wait",
+        "hold on",
+        "cancel",
+        "pause",
+        "don't",
+        "dont",
+        "never mind",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_local_clear_marks_command(text: &str) -> bool {
+    let cleaned = text
+        .trim()
+        .trim_end_matches(['。', '！', '!', '.', '？', '?', '吧'])
+        .trim();
+    let cleaned = cleaned.strip_suffix("一下").unwrap_or(cleaned).trim();
+    let cleaned = cleaned
+        .strip_prefix("帮我")
+        .or_else(|| cleaned.strip_prefix("给我"))
+        .or_else(|| cleaned.strip_prefix("请"))
+        .unwrap_or(cleaned)
+        .trim();
+    matches!(
+        cleaned,
+        "清掉标注"
+            | "清除标注"
+            | "清空标注"
+            | "取消标注"
+            | "去掉标注"
+            | "清掉画布"
+            | "清除画布"
+            | "清空画布"
+            | "清掉红框"
+            | "清除红框"
+            | "去掉红框"
+            | "clear marks"
+            | "clear annotations"
+    )
 }
 
 impl NativeAudioPacket {
+    pub(crate) fn is_urgent(&self) -> bool {
+        self.urgent_interrupt || self.hold || self.steering.is_some()
+    }
+
     pub(crate) fn interrupt(self, exec: &Execution, settings: &Settings) -> Self {
         exec.task_ledger
             .clear_transient_ui_failures_for_audio_pivot();
-        exec.task_ledger
-            .apply_audio_policy(settings.enable_system_one_probe, self.hold);
+        exec.task_ledger.apply_audio_policy(
+            settings.enable_system_one_probe || self.steering.is_some(),
+            self.hold,
+        );
         if !exec.interrupt.is_interrupted() {
             exec.task_ledger
                 .sync_takeover_epoch(exec.interrupt.takeover_epoch());
@@ -51,6 +154,7 @@ pub(crate) struct NativeTurn<'a> {
     first_word: bool,
     hold: bool,
     frame: Option<VoiceFrame>,
+    steering: Option<crate::native_action::SteeringCapture>,
 }
 
 impl<'a> NativeTurn<'a> {
@@ -72,12 +176,12 @@ impl<'a> NativeTurn<'a> {
             && !rt.editing_command.load(Ordering::Acquire);
         let observation = rt.interrupt.observation_epoch();
         rt.user_speaking.store(true, Ordering::Release);
-        let freeze = at.occupied.then(|| {
-            rt.task_ledger
-                .freeze_input(None, Some(rt.interrupt.abort_flag()))
-        });
+        // Concurrent listen+act (Scheme A): do NOT eagerly freeze safe in-flight
+        // execution on raw speech onset. Stop TTS voice playback so we never talk
+        // over the user, start local navigation steering capture, and defer
+        // write-freeze/abort to `feed()` only when explicit brake/negation words
+        // appear in incremental ASR.
         rt.stop_voice_reply();
-        rt.abort_interruptible_action_for_speech();
         if idle {
             rt.speech_scene.lock().take();
             rt.speech_article.lock().take();
@@ -99,11 +203,15 @@ impl<'a> NativeTurn<'a> {
             at,
             idle,
             observation,
-            freeze,
+            freeze: None,
             point: crate::pointing::Point::capture(rt),
             first_word: false,
             hold: false,
             frame: None,
+            steering: at
+                .occupied
+                .then(|| crate::native_action::SteeringCapture::start(rt, settings))
+                .flatten(),
         })
     }
 
@@ -141,8 +249,24 @@ impl<'a> NativeTurn<'a> {
             // restore permission once we have heard "don't send".
             if !self.hold && crate::task_ledger::contains_send_hold(words) {
                 self.hold = true;
-                if let Some(token) = self.freeze {
-                    rt.task_ledger.veto_spoken_send(token);
+            }
+            if self.at.occupied && (self.hold || is_brake_or_pivot_utterance(words)) {
+                let _change = rt.voice_change.lock();
+                if self.source.load(Ordering::Acquire)
+                    && self.at.generation == rt.stamp().generation
+                {
+                    let token = *self.freeze.get_or_insert_with(|| {
+                        bridge::append_log(&format!(
+                            "[VOICE] 检测到刹车/转向词「{}」，立即冻结写入并中止可打断动作",
+                            words.trim()
+                        ));
+                        rt.abort_interruptible_action_for_speech();
+                        rt.task_ledger
+                            .freeze_input(None, Some(rt.interrupt.abort_flag()))
+                    });
+                    if self.hold {
+                        rt.task_ledger.veto_spoken_send(token);
+                    }
                 }
             }
             if !self.first_word {
@@ -160,15 +284,24 @@ impl<'a> NativeTurn<'a> {
         if captured_at.elapsed() > Duration::from_millis(200) {
             return; // decode the backlog but never act on an old prefix
         }
-        if self.idle && quiet_ms == 100 && self.frame.as_ref().is_none_or(|f| !f.fresh()) {
+        if (self.idle || self.at.occupied)
+            && quiet_ms == 100
+            && self.frame.as_ref().is_none_or(|f| !f.fresh())
+            && self.observation == rt.interrupt.observation_epoch()
+            && self.at.generation == rt.stamp().generation
+        {
             self.frame = VoiceFrame::start(rt, self.source);
         }
-        if !self.idle || quiet_ms != 0 || self.observation != rt.interrupt.observation_epoch() {
+        if !self.idle
+            || self.hold
+            || quiet_ms != 0
+            || self.observation != rt.interrupt.observation_epoch()
+        {
             return;
         }
         if let Some(head) = lead.first_step(rt, "", false) {
             let _change = rt.voice_change.lock();
-            if rt.try_native_command(self.source, self.at.generation, &head, None) {
+            if rt.try_native_command(self.source, self.at.generation, &head, self.onset, None) {
                 self.at = self.at.after_first_action();
                 bridge::append_log(&format!(
                     "[PERF] voice=first_clause onset_ms={}",
@@ -199,26 +332,60 @@ impl<'a> NativeTurn<'a> {
             rt.user_speaking.store(false, Ordering::Release);
         }
         let words = lead.native_final(rt);
-        let local = words.is_some_and(|text| {
-            text.is_empty()
-                || ((is_streaming_stop(text)
-                    || matches!(
-                        focus::session_control(text, false),
-                        Some(focus::SessionControl::Mute | focus::SessionControl::Pause)
-                    ))
-                    && rt.handle_session_control(text))
-                || (self.idle
-                    && self.observation == rt.interrupt.observation_epoch()
-                    && rt.try_native_command(
-                        self.source,
-                        self.at.generation,
-                        text,
-                        Some(speech_end),
-                    ))
+        let cleared_marks_locally = words.is_some_and(|text| {
+            if is_local_clear_marks_command(text) {
+                rt.clear_marks();
+                bridge::append_log("[VOICE] 本地秒清屏幕标注");
+                true
+            } else {
+                false
+            }
         });
+        let local = cleared_marks_locally
+            || words.is_some_and(|text| {
+                text.is_empty()
+                    || ((is_streaming_stop(text)
+                        || matches!(
+                            focus::session_control(text, false),
+                            Some(focus::SessionControl::Mute | focus::SessionControl::Pause)
+                        ))
+                        && rt.handle_session_control(text))
+                    || (self.idle
+                        && !self.hold
+                        && self.observation == rt.interrupt.observation_epoch()
+                        && rt.try_native_command(
+                            self.source,
+                            self.at.generation,
+                            text,
+                            self.onset,
+                            Some(speech_end),
+                        ))
+            });
+        let steering = words
+            .filter(|text| {
+                !self.idle
+                    && !local
+                    && !self.hold
+                    && self.observation == rt.interrupt.observation_epoch()
+                    && !focus::declined(text)
+                    && !focus::reported(text)
+            })
+            .and_then(|text| self.steering.take()?.finish(rt, text));
+        let transcript = words
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let urgent_interrupt = self.hold
+            || self.freeze.is_some()
+            || steering.is_some()
+            || transcript
+                .as_deref()
+                .is_some_and(is_brake_or_pivot_utterance);
         bridge::append_log(&format!(
-            "[PERF] voice=native audio_ms={duration_ms} endpoint_ms={} local={local}",
-            speech_end.elapsed().as_millis()
+            "[PERF] voice=native audio_ms={duration_ms} endpoint_ms={} local={local} onset_to_end_ms={} final={} busy={} navigation={} urgent={urgent_interrupt}",
+            speech_end.elapsed().as_millis(),
+            speech_end.saturating_duration_since(self.onset).as_millis(),
+            words.is_some(), !self.idle, steering.is_some()
         ));
         if !local {
             rt.deliver_native_audio(
@@ -226,12 +393,16 @@ impl<'a> NativeTurn<'a> {
                 NativeAudioPacket {
                     wav: doudive_audio::encode_wav_16k_mono(pcm),
                     duration_ms,
+                    onset: self.onset,
                     speech_end,
                     hold: self.hold,
+                    urgent_interrupt,
+                    transcript,
+                    steering,
+                    prepared: self.frame.take(),
                 },
                 self.point.take(),
                 lead.verified_launch(rt),
-                self.frame.take(),
             );
         }
     }
@@ -259,6 +430,7 @@ impl DoudiveRuntime {
         source: &AtomicBool,
         generation: u64,
         text: &str,
+        onset: Instant,
         spoken_end: Option<Instant>,
     ) -> bool {
         let launch = crate::native_launch::eligible(text) && !text.contains(['?', '？']);
@@ -304,9 +476,15 @@ impl DoudiveRuntime {
                     job.spoken_end = spoken_end;
                     job.task_ledger
                         .begin_execution(&goal, settings.operating_mode, &job.token)?;
-                    if !crate::native_launch::try_launch(&job, &goal, &settings, &pref, None).await
-                        && !job.token.load(Ordering::Acquire)
-                    {
+                    let verified =
+                        crate::native_launch::try_launch(&job, &goal, &settings, &pref, None).await;
+                    if verified {
+                        bridge::append_log(&format!(
+                            "[PERF] voice=launch_verified onset_ms={} early={}",
+                            onset.elapsed().as_millis(),
+                            spoken_end.is_none()
+                        ));
+                    } else if !job.token.load(Ordering::Acquire) {
                         job.task_ledger.mark_paused("无法核实目标应用，请重新指定");
                     }
                     Ok(())
@@ -337,7 +515,6 @@ impl DoudiveRuntime {
         mut packet: NativeAudioPacket,
         point: Option<Arc<crate::pointing::Point>>,
         opened: Option<crate::native_launch::Opened>,
-        frame: Option<VoiceFrame>,
     ) {
         if !source.load(Ordering::Acquire) || packet.wav.is_empty() {
             return;
@@ -357,13 +534,13 @@ impl DoudiveRuntime {
                 if let Some((_, tx)) = slot.as_ref() {
                     match self
                         .task_ledger
-                        .publish_audio(packet.hold, || tx.send(packet))
+                        .publish_audio(packet.hold, || tx.send(packet).map_err(Box::new))
                     {
                         Ok(()) => {
                             bridge::append_log(&format!("[VOICE] 原声追加 {duration_ms}ms"));
                             return;
                         }
-                        Err(err) => packet = err.0,
+                        Err(err) => packet = (*err).0,
                     }
                 }
             }
@@ -377,7 +554,8 @@ impl DoudiveRuntime {
         // Install the real receiver before spawning the executor. Corrections
         // use the same FIFO during startup, streaming and action dispatch.
         let context = AudioContext {
-            frame: Mutex::new(frame),
+            onset: packet.onset,
+            frame: Mutex::new(packet.prepared.take()),
             answer,
             opened,
             hold: packet.hold,
@@ -406,7 +584,7 @@ impl DoudiveRuntime {
 }
 
 #[tokio::test]
-async fn onset_freezes_writes_and_cancellation_never_revives_a_stale_utterance() {
+async fn onset_is_nonblocking_while_brake_freezes_and_cancellation_never_revives_stale_utterance() {
     let rt = DoudiveRuntime::for_isolated_test(
         tokio::runtime::Handle::current(),
         "http://127.0.0.1:1/v1",
@@ -426,14 +604,25 @@ async fn onset_freezes_writes_and_cancellation_never_revives_a_stale_utterance()
     let (_guard, mut rx) = register_inbox(&rt.agent_audio_inbox, next_loop_id());
     {
         let turn = NativeTurn::begin(&rt, &source, &settings, Instant::now()).unwrap();
-        assert!(rt.task_ledger.is_speech_frozen() && rt.user_speaking.load(Ordering::Acquire));
-        rt.task_ledger
-            .begin_task_with_mode("延迟启动", OperatingMode::Live);
-        assert!(rt.task_ledger.is_speech_frozen());
-        assert!(abort.load(Ordering::Acquire));
+        // Concurrent listen+act: raw speech onset marks user_speaking without freezing safe
+        // in-flight execution or aborting interruptible actions prematurely.
+        assert!(rt.user_speaking.load(Ordering::Acquire));
+        assert!(!rt.task_ledger.is_speech_frozen());
+        assert!(!abort.load(Ordering::Acquire));
         assert!(!turn.idle());
     }
     assert!(!rt.task_ledger.is_speech_frozen() && !rt.user_speaking.load(Ordering::Acquire));
+
+    // Brake/pivot utterance classification:
+    assert!(is_brake_or_pivot_utterance("先别发送"));
+    assert!(is_brake_or_pivot_utterance("等等不对"));
+    assert!(is_brake_or_pivot_utterance("停一下"));
+    assert!(is_brake_or_pivot_utterance("换一个"));
+    assert!(!is_brake_or_pivot_utterance("顺便把下面的也标出来"));
+    assert!(!is_brake_or_pivot_utterance("帮我看看第二页"));
+    assert!(is_local_clear_marks_command("帮我清掉标注"));
+    assert!(is_local_clear_marks_command("取消标注。"));
+
     let lead = crate::speech_lead::Lead::start();
     let mut turn = NativeTurn::begin(&rt, &source, &settings, Instant::now()).unwrap();
     rt.active_task.lock().invalidate();

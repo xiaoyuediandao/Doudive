@@ -3,6 +3,9 @@
 
 use super::*;
 
+mod press;
+pub(super) use press::{bind_press, PressRetries};
+
 #[derive(Clone)]
 pub(super) struct LiveSnapshot {
     pub(super) geometry: doudive_vision::DisplayGeometry,
@@ -213,8 +216,7 @@ impl ClickHistory {
         pid: Option<i32>,
         view: Option<&LiveSnapshot>,
     ) -> Option<ClickVisit> {
-        let (AgentAction::Click { x, y, target } | AgentAction::DoubleClick { x, y, target }) =
-            action
+        let (AgentAction::Click { x, y, .. } | AgentAction::DoubleClick { x, y, .. }) = action
         else {
             return None;
         };
@@ -222,11 +224,11 @@ impl ClickHistory {
         if view.luma_sig.is_empty() {
             return None;
         }
-        let (x, y) = crate::live_runner::snap_to_ax_center(*x, *y, target, view.ax_snap.as_deref());
+        // The caller has already bound the proposal to this exact position.
         Some(ClickVisit {
             pid: pid?,
-            x,
-            y,
+            x: *x,
+            y: *y,
             luma: view.luma_sig.clone(),
         })
     }
@@ -933,7 +935,7 @@ pub(super) async fn capture_live_desktop_snapshot(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn volcengine_vision_profile_and_detail(
     _speed: ModelSpeed,
-    _step: usize,
+    step: usize,
     is_zero_ax_visual: bool,
     has_manual_zoom: bool,
     oscillating: bool,
@@ -941,9 +943,20 @@ pub(super) fn volcengine_vision_profile_and_detail(
     _prev_step_changed_view: bool,
     _last_step_same_page_continuation: bool,
 ) -> (AdaptiveJpegProfile, &'static str) {
-    let profile = AdaptiveJpegProfile {
-        max_width: 2560,
-        quality: 88,
+    // Keep full 2560p/q88 on Step 1, zero-AX visual canvases, zoom, and oscillation recovery.
+    // On routine AX-backed Step 2+ continuations, encode at 1:1 logical 1440p/q82 (3.5x smaller
+    // wire payload and ~3x fewer Ark vision tokens per step) to cut TTFT and context bloat.
+    let need_full_res = step <= 1 || is_zero_ax_visual || has_manual_zoom || oscillating;
+    let profile = if need_full_res {
+        AdaptiveJpegProfile {
+            max_width: 2560,
+            quality: 88,
+        }
+    } else {
+        AdaptiveJpegProfile {
+            max_width: 1440,
+            quality: 82,
+        }
     };
     let detail = if is_zero_ax_visual || has_manual_zoom || oscillating {
         "xhigh"

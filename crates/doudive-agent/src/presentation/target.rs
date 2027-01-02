@@ -235,6 +235,61 @@ pub(crate) fn printed_line(
     }
 }
 
+/// Multi-target variant (e.g. circling all "模型上新" badges on a page): tries exact matching
+/// first, then picks the closest matching OCR box within 120 norm units of the model's `(x, y)`
+/// hint instead of failing the whole batch with `Ambiguous`.
+pub(crate) fn printed_line_multi(
+    frame: &RawFrame,
+    lines: &[ScreenLine],
+    name: &str,
+    hint: Option<(f64, f64)>,
+) -> TextMatch {
+    match exact_line(lines, name, hint) {
+        TextMatch::Unique(rect) => {
+            return TextMatch::Unique(ink_bounds(frame, rect).unwrap_or(rect))
+        }
+        TextMatch::Missing => return TextMatch::Missing,
+        TextMatch::Ambiguous => {}
+    }
+    let Some((x, y)) = hint else {
+        return TextMatch::Missing;
+    };
+    let threshold = if name.is_ascii() && name.len() >= 4 {
+        0.5
+    } else {
+        0.8
+    };
+    let mut best: Option<(f64, [f64; 4])> = None;
+    for l in lines {
+        if l.confidence < threshold || !l.text.trim().eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let [a, b, r, d] = l.bounds.map(f64::from);
+        let dx = if x < a {
+            a - x
+        } else if x > r {
+            x - r
+        } else {
+            0.0
+        };
+        let dy = if y < b {
+            b - y
+        } else if y > d {
+            y - d
+        } else {
+            0.0
+        };
+        let dist = dx.hypot(dy);
+        if dist <= 120.0 && best.is_none_or(|(best_d, _)| dist < best_d) {
+            best = Some((dist, [a, b, r, d]));
+        }
+    }
+    match best {
+        Some((_, rect)) => TextMatch::Unique(ink_bounds(frame, rect).unwrap_or(rect)),
+        None => TextMatch::Missing,
+    }
+}
+
 // The accurate multilingual Vision path can take more than 270 ms to start.
 // Return on the first result. This never extends the enclosing task deadline.
 pub(crate) fn recognition_budget(latin_only: bool) -> std::time::Duration {
@@ -387,6 +442,39 @@ mod tests {
         assert_eq!(
             exact_line(&lines, "Evolving", Some((272., 135.))),
             TextMatch::Unique([250., 120., 330., 170.])
+        );
+    }
+
+    #[test]
+    fn multi_target_disambiguates_duplicate_badges_by_nearest_hint() {
+        use doudive_vision::DisplayGeometry;
+        let frame = RawFrame::from_bgra(
+            1,
+            100,
+            80,
+            400,
+            DisplayGeometry::default(),
+            vec![255; 400 * 80],
+        );
+        let badge = |x: i32, y: i32| ScreenLine {
+            text: "模型上新".into(),
+            bounds: [x, y, x + 60, y + 24],
+            confidence: 0.95,
+        };
+        let lines = vec![badge(310, 620), badge(780, 500), badge(780, 840)];
+        // Slightly outside box edge still snaps cleanly to the nearest matching badge.
+        assert_eq!(
+            printed_line_multi(&frame, &lines, "模型上新", Some((300., 630.))),
+            TextMatch::Unique([310., 620., 370., 644.])
+        );
+        assert_eq!(
+            printed_line_multi(&frame, &lines, "模型上新", Some((800., 855.))),
+            TextMatch::Unique([780., 840., 840., 864.])
+        );
+        // Far away hint falls back to Missing (preserve model coordinates) instead of Ambiguous error.
+        assert_eq!(
+            printed_line_multi(&frame, &lines, "模型上新", Some((50., 50.))),
+            TextMatch::Missing
         );
     }
 }

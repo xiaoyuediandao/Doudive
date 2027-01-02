@@ -843,7 +843,7 @@ impl DoudiveRuntime {
                     me.audio.set_listening(true);
                     guard.take();
                     drop(guard);
-                    me.tip(&format!("实时连接不稳定，已自动切换方舟语音 · {e}"));
+                    me.record_tip_quietly(&format!("实时连接不稳定，已自动切换方舟语音 · {e}"));
                     me.idle_if_free();
                     return;
                 }
@@ -1207,7 +1207,10 @@ impl DoudiveRuntime {
                             ahead = decision::rank::Ahead::default();
                             repairs.reset();
                             let now = self.stamp();
-                            speech = self.interrupting_speech(now);
+                            // Scheme A concurrent listen+act: do NOT freeze active safe execution
+                            // on raw speech onset; defer `interrupting_speech` until incremental
+                            // transcript reveals explicit brake/negation/stop words.
+                            speech = None;
                             let adjacent = (!require_address && now == at_onset && !busy)
                                 .then(|| waiting_since.map(|t| t.elapsed()))
                                 .flatten();
@@ -1642,7 +1645,7 @@ impl DoudiveRuntime {
                                     measure!(probe, "speech_withdrawn");
                                     self.idle_if_free();
                                     if self.stamp() == at_onset {
-                                        self.tip("已取消这条语音指令");
+                                        self.record_tip_quietly("已取消这条语音指令");
                                     }
                                     continue;
                                 }
@@ -2093,6 +2096,16 @@ impl DoudiveRuntime {
                                 gate.caption =
                                     (!item_id.is_empty()).then(|| (item_id.clone(), finalized));
                                 caption = text.chars().take(4096).collect();
+                                if at_onset.occupied
+                                    && speech.is_none()
+                                    && super::native_speech::is_brake_or_pivot_utterance(&caption)
+                                {
+                                    speech = self.interrupting_speech(at_onset);
+                                    bridge::append_log(&format!(
+                                        "[VOICE] 实时通道检测到刹车/转向词「{}」，立即冻结当前写入",
+                                        caption.trim()
+                                    ));
+                                }
                                 brief =
                                     brief_pointer_caption(&caption) || streaming::brief(&caption);
                                 unfinished = unfinished_clause(&caption);

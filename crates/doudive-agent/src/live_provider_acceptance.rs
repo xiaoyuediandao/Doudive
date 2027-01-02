@@ -60,6 +60,7 @@ async fn device_native_audio_first_action() {
     doudive_bridge::set_mirror_logs_to_stdout(true);
     let dir = temp_test_dir("native-voice");
     let sequence = spoken_fixture(&dir, "先打开计算器然后帮我打开系统设置");
+    let continuous = spoken_fixture(&dir, "打开计算器帮我算一下三百二十一乘以三百二十三");
     let short = spoken_fixture(&dir, "打开计算器。");
     let mut veto = spoken_fixture(&dir, "不要");
     veto.resize(speech_end_ms(&veto) as usize * 16 + 16 * 260, 0.);
@@ -73,6 +74,7 @@ async fn device_native_audio_first_action() {
         (Volcengine, "sequence", sequence.clone()),
         (OpenAi, "sequence", sequence),
         (Volcengine, "short", short),
+        (Volcengine, "continuous", continuous),
         (Volcengine, "veto", veto),
         (Volcengine, "pauses", pauses),
     ] {
@@ -120,7 +122,7 @@ async fn device_native_audio_first_action() {
             Ok("activated synthetic app".into())
         }));
         let (wav_tx, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let forwarded = matches!(example, "veto" | "pauses");
+        let forwarded = matches!(example, "veto" | "pauses" | "continuous");
         if forwarded {
             *rt.agent_audio_inbox.lock() = Some((101, wav_tx));
         }
@@ -140,13 +142,19 @@ async fn device_native_audio_first_action() {
             "NATIVE {backend:?} {example} end_ms={end} first_task_ms={first_task:?} dispatch={entries:?}"
         );
         match example {
-            "veto" | "pauses" => {
+            "veto" | "pauses" | "continuous" => {
                 // A gap can finalize the local word 不要. Resuming must
                 // never promote the remaining 打开计算器 into an action.
-                assert!(entries.is_empty() && first_task.is_none());
+                if example == "continuous" {
+                    assert!(
+                        matches!(entries.as_slice(), [(at, name)] if *at < end && name == "计算器")
+                    );
+                } else {
+                    assert!(entries.is_empty() && first_task.is_none());
+                }
                 let packet = received
                     .try_recv()
-                    .expect("full audio, including the negation");
+                    .expect("preserve the complete original command");
                 assert!(received.try_recv().is_err());
                 if example == "pauses" {
                     assert!(packet.hold, "two breaths must not hide a late send veto");

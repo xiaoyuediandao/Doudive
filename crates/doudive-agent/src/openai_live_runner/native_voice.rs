@@ -5,6 +5,40 @@ use crate::orchestrator::NativeTurn;
 use crate::speech_lead::Lead;
 use doudive_audio::{AudioPipeline, VadEvent};
 
+/// Pair a dispatch with the most recent speech revision, even if the
+/// first model response was bookkeeping only. No transcripts or raw PCM.
+pub(super) struct VoiceClock {
+    rev: u64,
+    onset: Instant,
+    end: Instant,
+}
+
+impl VoiceClock {
+    pub(super) fn new(rev: u64, onset: Instant, end: Instant) -> Self {
+        Self { rev, onset, end }
+    }
+
+    pub(super) fn returned(
+        slot: &mut Option<Self>,
+        exec: &Execution,
+        step: usize,
+        started: Instant,
+        route: &str,
+    ) {
+        let Some(clock) = slot.take() else { return };
+        let (task, rev, _) = exec.task_ledger.current_ids();
+        if rev != clock.rev || exec.token.load(Ordering::Acquire) {
+            return;
+        }
+        bridge::append_log(&format!(
+            "[PERF] voice=first_action task={task} rev={rev} step={step} route={route} onset_to_dispatch_ms={} post_speech_ms={} return_ms={}",
+            started.saturating_duration_since(clock.onset).as_millis(),
+            started.saturating_duration_since(clock.end).as_millis(),
+            started.elapsed().as_millis()
+        ));
+    }
+}
+
 const FRAME: usize = 320; // Room analysis needs exactly 20 ms, even on a 10 ms device.
 
 pub(super) struct AstraUtteranceGate {
@@ -199,6 +233,8 @@ impl VoiceSurface {
 }
 
 struct Prepared {
+    source: Arc<AtomicBool>,
+    correction: Option<(u64, u64)>,
     surface: VoiceSurface,
     ax: Arc<AxEngine>,
     snapshot: LiveSnapshot,
@@ -212,12 +248,25 @@ pub(crate) struct VoiceFrame {
 
 impl VoiceFrame {
     pub(crate) fn start(rt: &Arc<DoudiveRuntime>, source: &Arc<AtomicBool>) -> Option<Self> {
-        if !rt.task_ledger.is_screen_share_active()
-            || rt.frames.latest().is_none()
-            || rt.is_task_running()
-        {
+        if !rt.task_ledger.is_screen_share_active() || rt.frames.latest().is_none() {
             return None;
         }
+        let has_receiver = rt.agent_audio_inbox.lock().is_some();
+        let correction = if rt.is_task_running() || has_receiver {
+            // While the microphone owns the freeze the previous model
+            // cannot issue input. Bind work to exactly one FIFO advance.
+            if !rt.task_ledger.is_speech_frozen()
+                || rt.task_ledger.is_awaiting_answer()
+                || rt.task_ledger.is_paused()
+                || !has_receiver
+            {
+                return None;
+            }
+            let (task, rev, _) = rt.task_ledger.current_ids();
+            Some((task, rev.checked_add(1)?))
+        } else {
+            None
+        };
         let started = Instant::now();
         let (tx, result) = tokio::sync::oneshot::channel();
         let (rt, source) = (rt.clone(), source.clone());
@@ -252,6 +301,8 @@ impl VoiceFrame {
                         .is_none_or(|s| s.app_pid == surface.pid)
                 {
                     let _ = tx.send(Prepared {
+                        source,
+                        correction,
                         surface,
                         ax,
                         snapshot,
@@ -268,11 +319,19 @@ impl VoiceFrame {
 
     pub(super) fn take(mut self, rt: &DoudiveRuntime) -> Option<LiveSnapshot> {
         let mut ready = self.result.try_recv().ok()?;
-        if !self.fresh() || ready.surface != VoiceSurface::current(rt)? {
+        let (task, rev, _) = rt.task_ledger.current_ids();
+        if !self.fresh()
+            || !ready.source.load(Ordering::Acquire)
+            || ready
+                .correction
+                .is_some_and(|expected| expected != (task, rev))
+            || ready.surface != VoiceSurface::current(rt)?
+        {
             return None;
         }
         let frame = rt.frames.latest()?;
         if frame.pixel_seq != ready.surface.pixels
+            || frame.geometry != ready.snapshot.geometry
             || ready.surface.observation != rt.interrupt.observation_epoch()
             || (ready.snapshot.ax_snap.is_some() && !rt.live_ax.adopt(&ready.ax))
         {
@@ -513,9 +572,12 @@ async fn prepared_voice_frame_is_single_use_and_bound_to_pixels_window_input_and
         "share",
         "sensitive",
         "old",
+        "muted",
+        "geometry",
         "settings",
     ] {
         pixels();
+        source.store(true, Ordering::Release);
         rt.settings.write().enable_ax_tree = true;
         *rt.test_scene_override.lock() = Some(TestSceneOverride {
             front_pid: Some(50),
@@ -551,6 +613,20 @@ async fn prepared_voice_frame_is_single_use_and_bound_to_pixels_window_input_and
                     .screen_has_sensitive_window = true
             }
             "old" => frame.started -= Duration::from_secs(1),
+            "muted" => source.store(false, Ordering::Release),
+            "geometry" => {
+                rt.frames.push_bgra(
+                    160,
+                    100,
+                    640,
+                    doudive_vision::DisplayGeometry {
+                        origin_x: -1920.,
+                        scale_factor: 1.,
+                        ..Default::default()
+                    },
+                    vec![42; 160 * 100 * 4],
+                );
+            }
             _ => rt.settings.write().enable_ax_tree = false,
         }
         let snap = frame.take(&rt);
@@ -559,6 +635,51 @@ async fn prepared_voice_frame_is_single_use_and_bound_to_pixels_window_input_and
             assert_eq!(snap.seq, rt.frames.latest().unwrap().seq);
         }
     }
+}
+
+#[tokio::test]
+async fn a_prepared_correction_belongs_to_exactly_one_frozen_turn() {
+    use crate::orchestrator::TestSceneOverride;
+    let rt = DoudiveRuntime::for_isolated_test(
+        tokio::runtime::Handle::current(),
+        "http://127.0.0.1:1/v1",
+        Default::default(),
+    );
+    rt.settings.write().openai_model = "gpt-6.3-astra".into();
+    let source = Arc::new(AtomicBool::new(true));
+    rt.frames
+        .push_bgra(160, 100, 640, Default::default(), vec![42; 160 * 100 * 4]);
+    *rt.test_scene_override.lock() = Some(TestSceneOverride {
+        front_pid: Some(50),
+        window_id: Some(101),
+        front_bundle: Some("desktop.Fixture".into()),
+        ..Default::default()
+    });
+    let (_guard, _rx) = register_inbox(&rt.agent_audio_inbox, next_loop_id());
+    rt.task_ledger
+        .begin_task_with_mode("原声语音指令（800ms）", OperatingMode::Live);
+    assert!(VoiceFrame::start(&rt, &source).is_none());
+    for updates in 0..=2 {
+        let freeze = rt
+            .task_ledger
+            .freeze_input(None, Some(rt.interrupt.abort_flag()));
+        let frame = VoiceFrame::start(&rt, &source).unwrap();
+        let prepared = frame.result.await.unwrap();
+        let (tx, result) = tokio::sync::oneshot::channel();
+        assert!(tx.send(prepared).is_ok());
+        let frame = VoiceFrame {
+            started: Instant::now(),
+            result,
+        };
+        for _ in 0..updates {
+            rt.task_ledger
+                .publish_audio(false, || Ok::<(), ()>(()))
+                .unwrap();
+        }
+        rt.task_ledger.release_speech_freeze(freeze);
+        assert_eq!(frame.take(&rt).is_some(), updates == 1);
+    }
+    rt.stop_active_task();
 }
 
 #[tokio::test]
